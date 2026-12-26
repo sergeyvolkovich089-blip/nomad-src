@@ -1,0 +1,122 @@
+include "common.fbs";
+
+namespace giraffa.protocol;
+
+enum ResourceKind : uint8 {
+  Image = 0,
+  Svg = 1,
+  Stylesheet = 2,
+  Font = 3,
+  /// Translation catalog (GNU .mo binary or UTF-8 key=value catalog) for [data-i18n].
+  TranslationCatalog = 4,
+}
+
+enum InsertPosition : uint8 {
+  BeforeBegin = 0,
+  AfterBegin = 1,
+  BeforeEnd = 2,
+  AfterEnd = 3,
+}
+
+/// Registers a named binary resource (image, SVG, CSS, font) addressable by `uri`
+/// from HTML/CSS inside the given surface (or globally if surface_id == 0).
+table RegisterResource {
+  surface_id: uint64 = 0;
+  uri: string (required);
+  kind: ResourceKind = Image;
+  /// Inline payload (if shm_handle_index < 0).
+  inline_data: [uint8];
+  /// Optional shared-memory handle index for large assets.
+  shm_handle_index: int32 = -1;
+  shm_offset: uint64 = 0;
+  shm_size: uint64 = 0;
+}
+
+table UnregisterResource {
+  surface_id: uint64 = 0;
+  uri: string (required);
+}
+
+/// Loads or replaces the HTML+CSS document of a Mode 2 surface.
+/// Takes effect on CommitSurface.
+table LoadDocument {
+  surface_id: uint64;
+  html: string (required);
+  css: string;
+  base_uri: string;
+  /// Optional explicit layout viewport; if unset, surface logical size is used.
+  viewport: Size;
+  /// Names what the document shows (a folder, a page of settings). Loading the
+  /// same thing again keeps the scroll position; another one starts at the top.
+  view_key: string;
+}
+
+table PatchSetText {
+  target_id: string (required);
+  text: string (required);
+}
+
+table PatchSetAttr {
+  target_id: string (required);
+  name: string (required);
+  value: string (required);
+}
+
+table PatchRemoveAttr {
+  target_id: string (required);
+  name: string (required);
+}
+
+table PatchToggleClass {
+  target_id: string (required);
+  class_name: string (required);
+  enabled: bool = true;
+}
+
+table PatchSetInlineStyle {
+  target_id: string (required);
+  property: string (required);
+  value: string (required);
+}
+
+table PatchSetInnerHtml {
+  target_id: string (required);
+  html: string (required);
+}
+
+table PatchInsertHtml {
+  target_id: string (required);
+  position: InsertPosition = BeforeEnd;
+  html: string (required);
+}
+
+table PatchRemoveNode {
+  target_id: string (required);
+}
+
+table PatchAppendCss {
+  css: string (required);
+}
+
+union DomPatchOp {
+  PatchSetText,
+  PatchSetAttr,
+  PatchRemoveAttr,
+  PatchToggleClass,
+  PatchSetInlineStyle,
+  PatchSetInnerHtml,
+  PatchInsertHtml,
+  PatchRemoveNode,
+  PatchAppendCss,
+}
+
+table DomPatch {
+  op: DomPatchOp (required);
+}
+
+/// Applies an atomic batch of incremental DOM/CSS mutations to a Mode 2 surface.
+/// Takes effect on CommitSurface (single reflow/repaint for the whole batch).
+table ApplyDomPatch {
+  surface_id: uint64;
+  ops: [DomPatch] (required);
+}

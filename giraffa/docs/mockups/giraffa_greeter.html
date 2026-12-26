@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GiraffaOS — Экран входа (Greeter) + Сменность тем</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    /* Theme Token Packs — mirrors GiraffaOS themes/<name>/tokens.css */
+    .theme-material-dark {
+      --g-shell: #171B22;
+      --g-canvas: #1D232E;
+      --g-canvas-glow1: rgba(119, 152, 189, 0.18);
+      --g-canvas-glow2: rgba(234, 211, 156, 0.13);
+      --g-card: #232A36;
+      --g-card-low: #1D232E;
+      --g-border: rgba(255, 255, 255, 0.10);
+      --g-fg: #ECEFF4;
+      --g-muted: #98A4B8;
+      --g-hdr-a: #EAD39C;
+      --g-hdr-a-fg: #2B2312;
+      --g-hdr-slash: #B4C8DF;
+      --g-hdr-b: #7798BD;
+      --g-hdr-b-fg: #F6F9FC;
+      --g-accent: #7798BD;
+      --g-ok: #7DC399;
+      --g-danger: #DC8383;
+      --g-radius: 24px;
+    }
+
+    .theme-material-light {
+      --g-shell: #E8EDF4;
+      --g-canvas: #F4F6FA;
+      --g-canvas-glow1: rgba(119, 152, 189, 0.22);
+      --g-canvas-glow2: rgba(234, 211, 156, 0.26);
+      --g-card: #FFFFFF;
+      --g-card-low: #F0F3F8;
+      --g-border: rgba(28, 37, 54, 0.11);
+      --g-fg: #1C2536;
+      --g-muted: #5F6C82;
+      --g-hdr-a: #F1D9A0;
+      --g-hdr-a-fg: #2B2312;
+      --g-hdr-slash: #BFD2E6;
+      --g-hdr-b: #7E9FC4;
+      --g-hdr-b-fg: #FFFFFF;
+      --g-accent: #5C81AB;
+      --g-ok: #6CB58A;
+      --g-danger: #D67A7A;
+      --g-radius: 24px;
+    }
+
+    .theme-haiku-classic {
+      --g-shell: #D9DDE3;
+      --g-canvas: #4B79A8;
+      --g-canvas-glow1: rgba(255, 213, 79, 0.14);
+      --g-canvas-glow2: rgba(255, 255, 255, 0.08);
+      --g-card: #F3F4F6;
+      --g-card-low: #E6E8EC;
+      --g-border: rgba(30, 41, 59, 0.22);
+      --g-fg: #1A202C;
+      --g-muted: #526075;
+      --g-hdr-a: #F6C94C;
+      --g-hdr-a-fg: #1F1908;
+      --g-hdr-slash: #A8C5E0;
+      --g-hdr-b: #5B89BA;
+      --g-hdr-b-fg: #FFFFFF;
+      --g-accent: #3F72AF;
+      --g-ok: #68B87E;
+      --g-danger: #D86C6C;
+      --g-radius: 16px;
+    }
+
+    .theme-amiga-slate {
+      --g-shell: #1D222B;
+      --g-canvas: #273245;
+      --g-canvas-glow1: rgba(232, 152, 94, 0.16);
+      --g-canvas-glow2: rgba(124, 156, 206, 0.16);
+      --g-card: #2E3747;
+      --g-card-low: #252D3B;
+      --g-border: rgba(230, 236, 245, 0.16);
+      --g-fg: #EDF1F7;
+      --g-muted: #A2AFC4;
+      --g-hdr-a: #E8A473;
+      --g-hdr-a-fg: #26160A;
+      --g-hdr-slash: #9CB4D4;
+      --g-hdr-b: #6884AD;
+      --g-hdr-b-fg: #F7FAFC;
+      --g-accent: #E8A473;
+      --g-ok: #78BC94;
+      --g-danger: #D97979;
+      --g-radius: 14px;
+    }
+
+    .g-shell { background: var(--g-shell); color: var(--g-fg); }
+    .g-canvas {
+      background:
+        radial-gradient(circle at 22% 24%, var(--g-canvas-glow1), transparent 52%),
+        radial-gradient(circle at 78% 76%, var(--g-canvas-glow2), transparent 50%),
+        var(--g-canvas);
+      border-top-right-radius: var(--g-radius);
+      border-top: 1px solid var(--g-border);
+      border-right: 1px solid var(--g-border);
+    }
+    .g-card {
+      background: var(--g-card);
+      color: var(--g-fg);
+      border: 1px solid var(--g-border);
+      box-shadow: 0 18px 46px -10px rgba(0, 0, 0, 0.34), 0 4px 12px -2px rgba(0, 0, 0, 0.15);
+    }
+    .g-card-soft {
+      background: var(--g-card);
+      color: var(--g-fg);
+      border: 1px solid var(--g-border);
+    }
+    .g-muted { color: var(--g-muted); }
+
+    .hdr-wedge {
+      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 100%, 0 100%);
+      background: var(--g-hdr-a);
+      color: var(--g-hdr-a-fg);
+    }
+    .hdr-slash {
+      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 100%, 14px 100%);
+      background: var(--g-hdr-slash);
+    }
+    .hdr-bar {
+      background: var(--g-hdr-b);
+      color: var(--g-hdr-b-fg);
+    }
+
+    @keyframes shakeErr {
+      0%, 100% { transform: translateX(0); }
+      20% { transform: translateX(-8px); }
+      40% { transform: translateX(8px); }
+      60% { transform: translateX(-5px); }
+      80% { transform: translateX(5px); }
+    }
+    .shake-err { animation: shakeErr 0.32s ease-in-out; }
+
+    .transition-theme {
+      transition: background-color 280ms cubic-bezier(0.2, 0, 0, 1),
+                  color 220ms ease,
+                  border-color 220ms ease,
+                  border-radius 260ms ease,
+                  transform 320ms cubic-bezier(0.2, 0, 0, 1),
+                  opacity 280ms ease;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 md:p-6">
+  <div class="max-w-7xl mx-auto space-y-4">
+    <!-- Top controls bar -->
+    <div class="flex flex-wrap items-center justify-between gap-3 bg-[var(--card)] border border-[var(--border)] rounded-xl px-4 py-3">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2">
+          <span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">GiraffaOS Greeter</span>
+          <h1 class="text-base font-bold truncate">Экран входа с монолитной ┐-панелью и живым переключением HTML+CSS тем</h1>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-1">
+          Переключайте <strong>темы</strong> или <strong>пользователей</strong> (каждый пользователь подтягивает свою тему и статус Живого десктопа). Введите любой пароль (или нажмите <strong>Войти</strong>), чтобы увидеть <strong>бесшовный переход</strong> в сессию без чёрного мигания! (Пустой пароль = мягкая вибрация ошибки.)
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <button data-theme="theme-material-dark" class="theme-btn px-2.5 py-1.5 rounded-lg border border-[var(--primary)] bg-[var(--primary)]/15 font-semibold">Material Dark</button>
+        <button data-theme="theme-material-light" class="theme-btn px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium">Material Light</button>
+        <button data-theme="theme-haiku-classic" class="theme-btn px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium">Haiku Classic</button>
+        <button data-theme="theme-amiga-slate" class="theme-btn px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium">Amiga Slate</button>
+      </div>
+    </div>
+
+    <!-- ==================================================================== -->
+    <!-- SIMULATED GREETER MONITOR (Inherits the exact same ┐-shell!)         -->
+    <!-- ==================================================================== -->
+    <div id="greeterMonitor" class="theme-material-dark g-shell transition-theme relative rounded-[24px] overflow-hidden shadow-2xl select-none" style="min-height: 620px; border: 1px solid var(--g-border);">
+
+      <!-- TOP ARM OF MONOLITHIC ┐-PANEL (34px matching 30px window header scale!) -->
+      <header class="relative z-30 h-[34px] flex items-center justify-between px-3.5 text-xs">
+        <!-- Left: OS Name + Active Theme Pill -->
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full" style="background: var(--g-hdr-a)"></span>
+          <span class="font-bold tracking-tight">GiraffaOS</span>
+          <span id="activeThemePill" class="px-2 py-0.5 rounded-full text-xs font-mono" style="background: var(--g-card); color: var(--g-muted); border: 1px solid var(--g-border);">material-dark</span>
+        </div>
+
+        <!-- Center: Quiet status -->
+        <div id="greeterStatus" class="hidden sm:block text-xs g-muted">
+          Выберите профиль • Тема подстраивается под пользователя
+        </div>
+
+        <!-- Right Corner of ┐: Language, Power Controls -->
+        <div class="flex items-center gap-1.5">
+          <button id="greeterLangBtn" class="px-2 py-0.5 rounded-full font-mono font-semibold hover:opacity-80" style="background: var(--g-card); border: 1px solid var(--g-border);">RU</button>
+          <button id="sleepBtn" title="Сон" class="w-7 h-7 rounded-full flex items-center justify-center hover:opacity-80" style="background: var(--g-card); border: 1px solid var(--g-border);">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+          <button id="rebootBtn" title="Перезагрузка" class="w-7 h-7 rounded-full flex items-center justify-center hover:opacity-80" style="background: var(--g-card); border: 1px solid var(--g-border);">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+          <button id="powerBtn" title="Выключение" class="w-7 h-7 rounded-full flex items-center justify-center text-white hover:opacity-90" style="background: var(--g-danger);">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2v10M18.4 6.6a9 9 0 1 1-12.77.04" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- MAIN BODY + RIGHT WIDGET ARM OF ┐-PANEL -->
+      <div class="flex relative" style="min-height: 580px;">
+
+        <!-- ROUNDED INNER CANVAS (same R=24px rounded-tr fillet as the live session!) -->
+        <main class="g-canvas transition-theme relative flex-1 p-6 flex flex-col items-center justify-center overflow-hidden">
+
+          <!-- GREETER VIEW (Dissolves seamlessly into Desktop on unlock!) -->
+          <div id="greeterStage" class="transition-theme w-full max-w-md space-y-5 z-20">
+            <!-- User Switcher Pills (horizontal Material chips) -->
+            <div id="userRow" class="flex items-center justify-center gap-2.5 flex-wrap"></div>
+
+            <!-- Main Login Window Card (Uses the EXACT SAME slanted two-tone header language!) -->
+            <div id="loginCard" class="g-card transition-theme rounded-2xl overflow-hidden">
+              <!-- Signature GiraffaOS Full-Width 30px Two-Tone Header -->
+              <div class="hdr-bar h-[30px] w-full flex items-stretch overflow-hidden transition-theme">
+                <div class="hdr-wedge relative z-20 shrink-0 pl-2.5 pr-5 flex items-center gap-1.5 transition-theme">
+                  <span id="cardUserGlyph" class="w-5 h-5 rounded-md bg-black/12 flex items-center justify-center font-mono text-xs font-extrabold">S</span>
+                  <span id="cardUserName" class="text-xs font-bold">Sergey</span>
+                </div>
+                <div class="hdr-slash relative z-10 -ml-4 w-5 h-full shrink-0 transition-theme"></div>
+                <div class="flex-1 flex items-center justify-between pl-1 pr-3 text-xs font-mono">
+                  <span id="cardSessionBadge" class="opacity-95 truncate">Giraffa Native</span>
+                  <span id="cardLiveDot" class="flex items-center gap-1.5 text-xs">
+                    <span class="w-2 h-2 rounded-full" style="background: var(--g-ok)"></span>
+                    <span>Live</span>
+                  </span>
+                </div>
+              </div>
+
+              <!-- Card Body -->
+              <div class="p-6 space-y-5">
+                <!-- User Avatar + Live Desktop Memory Summary -->
+                <div class="flex items-center gap-4">
+                  <div id="userAvatar" class="w-14 h-14 rounded-2xl flex items-center justify-center text-lg font-extrabold shrink-0 shadow-sm transition-theme" style="background: var(--g-hdr-a); color: var(--g-hdr-a-fg);">
+                    SR
+                  </div>
+                  <div class="min-w-0">
+                    <div id="userFullName" class="text-base font-bold truncate">Sergey</div>
+                    <div id="userMemoryLine" class="text-xs g-muted mt-0.5 truncate">Живая сессия: Filer, Notes · 2 окна</div>
+                    <div class="flex items-center gap-1.5 mt-1.5">
+                      <span id="userThemeChip" class="px-2 py-0.5 rounded-full text-xs font-mono" style="background: var(--g-card-low); border: 1px solid var(--g-border);">Material Dark</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Password Pill Input -->
+                <form id="loginForm" class="space-y-3">
+                  <div class="flex items-center gap-2">
+                    <input
+                      id="passwordInput"
+                      type="password"
+                      value="giraffa"
+                      placeholder="Пароль или PIN..."
+                      class="flex-1 h-11 px-4 rounded-full text-sm focus:outline-none transition-theme"
+                      style="background: var(--g-card-low); color: var(--g-fg); border: 1px solid var(--g-border);"
+                    />
+                    <button
+                      type="submit"
+                      class="h-11 px-5 rounded-full text-xs font-bold flex items-center gap-1.5 hover:brightness-110 transition shrink-0"
+                      style="background: var(--g-ok); color: #132B1D;">
+                      <span>Войти</span>
+                      <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12h14m-6-6 6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
+                  </div>
+                  <div id="loginErrorMsg" class="hidden text-xs font-medium pl-3" style="color: var(--g-danger);">
+                    Введите пароль (в демо подойдёт любой непустой пароль)
+                  </div>
+                </form>
+
+                <!-- Session Mode Selector (compact Material pills) -->
+                <div class="pt-3 flex items-center justify-between gap-2 text-xs" style="border-top: 1px solid var(--g-border);">
+                  <span class="g-muted">Сессия:</span>
+                  <div class="flex items-center gap-1">
+                    <button type="button" data-sess="Giraffa Native" class="sess-btn px-2.5 py-1 rounded-full font-semibold" style="background: var(--g-accent); color: #fff;">Giraffa Native</button>
+                    <button type="button" data-sess="Wayland Hybrid" class="sess-btn px-2.5 py-1 rounded-full g-muted" style="background: var(--g-card-low);">Wayland</button>
+                    <button type="button" data-sess="Safe Shell" class="sess-btn px-2.5 py-1 rounded-full g-muted" style="background: var(--g-card-low);">Shell</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- SIMULATED SEAMLESS UNLOCKED STATE (Revealed under the exact same ┐-shell!) -->
+          <div id="unlockedStage" class="hidden transition-theme w-full max-w-lg text-center space-y-4 z-10">
+            <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs font-semibold" style="background: var(--g-card); border: 1px solid var(--g-border);">
+              <span class="w-2 h-2 rounded-full" style="background: var(--g-ok)"></span>
+              <span>Бесшовный переход завершён — та же ┐-рама и тема остались без мерцания!</span>
+            </div>
+            <div class="g-card rounded-2xl overflow-hidden text-left">
+              <div class="hdr-bar h-[30px] flex items-stretch">
+                <div class="hdr-wedge pl-3 pr-5 flex items-center gap-2 text-xs font-bold">Filer</div>
+                <div class="hdr-slash -ml-4 w-5"></div>
+                <div class="flex-1 flex items-center px-3 text-xs font-mono">Projects: · Home:</div>
+              </div>
+              <div class="p-5 flex items-center justify-between gap-4">
+                <div>
+                  <div class="text-sm font-bold">Добро пожаловать, <span id="welcomeName">Sergey</span>!</div>
+                  <div class="text-xs g-muted mt-1">Живой десктоп восстановлен с выбранной HTML+CSS темой.</div>
+                </div>
+                <button id="lockAgainBtn" class="px-3.5 py-2 rounded-full text-xs font-bold shrink-0" style="background: var(--g-hdr-a); color: var(--g-hdr-a-fg);">
+                  Заблокировать экран
+                </button>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- RIGHT ARM OF ┐-PANEL ON GREETER: Ambient Lockscreen Widgets (Clock + System Health + Now Playing) -->
+        <aside class="w-56 shrink-0 p-3 flex flex-col gap-3 z-20">
+          <!-- Big Typographic Clock Widget -->
+          <div class="g-card-soft transition-theme rounded-2xl p-4 space-y-1">
+            <div class="text-3xl font-bold font-mono tracking-tight leading-none">09:15</div>
+            <div class="text-xs g-muted pt-1">Четверг, 17 декабря</div>
+          </div>
+
+          <!-- System Health / Hardware Widget -->
+          <div class="g-card-soft transition-theme rounded-2xl p-3.5 space-y-2.5 text-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold">Устройство</span>
+              <span class="font-mono" style="color: var(--g-ok)">Vulkan OK</span>
+            </div>
+            <div class="space-y-2">
+              <div>
+                <div class="flex justify-between g-muted"><span>Батарея</span><span class="font-mono">88%</span></div>
+                <div class="h-1.5 rounded-full mt-1 overflow-hidden" style="background: var(--g-card-low);">
+                  <div class="h-full rounded-full" style="width: 88%; background: var(--g-ok);"></div>
+                </div>
+              </div>
+              <div class="flex items-center justify-between g-muted">
+                <span>Сеть</span>
+                <span class="font-mono">Wi-Fi · 5 GHz</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Theme Tokens Live Preview Widget -->
+          <div class="g-card-soft transition-theme rounded-2xl p-3.5 space-y-2 text-xs mt-auto">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold">Палитра темы</span>
+              <span class="g-muted font-mono">CSS</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span class="flex-1 h-5 rounded-lg" style="background: var(--g-hdr-a);" title="Header A"></span>
+              <span class="flex-1 h-5 rounded-lg" style="background: var(--g-hdr-b);" title="Header B"></span>
+              <span class="flex-1 h-5 rounded-lg" style="background: var(--g-ok);" title="Maximize / OK"></span>
+              <span class="flex-1 h-5 rounded-lg" style="background: var(--g-danger);" title="Close / Shred"></span>
+            </div>
+            <div class="g-muted text-xs leading-snug">
+              Одни токены `tokens.css` красят и Greeter, и `┐`-панель, и окна.
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const users = [
+      { id: 'sergey', name: 'Sergey', initials: 'SR', glyph: 'S', theme: 'theme-material-dark', themeName: 'Material Dark', memory: 'Живая сессия: Filer, Notes · 2 окна', live: true },
+      { id: 'anna',   name: 'Anna',   initials: 'AN', glyph: 'A', theme: 'theme-material-light', themeName: 'Material Light', memory: 'Последний контекст: Canvas · icon.svg', live: false },
+      { id: 'haiku',  name: 'Retro',  initials: 'HK', glyph: 'H', theme: 'theme-haiku-classic', themeName: 'Haiku Classic', memory: 'Живая сессия: Terminal · 1 окно', live: true }
+    ];
+
+    let activeUser = users[0];
+    let activeTheme = activeUser.theme;
+    let activeSession = 'Giraffa Native';
+
+    const monitor = document.getElementById('greeterMonitor');
+    const userRow = document.getElementById('userRow');
+    const loginCard = document.getElementById('loginCard');
+    const greeterStage = document.getElementById('greeterStage');
+    const unlockedStage = document.getElementById('unlockedStage');
+    const passwordInput = document.getElementById('passwordInput');
+    const loginErrorMsg = document.getElementById('loginErrorMsg');
+    const greeterStatus = document.getElementById('greeterStatus');
+
+    function applyTheme(themeClass) {
+      activeTheme = themeClass;
+      monitor.classList.remove('theme-material-dark', 'theme-material-light', 'theme-haiku-classic', 'theme-amiga-slate');
+      monitor.classList.add(themeClass);
+      const shortName = themeClass.replace('theme-', '');
+      document.getElementById('activeThemePill').textContent = shortName;
+      document.getElementById('userThemeChip').textContent = shortName;
+
+      document.querySelectorAll('.theme-btn').forEach((b) => {
+        const on = b.dataset.theme === themeClass;
+        b.className = on
+          ? 'theme-btn px-2.5 py-1.5 rounded-lg border border-[var(--primary)] bg-[var(--primary)]/15 font-semibold'
+          : 'theme-btn px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium';
+      });
+    }
+
+    function renderUsers() {
+      userRow.innerHTML = '';
+      for (const u of users) {
+        const selected = u.id === activeUser.id;
+        const btn = document.createElement('button');
+        btn.className = 'flex items-center gap-2 px-3 py-1.5 rounded-full text-xs transition-theme';
+        btn.style.background = selected ? 'var(--g-hdr-a)' : 'var(--g-card)';
+        btn.style.color = selected ? 'var(--g-hdr-a-fg)' : 'var(--g-fg)';
+        btn.style.border = '1px solid var(--g-border)';
+        btn.style.fontWeight = selected ? '700' : '500';
+        btn.innerHTML = `
+          <span class="w-5 h-5 rounded-full flex items-center justify-center font-mono text-[11px] font-bold" style="background: rgba(0,0,0,0.14);">${u.glyph}</span>
+          <span>${u.name}</span>
+          ${u.live ? `<span class="w-1.5 h-1.5 rounded-full" style="background: var(--g-ok)"></span>` : ''}
+        `;
+        btn.addEventListener('click', () => {
+          activeUser = u;
+          applyTheme(u.theme);
+          renderUsers();
+          syncUserCard();
+          greeterStatus.textContent = `Профиль ${u.name} • подгружена тема ${u.themeName}`;
+        });
+        userRow.appendChild(btn);
+      }
+    }
+
+    function syncUserCard() {
+      document.getElementById('cardUserGlyph').textContent = activeUser.glyph;
+      document.getElementById('cardUserName').textContent = activeUser.name;
+      document.getElementById('userAvatar').textContent = activeUser.initials;
+      document.getElementById('userFullName').textContent = activeUser.name;
+      document.getElementById('userMemoryLine').textContent = activeUser.memory;
+      document.getElementById('cardLiveDot').style.opacity = activeUser.live ? '1' : '0.35';
+      document.getElementById('welcomeName').textContent = activeUser.name;
+    }
+
+    document.querySelectorAll('.theme-btn').forEach((b) => {
+      b.addEventListener('click', () => {
+        applyTheme(b.dataset.theme);
+        greeterStatus.textContent = `Предпросмотр темы: ${b.textContent}`;
+      });
+    });
+
+    document.querySelectorAll('.sess-btn').forEach((b) => {
+      b.addEventListener('click', () => {
+        activeSession = b.dataset.sess;
+        document.getElementById('cardSessionBadge').textContent = activeSession;
+        document.querySelectorAll('.sess-btn').forEach((x) => {
+          const on = x.dataset.sess === activeSession;
+          x.style.background = on ? 'var(--g-accent)' : 'var(--g-card-low)';
+          x.style.color = on ? '#ffffff' : 'var(--g-muted)';
+          x.style.fontWeight = on ? '600' : '400';
+        });
+      });
+    });
+
+    document.getElementById('loginForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      if (!passwordInput.value.trim()) {
+        loginErrorMsg.classList.remove('hidden');
+        loginCard.classList.remove('shake-err');
+        void loginCard.offsetWidth;
+        loginCard.classList.add('shake-err');
+        return;
+      }
+      loginErrorMsg.classList.add('hidden');
+      greeterStage.style.opacity = '0';
+      greeterStage.style.transform = 'scale(0.95)';
+      setTimeout(() => {
+        greeterStage.classList.add('hidden');
+        unlockedStage.classList.remove('hidden');
+        unlockedStage.style.opacity = '1';
+        greeterStatus.textContent = `Сессия ${activeUser.name} активна (${activeSession})`;
+      }, 240);
+    });
+
+    document.getElementById('lockAgainBtn').addEventListener('click', () => {
+      unlockedStage.classList.add('hidden');
+      greeterStage.classList.remove('hidden');
+      greeterStage.style.opacity = '1';
+      greeterStage.style.transform = 'scale(1)';
+      greeterStatus.textContent = 'Экран заблокирован';
+    });
+
+    const langBtn = document.getElementById('greeterLangBtn');
+    langBtn.addEventListener('click', () => {
+      langBtn.textContent = langBtn.textContent === 'RU' ? 'UK' : langBtn.textContent === 'UK' ? 'EN' : 'RU';
+    });
+
+    renderUsers();
+    syncUserCard();
+    applyTheme(activeUser.theme);
+  </script>
+</body>
+</html>

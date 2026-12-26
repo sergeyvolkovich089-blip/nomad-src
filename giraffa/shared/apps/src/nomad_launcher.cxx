@@ -1,0 +1,233 @@
+#include <giraffa/apps/launcher.hxx>
+
+#include <nomad.h>
+#include <nomad/launch.h>
+#include <nomad/ring.h>
+#include <nomad/fsfile.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace giraffa::apps {
+
+namespace {
+
+/// This process's windows for the two sessions, beside the display's (0x5A..).
+constexpr std::uint64_t kFileSessionVa = 0x5A6000000000;
+constexpr std::uint64_t kManagerSessionVa = 0x5A6100000000;
+
+/// Programs through srv-exec: each is read from the desktop's file session,
+/// gets a copy of that session and a part of the desktop's memory pool, and
+/// besides them only what its signed manifest names.
+///
+/// srv-exec has one loop, and a program is read, checked and mapped whole
+/// before it answers. The desktop launches with its state locked and asks for
+/// ended programs on every frame, so only a thread of its own speaks to
+/// srv-exec: launch() answers at once, and a program that did not start is
+/// reported by reap_exited(), as one that ended. ProcessIds are the
+/// launcher's own numbers.
+class NomadAppLauncher final : public IAppLauncher {
+public:
+  ~NomadAppLauncher() override {
+    if (m_Worker.joinable()) {
+      m_Stop = true;
+      wake();
+      m_Worker.join();
+      nm_pm_close(&m_Manager);
+      nm_fs_disconnect(&m_Files);
+    }
+    if (m_Waiter.sync != NM_VOID_CAP) {
+      (void)nomad_cap_destroy_owned(m_Waiter.sync);
+    }
+  }
+
+  /// False: this session was started without a process manager.
+  bool open() {
+    for (unsigned i = 0; const nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, 0, i); ++i) {
+      if (static_cast<std::uint32_t>(e->badge) == NM_FS_SERVICE_BRAND) {
+        m_FileDoor = e->handle;
+        break;
+      }
+    }
+    if (m_FileDoor == 0 || nm_tranche_find(NM_ROLE_SERVICE, NM_PM_BRAND, 0) == nullptr) {
+      return false;
+    }
+    if (nm_waiter_init(&m_Waiter) != 0) {
+      m_Waiter.sync = NM_VOID_CAP;
+      return false;
+    }
+    if (nm_fs_connect_door(&m_Files, m_FileDoor, kFileSessionVa) != 0) {
+      return false;
+    }
+    if (nm_pm_open(&m_Manager, kManagerSessionVa) != 0) {
+      nm_fs_disconnect(&m_Files);
+      return false;
+    }
+    m_Worker = std::thread([this] { work(); });
+    return true;
+  }
+
+  std::optional<ProcessId> launch(const LaunchRequest &request) override {
+    std::error_code ec;
+    if (request.argv.empty() || !std::filesystem::is_regular_file(request.argv.front(), ec)) {
+      return std::nullopt;
+    }
+    Job job;
+    job.app_id = request.app_id;
+    job.argv = request.argv;
+    for (const auto &[key, value] : request.env) { // of one name the last stays
+      if (key.empty() || key.find('=') != std::string::npos) {
+        continue;
+      }
+      std::erase_if(job.env, [&](const std::string &v) { return v.starts_with(key + "="); });
+      job.env.push_back(key + "=" + value);
+    }
+    ProcessId id = 0;
+    {
+      std::lock_guard lock(m_Mutex);
+      id = job.id = ++m_LastId;
+      m_Queue.push_back(std::move(job));
+    }
+    wake();
+    return id;
+  }
+
+  std::vector<ProcessId> reap_exited() override {
+    std::lock_guard lock(m_Mutex);
+    return std::exchange(m_Ended, {});
+  }
+
+  std::vector<std::string> take_failed() override {
+    std::lock_guard lock(m_Mutex);
+    return std::exchange(m_Failed, {});
+  }
+
+private:
+  struct Job {
+    ProcessId id = 0;
+    std::string app_id;
+    std::vector<std::string> argv;
+    std::vector<std::string> env;
+  };
+
+  /// Bits of the worker's sleeper; srv-exec rings it with a child's pid.
+  static constexpr std::uint64_t kWake = 1;
+  /// A lost wake costs no more than this.
+  static constexpr unsigned kLookAgainMs = 5000;
+
+  void wake() { (void)nomad_sleep_wake(m_Waiter.sync, NOMAD_CAP_OWNED, kWake); }
+
+  // ---- The worker's side ----
+
+  void work() {
+    while (!m_Stop) {
+      std::deque<Job> jobs;
+      {
+        std::lock_guard lock(m_Mutex);
+        jobs.swap(m_Queue);
+      }
+      for (const Job &job : jobs) {
+        start(job);
+      }
+      std::erase_if(m_Children, [this](const auto &child) { return ended(child.first, child.second); });
+      if (jobs.empty()) {
+        (void)nm_waiter_wait(&m_Waiter,
+                             m_Children.empty() ? NM_WAIT_FOREVER : nm_deadline_ms(kLookAgainMs));
+      }
+    }
+  }
+
+  void report(ProcessId id) {
+    std::lock_guard lock(m_Mutex);
+    m_Ended.push_back(id);
+  }
+
+  /// Whether the child is gone. One that lives leaves a wake-up with srv-exec.
+  bool ended(std::uint64_t pid, ProcessId id) {
+    const std::int64_t wake = nomad_cap_mint(m_Waiter.sync, NOMAD_CAP_OWNED,
+                                             NOMAD_RIGHT_SIGNAL | NOMAD_RIGHT_TRANSFER, 0);
+    const std::uint64_t caps[4] = {wake < 0 ? NM_VOID_CAP : static_cast<std::uint64_t>(wake),
+                                   NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
+    std::uint64_t out[2]{};
+    const std::int64_t status = nm_pm_call_caps(
+        &m_Manager, NM_PM_OP_WAIT, pid, wake < 0 ? NM_PM_WAIT_NOHANG : NM_PM_WAIT_PARK, caps, out, nullptr);
+    // Unknown to srv-exec: a new one, the old one's programs are gone.
+    const bool gone = status > 0 || (status == 0 && out[0] != 0);
+    if (gone) {
+      std::cout << "[apps] pid " << pid << " ended, pool " << pool_pages() << "\n";
+      report(id);
+    }
+    return gone;
+  }
+
+  void start(const Job &job) {
+    const auto pointers = [](const std::vector<std::string> &strings) {
+      std::vector<const char *> list;
+      for (const auto &s : strings) {
+        list.push_back(s.c_str());
+      }
+      list.push_back(nullptr);
+      return list;
+    };
+    const auto argv = pointers(job.argv);
+    const auto envp = pointers(job.env);
+    nm_launch_request what{};
+    what.image = argv.front();
+    what.argv = argv.data();
+    what.envp = envp.data();
+    what.op = NM_PM_OP_LAUNCH;
+    what.sender = NM_VOID_CAP;
+
+    const std::int64_t begun = nomad_time_now();
+    const std::int64_t pid = nm_launch(&m_Manager, &m_Files, m_FileDoor, &what);
+    if (pid <= 0) {
+      std::cerr << "[apps] " << job.argv.front() << ": not started, code " << -pid << "\n";
+      std::lock_guard lock(m_Mutex);
+      m_Ended.push_back(job.id);
+      m_Failed.push_back(job.app_id);
+      return;
+    }
+    m_Children.emplace(static_cast<std::uint64_t>(pid), job.id);
+    std::cout << "[apps] pid " << pid << " in " << (nomad_time_now() - begun) / 1'000'000 << " ms: "
+              << job.argv.front() << "\n";
+  }
+
+  static std::int64_t pool_pages() {
+    const nm_entry *pool = nm_tranche_find(NM_ROLE_POOL, 0, 0);
+    return pool != nullptr ? nomad_pool_query(pool->handle, NOMAD_CAP_REF) : -1;
+  }
+
+  std::mutex m_Mutex; // the queue, the ended, the failed, the last id
+  std::deque<Job> m_Queue;
+  std::vector<ProcessId> m_Ended;
+  std::vector<std::string> m_Failed;
+  ProcessId m_LastId = 0;
+
+  nm_waiter m_Waiter{NM_VOID_CAP};
+  std::atomic<bool> m_Stop{false};
+  std::thread m_Worker;
+
+  // The worker's own.
+  nm_fs m_Files{};
+  nm_pm m_Manager{};
+  std::uint64_t m_FileDoor = 0;
+  std::unordered_map<std::uint64_t, ProcessId> m_Children; // by srv-exec's pid
+};
+
+} // namespace
+
+std::unique_ptr<IAppLauncher> create_session_launcher() {
+  auto launcher = std::make_unique<NomadAppLauncher>();
+  return launcher->open() ? std::move(launcher) : nullptr;
+}
+
+} // namespace giraffa::apps

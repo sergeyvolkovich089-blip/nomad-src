@@ -42,8 +42,8 @@ def load(name):
         raise BuildError(f"{path}: POSIX-порту нужны grant fs и prefix system/posix/bin")
     if not set(recipe.get("sdk", [])) <= set(SDK_LIBS):
         raise BuildError(f"{path}: sdk — это список из {', '.join(SDK_LIBS)}")
-    if not isinstance(recipe.get("tree", ""), str):
-        raise BuildError(f"{path}: tree — это каталог относительно корня репозитория")
+    if "tree" in recipe and not (ROOT / str(recipe["tree"])).is_dir():
+        raise BuildError(f"{path}: tree — это каталог этого репозитория, а «{recipe['tree']}» нет")
     data = recipe.get("data", {})
     if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()) or data and "tree" not in recipe:
         raise BuildError(f"{path}: [data] — это «путь на томе» = «путь в tree»")
@@ -68,8 +68,8 @@ def outputs(recipe):
 
 
 def tree(recipe):
-    """The working tree of a port that lives in a repository of its own."""
-    return (ROOT / recipe["tree"]).resolve() if "tree" in recipe else None
+    """The directory of a port whose own code lies in this repository."""
+    return ROOT / recipe["tree"] if "tree" in recipe else None
 
 
 def data(recipe):
@@ -89,12 +89,9 @@ def run_steps(name, phase, work, sdk, zig, dest=None):
     shown only when a step fails."""
     recipe = load(name)
     port = PORTS / name
-    source = tree(recipe)
-    if source and not source.is_dir():
-        raise BuildError(f"порт {name} собирается из рабочего дерева {source}, а его нет")
     env = clean_env(
         NOMAD_SDK=sdk, ZIG=zig, ZIG_GLOBAL_CACHE_DIR=os.environ["ZIG_GLOBAL_CACHE_DIR"], CC=sdk / "bin/nomad-cc",
-        CLANG=sdk / "bin/nomad-clang", PORT=port, TREE=source or "", WORK=work, DEST=dest or "", JOBS=os.cpu_count() or 1)
+        CLANG=sdk / "bin/nomad-clang", PORT=port, TREE=tree(recipe) or "", WORK=work, DEST=dest or "", JOBS=os.cpu_count() or 1)
     log = work.parent / f"{phase}.log"
     with open(log, "wb") as out:
         for number, step in enumerate(recipe[phase], 1):

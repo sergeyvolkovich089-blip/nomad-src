@@ -1,0 +1,1729 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GiraffaOS v3 — Финальный концепт (Haiku + macOS + AmigaOS + Apple HIG)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    /* Switchable GiraffaOS Theme Token Packs scoped cleanly to #monitorFrame */
+    #monitorFrame {
+      --hdr-h: 30px;
+      --inner-r: 24px;
+    }
+
+    #monitorFrame.theme-material-dark {
+      --sidebar: #171B22;
+      --content: #1D232E;
+      --card: #242B37;
+      --background: #1B212B;
+      --foreground: #ECEFF4;
+      --muted-foreground: #96A3B8;
+      --border: rgba(255, 255, 255, 0.11);
+      --primary: #7798BD;
+      --primary-foreground: #FFFFFF;
+      --t-filer-y: #EAD39C; --t-filer-y-fg: #2B2312; --t-filer-s: #B4C8DF; --t-filer-b: #7798BD;
+      --t-notes-y: #C2DEC9; --t-notes-y-fg: #172B1F; --t-notes-s: #9FC4BE; --t-notes-b: #68978E;
+      --t-btn-g: #7DC399; --t-btn-g-fg: #132B1D; --t-btn-r: #DC8383;
+      --inner-r: 24px;
+    }
+
+    #monitorFrame.theme-material-light {
+      --sidebar: #E6ECF4;
+      --content: #F3F6FA;
+      --card: #FFFFFF;
+      --background: #EEF2F8;
+      --foreground: #1C2536;
+      --muted-foreground: #5E6B82;
+      --border: rgba(28, 37, 54, 0.12);
+      --primary: #5D82AC;
+      --primary-foreground: #FFFFFF;
+      --t-filer-y: #F1DAA2; --t-filer-y-fg: #2B2312; --t-filer-s: #C1D3E7; --t-filer-b: #7E9FC4;
+      --t-notes-y: #CBE4D2; --t-notes-y-fg: #172B1F; --t-notes-s: #A8CCC6; --t-notes-b: #6FA097;
+      --t-btn-g: #74BE92; --t-btn-g-fg: #132B1D; --t-btn-r: #D97E7E;
+      --inner-r: 24px;
+    }
+
+    #monitorFrame.theme-haiku-classic {
+      --sidebar: #D8DCE3;
+      --content: #4B79A8;
+      --card: #F3F4F6;
+      --background: #E5E8ED;
+      --foreground: #1A202C;
+      --muted-foreground: #4F5D73;
+      --border: rgba(26, 32, 44, 0.22);
+      --primary: #3F72AF;
+      --primary-foreground: #FFFFFF;
+      --t-filer-y: #F6CB52; --t-filer-y-fg: #201A09; --t-filer-s: #AECAE5; --t-filer-b: #5C8AB9;
+      --t-notes-y: #BEE0C6; --t-notes-y-fg: #14281B; --t-notes-s: #9CC2CC; --t-notes-b: #5B8C9C;
+      --t-btn-g: #6CBA82; --t-btn-g-fg: #112617; --t-btn-r: #D87272;
+      --inner-r: 16px;
+    }
+
+    #monitorFrame.theme-amiga-slate {
+      --sidebar: #1C212A;
+      --content: #263144;
+      --card: #2E3748;
+      --background: #232B39;
+      --foreground: #EDF1F7;
+      --muted-foreground: #A0AEC4;
+      --border: rgba(237, 241, 247, 0.15);
+      --primary: #E8A473;
+      --primary-foreground: #26160A;
+      --t-filer-y: #E8AC7E; --t-filer-y-fg: #26160A; --t-filer-s: #9EB5D4; --t-filer-b: #6884AD;
+      --t-notes-y: #BDD6C4; --t-notes-y-fg: #17271D; --t-notes-s: #95B4B8; --t-notes-b: #608591;
+      --t-btn-g: #78BC94; --t-btn-g-fg: #132B1D; --t-btn-r: #D97979;
+      --inner-r: 14px;
+    }
+
+    /* Material Design 3 inspired tonal surfaces, emphasized motion & soft tonal accents */
+    .m3-shell {
+      background: var(--sidebar);
+      color: var(--foreground);
+      transition: background-color 260ms ease, color 220ms ease;
+    }
+    .m3-surface-low {
+      background: color-mix(in srgb, var(--card) 94%, var(--primary) 6%);
+    }
+    .m3-surface-card {
+      background: var(--card);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14), 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .m3-pill {
+      border-radius: 9999px;
+      transition: background-color 180ms cubic-bezier(0.2, 0, 0, 1), transform 180ms cubic-bezier(0.2, 0, 0, 1), box-shadow 180ms cubic-bezier(0.2, 0, 0, 1);
+    }
+
+    .desktop-calm-bg {
+      background:
+        radial-gradient(circle at 18% 16%, color-mix(in srgb, var(--primary) 13%, transparent), transparent 54%),
+        radial-gradient(circle at 82% 86%, color-mix(in srgb, var(--t-filer-y) 11%, transparent), transparent 50%),
+        var(--content);
+      border-top-right-radius: var(--inner-r);
+    }
+
+    /* Per-App Material 3 Tonal Header Palettes (active & softly muted inactive) */
+    .hdr-filer-y-active  { background: var(--t-filer-y); color: var(--t-filer-y-fg); }
+    .hdr-filer-s-active  { background: var(--t-filer-s); }
+    .hdr-filer-b-active  { background: var(--t-filer-b); color: #F6F9FC; }
+    .hdr-filer-y-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-filer-y) 26%); color: var(--muted-foreground); }
+    .hdr-filer-s-muted   { background: color-mix(in srgb, var(--sidebar) 78%, var(--t-filer-s) 22%); }
+    .hdr-filer-b-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-filer-b) 26%); color: var(--muted-foreground); }
+
+    .hdr-notes-y-active  { background: var(--t-notes-y); color: var(--t-notes-y-fg); }
+    .hdr-notes-s-active  { background: var(--t-notes-s); }
+    .hdr-notes-b-active  { background: var(--t-notes-b); color: #F4FAF8; }
+    .hdr-notes-y-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-notes-y) 26%); color: var(--muted-foreground); }
+    .hdr-notes-s-muted   { background: color-mix(in srgb, var(--sidebar) 78%, var(--t-notes-s) 22%); }
+    .hdr-notes-b-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-notes-b) 26%); color: var(--muted-foreground); }
+
+    .win-hdr-h { height: var(--hdr-h); }
+
+    .btn-soft-green {
+      background: var(--t-btn-g);
+      color: var(--t-btn-g-fg);
+    }
+    .btn-soft-green:hover {
+      filter: brightness(1.07);
+    }
+    .btn-soft-red {
+      background: var(--t-btn-r);
+      color: #FFF8F8;
+    }
+    .btn-soft-red:hover {
+      filter: brightness(1.07);
+    }
+
+    /* Full-height solid header bar with diagonal \ transition inside */
+    .hdr-actions-wedge {
+      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 100%, 0 100%);
+    }
+
+    .slant-stripe {
+      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 100%, 14px 100%);
+    }
+
+    .slant-tab {
+      clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 100%, 12px 100%);
+    }
+
+    /* Material 3 Elevation levels */
+    .window-focused {
+      box-shadow: 0 14px 36px -6px rgba(0, 0, 0, 0.34), 0 4px 12px -2px rgba(0, 0, 0, 0.18);
+    }
+
+    .window-unfocused {
+      box-shadow: 0 4px 14px -4px rgba(0, 0, 0, 0.18);
+      opacity: 0.93;
+    }
+
+    .drop-active-trash {
+      box-shadow: 0 0 0 2px var(--warning), 0 0 18px color-mix(in srgb, var(--warning) 45%, transparent);
+      transform: scale(1.05);
+    }
+
+    .drop-active-shred-arming {
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--error) 65%, transparent);
+      transform: scale(1.04);
+    }
+
+    .drop-active-shred-armed {
+      box-shadow: 0 0 0 2px var(--error), 0 0 26px color-mix(in srgb, var(--error) 65%, transparent);
+      transform: scale(1.09);
+      background: color-mix(in srgb, var(--error) 18%, var(--card));
+    }
+
+    .drop-active-shelf, .drop-active-app {
+      box-shadow: 0 0 0 2px var(--primary), 0 0 18px color-mix(in srgb, var(--primary) 45%, transparent);
+      transform: scale(1.04);
+    }
+
+    .drop-active-folder {
+      box-shadow: 0 0 0 2px var(--success), 0 0 18px color-mix(in srgb, var(--success) 40%, transparent);
+    }
+
+    @keyframes shredShake {
+      0%, 100% { transform: translateX(0) scale(1.08); }
+      25% { transform: translateX(-3px) scale(1.08); }
+      50% { transform: translateX(3px) scale(1.08); }
+      75% { transform: translateX(-2px) scale(1.08); }
+    }
+
+    .shredding { animation: shredShake 0.2s ease-in-out 2; }
+
+    @keyframes popIn {
+      0% { transform: scale(0.88); opacity: 0; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .pop-in { animation: popIn 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+
+    .shred-ring {
+      transition: stroke-dashoffset 60ms linear;
+    }
+
+    .tab-closing {
+      transform: translateY(6px) scale(0.85);
+      opacity: 0;
+      transition: all 0.18s ease-out;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 md:p-6">
+  <div class="max-w-7xl mx-auto space-y-4">
+    <!-- Compact Interactive Guide -->
+    <div class="flex flex-wrap items-center justify-between gap-3 bg-[var(--card)] border border-[var(--border)] rounded-xl px-4 py-3">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2">
+          <span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">GiraffaOS v3</span>
+          <h1 class="text-base font-bold truncate">Финальный концепт — спокойная иерархия, физика жестов и Живой десктоп</h1>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-1">
+          Попробуйте все 6 докруток: <strong>удержите файл 0.45с над Шредером</strong> (кольцо раскрытия без диалогов) · нажмите <strong>⤢</strong> (автоскрытие ┐-панели и дока) · перетащите файл <strong>на иконку Notes в доке</strong> (откроется вкладкой) · вытащите файл <strong>на пустой фон</strong> (станет Живым объектом) · кликайте между окнами (акцентная вкладка только у активного).
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <div class="flex items-center gap-1 bg-[var(--background)] border border-[var(--border)] rounded-lg p-0.5">
+          <button data-theme="theme-material-dark" class="sess-theme-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold">Dark</button>
+          <button data-theme="theme-material-light" class="sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Light</button>
+          <button data-theme="theme-haiku-classic" class="sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Haiku</button>
+          <button data-theme="theme-amiga-slate" class="sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--foreground)]">Amiga</button>
+        </div>
+        <div class="flex items-center gap-1 bg-[var(--background)] border border-[var(--border)] rounded-lg p-0.5 font-mono">
+          <button data-hdrh="30" class="hdrh-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold">30px</button>
+          <button data-hdrh="36" class="hdrh-btn px-2 py-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--foreground)]">36px</button>
+        </div>
+        <label class="flex items-center gap-1.5 bg-[var(--background)] border border-[var(--border)] rounded-lg px-2 py-1.5">
+          <span class="text-[var(--muted-foreground)]">Trash:</span>
+          <select id="trashPolicySelect" class="bg-transparent font-mono font-semibold text-[var(--foreground)] focus:outline-none">
+            <option value="suffix">.trashed</option>
+            <option value="xattr">xattr</option>
+            <option value="vault">OS vault</option>
+          </select>
+        </label>
+        <button id="toggleConfigBtn" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:border-[var(--primary)] font-medium transition">
+          session.conf
+        </button>
+        <button id="resetDemoBtn" class="px-2.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium hover:opacity-90 transition">
+          Сбросить
+        </button>
+      </div>
+    </div>
+
+    <!-- ==================================================================== -->
+    <!-- SIMULATED GIRAFFAOS MONITOR (Material 3 Tonal Monolithic ┐-Shell!)   -->
+    <!-- ==================================================================== -->
+    <div id="monitorFrame" class="theme-material-dark m3-shell relative rounded-[24px] border border-[var(--border)]/60 overflow-hidden shadow-2xl select-none" style="min-height: 660px;">
+
+      <!-- 1) TOP ARM OF MONOLITHIC ┐-PANEL (34px height — fits 30px merged window header cleanly!) -->
+      <header id="topPanelBar" class="relative z-40 h-[34px] bg-transparent flex items-center justify-between gap-2 px-3 text-xs transition-all">
+        <!-- Left: Material 3 Pill Workspaces -->
+        <div class="flex items-center gap-1 shrink-0">
+          <button data-ws="1" class="ws-btn m3-pill w-7 h-6 bg-[var(--primary)]/20 text-[var(--primary)] font-bold">1</button>
+          <button data-ws="2" class="ws-btn m3-pill w-7 h-6 text-[var(--muted-foreground)] hover:bg-[var(--card)]/70 font-medium">2</button>
+          <button data-ws="3" class="ws-btn m3-pill w-7 h-6 text-[var(--muted-foreground)] hover:bg-[var(--card)]/70 font-medium">3</button>
+          <button data-ws="4" class="ws-btn m3-pill w-7 h-6 text-[var(--muted-foreground)] hover:bg-[var(--card)]/70 font-medium">4</button>
+        </div>
+
+        <!-- Center Slot A (Normal mode): Whisper-quiet Material status pill -->
+        <div id="statusTicker" class="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-[var(--card)]/55 text-[var(--muted-foreground)] truncate max-w-lg transition">
+          <span class="w-1.5 h-1.5 rounded-full bg-[#7DC399]"></span>
+          <span>У каждого окна свой цвет · Нажмите ⤢ чтобы увидеть слияние с ┐-панелью</span>
+        </div>
+
+        <!-- Center Slot B (Maximized mode): Merged 30px Window Header lives right inside the ┐ top arm! -->
+        <div id="mergedHeaderSlot" class="hidden flex-1 min-w-0 win-hdr-h rounded-xl overflow-hidden flex items-stretch shadow-sm transition-all">
+          <!-- Populated dynamically when a window is maximized -->
+        </div>
+
+        <!-- Golden Top-Right Corner of ┐ -->
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button id="langToggleBtn" class="m3-pill px-2 py-0.5 hover:bg-[var(--card)]/80 text-[var(--muted-foreground)] hover:text-[var(--foreground)] font-mono font-semibold">RU</button>
+          <span class="font-mono text-[var(--foreground)]/90 font-medium px-1">09:13</span>
+          <button id="editWidgetsBtn" class="m3-pill w-7 h-7 hover:bg-[var(--card)]/80 text-[var(--muted-foreground)] hover:text-[var(--foreground)] font-bold flex items-center justify-center" title="Настроить виджеты на ┐-панели">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="M12 5v14M5 12h14" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button id="collapseRailBtn" data-hint="Сжать панель виджетов до миниатюр (32px)" class="hint-btn m3-pill w-7 h-7 hover:bg-[var(--card)]/80 text-[var(--muted-foreground)] hover:text-[var(--foreground)] flex items-center justify-center" title="Сжать / развернуть панель виджетов (32px)">
+            <svg id="collapseRailIcon" class="w-3.5 h-3.5 transition-transform duration-200" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="m9 6 6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace + Right Arm of Monolithic ┐-Panel -->
+      <div class="flex relative" style="min-height: 624px;">
+
+        <!-- ================================================================ -->
+        <!-- LAYER 1: CALM DESKTOP CANVAS WITH ROUNDED INNER CORNER (┐ FILLET)-->
+        <!-- ================================================================ -->
+        <main id="desktopArea" class="relative flex-1 desktop-calm-bg rounded-tr-[24px] border-t border-r border-[var(--border)]/80 p-4 overflow-hidden transition-all duration-300 shadow-inner">
+
+          <!-- Left Spatial Apps Column (Clean vector icons, memory shown softly on hover!) -->
+          <div class="flex flex-col gap-2 w-20 relative z-10" id="desktopAppsCol"></div>
+
+          <!-- Pinned Live Visual Objects dropped directly onto the Desktop! -->
+          <div id="liveObjectsLayer" class="absolute top-4 right-6 z-10 flex flex-col gap-2.5 w-44 pointer-events-auto">
+            <!-- Populated when user drags a file onto empty desktop -->
+          </div>
+
+          <!-- ============================================================== -->
+          <!-- LAYER 3: WINDOW 1 — FILER (Single-Row Full-Width Header + Drag via App Icon + Inline Green/Red Buttons) -->
+          <!-- ============================================================== -->
+          <section id="filerWindow" data-win="filer" class="win-surface absolute top-5 left-28 right-5 lg:right-auto lg:w-[560px] z-20 flex flex-col">
+            <!-- Window Frame (Solid Single-Row Full-Width Header + Body) -->
+            <div id="filerFrame" class="window-focused bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col transition-shadow">
+              <!-- SOLID SINGLE-ROW FULL-WIDTH 30px HEADER -->
+              <div id="filerBlueRail" class="relative w-full win-hdr-h flex items-stretch overflow-hidden hdr-filer-b-active border-b border-black/10 transition-colors duration-200">
+                <!-- Soft Yellow Actions Segment -->
+                <div id="filerTabHead" class="hdr-actions-wedge relative z-20 shrink-0 pl-1.5 pr-5 flex items-center gap-1 hdr-filer-y-active transition-colors duration-200">
+                  <!-- App Icon = WINDOW MOVE HANDLE (LMB Drag: move window | MMB: close window | RMB: close tab) -->
+                  <button
+                    id="filerAppIconBtn"
+                    class="cursor-grab active:cursor-grabbing w-6 h-6 rounded-md bg-black/10 hover:bg-black/20 flex items-center justify-center transition"
+                    aria-label="Filer — перенос окна">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M3 7a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+                      <path d="M3 10.5h18"/>
+                    </svg>
+                  </button>
+
+                  <!-- 4 Crisp Action Icons -->
+                  <div class="flex items-center gap-0.5 border-l border-current/20 pl-1">
+                    <button id="actNewFolder" data-hint="Новая папка" class="hint-btn w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center transition">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+                        <path d="M12 11v5M9.5 13.5h5" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                    <button id="actNewTab" data-hint="Новая вкладка в Filer" class="hint-btn w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center transition">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <rect x="4" y="5" width="16" height="14" rx="2"/>
+                        <path d="M12 9v6M9 12h6" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                    <button id="actViewToggle" data-hint="Вид: Сетка / Список" class="hint-btn w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center transition">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <rect x="3" y="4" width="7" height="7" rx="1"/>
+                        <rect x="14" y="4" width="7" height="7" rx="1"/>
+                        <rect x="3" y="14" width="7" height="7" rx="1"/>
+                        <rect x="14" y="14" width="7" height="7" rx="1"/>
+                      </svg>
+                    </button>
+                    <button id="actMemoryPanel" data-hint="Память запусков (Живой десктоп)" class="hint-btn w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center transition">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <circle cx="12" cy="12" r="8"/>
+                        <path d="M12 8v4l2.5 2" stroke-linecap="round"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Soft diagonal accent stripe "\\" between yellow and blue -->
+                <div id="filerSlashAccent" class="slant-stripe relative z-10 -ml-4 w-5 h-full shrink-0 hdr-filer-s-active transition-colors duration-200"></div>
+
+                <!-- Slanted Tabs \ Projects: \ Home: \ full header height -->
+                <div class="flex-1 min-w-0 flex items-stretch -ml-2 pr-1 overflow-x-auto">
+                  <div id="filerTabsStrip" class="flex items-stretch h-full"></div>
+                </div>
+
+                <!-- Full-Header-Height Window Controls (matching 30px header & tabs height!) -->
+                <div class="flex items-stretch h-full shrink-0">
+                  <button id="filerMaxBtn" data-hint="Развернуть на весь экран внутри ┐-панели" class="hint-btn btn-soft-green w-8 h-full flex items-center justify-center text-xs font-bold transition">
+                    ⤢
+                  </button>
+                  <div class="w-px h-full bg-black/10"></div>
+                  <button id="filerCloseBtn" data-hint="Закрыть окно Filer" class="hint-btn btn-soft-red w-8 h-full flex items-center justify-center text-xs font-bold transition">
+                    ✕
+                  </button>
+                </div>
+              </div>
+
+              <!-- Calm Material 3 Location Pill Strip -->
+              <div class="px-3.5 py-2 border-b border-[var(--border)]/50 m3-surface-low flex items-center justify-between gap-2 text-xs">
+                <div class="flex items-center gap-1.5">
+                  <button data-dir="Projects:" class="dir-chip m3-pill px-3 py-1 bg-[#7798BD]/20 text-[var(--foreground)] font-mono font-semibold">Projects:</button>
+                  <button data-dir="Home:" class="dir-chip m3-pill px-3 py-1 text-[var(--muted-foreground)] hover:bg-[var(--background)]/70 font-mono">Home:</button>
+                  <button data-dir="System:" class="dir-chip m3-pill px-3 py-1 text-[var(--muted-foreground)] hover:bg-[var(--background)]/70 font-mono">System:</button>
+                </div>
+                <span class="text-[var(--muted-foreground)] text-xs">ПКМ: жесты</span>
+              </div>
+
+              <!-- Launch Memory Drawer (collapsible) -->
+              <div id="launchMemoryDrawer" class="hidden px-3.5 py-2.5 border-b border-[var(--border)]/50 bg-[var(--background)]/70 text-xs space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <span class="font-semibold text-[var(--primary)]">Память запусков приложений</span>
+                  <span class="text-[var(--muted-foreground)]">Контекст восстанавливается автоматически</span>
+                </div>
+                <div id="launchMemoryList" class="flex flex-wrap gap-1.5"></div>
+              </div>
+
+              <!-- File Grid (High-Contrast Material 3 Tonal Cards!) -->
+              <div id="filerGrid" class="p-3.5 grid grid-cols-2 sm:grid-cols-3 gap-2.5 min-h-[225px] transition"></div>
+
+              <!-- Filer Footer: Material 3 Pill Trash + Safe 450ms Shredder on Left -->
+              <div class="px-3.5 py-2 border-t border-[var(--border)]/50 m3-surface-low flex items-center justify-between gap-3 text-xs">
+                <div class="flex items-center gap-2">
+                  <!-- Soft Trash Pill -->
+                  <button
+                    id="trashDockBtn"
+                    data-hint="Мусорка: перетащите файл (обратимо: .trashed / xattr)"
+                    class="hint-btn m3-pill relative flex items-center gap-1.5 px-3 py-1.5 bg-[var(--card)] border border-[var(--border)]/60 hover:border-[#EAD39C] shadow-sm">
+                    <svg class="w-4 h-4 text-[#D4A74F]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <path d="M3 6h18" stroke-linecap="round"/>
+                      <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>
+                      <path d="M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14"/>
+                    </svg>
+                    <span class="font-medium">Мусорка</span>
+                    <span id="trashBadge" class="px-1.5 rounded-full bg-[#EAD39C]/35 text-[var(--foreground)] font-bold">0</span>
+                  </button>
+
+                  <!-- Safe Shredder Pill with 450ms hold ring -->
+                  <button
+                    id="shredderDockBtn"
+                    data-hint="Шредер: удержите файл 0.45с до раскрытия створок (без диалогов!)"
+                    class="hint-btn m3-pill relative flex items-center gap-1.5 px-3 py-1.5 bg-[var(--card)] border border-[var(--border)]/60 hover:border-[#DC8383] shadow-sm">
+                    <div class="relative w-5 h-5 flex items-center justify-center">
+                      <svg class="w-5 h-5 -rotate-90 absolute inset-0" viewBox="0 0 24 24">
+                        <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-opacity="0.12" stroke-width="2.2"/>
+                        <circle id="shredProgressRing" class="shred-ring" cx="12" cy="12" r="10" fill="none" stroke="#DC8383" stroke-width="2.4" stroke-dasharray="62.83" stroke-dashoffset="62.83" stroke-linecap="round"/>
+                      </svg>
+                      <svg class="w-3.5 h-3.5 text-[#DC8383] relative z-10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <rect x="4" y="4" width="16" height="6" rx="1"/>
+                        <path d="M8 10v9M12 10v7M16 10v9" stroke-linecap="round" stroke-dasharray="2 2"/>
+                      </svg>
+                    </div>
+                    <span id="shredLabel" class="font-medium">Шредер</span>
+                  </button>
+                </div>
+
+                <span id="filerStats" class="text-[var(--muted-foreground)] font-mono px-2">5</span>
+              </div>
+            </div>
+
+            <!-- Inline Trash Drawer -->
+            <div id="trashDrawer" class="hidden mt-2 w-80 bg-[var(--card)] border border-[var(--warning)] rounded-xl shadow-2xl overflow-hidden text-xs z-40 pop-in">
+              <div class="px-3 py-1.5 bg-[var(--warning)] text-black font-bold flex items-center justify-between">
+                <span>Корзина (<span id="trashPolicyBadge">.trashed</span>)</span>
+                <button id="closeTrashDrawer" class="px-1.5 py-0.5 rounded bg-black/15 font-bold">✕</button>
+              </div>
+              <div id="trashList" class="p-2 space-y-1.5 max-h-40 overflow-y-auto"></div>
+            </div>
+          </section>
+
+          <!-- ============================================================== -->
+          <!-- WINDOW 2: NOTES (Starts Unfocused — neutral tab until clicked!) -->
+          <!-- ============================================================== -->
+          <section id="notesWindow" data-win="notes" class="win-surface hidden xl:flex flex-col absolute top-56 right-6 w-[380px] z-20">
+            <div id="notesFrame" class="window-unfocused bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden flex flex-col transition-shadow">
+              <!-- SOLID SINGLE-ROW FULL-WIDTH 30px HEADER -->
+              <div id="notesBlueRail" class="relative w-full win-hdr-h flex items-stretch overflow-hidden hdr-notes-b-muted border-b border-black/10 transition-colors duration-200">
+                <div id="notesTabHead" class="hdr-actions-wedge relative z-20 shrink-0 pl-1.5 pr-5 flex items-center gap-1 hdr-notes-y-muted transition-colors duration-200">
+                  <!-- Notes Icon = WINDOW MOVE HANDLE (LMB Drag: move | MMB: close window | RMB: close tab) -->
+                  <button id="notesAppIconBtn" class="cursor-grab active:cursor-grabbing w-6 h-6 rounded-md bg-black/10 hover:bg-black/20 flex items-center justify-center transition" aria-label="Notes — перенос окна">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/>
+                      <path d="M14 3v6h6M8 13h8M8 17h5" stroke-linecap="round"/>
+                    </svg>
+                  </button>
+                  <div class="flex items-center gap-0.5 border-l border-current/20 pl-1">
+                    <div
+                      id="titlebarSaveWidget"
+                      draggable="true"
+                      data-hint="Живой виджет Save: перетащите в Filer для Powerbox-сохранения"
+                      class="hint-btn cursor-grab active:cursor-grabbing px-1 h-5 rounded bg-black/10 hover:bg-black/20 flex items-center gap-1 text-xs font-semibold">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
+                        <path d="M17 21v-8H7v8M7 3v5h8"/>
+                      </svg>
+                    </div>
+                    <button id="notesNewTabBtn" data-hint="Новая вкладка в Notes" class="hint-btn w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center font-bold">+</button>
+                  </div>
+                </div>
+                <div id="notesSlashAccent" class="slant-stripe relative z-10 -ml-4 w-5 h-full shrink-0 hdr-notes-s-muted transition-colors duration-200"></div>
+                <div class="flex-1 min-w-0 flex items-stretch -ml-2 pr-1 overflow-x-auto">
+                  <div id="notesTabsStrip" class="flex items-stretch h-full"></div>
+                </div>
+
+                <!-- Full-Header-Height Window Controls (matching 30px header & tabs height!) -->
+                <div class="flex items-stretch h-full shrink-0">
+                  <button id="notesMaxBtn" data-hint="Развернуть Notes на весь экран" class="hint-btn btn-soft-green w-8 h-full flex items-center justify-center text-xs font-bold transition">⤢</button>
+                  <div class="w-px h-full bg-black/10"></div>
+                  <button id="notesCloseBtn" data-hint="Закрыть окно Notes" class="hint-btn btn-soft-red w-8 h-full flex items-center justify-center text-xs font-bold transition">✕</button>
+                </div>
+              </div>
+
+              <div class="p-3.5 space-y-2 text-xs">
+                <div id="notesActiveTitle" class="font-mono font-semibold text-[var(--primary)]"># draft.md</div>
+                <p class="leading-relaxed text-[var(--foreground)]/90">
+                  Тяните окно за <strong>иконку программы</strong> слева в шапке! Клик сюда зажигает шапку, ПКМ по иконке закрывает вкладку, СКМ — окно.
+                </p>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================== -->
+          <!-- LAYER 2: BOTTOM-LEFT DOCK ANCHORED AT 0px CORNER (Peek on hover when maximized!) -->
+          <!-- ============================================================== -->
+          <div id="dockHotCorner" class="absolute bottom-0 left-0 z-40 h-14 w-64 pointer-events-none flex items-end">
+            <div id="dockHotEdge" class="hidden pointer-events-auto absolute bottom-0 left-0 w-44 h-3 cursor-pointer" title="Наведите в угол чтобы показать док"></div>
+            <div id="bottomDockWrap" class="pointer-events-auto transition-transform duration-300 ease-out">
+              <div id="runningAppsDock" class="flex items-center gap-1.5 pl-2.5 pr-3 pt-2 pb-2 rounded-tr-2xl bg-[var(--sidebar)]/92 border-t border-r border-[var(--border)]/80 backdrop-blur shadow-lg">
+                <!-- Populated with grouped running apps -->
+              </div>
+            </div>
+          </div>
+
+          <!-- Gesture Pie Menu -->
+          <div id="gesturePie" class="hidden absolute z-50 pop-in">
+            <div class="relative w-44 h-44 -translate-x-1/2 -translate-y-1/2">
+              <div class="absolute inset-0 rounded-full bg-[var(--sidebar)]/94 border border-[var(--primary)] shadow-2xl backdrop-blur"></div>
+              <div id="pieCenterLabel" class="absolute inset-12 rounded-full bg-[var(--card)] border border-[var(--border)] flex items-center justify-center text-center text-xs font-bold px-1 truncate">file</div>
+              <button data-gesture="open" class="gesture-action absolute top-1.5 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-[var(--card)] border border-[var(--border)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] text-xs font-semibold">В Notes</button>
+              <button data-gesture="shelf" class="gesture-action absolute right-1 top-1/2 -translate-y-1/2 px-2 py-1 rounded-full bg-[var(--card)] border border-[var(--border)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)] text-xs font-semibold">Полка</button>
+              <button data-gesture="trash" class="gesture-action absolute bottom-1.5 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-[var(--card)] border border-[var(--border)] hover:bg-[var(--warning)] hover:text-black text-xs font-semibold">Мусорка</button>
+              <button data-gesture="desktop" class="gesture-action absolute left-1 top-1/2 -translate-y-1/2 px-2 py-1 rounded-full bg-[var(--card)] border border-[var(--border)] hover:bg-[var(--success)] hover:text-white text-xs font-semibold">На стол</button>
+            </div>
+          </div>
+        </main>
+
+        <!-- ================================================================ -->
+        <!-- LAYER 2: RIGHT ARM OF MONOLITHIC ┐-PANEL (Collapses to 32px with crisp widget miniatures!) -->
+        <!-- ================================================================ -->
+        <aside id="rightWidgetRail" class="relative w-56 shrink-0 bg-transparent p-2.5 pt-2 flex flex-col gap-2.5 z-30 transition-all duration-300 ease-out overflow-hidden">
+          <!-- 32px Collapsed Miniatures Strip -->
+          <div id="collapsedRailHandle" class="hidden absolute inset-0 w-full h-full py-2.5 px-1 flex flex-col items-center justify-between cursor-pointer hover:bg-[var(--primary)]/10 transition" title="Кликните, чтобы раскрыть панель виджетов">
+            <!-- Top group: Shelf + Telemetry miniatures -->
+            <div class="flex flex-col items-center gap-2.5 w-full">
+              <!-- Mini Shelf: icon + parked count pill (also drop target!) -->
+              <div id="mini-shelf" class="w-6 py-1.5 rounded-lg bg-[var(--card)]/85 border border-[var(--border)] flex flex-col items-center gap-1" title="Полка объектов (перетащите файл сюда)">
+                <svg class="w-3.5 h-3.5 text-[#6F8FAF]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M4 17h16M6 13h12M8 9h8" stroke-linecap="round"/>
+                </svg>
+                <span id="miniShelfDots" class="flex flex-col items-center gap-0.5">
+                  <span class="text-[10px] font-mono text-[var(--muted-foreground)] leading-none">0</span>
+                </span>
+              </div>
+
+              <!-- Mini Telemetry: dual vertical bars inside mini card -->
+              <div id="mini-telemetry" class="w-6 py-1.5 rounded-lg bg-[var(--card)]/85 border border-[var(--border)] flex flex-col items-center gap-1" title="Ресурсы CPU (синий) / VRAM (медовый)">
+                <div class="flex items-end gap-1 h-10">
+                  <div class="w-1.5 h-full rounded-full bg-[var(--background)] overflow-hidden flex items-end">
+                    <div class="w-full rounded-full bg-[#6F8FAF]" style="height: 28%"></div>
+                  </div>
+                  <div class="w-1.5 h-full rounded-full bg-[var(--background)] overflow-hidden flex items-end">
+                    <div class="w-full rounded-full bg-[#E3C78D]" style="height: 44%"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Middle subtle expand grip -->
+            <span class="w-1 h-7 rounded-full bg-[var(--muted-foreground)]/35"></span>
+
+            <!-- Bottom: Mini Audio icon + vertical level bar -->
+            <div id="mini-audio" class="w-6 py-1.5 rounded-lg bg-[var(--card)]/85 border border-[var(--border)] flex flex-col items-center gap-1.5" title="Звук (миниатюра)">
+              <div class="w-1.5 h-10 rounded-full bg-[var(--background)] overflow-hidden flex items-end">
+                <div id="miniVolFill" class="w-full rounded-full bg-[#72B88E] transition-all" style="height: 72%"></div>
+              </div>
+              <svg class="w-3.5 h-3.5 text-[#72B88E]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M11 5 6 9H3v6h3l5 4V5z"/>
+                <path d="M15.5 8.5a5 5 0 0 1 0 7" stroke-linecap="round"/>
+              </svg>
+            </div>
+          </div>
+
+          <div id="railContent" class="flex flex-col gap-2.5 h-full transition-opacity duration-200">
+          <div id="widgetPicker" class="hidden p-2 rounded-lg bg-[var(--card)] border border-[var(--warning)]/60 space-y-1.5 text-xs">
+            <div class="font-semibold text-[var(--warning)]">Виджеты ┐-панели</div>
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" data-widget-toggle="shelf" checked class="accent-[var(--primary)]" />
+              <span>Полка объектов</span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" data-widget-toggle="telemetry" checked class="accent-[var(--primary)]" />
+              <span>Телеметрия</span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" data-widget-toggle="audio" checked class="accent-[var(--primary)]" />
+              <span>Звук</span>
+            </label>
+          </div>
+
+          <!-- WIDGET 1: Live Object Shelf (Material 3 Tonal Card) -->
+          <div id="widget-shelf" class="m3-surface-card rounded-2xl p-3 space-y-2 transition">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold">Полка объектов</span>
+              <span class="text-[var(--muted-foreground)] font-mono">Shelf</span>
+            </div>
+            <div id="shelfDropZone" class="min-h-[76px] rounded-xl border border-dashed border-[var(--border)]/80 bg-[var(--background)]/45 p-2 flex flex-col gap-1.5 text-xs transition">
+              <span class="text-[var(--muted-foreground)] text-center my-auto">Сюда можно перетащить файл</span>
+            </div>
+          </div>
+
+          <!-- WIDGET 2: Calm System Telemetry (Material 3 Tonal Card) -->
+          <div id="widget-telemetry" class="m3-surface-card rounded-2xl p-3 space-y-2 text-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold">Ресурсы</span>
+              <span class="font-mono text-[var(--muted-foreground)]">60 Hz</span>
+            </div>
+            <div class="space-y-2">
+              <div>
+                <div class="flex justify-between text-[var(--muted-foreground)]"><span>CPU</span><span class="font-mono">11%</span></div>
+                <div class="h-1.5 rounded-full bg-[var(--background)]/75 overflow-hidden mt-1">
+                  <div class="h-full bg-[#7798BD] rounded-full" style="width: 11%"></div>
+                </div>
+              </div>
+              <div>
+                <div class="flex justify-between text-[var(--muted-foreground)]"><span>VRAM</span><span class="font-mono">42 MB</span></div>
+                <div class="h-1.5 rounded-full bg-[var(--background)]/75 overflow-hidden mt-1">
+                  <div class="h-full bg-[#EAD39C] rounded-full" style="width: 22%"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- WIDGET 3: Audio (Material 3 Tonal Card) -->
+          <div id="widget-audio" class="m3-surface-card rounded-2xl p-3 space-y-1.5 text-xs mt-auto">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold">Звук</span>
+              <span id="volVal" class="font-mono text-[var(--muted-foreground)]">72%</span>
+            </div>
+            <input id="volSlider" type="range" min="0" max="100" value="72" class="w-full accent-[var(--primary)]" />
+          </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+
+    <!-- Live Config Preview -->
+    <div id="configPanel" class="hidden bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-2">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-bold uppercase tracking-wider text-[var(--primary)]">~/.config/giraffa/session.conf</span>
+        <span class="text-xs text-[var(--muted-foreground)]">ОС-агностичный ConfigStore</span>
+      </div>
+      <pre id="configCode" class="text-xs font-mono bg-[var(--background)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto text-[var(--code-foreground)]"></pre>
+    </div>
+  </div>
+
+  <script>
+    const appIcons = {
+      filer: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M3 10.5h18"/></svg>`,
+      notes: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5" stroke-linecap="round"/></svg>`,
+      term:  `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+      paint: `<svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1.2" fill="currentColor"/><circle cx="14.5" cy="9" r="1.2" fill="currentColor"/><circle cx="15.5" cy="14" r="1.2" fill="currentColor"/></svg>`
+    };
+
+    const initialApps = [
+      { id: 'filer', name: 'Filer', accent: '#D8B15D', launches: 14, lastCtx: 'Projects:', running: true, tabs: ['Projects:', 'Home:'], maximized: false },
+      { id: 'notes', name: 'Notes', accent: '#68978E', launches: 9, lastCtx: 'draft.md', running: true, tabs: ['draft.md', 'todo.md'], maximized: false },
+      { id: 'term',  name: 'Terminal', accent: '#867DB3', launches: 21, lastCtx: '~/Giraffa', running: false, tabs: [], maximized: false },
+      { id: 'paint', name: 'Canvas', accent: '#C68B79', launches: 3, lastCtx: 'icon.svg', running: false, tabs: [], maximized: false }
+    ];
+
+    const initialFiles = [
+      { id: 'f1', name: 'architecture.md', kind: 'doc', icon: 'MD', type: 'text/markdown', size: '14 KB' },
+      { id: 'f2', name: 'theme.css', kind: 'code', icon: 'CSS', type: 'text/css', size: '6 KB' },
+      { id: 'f3', name: 'Assets', kind: 'dir', icon: 'DIR', type: 'giraffa/fs.dir', size: '12 items' },
+      { id: 'f4', name: 'old_backup.tar', kind: 'archive', icon: 'TAR', type: 'application/x-tar', size: '42 MB' },
+      { id: 'f5', name: 'secret_keys.tmp', kind: 'temp', icon: 'TMP', type: 'application/octet-stream', size: '2 KB' }
+    ];
+
+    let apps = structuredClone(initialApps);
+    let files = structuredClone(initialFiles);
+    let trashed = [];
+    let shelfItems = [];
+    let desktopLiveObjects = [];
+    let focusedWin = 'filer';
+    let activeFilerTabIdx = 0;
+    let activeNotesTabIdx = 0;
+    let listMode = false;
+    let railCollapsed = false;
+    let railCollapsedBeforeMax = false;
+    let dockPeeking = false;
+    let currentTheme = 'theme-material-dark';
+    let currentHeaderHeight = 30;
+    let trashPolicy = 'suffix';
+    let draggedPayload = null;
+    let pieTargetFileId = null;
+
+    // Shredder 450ms physical hold state
+    let shredArmTimer = null;
+    let shredArmStart = 0;
+    let shredArmed = false;
+    const SHRED_HOLD_MS = 450;
+    const RING_CIRCUMFERENCE = 62.83;
+
+    const activeWidgets = { shelf: true, telemetry: true, audio: true };
+
+    const statusTicker = document.getElementById('statusTicker');
+    const mergedHeaderSlot = document.getElementById('mergedHeaderSlot');
+    const desktopArea = document.getElementById('desktopArea');
+    const desktopAppsCol = document.getElementById('desktopAppsCol');
+    const liveObjectsLayer = document.getElementById('liveObjectsLayer');
+    const runningAppsDock = document.getElementById('runningAppsDock');
+    const bottomDockWrap = document.getElementById('bottomDockWrap');
+    const dockHotEdge = document.getElementById('dockHotEdge');
+    const rightWidgetRail = document.getElementById('rightWidgetRail');
+    const railContent = document.getElementById('railContent');
+    const collapsedRailHandle = document.getElementById('collapsedRailHandle');
+    const collapseRailBtn = document.getElementById('collapseRailBtn');
+    const collapseRailIcon = document.getElementById('collapseRailIcon');
+    const filerWindow = document.getElementById('filerWindow');
+    const notesWindow = document.getElementById('notesWindow');
+    const filerTabHead = document.getElementById('filerTabHead');
+    const notesTabHead = document.getElementById('notesTabHead');
+    const filerFrame = document.getElementById('filerFrame');
+    const notesFrame = document.getElementById('notesFrame');
+    const filerTabsStrip = document.getElementById('filerTabsStrip');
+    const notesTabsStrip = document.getElementById('notesTabsStrip');
+    const filerGrid = document.getElementById('filerGrid');
+    const filerStats = document.getElementById('filerStats');
+    const trashDockBtn = document.getElementById('trashDockBtn');
+    const shredderDockBtn = document.getElementById('shredderDockBtn');
+    const shredProgressRing = document.getElementById('shredProgressRing');
+    const shredLabel = document.getElementById('shredLabel');
+    const trashBadge = document.getElementById('trashBadge');
+    const trashDrawer = document.getElementById('trashDrawer');
+    const trashList = document.getElementById('trashList');
+    const trashPolicySelect = document.getElementById('trashPolicySelect');
+    const trashPolicyBadge = document.getElementById('trashPolicyBadge');
+    const shelfDropZone = document.getElementById('shelfDropZone');
+    const gesturePie = document.getElementById('gesturePie');
+    const pieCenterLabel = document.getElementById('pieCenterLabel');
+    const launchMemoryDrawer = document.getElementById('launchMemoryDrawer');
+    const launchMemoryList = document.getElementById('launchMemoryList');
+    const configPanel = document.getElementById('configPanel');
+    const configCode = document.getElementById('configCode');
+
+    function setStatus(msg, colorVar = 'var(--success)') {
+      statusTicker.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${colorVar}"></span><span class="truncate">${msg}</span>`;
+    }
+
+    function getApp(id) { return apps.find((a) => a.id === id); }
+
+    function formatTrashedRepr(file) {
+      if (trashPolicy === 'suffix') return `${file.name}.trashed`;
+      if (trashPolicy === 'xattr') return `${file.name} [xattr: user.giraffa.trashed=1]`;
+      return `trash://vault/${file.id}/${file.name}`;
+    }
+
+    function renderConfig() {
+      const enabledWidgets = Object.entries(activeWidgets).filter(([, on]) => on).map(([k]) => `"${k}"`).join(', ');
+      configCode.textContent =
+`[session]
+theme = "${currentTheme.replace('theme-', '')}"
+style = "haiku-macos-amiga"
+start_menu = false
+focus_accent_active_only = true
+live_desktop_memory = true
+
+[panel]
+shape = "mirrored-L"
+inner_corner_radius = 24
+merge_maximized_header = true      # шапка развёрнутого окна вливается в верх ┐-панели
+auto_collapse_widgets_on_max = true # авто-сжатие в 32px-миниатюры (можно раскрыть вручную!)
+top_height = ${currentHeaderHeight + 4}
+right_width = 224
+right_collapsed_width = 32
+right_collapsed = ${railCollapsed}
+widgets = [${enabledWidgets}]
+
+[window.chrome]
+header_height = ${currentHeaderHeight}
+buttons = ["maximize", "close"]
+app_icon_middle_click = "close_window"
+app_icon_right_click = "close_tab"
+titlebar_max_actions = 4
+
+[dock.bottom_left]
+anchor = "corner-0px"              # закон Фиттса
+mode = "grouped_running_apps"
+drop_to_open_tab = true
+
+[filer]
+inline_drop_tools = ["trash", "shredder"]
+trash_policy = "${trashPolicy}"
+shredder_hold_ms = 450             # физический порог без модальных окон`;
+    }
+
+    // Quiet spatial launcher column (memory appears softly on hover — zero noise at rest!)
+    function renderDesktopApps() {
+      desktopAppsCol.innerHTML = '';
+      for (const app of apps) {
+        // Avoid duplicating running apps if desired: dim & show single subtle dot, or click to launch
+        const btn = document.createElement('button');
+        btn.className = `group relative flex flex-col items-center gap-1 p-2 rounded-xl border border-transparent hover:border-[var(--border)] hover:bg-[var(--card)]/75 transition ${
+          app.running ? 'opacity-55 hover:opacity-100' : ''
+        }`;
+        btn.innerHTML = `
+          <div class="w-11 h-11 rounded-xl bg-[var(--card)]/85 border border-[var(--border)] group-hover:border-current flex items-center justify-center shadow-sm transition" style="color:${app.accent}">
+            ${appIcons[app.id]}
+          </div>
+          <span class="text-xs font-medium text-[var(--foreground)]/85">${app.name}</span>
+          ${app.running ? `<span class="w-1.5 h-1.5 rounded-full" style="background:${app.accent}"></span>` : `<span class="w-1.5 h-1.5"></span>`}
+        `;
+        btn.addEventListener('mouseenter', () => {
+          setStatus(`${app.name} • память: ${app.lastCtx} (${app.launches} запусков)`, app.accent);
+        });
+        btn.addEventListener('click', () => launchOrFocusApp(app.id));
+
+        // Drop file directly onto app icon to open as new tab!
+        btn.addEventListener('dragover', (e) => {
+          if (draggedPayload?.file) { e.preventDefault(); btn.classList.add('drop-active-app'); }
+        });
+        btn.addEventListener('dragleave', () => btn.classList.remove('drop-active-app'));
+        btn.addEventListener('drop', (e) => {
+          e.preventDefault();
+          btn.classList.remove('drop-active-app');
+          if (draggedPayload?.file) openFileInAppTab(app.id, draggedPayload.file);
+        });
+
+        desktopAppsCol.appendChild(btn);
+      }
+
+      launchMemoryList.innerHTML = '';
+      [...apps].sort((a, b) => b.launches - a.launches).forEach((app) => {
+        const pill = document.createElement('button');
+        pill.className = 'px-2 py-1 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] flex items-center gap-1.5';
+        pill.innerHTML = `<span class="w-2 h-2 rounded-full" style="background:${app.accent}"></span><span class="font-medium">${app.name}</span><span class="text-[var(--muted-foreground)] font-mono">${app.launches}× · ${app.lastCtx}</span>`;
+        pill.addEventListener('click', () => launchOrFocusApp(app.id));
+        launchMemoryList.appendChild(pill);
+      });
+    }
+
+    function renderLiveObjects() {
+      liveObjectsLayer.innerHTML = '';
+      for (const obj of desktopLiveObjects) {
+        const card = document.createElement('div');
+        card.draggable = true;
+        card.className = 'pop-in cursor-grab rounded-xl bg-[var(--card)]/90 backdrop-blur border border-[var(--primary)]/50 p-2.5 shadow-lg space-y-1 text-xs';
+        card.innerHTML = `
+          <div class="flex items-center justify-between">
+            <span class="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] font-mono font-bold">${obj.icon}</span>
+            <button class="unpin-btn text-[var(--muted-foreground)] hover:text-[var(--foreground)] font-bold" title="Вернуть в Filer">↩</button>
+          </div>
+          <div class="font-semibold truncate">${obj.name}</div>
+          <div class="text-[var(--muted-foreground)] flex items-center gap-1">
+            <span class="w-1.5 h-1.5 rounded-full bg-[var(--success)]"></span>
+            <span>Живой объект · ${obj.size}</span>
+          </div>
+        `;
+        card.addEventListener('dragstart', () => { draggedPayload = { source: 'desktop', file: obj }; });
+        card.querySelector('.unpin-btn').addEventListener('click', () => {
+          desktopLiveObjects = desktopLiveObjects.filter((x) => x.id !== obj.id);
+          if (!files.some((x) => x.id === obj.id)) files.push(obj);
+          setStatus(`Возвращён в Filer: ${obj.name}`, 'var(--primary)');
+          renderLiveObjects();
+          renderFiles();
+        });
+        liveObjectsLayer.appendChild(card);
+      }
+    }
+
+    function renderRunningDock() {
+      const running = apps.filter((a) => a.running);
+      runningAppsDock.innerHTML = '';
+      if (running.length === 0) {
+        runningAppsDock.innerHTML = `<span class="text-xs text-[var(--muted-foreground)] px-2 py-1">Пусто</span>`;
+        return;
+      }
+      for (const app of running) {
+        const isFocused = focusedWin === app.id;
+        const btn = document.createElement('button');
+        btn.className = `relative flex items-center gap-2 px-2.5 py-1.5 rounded-xl border transition ${
+          isFocused
+            ? 'bg-[var(--card)] border-[var(--foreground)]/25 shadow-sm'
+            : 'bg-transparent border-transparent hover:bg-[var(--card)]/70'
+        }`;
+        btn.innerHTML = `
+          <span class="flex items-center justify-center" style="color:${app.accent}">${appIcons[app.id]}</span>
+          <span class="text-xs font-semibold hidden sm:inline">${app.name}</span>
+          <span class="min-w-4 h-4 px-1 rounded-full bg-[var(--foreground)]/12 text-[var(--foreground)] text-xs font-mono font-bold flex items-center justify-center">${app.tabs.length}</span>
+        `;
+        btn.addEventListener('mouseenter', () => {
+          setStatus(`${app.name} (${app.tabs.length} вкл.) • ЛКМ: фокус · ПКМ: вкладка · СКМ: окно · Сбросьте файл чтобы открыть`, app.accent);
+        });
+        btn.addEventListener('click', () => launchOrFocusApp(app.id));
+        btn.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeWholeApp(app.id); } });
+        btn.addEventListener('contextmenu', (e) => { e.preventDefault(); closeActiveTabOfApp(app.id); });
+
+        // Drop file onto running app in bottom dock -> opens as a new tab!
+        btn.addEventListener('dragover', (e) => {
+          if (draggedPayload?.file) { e.preventDefault(); btn.classList.add('drop-active-app'); }
+        });
+        btn.addEventListener('dragleave', () => btn.classList.remove('drop-active-app'));
+        btn.addEventListener('drop', (e) => {
+          e.preventDefault();
+          btn.classList.remove('drop-active-app');
+          if (draggedPayload?.file) openFileInAppTab(app.id, draggedPayload.file);
+        });
+
+        runningAppsDock.appendChild(btn);
+      }
+    }
+
+    function openFileInAppTab(appId, file) {
+      const app = getApp(appId);
+      if (!app) return;
+      if (!app.running) {
+        app.running = true;
+        app.launches += 1;
+        app.tabs = [file.name];
+      } else if (!app.tabs.includes(file.name)) {
+        app.tabs.push(file.name);
+      }
+      app.lastCtx = file.name;
+      if (appId === 'notes') activeNotesTabIdx = app.tabs.indexOf(file.name);
+      focusedWin = appId;
+      setStatus(`Открыто новой вкладкой в ${app.name}: ${file.name}`, app.accent);
+      renderDesktopApps();
+      renderRunningDock();
+      syncWindows();
+    }
+
+    function renderMergedHeader(app) {
+      const isFiler = app.id === 'filer';
+      const yCls = isFiler ? 'hdr-filer-y-active' : 'hdr-notes-y-active';
+      const sCls = isFiler ? 'hdr-filer-s-active' : 'hdr-notes-s-active';
+      const bCls = isFiler ? 'hdr-filer-b-active' : 'hdr-notes-b-active';
+      const activeIdx = isFiler ? activeFilerTabIdx : activeNotesTabIdx;
+
+      mergedHeaderSlot.className = `flex-1 min-w-0 win-hdr-h rounded-xl overflow-hidden flex items-stretch shadow-sm ${bCls}`;
+      mergedHeaderSlot.innerHTML = '';
+
+      // Left colored wedge with app icon + actions
+      const wedge = document.createElement('div');
+      wedge.className = `hdr-actions-wedge relative z-20 shrink-0 pl-2 pr-6 flex items-center gap-1.5 ${yCls}`;
+      wedge.innerHTML = `
+        <button class="merged-app-icon w-6 h-6 rounded-md bg-black/10 hover:bg-black/20 flex items-center justify-center" title="${app.name} • ПКМ: закрыть вкладку · СКМ: закрыть окно">
+          ${appIcons[app.id].replace('w-5 h-5', 'w-4 h-4')}
+        </button>
+        <span class="font-semibold text-xs border-l border-current/20 pl-1.5 pr-0.5">${app.name}</span>
+        ${isFiler ? `<button class="merged-new-tab w-5 h-5 rounded hover:bg-black/15 font-bold flex items-center justify-center" title="Новая вкладка">+</button>` : `<button class="merged-new-tab w-5 h-5 rounded hover:bg-black/15 font-bold flex items-center justify-center" title="Новая вкладка">+</button>`}
+      `;
+      wedge.querySelector('.merged-app-icon').addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeWholeApp(app.id); } });
+      wedge.querySelector('.merged-app-icon').addEventListener('contextmenu', (e) => { e.preventDefault(); closeActiveTabOfApp(app.id); });
+      wedge.querySelector('.merged-new-tab').addEventListener('click', () => {
+        if (isFiler) { app.tabs.push(`Tab_${app.tabs.length + 1}:`); activeFilerTabIdx = app.tabs.length - 1; }
+        else { app.tabs.push(`note_${app.tabs.length + 1}.md`); activeNotesTabIdx = app.tabs.length - 1; }
+        renderRunningDock(); syncWindows();
+      });
+
+      const slash = document.createElement('div');
+      slash.className = `slant-stripe relative z-10 -ml-4 w-6 h-full shrink-0 ${sCls}`;
+
+      const tabsWrap = document.createElement('div');
+      tabsWrap.className = 'flex-1 min-w-0 flex items-stretch -ml-2 pr-1 overflow-x-auto';
+      app.tabs.forEach((t, idx) => {
+        const isActive = idx === activeIdx;
+        const tb = document.createElement('button');
+        tb.className = `slant-tab ${idx > 0 ? '-ml-2' : ''} h-full px-4 text-xs font-mono flex items-center shrink-0 transition ${
+          isActive ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold z-10' : 'bg-black/12 hover:bg-black/22 text-white/95'
+        }`;
+        tb.textContent = t;
+        tb.addEventListener('click', () => {
+          if (isFiler) { activeFilerTabIdx = idx; app.lastCtx = t; }
+          else { activeNotesTabIdx = idx; }
+          syncWindows();
+        });
+        tb.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          if (isFiler) activeFilerTabIdx = idx; else activeNotesTabIdx = idx;
+          closeActiveTabOfApp(app.id);
+        });
+        tabsWrap.appendChild(tb);
+      });
+
+      const ctrls = document.createElement('div');
+      ctrls.className = 'flex items-stretch h-full shrink-0';
+      ctrls.innerHTML = `
+        <button class="merged-unmax btn-soft-green w-9 h-full flex items-center justify-center text-xs font-bold transition" title="Восстановить оконный режим">⤡</button>
+        <div class="w-px h-full bg-black/10"></div>
+        <button class="merged-close btn-soft-red w-9 h-full flex items-center justify-center text-xs font-bold transition" title="Закрыть окно">✕</button>
+      `;
+      ctrls.querySelector('.merged-unmax').addEventListener('click', () => toggleMaximize(app.id));
+      ctrls.querySelector('.merged-close').addEventListener('click', () => closeWholeApp(app.id));
+
+      mergedHeaderSlot.append(wedge, slash, tabsWrap, ctrls);
+    }
+
+    function syncDockVisibility(anyMaximized) {
+      if (anyMaximized && !dockPeeking) {
+        bottomDockWrap.style.transform = 'translateY(105%)';
+        dockHotEdge.classList.remove('hidden');
+      } else {
+        bottomDockWrap.style.transform = 'translateY(0)';
+        if (!anyMaximized) dockHotEdge.classList.add('hidden');
+      }
+    }
+
+    function toggleMaximize(appId) {
+      const app = getApp(appId);
+      if (!app) return;
+      const wasAnyMax = apps.some((a) => a.running && a.maximized);
+      app.maximized = !app.maximized;
+      if (app.maximized) {
+        // Unmaximize others so only one fills seamlessly
+        apps.forEach((a) => { if (a.id !== appId) a.maximized = false; });
+        focusedWin = appId;
+        if (!wasAnyMax) {
+          railCollapsedBeforeMax = railCollapsed;
+          railCollapsed = true; // Auto-collapse to 32px miniatures (user can still expand manually!)
+          syncWidgetRail();
+        }
+      } else {
+        railCollapsed = railCollapsedBeforeMax;
+        syncWidgetRail();
+      }
+      dockPeeking = false;
+      syncWindows();
+      renderRunningDock();
+    }
+
+    function syncWindows() {
+      const filer = getApp('filer');
+      const notes = getApp('notes');
+      const maxApp = [filer, notes].find((a) => a.running && a.maximized) || null;
+
+      // Top-bar merge when maximized (zero double-header sandwich!)
+      if (maxApp) {
+        statusTicker.classList.add('hidden');
+        statusTicker.classList.remove('sm:flex');
+        mergedHeaderSlot.classList.remove('hidden');
+        renderMergedHeader(maxApp);
+      } else {
+        mergedHeaderSlot.classList.add('hidden');
+        statusTicker.classList.remove('hidden');
+        statusTicker.classList.add('sm:flex');
+      }
+      syncDockVisibility(Boolean(maxApp));
+
+      // ---- FILER (Per-app honey-yellow -> denim-blue palette) ----
+      const filerFocused = focusedWin === 'filer';
+      filerWindow.style.zIndex = filerFocused ? '25' : '20';
+      filerTabHead.className = `hdr-actions-wedge relative z-20 shrink-0 pl-2 pr-6 flex items-center gap-1.5 transition-colors duration-200 ${
+        filerFocused ? 'hdr-filer-y-active' : 'hdr-filer-y-muted'
+      }`;
+      document.getElementById('filerSlashAccent').className = `slant-stripe relative z-10 -ml-4 w-6 h-full shrink-0 transition-colors duration-200 ${
+        filerFocused ? 'hdr-filer-s-active' : 'hdr-filer-s-muted'
+      }`;
+      const filerHeaderEl = document.getElementById('filerBlueRail');
+      filerHeaderEl.className = `${filer.maximized ? 'hidden' : 'flex'} relative w-full win-hdr-h items-stretch overflow-hidden border-b border-black/10 transition-colors duration-200 ${
+        filerFocused ? 'hdr-filer-b-active' : 'hdr-filer-b-muted'
+      }`;
+      filerFrame.className = `${filerFocused ? 'window-focused' : 'window-unfocused'} bg-[var(--card)] ${
+        filer.maximized ? 'border-0 rounded-none rounded-tr-[23px] h-full shadow-none' : 'border border-[var(--border)]/50 rounded-2xl'
+      } overflow-hidden flex flex-col transition-all`;
+
+      filerWindow.classList.toggle('hidden', !filer.running || (maxApp && maxApp.id !== 'filer'));
+      if (filer.maximized) {
+        filerWindow.style.left = '0px';
+        filerWindow.style.right = '0px';
+        filerWindow.style.top = '0px';
+        filerWindow.style.bottom = '0px';
+        filerWindow.style.width = 'auto';
+      } else {
+        filerWindow.style.left = '';
+        filerWindow.style.right = '';
+        filerWindow.style.top = '';
+        filerWindow.style.bottom = '';
+        filerWindow.style.width = '';
+      }
+
+      // Filer slanted tabs \ Projects: \ Home: \ full header height
+      filerTabsStrip.innerHTML = '';
+      filer.tabs.forEach((tabName, idx) => {
+        const isActive = idx === activeFilerTabIdx;
+        const tab = document.createElement('button');
+        tab.className = `slant-tab ${idx > 0 ? '-ml-2' : ''} h-full px-4 text-xs font-mono flex items-center shrink-0 transition ${
+          isActive
+            ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold z-10'
+            : (filerFocused
+                ? 'bg-black/12 hover:bg-black/22 text-white/95'
+                : 'bg-[var(--background)]/30 text-[var(--muted-foreground)] hover:text-[var(--foreground)]')
+        }`;
+        tab.textContent = tabName;
+        tab.addEventListener('click', (e) => {
+          e.stopPropagation();
+          focusedWin = 'filer';
+          activeFilerTabIdx = idx;
+          filer.lastCtx = tabName;
+          syncWindows();
+          renderRunningDock();
+        });
+        tab.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          activeFilerTabIdx = idx;
+          closeActiveTabOfApp('filer');
+        });
+        filerTabsStrip.appendChild(tab);
+      });
+
+      // ---- NOTES (Own unique sage-mint -> slate-teal palette!) ----
+      const notesFocused = focusedWin === 'notes';
+      notesWindow.style.zIndex = notesFocused ? '25' : '20';
+      notesTabHead.className = `hdr-actions-wedge relative z-20 shrink-0 pl-2 pr-6 flex items-center gap-1.5 transition-colors duration-200 ${
+        notesFocused ? 'hdr-notes-y-active' : 'hdr-notes-y-muted'
+      }`;
+      document.getElementById('notesSlashAccent').className = `slant-stripe relative z-10 -ml-4 w-6 h-full shrink-0 transition-colors duration-200 ${
+        notesFocused ? 'hdr-notes-s-active' : 'hdr-notes-s-muted'
+      }`;
+      const notesHeaderEl = document.getElementById('notesBlueRail');
+      notesHeaderEl.className = `${notes.maximized ? 'hidden' : 'flex'} relative w-full win-hdr-h items-stretch overflow-hidden border-b border-black/10 transition-colors duration-200 ${
+        notesFocused ? 'hdr-notes-b-active' : 'hdr-notes-b-muted'
+      }`;
+      notesFrame.className = `${notesFocused ? 'window-focused' : 'window-unfocused'} bg-[var(--card)] ${
+        notes.maximized ? 'border-0 rounded-none rounded-tr-[23px] h-full shadow-none' : 'border border-[var(--border)]/50 rounded-2xl'
+      } overflow-hidden flex flex-col transition-all`;
+
+      const showNotes = notes.running && (!maxApp || maxApp.id === 'notes');
+      if (showNotes) {
+        notesWindow.classList.remove('hidden'); notesWindow.classList.add('flex');
+      } else {
+        notesWindow.classList.add('hidden'); notesWindow.classList.remove('flex');
+      }
+      if (notes.maximized) {
+        notesWindow.style.left = '0px';
+        notesWindow.style.right = '0px';
+        notesWindow.style.top = '0px';
+        notesWindow.style.bottom = '0px';
+        notesWindow.style.width = 'auto';
+      } else {
+        notesWindow.style.left = '';
+        notesWindow.style.right = '';
+        notesWindow.style.top = '';
+        notesWindow.style.bottom = '';
+        notesWindow.style.width = '';
+      }
+
+      notesTabsStrip.innerHTML = '';
+      notes.tabs.forEach((t, idx) => {
+        const isActive = idx === activeNotesTabIdx;
+        const tb = document.createElement('button');
+        tb.className = `slant-tab ${idx > 0 ? '-ml-2' : ''} h-full px-4 text-xs font-mono flex items-center shrink-0 transition ${
+          isActive
+            ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold z-10'
+            : (notesFocused
+                ? 'bg-black/12 hover:bg-black/22 text-white/95'
+                : 'bg-[var(--background)]/30 text-[var(--muted-foreground)] hover:text-[var(--foreground)]')
+        }`;
+        tb.textContent = t;
+        tb.addEventListener('click', (e) => {
+          e.stopPropagation();
+          focusedWin = 'notes';
+          activeNotesTabIdx = idx;
+          syncWindows();
+          renderRunningDock();
+        });
+        tb.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          activeNotesTabIdx = idx;
+          closeActiveTabOfApp('notes');
+        });
+        notesTabsStrip.appendChild(tb);
+      });
+      if (notes.tabs[activeNotesTabIdx]) {
+        document.getElementById('notesActiveTitle').textContent = `# ${notes.tabs[activeNotesTabIdx]}`;
+      }
+    }
+
+    function launchOrFocusApp(id) {
+      const app = getApp(id);
+      if (!app) return;
+      if (!app.running) {
+        app.running = true;
+        app.launches += 1;
+        app.tabs = [app.lastCtx || 'Main'];
+        setStatus(`Запущен ${app.name} (восстановлен контекст ${app.lastCtx})`, app.accent);
+      } else {
+        setStatus(`Фокус: ${app.name}`, app.accent);
+      }
+      focusedWin = id;
+      renderDesktopApps();
+      renderRunningDock();
+      syncWindows();
+    }
+
+    function closeWholeApp(id) {
+      const app = getApp(id);
+      if (!app) return;
+      app.running = false;
+      app.maximized = false;
+      app.tabs = [];
+      if (focusedWin === id) {
+        const other = apps.find((a) => a.running);
+        focusedWin = other ? other.id : '';
+      }
+      setStatus(`Закрыто окно ${app.name} (контекст сохранён в памяти запуска)`, 'var(--warning)');
+      renderDesktopApps();
+      renderRunningDock();
+      syncWindows();
+    }
+
+    function closeActiveTabOfApp(id) {
+      const app = getApp(id);
+      if (!app || !app.running) return;
+      if (app.tabs.length <= 1) { closeWholeApp(id); return; }
+      const idx = id === 'filer' ? Math.min(activeFilerTabIdx, app.tabs.length - 1) : Math.min(activeNotesTabIdx, app.tabs.length - 1);
+      const removed = app.tabs.splice(idx, 1)[0];
+      if (id === 'filer') activeFilerTabIdx = Math.max(0, activeFilerTabIdx - 1);
+      if (id === 'notes') activeNotesTabIdx = Math.max(0, activeNotesTabIdx - 1);
+      setStatus(`ПКМ: закрыта вкладка «${removed}» (окно ${app.name} осталось открыто)`, 'var(--primary)');
+      renderRunningDock();
+      syncWindows();
+    }
+
+    function renderFiles() {
+      filerGrid.className = listMode
+        ? 'p-3.5 flex flex-col gap-1.5 min-h-[225px] transition'
+        : 'p-3.5 grid grid-cols-2 sm:grid-cols-3 gap-2.5 min-h-[225px] transition';
+
+      filerGrid.innerHTML = '';
+      if (files.length === 0) {
+        filerGrid.innerHTML = `<div class="col-span-full flex items-center justify-center text-xs text-[var(--muted-foreground)] py-10">Пусто</div>`;
+      } else {
+        for (const f of files) {
+          const isDir = f.kind === 'dir';
+          const card = document.createElement('div');
+          card.draggable = true;
+          card.className = listMode
+            ? 'cursor-grab active:cursor-grabbing rounded-lg border border-[var(--border)]/80 bg-[var(--background)]/75 hover:border-[var(--primary)] px-2.5 py-1.5 flex items-center justify-between gap-2 transition'
+            : 'cursor-grab active:cursor-grabbing rounded-xl border border-[var(--border)]/80 bg-[var(--background)]/75 hover:border-[var(--primary)] p-2.5 flex flex-col gap-1.5 transition';
+
+          card.innerHTML = listMode
+            ? `<div class="flex items-center gap-2 min-w-0"><span class="px-1.5 py-0.5 rounded text-xs font-mono font-bold ${isDir ? 'bg-[var(--warning)]/20 text-[var(--warning)]' : 'bg-[var(--primary)]/15 text-[var(--primary)]'}">${f.icon}</span><span class="text-xs font-semibold truncate">${f.name}</span></div><span class="text-xs text-[var(--muted-foreground)] font-mono">${f.size}</span>`
+            : `<div class="flex items-center justify-between"><span class="px-1.5 py-0.5 rounded text-xs font-mono font-bold ${isDir ? 'bg-[var(--warning)]/20 text-[var(--warning)]' : 'bg-[var(--primary)]/15 text-[var(--primary)]'}">${f.icon}</span><span class="text-xs text-[var(--muted-foreground)] font-mono">${f.size}</span></div><div class="text-xs font-semibold truncate">${f.name}</div>`;
+
+          card.addEventListener('dragstart', (e) => {
+            draggedPayload = { source: 'filer', file: f };
+            e.dataTransfer.setData('text/plain', f.id);
+            card.classList.add('opacity-45');
+          });
+          card.addEventListener('dragend', () => {
+            card.classList.remove('opacity-45');
+            resetShredderArm();
+            clearDropHighlights();
+          });
+
+          if (isDir) {
+            card.addEventListener('dragover', (e) => { e.preventDefault(); card.classList.add('drop-active-folder'); });
+            card.addEventListener('dragleave', () => card.classList.remove('drop-active-folder'));
+            card.addEventListener('drop', (e) => {
+              e.preventDefault(); e.stopPropagation();
+              card.classList.remove('drop-active-folder');
+              if (draggedPayload?.source === 'titlebar-save') {
+                const name = `draft_${Math.floor(Math.random() * 90 + 10)}.md`;
+                files.push({ id: 'f_' + Date.now(), name, kind: 'doc', icon: 'MD', type: 'text/markdown', size: '1 KB' });
+                setStatus(`Powerbox: сохранено ${name} внутрь ${f.name}/`, 'var(--success)');
+                renderFiles();
+              }
+            });
+          }
+
+          card.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            const rect = desktopArea.getBoundingClientRect();
+            pieTargetFileId = f.id;
+            pieCenterLabel.textContent = f.name;
+            gesturePie.style.left = `${Math.max(96, Math.min(rect.width - 96, e.clientX - rect.left))}px`;
+            gesturePie.style.top = `${Math.max(96, Math.min(rect.height - 96, e.clientY - rect.top))}px`;
+            gesturePie.classList.remove('hidden');
+          });
+
+          filerGrid.appendChild(card);
+        }
+      }
+      filerStats.textContent = `${files.length}`;
+    }
+
+    function renderTrash() {
+      trashBadge.textContent = String(trashed.length);
+      trashPolicyBadge.textContent = trashPolicy;
+      if (trashed.length === 0) {
+        trashList.innerHTML = `<div class="text-[var(--muted-foreground)] py-2 text-center">Корзина пуста</div>`;
+        return;
+      }
+      trashList.innerHTML = '';
+      for (const item of trashed) {
+        const row = document.createElement('div');
+        row.className = 'flex items-center justify-between gap-2 p-1.5 rounded-lg bg-[var(--background)] border border-[var(--border)]';
+        row.innerHTML = `<div class="min-w-0"><div class="font-semibold truncate">${item.file.name}</div><div class="font-mono text-[var(--muted-foreground)] truncate">${item.storedAs}</div></div><button class="restore-btn shrink-0 px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold">Вернуть</button>`;
+        row.querySelector('.restore-btn').addEventListener('click', () => {
+          files.push(item.file);
+          trashed = trashed.filter((x) => x.file.id !== item.file.id);
+          setStatus(`Восстановлено: ${item.file.name}`, 'var(--success)');
+          renderFiles(); renderTrash();
+        });
+        trashList.appendChild(row);
+      }
+    }
+
+    function renderShelf() {
+      const miniShelfDots = document.getElementById('miniShelfDots');
+      if (shelfItems.length === 0) {
+        shelfDropZone.innerHTML = `<span class="text-[var(--muted-foreground)] text-center my-auto">Сюда можно перетащить файл</span>`;
+        if (miniShelfDots) {
+          miniShelfDots.innerHTML = `<span class="text-[10px] font-mono text-[var(--muted-foreground)] leading-none">0</span>`;
+        }
+        return;
+      }
+      shelfDropZone.innerHTML = '';
+      if (miniShelfDots) {
+        miniShelfDots.innerHTML = `<span class="px-1 rounded-full bg-[#6F8FAF] text-white text-[10px] font-mono font-bold leading-tight">${shelfItems.length}</span>`;
+      }
+      for (const f of shelfItems) {
+        const chip = document.createElement('div');
+        chip.draggable = true;
+        chip.className = 'cursor-grab px-2 py-1.5 rounded-md bg-[var(--card)] border border-[var(--primary)]/50 flex items-center justify-between gap-2';
+        chip.innerHTML = `<span class="font-semibold truncate">${f.name}</span><span class="font-mono text-[var(--primary)]">${f.icon}</span>`;
+        chip.addEventListener('dragstart', () => { draggedPayload = { source: 'shelf', file: f }; });
+        shelfDropZone.appendChild(chip);
+      }
+    }
+
+    function clearDropHighlights() {
+      trashDockBtn.classList.remove('drop-active-trash');
+      shredderDockBtn.classList.remove('drop-active-shred-arming', 'drop-active-shred-armed');
+      shelfDropZone.classList.remove('drop-active-shelf');
+      filerGrid.classList.remove('drop-active-folder');
+    }
+
+    function moveToTrash(file) {
+      files = files.filter((x) => x.id !== file.id);
+      shelfItems = shelfItems.filter((x) => x.id !== file.id);
+      desktopLiveObjects = desktopLiveObjects.filter((x) => x.id !== file.id);
+      const storedAs = formatTrashedRepr(file);
+      trashed.push({ file, storedAs });
+      setStatus(`Мусорка (${trashPolicy}): ${storedAs}`, 'var(--warning)');
+      renderFiles(); renderShelf(); renderLiveObjects(); renderTrash();
+    }
+
+    function shredFile(file) {
+      files = files.filter((x) => x.id !== file.id);
+      shelfItems = shelfItems.filter((x) => x.id !== file.id);
+      desktopLiveObjects = desktopLiveObjects.filter((x) => x.id !== file.id);
+      shredderDockBtn.classList.add('shredding');
+      setTimeout(() => shredderDockBtn.classList.remove('shredding'), 420);
+      setStatus(`ШРЕДЕР: ${file.name} уничтожен безвозвратно`, 'var(--error)');
+      renderFiles(); renderShelf(); renderLiveObjects();
+    }
+
+    // Physical 450ms Shredder Safety Hold (Apple HIG: tactile guard, zero alert dialogs!)
+    function startShredderArm() {
+      if (shredArmTimer || shredArmed) return;
+      shredArmStart = performance.now();
+      shredderDockBtn.classList.add('drop-active-shred-arming');
+      shredLabel.textContent = 'Держите...';
+      shredArmTimer = setInterval(() => {
+        const pct = Math.min(1, (performance.now() - shredArmStart) / SHRED_HOLD_MS);
+        shredProgressRing.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - pct));
+        if (pct >= 1) {
+          clearInterval(shredArmTimer);
+          shredArmTimer = null;
+          shredArmed = true;
+          shredderDockBtn.classList.remove('drop-active-shred-arming');
+          shredderDockBtn.classList.add('drop-active-shred-armed');
+          shredLabel.textContent = 'Отпустите!';
+          setStatus('Створки Шредера открыты — отпустите для уничтожения!', 'var(--error)');
+        }
+      }, 30);
+    }
+
+    function resetShredderArm() {
+      if (shredArmTimer) { clearInterval(shredArmTimer); shredArmTimer = null; }
+      shredArmed = false;
+      shredProgressRing.style.strokeDashoffset = String(RING_CIRCUMFERENCE);
+      shredLabel.textContent = 'Шредер';
+      shredderDockBtn.classList.remove('drop-active-shred-arming', 'drop-active-shred-armed');
+    }
+
+    shredderDockBtn.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (draggedPayload?.file) startShredderArm();
+    });
+    shredderDockBtn.addEventListener('dragleave', () => resetShredderArm());
+    shredderDockBtn.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const wasArmed = shredArmed;
+      resetShredderArm();
+      if (!draggedPayload?.file) return;
+      if (wasArmed) {
+        shredFile(draggedPayload.file);
+      } else {
+        setStatus('Защита от случайного промаха: удержите файл над Шредером 0.45с', 'var(--warning)');
+      }
+    });
+
+    // Trash drop
+    trashDockBtn.addEventListener('dragover', (e) => { e.preventDefault(); trashDockBtn.classList.add('drop-active-trash'); });
+    trashDockBtn.addEventListener('dragleave', () => trashDockBtn.classList.remove('drop-active-trash'));
+    trashDockBtn.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      clearDropHighlights();
+      if (draggedPayload?.file) moveToTrash(draggedPayload.file);
+    });
+    trashDockBtn.addEventListener('click', () => { trashDrawer.classList.toggle('hidden'); renderTrash(); });
+    document.getElementById('closeTrashDrawer').addEventListener('click', () => trashDrawer.classList.add('hidden'));
+
+    // Drop file onto empty desktop -> pins as a Live Visual Object!
+    desktopArea.addEventListener('dragover', (e) => {
+      if (e.target === desktopArea && draggedPayload?.source === 'filer') e.preventDefault();
+    });
+    desktopArea.addEventListener('drop', (e) => {
+      if (e.target === desktopArea && draggedPayload?.source === 'filer' && draggedPayload.file) {
+        e.preventDefault();
+        const f = draggedPayload.file;
+        files = files.filter((x) => x.id !== f.id);
+        if (!desktopLiveObjects.some((x) => x.id === f.id)) desktopLiveObjects.push(f);
+        setStatus(`Живой визуальный объект вынесен на рабочий стол: ${f.name}`, 'var(--success)');
+        renderFiles();
+        renderLiveObjects();
+      }
+    });
+
+    // Focus switching on window click
+    filerWindow.addEventListener('mousedown', () => { if (focusedWin !== 'filer') { focusedWin = 'filer'; syncWindows(); renderRunningDock(); } });
+    notesWindow.addEventListener('mousedown', () => { if (focusedWin !== 'notes') { focusedWin = 'notes'; syncWindows(); renderRunningDock(); } });
+
+    // Real interactive window move via the App Icon button (LMB drag!)
+    let movingWin = null;
+    function attachWindowDragHandle(btnEl, winEl, appId) {
+      btnEl.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return; // LMB only for move; MMB=close window, RMB=close tab
+        const app = getApp(appId);
+        if (app.maximized) return;
+        e.preventDefault();
+        focusedWin = appId;
+        syncWindows();
+        renderRunningDock();
+        const deskRect = desktopArea.getBoundingClientRect();
+        const winRect = winEl.getBoundingClientRect();
+        movingWin = {
+          el: winEl,
+          offsetX: e.clientX - winRect.left,
+          offsetY: e.clientY - winRect.top,
+          deskRect,
+          w: winRect.width,
+          h: winRect.height
+        };
+        setStatus(`Перенос окна ${app.name} за иконку программы`, app.accent);
+      });
+    }
+
+    document.addEventListener('mousemove', (e) => {
+      if (!movingWin) return;
+      const nx = Math.max(4, Math.min(movingWin.deskRect.width - movingWin.w - 4, e.clientX - movingWin.deskRect.left - movingWin.offsetX));
+      const ny = Math.max(4, Math.min(movingWin.deskRect.height - movingWin.h - 4, e.clientY - movingWin.deskRect.top - movingWin.offsetY));
+      movingWin.el.style.left = `${nx}px`;
+      movingWin.el.style.top = `${ny}px`;
+      movingWin.el.style.right = 'auto';
+    });
+    document.addEventListener('mouseup', () => { movingWin = null; });
+
+    // Discoverable hover hints on app icons & action buttons
+    const filerAppIconBtn = document.getElementById('filerAppIconBtn');
+    attachWindowDragHandle(filerAppIconBtn, filerWindow, 'filer');
+    filerAppIconBtn.addEventListener('mouseenter', () => setStatus('Иконка Filer • ЛКМ+тянуть: перенос окна · ПКМ: закрыть вкладку · СКМ: закрыть окно', 'var(--warning)'));
+    filerAppIconBtn.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeWholeApp('filer'); } });
+    filerAppIconBtn.addEventListener('contextmenu', (e) => { e.preventDefault(); closeActiveTabOfApp('filer'); });
+
+    const notesAppIconBtn = document.getElementById('notesAppIconBtn');
+    attachWindowDragHandle(notesAppIconBtn, notesWindow, 'notes');
+    notesAppIconBtn.addEventListener('mouseenter', () => setStatus('Иконка Notes • ЛКМ+тянуть: перенос окна · ПКМ: закрыть вкладку · СКМ: закрыть окно', 'var(--primary)'));
+    notesAppIconBtn.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); closeWholeApp('notes'); } });
+    notesAppIconBtn.addEventListener('contextmenu', (e) => { e.preventDefault(); closeActiveTabOfApp('notes'); });
+
+    document.querySelectorAll('.hint-btn').forEach((el) => {
+      el.addEventListener('mouseenter', () => {
+        if (el.dataset.hint) setStatus(el.dataset.hint, 'var(--primary)');
+      });
+    });
+
+    // 2 Window Controls: Maximize + Close (using seamless top-bar merge!)
+    document.getElementById('filerMaxBtn').addEventListener('click', () => toggleMaximize('filer'));
+    document.getElementById('filerCloseBtn').addEventListener('click', () => closeWholeApp('filer'));
+
+    document.getElementById('notesMaxBtn').addEventListener('click', () => toggleMaximize('notes'));
+    document.getElementById('notesCloseBtn').addEventListener('click', () => closeWholeApp('notes'));
+
+    // Bottom-left dock hot corner peek while maximized
+    dockHotEdge.addEventListener('mouseenter', () => {
+      dockPeeking = true;
+      syncDockVisibility(true);
+    });
+    bottomDockWrap.addEventListener('mouseleave', () => {
+      const anyMax = apps.some((a) => a.running && a.maximized);
+      if (anyMax) {
+        dockPeeking = false;
+        syncDockVisibility(true);
+      }
+    });
+    document.getElementById('notesNewTabBtn').addEventListener('click', () => {
+      const n = getApp('notes'); n.tabs.push(`note_${n.tabs.length + 1}.md`); activeNotesTabIdx = n.tabs.length - 1;
+      renderRunningDock(); syncWindows();
+    });
+
+    // Filer Action Icons
+    document.getElementById('actNewFolder').addEventListener('click', () => {
+      const n = `Drawer_${files.length + 1}`;
+      files.push({ id: 'f_' + Date.now(), name: n, kind: 'dir', icon: 'DIR', type: 'giraffa/fs.dir', size: '0 items' });
+      setStatus(`Создана папка ${n}`, 'var(--success)'); renderFiles();
+    });
+    document.getElementById('actNewTab').addEventListener('click', () => {
+      const f = getApp('filer'); f.tabs.push(`Tab_${f.tabs.length + 1}:`); activeFilerTabIdx = f.tabs.length - 1;
+      renderRunningDock(); syncWindows();
+    });
+    document.getElementById('actViewToggle').addEventListener('click', () => { listMode = !listMode; renderFiles(); });
+    document.getElementById('actMemoryPanel').addEventListener('click', () => launchMemoryDrawer.classList.toggle('hidden'));
+
+    // Shelf drop
+    shelfDropZone.addEventListener('dragover', (e) => { e.preventDefault(); shelfDropZone.classList.add('drop-active-shelf'); });
+    shelfDropZone.addEventListener('dragleave', () => shelfDropZone.classList.remove('drop-active-shelf'));
+    shelfDropZone.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation(); clearDropHighlights();
+      if (draggedPayload?.file && !shelfItems.some((x) => x.id === draggedPayload.file.id)) {
+        const f = draggedPayload.file;
+        shelfItems.push(f);
+        files = files.filter((x) => x.id !== f.id);
+        desktopLiveObjects = desktopLiveObjects.filter((x) => x.id !== f.id);
+        setStatus(`Припарковано на Полку: ${f.name}`, 'var(--primary)');
+        renderFiles(); renderLiveObjects(); renderShelf();
+      }
+    });
+
+    // Filer grid drop (Save widget or Shelf/Desktop return)
+    filerGrid.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (draggedPayload?.source === 'titlebar-save' || draggedPayload?.source === 'shelf' || draggedPayload?.source === 'desktop') {
+        filerGrid.classList.add('drop-active-folder');
+      }
+    });
+    filerGrid.addEventListener('dragleave', () => filerGrid.classList.remove('drop-active-folder'));
+    filerGrid.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation(); filerGrid.classList.remove('drop-active-folder');
+      if (draggedPayload?.source === 'titlebar-save') {
+        const name = `draft_${Math.floor(Math.random() * 90 + 10)}.md`;
+        files.push({ id: 'f_' + Date.now(), name, kind: 'doc', icon: 'MD', type: 'text/markdown', size: '1 KB' });
+        setStatus(`Powerbox: сохранён ${name}`, 'var(--success)'); renderFiles();
+      } else if ((draggedPayload?.source === 'shelf' || draggedPayload?.source === 'desktop') && draggedPayload.file) {
+        const f = draggedPayload.file;
+        files.push(f);
+        shelfItems = shelfItems.filter((x) => x.id !== f.id);
+        desktopLiveObjects = desktopLiveObjects.filter((x) => x.id !== f.id);
+        setStatus(`Возвращено в Filer: ${f.name}`, 'var(--success)');
+        renderFiles(); renderShelf(); renderLiveObjects();
+      }
+    });
+
+    document.getElementById('titlebarSaveWidget').addEventListener('dragstart', (e) => {
+      draggedPayload = { source: 'titlebar-save' };
+      e.dataTransfer.setData('text/plain', 'save-draft');
+    });
+
+    // Gesture Pie
+    document.querySelectorAll('.gesture-action').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const file = files.find((x) => x.id === pieTargetFileId);
+        gesturePie.classList.add('hidden');
+        if (!file) return;
+        const act = btn.dataset.gesture;
+        if (act === 'open') openFileInAppTab('notes', file);
+        if (act === 'shelf') { shelfItems.push(file); files = files.filter((x) => x.id !== file.id); renderFiles(); renderShelf(); }
+        if (act === 'trash') moveToTrash(file);
+        if (act === 'desktop') { desktopLiveObjects.push(file); files = files.filter((x) => x.id !== file.id); renderFiles(); renderLiveObjects(); }
+      });
+    });
+    document.addEventListener('click', (e) => { if (!gesturePie.contains(e.target)) gesturePie.classList.add('hidden'); });
+
+    // Workspaces
+    document.querySelectorAll('.ws-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const ws = Number(btn.dataset.ws);
+        document.querySelectorAll('.ws-btn').forEach((b) => {
+          const active = Number(b.dataset.ws) === ws;
+          b.className = active
+            ? 'ws-btn w-6 h-6 rounded-md bg-[var(--foreground)]/12 text-[var(--foreground)] font-bold'
+            : 'ws-btn w-6 h-6 rounded-md text-[var(--muted-foreground)] hover:bg-[var(--card)] font-medium';
+        });
+        setStatus(`Воркспейс ${ws}`, 'var(--primary)');
+      });
+    });
+
+    // Collapse / Expand right widget rail to 32px miniature strip!
+    function syncWidgetRail() {
+      if (railCollapsed) {
+        rightWidgetRail.style.width = '32px';
+        rightWidgetRail.style.padding = '0';
+        railContent.classList.add('opacity-0', 'pointer-events-none');
+        collapsedRailHandle.classList.remove('hidden');
+        collapseRailIcon.style.transform = 'rotate(180deg)';
+      } else {
+        rightWidgetRail.style.width = '';
+        rightWidgetRail.style.padding = '';
+        railContent.classList.remove('opacity-0', 'pointer-events-none');
+        collapsedRailHandle.classList.add('hidden');
+        collapseRailIcon.style.transform = 'rotate(0deg)';
+      }
+      renderConfig();
+    }
+
+    function toggleRailCollapsed() {
+      railCollapsed = !railCollapsed;
+      syncWidgetRail();
+      setStatus(
+        railCollapsed
+          ? 'Панель виджетов сжата в 32px-рельс миниатюр (клик чтобы раскрыть)'
+          : 'Панель виджетов раскрыта',
+        'var(--primary)'
+      );
+    }
+
+    collapseRailBtn.addEventListener('click', toggleRailCollapsed);
+    collapsedRailHandle.addEventListener('click', toggleRailCollapsed);
+    // Allow dropping files right onto the 10px collapsed strip -> parks onto Shelf!
+    collapsedRailHandle.addEventListener('dragover', (e) => {
+      if (draggedPayload?.file) {
+        e.preventDefault();
+        collapsedRailHandle.style.background = 'color-mix(in srgb, var(--primary) 28%, transparent)';
+      }
+    });
+    collapsedRailHandle.addEventListener('dragleave', () => {
+      collapsedRailHandle.style.background = '';
+    });
+    collapsedRailHandle.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      collapsedRailHandle.style.background = '';
+      if (draggedPayload?.file && !shelfItems.some((x) => x.id === draggedPayload.file.id)) {
+        const f = draggedPayload.file;
+        shelfItems.push(f);
+        files = files.filter((x) => x.id !== f.id);
+        desktopLiveObjects = desktopLiveObjects.filter((x) => x.id !== f.id);
+        setStatus(`Припарковано на 10px-миниатюру Полки: ${f.name}`, 'var(--primary)');
+        renderFiles(); renderLiveObjects(); renderShelf();
+      }
+    });
+
+    // Widgets picker
+    document.getElementById('editWidgetsBtn').addEventListener('click', () => {
+      if (railCollapsed) { railCollapsed = false; syncWidgetRail(); }
+      document.getElementById('widgetPicker').classList.toggle('hidden');
+    });
+    document.querySelectorAll('[data-widget-toggle]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const key = cb.dataset.widgetToggle;
+        activeWidgets[key] = cb.checked;
+        document.getElementById(`widget-${key}`).classList.toggle('hidden', !cb.checked);
+        const miniEl = document.getElementById(`mini-${key}`);
+        if (miniEl) miniEl.classList.toggle('hidden', !cb.checked);
+        renderConfig();
+      });
+    });
+
+    document.getElementById('volSlider').addEventListener('input', (e) => {
+      document.getElementById('volVal').textContent = `${e.target.value}%`;
+      const miniVol = document.getElementById('miniVolFill');
+      if (miniVol) miniVol.style.height = `${e.target.value}%`;
+    });
+    // Live Theme & 30px/36px Header Height Switchers
+    const monitorFrame = document.getElementById('monitorFrame');
+    const topPanelBar = document.getElementById('topPanelBar');
+
+    document.querySelectorAll('.sess-theme-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        currentTheme = btn.dataset.theme;
+        monitorFrame.classList.remove('theme-material-dark', 'theme-material-light', 'theme-haiku-classic', 'theme-amiga-slate');
+        monitorFrame.classList.add(currentTheme);
+        document.querySelectorAll('.sess-theme-btn').forEach((b) => {
+          const on = b.dataset.theme === currentTheme;
+          b.className = on
+            ? 'sess-theme-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold'
+            : 'sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        });
+        renderConfig();
+        setStatus(`Тема сессии: ${btn.textContent}`, 'var(--primary)');
+      });
+    });
+
+    document.querySelectorAll('.hdrh-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        currentHeaderHeight = Number(btn.dataset.hdrh);
+        monitorFrame.style.setProperty('--hdr-h', `${currentHeaderHeight}px`);
+        topPanelBar.style.height = `${currentHeaderHeight + 4}px`;
+        document.querySelectorAll('.hdrh-btn').forEach((b) => {
+          const on = Number(b.dataset.hdrh) === currentHeaderHeight;
+          b.className = on
+            ? 'hdrh-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold'
+            : 'hdrh-btn px-2 py-1 rounded-md text-[var(--muted-foreground)] hover:text-[var(--foreground)]';
+        });
+        renderConfig();
+        setStatus(`Высота заголовка окон: ${currentHeaderHeight}px`, 'var(--primary)');
+      });
+    });
+
+    const langBtn = document.getElementById('langToggleBtn');
+    langBtn.addEventListener('click', () => { langBtn.textContent = langBtn.textContent === 'RU' ? 'UK' : langBtn.textContent === 'UK' ? 'EN' : 'RU'; });
+    trashPolicySelect.addEventListener('change', () => { trashPolicy = trashPolicySelect.value; trashPolicyBadge.textContent = trashPolicy; renderConfig(); });
+    document.getElementById('toggleConfigBtn').addEventListener('click', () => { configPanel.classList.toggle('hidden'); renderConfig(); });
+
+    document.getElementById('resetDemoBtn').addEventListener('click', () => {
+      apps = structuredClone(initialApps);
+      files = structuredClone(initialFiles);
+      trashed = []; shelfItems = []; desktopLiveObjects = [];
+      focusedWin = 'filer'; activeFilerTabIdx = 0; activeNotesTabIdx = 0; railCollapsed = false;
+      renderDesktopApps(); renderRunningDock(); renderLiveObjects(); syncWindows(); syncWidgetRail(); renderFiles(); renderTrash(); renderShelf(); renderConfig();
+      setStatus('Демо сброшено', 'var(--success)');
+    });
+
+    renderDesktopApps();
+    renderRunningDock();
+    renderLiveObjects();
+    syncWindows();
+    renderFiles();
+    renderTrash();
+    renderShelf();
+    renderConfig();
+  </script>
+</body>
+</html>

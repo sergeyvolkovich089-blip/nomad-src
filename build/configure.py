@@ -464,8 +464,8 @@ class Build:
         prepared = self.g.build(place / "prepared.stamp", "port", implicit=[*own, *archives, stamp], order_only=libs,
                                 args=f"{args} --phase prepare", what=f"{name}: подготовка")
         files = {f: rel(place / "files" / f) for f in ports.outputs(recipe)}
-        # A working tree changes without a word: its own build system knows
-        # what is out of date.
+        # Which of the tree's files are out of date, its own build system
+        # knows best.
         always = ["always"] if "tree" in recipe else []
         self.g.build(list(files.values()), "port", implicit=[prepared, *libs, *always], args=f"{args} --phase build",
                      what=f"{name}: сборка")
@@ -477,8 +477,7 @@ class Build:
         parts = []
         for name in ports.names():
             recipe = ports.load(name)
-            # A working tree that is not here leaves its part out.
-            if "toolkit" in recipe and (ports.tree(recipe) is None or ports.tree(recipe).is_dir()):
+            if "toolkit" in recipe:
                 parts.append(self.port(name)[1][recipe["toolkit"]])
         self.host_tool("build-bundle", "build-bundle")
         self.sources += [p for p in (USER / "sdk", *(USER / "sdk").rglob("*")) if p.is_dir()]

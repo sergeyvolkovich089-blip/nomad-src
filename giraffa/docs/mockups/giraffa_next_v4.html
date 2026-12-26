@@ -1,0 +1,1391 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GiraffaOS Next (v4) — Responsive Windows, Project Spaces & Fluid Data Flows</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    #monitorFrame {
+      --hdr-h: 30px;
+      --inner-r: 24px;
+    }
+
+    #monitorFrame.theme-material-dark {
+      --sidebar: #161A21;
+      --content: #1C222D;
+      --card: #232A36;
+      --background: #1A202A;
+      --foreground: #ECEFF4;
+      --muted-foreground: #96A3B8;
+      --border: rgba(255, 255, 255, 0.11);
+      --primary: #7798BD;
+      --primary-foreground: #FFFFFF;
+      --t-filer-y: #EAD39C; --t-filer-y-fg: #2B2312; --t-filer-s: #B4C8DF; --t-filer-b: #7798BD;
+      --t-notes-y: #C2DEC9; --t-notes-y-fg: #172B1F; --t-notes-s: #9FC4BE; --t-notes-b: #68978E;
+      --t-build-y: #D6CCE8; --t-build-y-fg: #221A33; --t-build-s: #ADA8CE; --t-build-b: #7B74A8;
+      --t-btn-g: #7DC399; --t-btn-g-fg: #132B1D; --t-btn-r: #DC8383;
+      --inner-r: 24px;
+    }
+
+    #monitorFrame.theme-material-light {
+      --sidebar: #E6ECF4;
+      --content: #F3F6FA;
+      --card: #FFFFFF;
+      --background: #EEF2F8;
+      --foreground: #1C2536;
+      --muted-foreground: #5E6B82;
+      --border: rgba(28, 37, 54, 0.12);
+      --primary: #5D82AC;
+      --primary-foreground: #FFFFFF;
+      --t-filer-y: #F1DAA2; --t-filer-y-fg: #2B2312; --t-filer-s: #C1D3E7; --t-filer-b: #7E9FC4;
+      --t-notes-y: #CBE4D2; --t-notes-y-fg: #172B1F; --t-notes-s: #A8CCC6; --t-notes-b: #6FA097;
+      --t-build-y: #DDD4EE; --t-build-y-fg: #221A33; --t-build-s: #B7B2D6; --t-build-b: #827BB0;
+      --t-btn-g: #74BE92; --t-btn-g-fg: #132B1D; --t-btn-r: #D97E7E;
+      --inner-r: 24px;
+    }
+
+    #monitorFrame.theme-haiku-classic {
+      --sidebar: #D8DCE3;
+      --content: #4B79A8;
+      --card: #F3F4F6;
+      --background: #E5E8ED;
+      --foreground: #1A202C;
+      --muted-foreground: #4F5D73;
+      --border: rgba(26, 32, 44, 0.22);
+      --primary: #3F72AF;
+      --primary-foreground: #FFFFFF;
+      --t-filer-y: #F6CB52; --t-filer-y-fg: #201A09; --t-filer-s: #AECAE5; --t-filer-b: #5C8AB9;
+      --t-notes-y: #BEE0C6; --t-notes-y-fg: #14281B; --t-notes-s: #9CC2CC; --t-notes-b: #5B8C9C;
+      --t-build-y: #D6CBEB; --t-build-y-fg: #201830; --t-build-s: #ABA4CC; --t-build-b: #736BA3;
+      --t-btn-g: #6CBA82; --t-btn-g-fg: #112617; --t-btn-r: #D87272;
+      --inner-r: 16px;
+    }
+
+    #monitorFrame.theme-amiga-slate {
+      --sidebar: #1C212A;
+      --content: #263144;
+      --card: #2E3748;
+      --background: #232B39;
+      --foreground: #EDF1F7;
+      --muted-foreground: #A0AEC4;
+      --border: rgba(237, 241, 247, 0.15);
+      --primary: #E8A473;
+      --primary-foreground: #26160A;
+      --t-filer-y: #E8AC7E; --t-filer-y-fg: #26160A; --t-filer-s: #9EB5D4; --t-filer-b: #6884AD;
+      --t-notes-y: #BDD6C4; --t-notes-y-fg: #17271D; --t-notes-s: #95B4B8; --t-notes-b: #608591;
+      --t-build-y: #D4C5E6; --t-build-y-fg: #231833; --t-build-s: #A49CC4; --t-build-b: #746BA1;
+      --t-btn-g: #78BC94; --t-btn-g-fg: #132B1D; --t-btn-r: #D97979;
+      --inner-r: 14px;
+    }
+
+    .m3-shell { background: var(--sidebar); color: var(--foreground); transition: background-color 240ms ease, color 200ms ease; }
+    .m3-surface-low { background: color-mix(in srgb, var(--card) 94%, var(--primary) 6%); }
+    .m3-surface-card { background: var(--card); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15); }
+    .m3-pill { border-radius: 9999px; transition: all 180ms cubic-bezier(0.2, 0, 0, 1); }
+
+    .desktop-calm-bg {
+      background:
+        radial-gradient(circle at 18% 18%, color-mix(in srgb, var(--proj-glow, var(--primary)) 16%, transparent), transparent 52%),
+        radial-gradient(circle at 82% 84%, color-mix(in srgb, var(--t-filer-y) 10%, transparent), transparent 50%),
+        var(--content);
+      border-top-right-radius: var(--inner-r);
+      transition: background 320ms ease, border-radius 240ms ease;
+    }
+
+    .win-hdr-h { height: var(--hdr-h); }
+
+    .hdr-filer-y-active  { background: var(--t-filer-y); color: var(--t-filer-y-fg); }
+    .hdr-filer-s-active  { background: var(--t-filer-s); }
+    .hdr-filer-b-active  { background: var(--t-filer-b); color: #F6F9FC; }
+    .hdr-filer-y-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-filer-y) 26%); color: var(--muted-foreground); }
+    .hdr-filer-s-muted   { background: color-mix(in srgb, var(--sidebar) 78%, var(--t-filer-s) 22%); }
+    .hdr-filer-b-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-filer-b) 26%); color: var(--muted-foreground); }
+
+    .hdr-notes-y-active  { background: var(--t-notes-y); color: var(--t-notes-y-fg); }
+    .hdr-notes-s-active  { background: var(--t-notes-s); }
+    .hdr-notes-b-active  { background: var(--t-notes-b); color: #F4FAF8; }
+    .hdr-notes-y-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-notes-y) 26%); color: var(--muted-foreground); }
+    .hdr-notes-s-muted   { background: color-mix(in srgb, var(--sidebar) 78%, var(--t-notes-s) 22%); }
+    .hdr-notes-b-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-notes-b) 26%); color: var(--muted-foreground); }
+
+    .hdr-build-y-active  { background: var(--t-build-y); color: var(--t-build-y-fg); }
+    .hdr-build-s-active  { background: var(--t-build-s); }
+    .hdr-build-b-active  { background: var(--t-build-b); color: #F7F5FC; }
+    .hdr-build-y-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-build-y) 26%); color: var(--muted-foreground); }
+    .hdr-build-s-muted   { background: color-mix(in srgb, var(--sidebar) 78%, var(--t-build-s) 22%); }
+    .hdr-build-b-muted   { background: color-mix(in srgb, var(--sidebar) 74%, var(--t-build-b) 26%); color: var(--muted-foreground); }
+
+    .btn-soft-green { background: var(--t-btn-g); color: var(--t-btn-g-fg); }
+    .btn-soft-green:hover { filter: brightness(1.07); }
+    .btn-soft-red { background: var(--t-btn-r); color: #FFF8F8; }
+    .btn-soft-red:hover { filter: brightness(1.07); }
+
+    .hdr-actions-wedge { clip-path: polygon(0 0, calc(100% - 13px) 0, 100% 100%, 0 100%); }
+    .slant-stripe { clip-path: polygon(0 0, calc(100% - 13px) 0, 100% 100%, 13px 100%); }
+    .slant-tab { clip-path: polygon(0 0, calc(100% - 11px) 0, 100% 100%, 11px 100%); }
+
+    .window-focused { box-shadow: 0 14px 36px -6px rgba(0, 0, 0, 0.34), 0 4px 12px -2px rgba(0, 0, 0, 0.18); }
+    .window-unfocused { box-shadow: 0 4px 14px -4px rgba(0, 0, 0, 0.18); opacity: 0.93; }
+
+    /* Fluid Data Flow: compatible targets softly glow whenever you start dragging a Live Object! */
+    .flow-target-hint {
+      box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--primary) 65%, transparent), 0 0 18px color-mix(in srgb, var(--primary) 22%, transparent) !important;
+    }
+    .flow-target-danger-hint {
+      box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--t-btn-r) 60%, transparent) !important;
+    }
+    .flow-target-active {
+      box-shadow: 0 0 0 2px var(--primary), 0 0 22px color-mix(in srgb, var(--primary) 50%, transparent) !important;
+      transform: scale(1.03);
+    }
+
+    /* Right rail morph landing highlight when dragging a window towards ┐-panel */
+    .rail-morph-target {
+      background: color-mix(in srgb, var(--primary) 18%, var(--sidebar)) !important;
+      box-shadow: inset 2px 0 0 var(--primary), inset 0 0 28px color-mix(in srgb, var(--primary) 22%, transparent);
+    }
+
+    .drop-active-shred-arming { box-shadow: 0 0 0 2px color-mix(in srgb, var(--t-btn-r) 65%, transparent); transform: scale(1.04); }
+    .drop-active-shred-armed { box-shadow: 0 0 0 2px var(--t-btn-r), 0 0 26px color-mix(in srgb, var(--t-btn-r) 65%, transparent); transform: scale(1.08); }
+    .shred-ring { transition: stroke-dashoffset 60ms linear; }
+
+    @keyframes morphPop {
+      0% { transform: scale(0.92); opacity: 0.4; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .morph-pop { animation: morphPop 240ms cubic-bezier(0.2, 0, 0, 1); }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 md:p-6">
+  <div class="max-w-7xl mx-auto space-y-4">
+
+    <!-- Top Control Strip -->
+    <div class="flex flex-wrap items-center justify-between gap-3 bg-[var(--card)] border border-[var(--border)] rounded-xl px-4 py-3">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2">
+          <span class="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">GiraffaOS Next v4</span>
+          <h1 class="text-base font-bold truncate">Scott Jenson × GiraffaOS: Окно ↔ Живой виджет, Проекты и Текучие потоки данных</h1>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-1">
+          <strong>Попробуйте сломать старые правила:</strong> схватите <strong>Notes</strong> или <strong>Build</strong> за иконку-ручку слева в шапке и <strong>перетащите вправо на ┐-панель</strong> — окно станет живым интерактивным виджетом (а по кнопке <strong>↖</strong> расправится обратно)! Переключайте <strong>Проекты</strong> вверху, или тяните файл — все совместимые приёмники (включая <strong>Трансформер</strong>) подсветятся сами!
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <div class="flex items-center gap-0.5 bg-[var(--background)] border border-[var(--border)] rounded-lg p-0.5">
+          <button data-theme="theme-material-dark" class="sess-theme-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold">Dark</button>
+          <button data-theme="theme-material-light" class="sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)]">Light</button>
+          <button data-theme="theme-haiku-classic" class="sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)]">Haiku</button>
+          <button data-theme="theme-amiga-slate" class="sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)]">Amiga</button>
+        </div>
+        <div class="flex items-center gap-0.5 bg-[var(--background)] border border-[var(--border)] rounded-lg p-0.5 font-mono">
+          <button data-hdrh="30" class="hdrh-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold">30px</button>
+          <button data-hdrh="36" class="hdrh-btn px-2 py-1 rounded-md text-[var(--muted-foreground)]">36px</button>
+        </div>
+        <button id="resetDemoBtn" class="px-2.5 py-1.5 rounded-lg bg-[var(--primary)] text-[var(--primary-foreground)] font-medium hover:opacity-90 transition">
+          Сбросить
+        </button>
+      </div>
+    </div>
+
+    <!-- ==================================================================== -->
+    <!-- SIMULATED GIRAFFAOS NEXT MONITOR                                     -->
+    <!-- ==================================================================== -->
+    <div id="monitorFrame" class="theme-material-dark m3-shell relative rounded-[24px] border border-[var(--border)]/60 overflow-hidden shadow-2xl select-none" style="min-height: 670px;">
+
+      <!-- 1) TOP ARM OF MONOLITHIC ┐-PANEL: PROJECT SPACES (NOT 1 2 3 4!) -->
+      <header id="topPanelBar" class="relative z-40 h-[34px] bg-transparent flex items-center justify-between gap-2 px-3 text-xs transition-all">
+        <!-- Left: Named Project Spaces (replace abstract workspaces 1..4) -->
+        <div id="projectsBar" class="flex items-center gap-1 shrink-0"></div>
+
+        <!-- Center Slot A (Normal): Quiet Flow Status -->
+        <div id="statusTicker" class="hidden md:flex items-center gap-2 px-3 py-0.5 rounded-full bg-[var(--card)]/55 text-[var(--muted-foreground)] truncate max-w-lg transition">
+          <span class="w-1.5 h-1.5 rounded-full bg-[#7DC399]"></span>
+          <span>Перетащите окно на ┐-панель, чтобы превратить его в живой виджет</span>
+        </div>
+
+        <!-- Center Slot B (Maximized): Merged 30px Window Header -->
+        <div id="mergedHeaderSlot" class="hidden flex-1 min-w-0 win-hdr-h rounded-xl overflow-hidden flex items-stretch shadow-sm"></div>
+
+        <!-- Golden Top-Right Corner of ┐ -->
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button id="saveProjectBtn" class="m3-pill px-2.5 py-0.5 bg-[var(--card)]/80 hover:bg-[var(--card)] border border-[var(--border)] text-[var(--foreground)] font-mono text-[11px] font-semibold" title="Сохранить состояние проекта нативных приложений в файл .giraffa-project">
+            💾 .project
+          </button>
+          <button id="langToggleBtn" class="m3-pill px-2 py-0.5 hover:bg-[var(--card)]/80 text-[var(--muted-foreground)] hover:text-[var(--foreground)] font-mono font-semibold">RU</button>
+          <span class="font-mono text-[var(--foreground)]/90 font-medium px-1">09:33</span>
+          <button id="collapseRailBtn" class="m3-pill w-7 h-7 hover:bg-[var(--card)]/80 text-[var(--muted-foreground)] hover:text-[var(--foreground)] flex items-center justify-center" title="Сжать ┐-панель в 32px-миниатюры">
+            <svg id="collapseRailIcon" class="w-3.5 h-3.5 transition-transform duration-200" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="m9 6 6 6-6 6" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- STAGE + COMPANION WIDGET RAIL -->
+      <div class="flex relative" style="min-height: 636px;">
+
+        <!-- ================================================================ -->
+        <!-- CENTER STAGE: SPATIAL PROJECT CANVAS (Rounded Inner Corner ┐)    -->
+        <!-- ================================================================ -->
+        <main id="desktopArea" class="relative flex-1 desktop-calm-bg border-t border-r border-[var(--border)]/70 p-4 overflow-hidden shadow-inner">
+
+          <!-- Spatial Project Canvas Header (subtle watermark showing active Project Board) -->
+          <div id="canvasProjectLabel" class="pointer-events-none absolute top-3 left-4 text-xs text-[var(--muted-foreground)]/60 font-medium flex items-center gap-2 z-0">
+            <span>Пространственная доска проекта</span>
+            <span>·</span>
+            <span id="canvasProjectHint">Бросьте файл на фон, чтобы закрепить как Живой объект</span>
+          </div>
+
+          <!-- Pinned Live Visual Objects on the current Project's Spatial Board -->
+          <div id="liveObjectsLayer" class="absolute top-10 left-4 z-10 flex flex-col gap-2.5 w-40"></div>
+
+          <!-- Predefined Immutable OS System Board Overlay (shown when a 🔒 System Board is active!) -->
+          <div id="systemBoardLayer" class="hidden absolute inset-4 top-10 z-20 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 content-start">
+            <!-- Populated dynamically with locked OS service live objects -->
+          </div>
+
+          <!-- ============================================================== -->
+          <!-- WINDOW 1: FILER (30px Header, Inline Trash & 450ms Shredder)   -->
+          <!-- ============================================================== -->
+          <section id="filerWindow" class="win-surface absolute top-10 left-48 right-5 lg:right-auto lg:w-[500px] z-20 flex flex-col">
+            <div id="filerFrame" class="window-focused bg-[var(--card)] border border-[var(--border)]/50 rounded-2xl overflow-hidden flex flex-col transition-shadow">
+              <div id="filerBlueRail" class="relative w-full win-hdr-h flex items-stretch overflow-hidden hdr-filer-b-active border-b border-black/10">
+                <div id="filerTabHead" class="hdr-actions-wedge relative z-20 shrink-0 pl-1.5 pr-5 flex items-center gap-1 hdr-filer-y-active">
+                  <button id="filerAppIconBtn" title="ЛКМ+тянуть: перенос окна (или вправо на ┐-панель → виджет!) | ПКМ: вкладка | СКМ: окно" class="cursor-grab active:cursor-grabbing w-6 h-6 rounded-md bg-black/10 hover:bg-black/20 flex items-center justify-center transition">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path d="M3 7a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>
+                      <path d="M3 10.5h18"/>
+                    </svg>
+                  </button>
+                  <div class="flex items-center gap-0.5 border-l border-current/20 pl-1">
+                    <button id="actNewFolder" title="Новая папка" class="w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M12 11v5M9.5 13.5h5" stroke-linecap="round"/></svg>
+                    </button>
+                    <button id="actNewTab" title="Новая вкладка" class="w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="M12 9v6M9 12h6" stroke-linecap="round"/></svg>
+                    </button>
+                    <button id="actDockFiler" title="Свернуть Filer в живой виджет на ┐-панели" class="w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14m-5-5 5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div id="filerSlashAccent" class="slant-stripe relative z-10 -ml-4 w-5 h-full shrink-0 hdr-filer-s-active"></div>
+                <div class="flex-1 min-w-0 flex items-stretch -ml-2 pr-1 overflow-x-auto">
+                  <div id="filerTabsStrip" class="flex items-stretch h-full"></div>
+                </div>
+                <div class="flex items-stretch h-full shrink-0">
+                  <button id="filerMaxBtn" class="btn-soft-green w-8 h-full flex items-center justify-center text-xs font-bold transition" title="Развернуть со слиянием шапки в ┐-панель">⤢</button>
+                  <div class="w-px h-full bg-black/10"></div>
+                  <button id="filerCloseBtn" class="btn-soft-red w-8 h-full flex items-center justify-center text-xs font-bold transition" title="Закрыть окно">✕</button>
+                </div>
+              </div>
+
+              <!-- File Cards Grid -->
+              <div id="filerGrid" class="p-3.5 grid grid-cols-2 sm:grid-cols-3 gap-2.5 min-h-[210px] transition"></div>
+
+              <!-- Footer: Inline Trash + 450ms Safe Shredder -->
+              <div class="px-3.5 py-2 border-t border-[var(--border)]/50 m3-surface-low flex items-center justify-between gap-2 text-xs">
+                <div class="flex items-center gap-2">
+                  <button id="trashDockBtn" class="flow-trash-zone m3-pill relative flex items-center gap-1.5 px-3 py-1 bg-[var(--card)] border border-[var(--border)]/60 hover:border-[#EAD39C] shadow-sm transition">
+                    <svg class="w-3.5 h-3.5 text-[#D4A74F]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18" stroke-linecap="round"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M6 6l1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14"/></svg>
+                    <span class="font-medium">Мусорка</span>
+                    <span id="trashBadge" class="px-1.5 rounded-full bg-[#EAD39C]/30 font-bold">0</span>
+                  </button>
+                  <button id="shredderDockBtn" class="flow-shred-zone m3-pill relative flex items-center gap-1.5 px-3 py-1 bg-[var(--card)] border border-[var(--border)]/60 hover:border-[#DC8383] shadow-sm transition">
+                    <div class="relative w-4 h-4 flex items-center justify-center">
+                      <svg class="w-4 h-4 -rotate-90 absolute inset-0" viewBox="0 0 24 24">
+                        <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-opacity="0.14" stroke-width="2.4"/>
+                        <circle id="shredProgressRing" class="shred-ring" cx="12" cy="12" r="10" fill="none" stroke="#DC8383" stroke-width="2.6" stroke-dasharray="62.83" stroke-dashoffset="62.83" stroke-linecap="round"/>
+                      </svg>
+                      <span class="w-1.5 h-1.5 rounded-full bg-[#DC8383]"></span>
+                    </div>
+                    <span id="shredLabel" class="font-medium">Шредер</span>
+                  </button>
+                </div>
+                <span id="filerStats" class="text-[var(--muted-foreground)] font-mono">4 obj</span>
+              </div>
+            </div>
+
+            <!-- Inline Trash Drawer -->
+            <div id="trashDrawer" class="hidden mt-2 w-72 bg-[var(--card)] border border-[#EAD39C] rounded-2xl shadow-2xl overflow-hidden text-xs z-40 morph-pop">
+              <div class="px-3 py-1.5 bg-[#EAD39C] text-[#2B2312] font-bold flex items-center justify-between">
+                <span>Корзина (.trashed)</span>
+                <button id="closeTrashDrawer" class="px-1.5 rounded bg-black/12">✕</button>
+              </div>
+              <div id="trashList" class="p-2 space-y-1.5 max-h-36 overflow-y-auto"></div>
+            </div>
+          </section>
+
+          <!-- ============================================================== -->
+          <!-- WINDOW 2: NOTES (Drag to right ┐-panel -> Interactive Checklist Widget!) -->
+          <!-- ============================================================== -->
+          <section id="notesWindow" class="win-surface absolute top-64 right-6 w-[340px] z-20 flex flex-col">
+            <div id="notesFrame" class="window-unfocused bg-[var(--card)] border border-[var(--border)]/50 rounded-2xl overflow-hidden flex flex-col transition-shadow">
+              <div id="notesBlueRail" class="relative w-full win-hdr-h flex items-stretch overflow-hidden hdr-notes-b-muted border-b border-black/10">
+                <div id="notesTabHead" class="hdr-actions-wedge relative z-20 shrink-0 pl-1.5 pr-5 flex items-center gap-1 hdr-notes-y-muted">
+                  <button id="notesAppIconBtn" title="Тяните вправо на ┐-панель — Notes станет живым виджетом-стикером!" class="cursor-grab active:cursor-grabbing w-6 h-6 rounded-md bg-black/10 hover:bg-black/20 flex items-center justify-center transition">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5" stroke-linecap="round"/></svg>
+                  </button>
+                  <div class="flex items-center gap-0.5 border-l border-current/20 pl-1">
+                    <div id="titlebarSaveWidget" draggable="true" title="Живой объект Save — тащите в Filer!" class="cursor-grab px-1 h-5 rounded bg-black/10 hover:bg-black/20 flex items-center text-xs">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></svg>
+                    </div>
+                    <button id="actDockNotes" title="Свернуть Notes в живой виджет на ┐-панели" class="w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center">
+                      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14m-5-5 5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div id="notesSlashAccent" class="slant-stripe relative z-10 -ml-4 w-5 h-full shrink-0 hdr-notes-s-muted"></div>
+                <div class="flex-1 min-w-0 flex items-stretch -ml-2 pr-1 overflow-x-auto">
+                  <div id="notesTabsStrip" class="flex items-stretch h-full"></div>
+                </div>
+                <div class="flex items-stretch h-full shrink-0">
+                  <button id="notesMaxBtn" class="btn-soft-green w-8 h-full flex items-center justify-center text-xs font-bold transition">⤢</button>
+                  <div class="w-px h-full bg-black/10"></div>
+                  <button id="notesCloseBtn" class="btn-soft-red w-8 h-full flex items-center justify-center text-xs font-bold transition">✕</button>
+                </div>
+              </div>
+              <div id="notesBody" class="p-3.5 space-y-2 text-xs"></div>
+            </div>
+          </section>
+
+          <!-- ============================================================== -->
+          <!-- WINDOW 3: BUILD / TERMINAL (Starts Morphed as Widget -> Pop out to Window!) -->
+          <!-- ============================================================== -->
+          <section id="buildWindow" class="win-surface hidden absolute top-28 left-24 w-[380px] z-20 flex flex-col">
+            <div id="buildFrame" class="window-unfocused bg-[var(--card)] border border-[var(--border)]/50 rounded-2xl overflow-hidden flex flex-col transition-shadow">
+              <div id="buildBlueRail" class="relative w-full win-hdr-h flex items-stretch overflow-hidden hdr-build-b-active border-b border-black/10">
+                <div id="buildTabHead" class="hdr-actions-wedge relative z-20 shrink-0 pl-1.5 pr-5 flex items-center gap-1 hdr-build-y-active">
+                  <button id="buildAppIconBtn" title="Тяните вправо на ┐-панель — Build снова станет живым мини-виджетом!" class="cursor-grab active:cursor-grabbing w-6 h-6 rounded-md bg-black/10 hover:bg-black/20 flex items-center justify-center transition">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <button id="actDockBuild" title="Вернуть Build в ┐-панель как виджет" class="w-5 h-5 rounded hover:bg-black/12 flex items-center justify-center">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14m-5-5 5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                </div>
+                <div id="buildSlashAccent" class="slant-stripe relative z-10 -ml-4 w-5 h-full shrink-0 hdr-build-s-active"></div>
+                <div class="flex-1 min-w-0 flex items-stretch -ml-2 pr-1">
+                  <div class="slant-tab h-full px-4 bg-[var(--card)] text-[var(--foreground)] text-xs font-mono font-semibold flex items-center">cmake --build</div>
+                </div>
+                <div class="flex items-stretch h-full shrink-0">
+                  <button id="buildMaxBtn" class="btn-soft-green w-8 h-full flex items-center justify-center text-xs font-bold transition">⤢</button>
+                  <div class="w-px h-full bg-black/10"></div>
+                  <button id="buildCloseBtn" class="btn-soft-red w-8 h-full flex items-center justify-center text-xs font-bold transition">✕</button>
+                </div>
+              </div>
+              <div class="p-3.5 font-mono text-xs space-y-1.5 bg-[var(--background)]/75">
+                <div class="text-[#7DC399]">[ 96%] Built target Giraffa::raster</div>
+                <div class="text-[#7DC399]">[ 98%] Built target Giraffa::wm_core</div>
+                <div class="text-[var(--foreground)]">[100%] Linking window_manager... (6/6 tests OK)</div>
+                <div class="pt-2 text-[var(--muted-foreground)] font-sans">Совет: схватите за иконку слева и бросьте обратно на ┐-панель, чтобы снова сжать в виджет!</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ============================================================== -->
+          <!-- BOTTOM-LEFT DOCK: PROJECT APPS (0px Corner Fitts's Law + Hot Peek) -->
+          <!-- ============================================================== -->
+          <div id="dockHotCorner" class="absolute bottom-0 left-0 z-40 h-14 w-72 pointer-events-none flex items-end">
+            <div id="dockHotEdge" class="hidden pointer-events-auto absolute bottom-0 left-0 w-44 h-3 cursor-pointer"></div>
+            <div id="bottomDockWrap" class="pointer-events-auto transition-transform duration-300 ease-out">
+              <div id="runningAppsDock" class="flex items-center gap-1.5 pl-2.5 pr-3 pt-2 pb-2 rounded-tr-2xl bg-[var(--sidebar)]/92 border-t border-r border-[var(--border)]/80 backdrop-blur shadow-lg"></div>
+            </div>
+          </div>
+        </main>
+
+        <!-- ================================================================ -->
+        <!-- RIGHT ARM OF ┐-PANEL: COMPANION STREAM + RESPONSIVE WINDOW WIDGETS -->
+        <!-- ================================================================ -->
+        <aside id="rightWidgetRail" class="relative w-64 shrink-0 bg-transparent p-2.5 pt-2 flex flex-col gap-2.5 z-30 transition-all duration-300 ease-out overflow-hidden">
+          <!-- 32px Collapsed Miniatures Strip -->
+          <div id="collapsedRailHandle" class="hidden absolute inset-0 w-full h-full py-2.5 px-1 flex flex-col items-center justify-between cursor-pointer hover:bg-[var(--primary)]/10 transition" title="Раскрыть ┐-панель виджетов">
+            <div id="miniWidgetsCol" class="flex flex-col items-center gap-2 w-full"></div>
+            <span class="w-1 h-7 rounded-full bg-[var(--muted-foreground)]/35"></span>
+            <div class="w-6 py-1.5 rounded-lg bg-[var(--card)]/85 border border-[var(--border)] flex flex-col items-center gap-1">
+              <div class="w-1.5 h-8 rounded-full bg-[var(--background)] overflow-hidden flex items-end">
+                <div class="w-full rounded-full bg-[#7DC399]" style="height: 70%"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Full Companion Rail Content -->
+          <div id="railContent" class="flex flex-col gap-2.5 h-full overflow-y-auto transition-opacity duration-200">
+            <!-- Drop Banner shown ONLY when dragging a window towards the right rail! -->
+            <div id="morphDropBanner" class="hidden rounded-2xl border-2 border-dashed border-[var(--primary)] bg-[var(--primary)]/15 p-3 text-center text-xs font-semibold text-[var(--primary)] morph-pop">
+              Отпустите окно здесь → станет живым виджетом!
+            </div>
+
+            <!-- 1) MORPHED WINDOWS ZONE (Responsive Windows living as compact interactive widgets!) -->
+            <div id="morphedWidgetsContainer" class="flex flex-col gap-2"></div>
+
+            <!-- 2) FLOW SHELF (Cross-Project Fluid Data Shelf) -->
+            <div class="flow-shelf-zone m3-surface-card rounded-2xl p-3 space-y-2 transition">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-semibold">Полка потока</span>
+                <span class="text-[var(--muted-foreground)] font-mono">Flow Shelf</span>
+              </div>
+              <div id="shelfDropZone" class="min-h-[62px] rounded-xl border border-dashed border-[var(--border)]/80 bg-[var(--background)]/45 p-2 flex flex-col gap-1.5 text-xs transition"></div>
+            </div>
+
+            <!-- 3) FLUID TRANSFORMER WIDGET (Drop any file -> auto-transforms into new artifact on Shelf!) -->
+            <div id="transformerWidget" class="flow-transform-zone m3-surface-card rounded-2xl p-3 space-y-2 transition mt-auto">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-semibold">Поток-трансформер</span>
+                <span class="px-1.5 py-0.5 rounded-full bg-[var(--primary)]/15 text-[var(--primary)] font-mono text-[11px]">Drop</span>
+              </div>
+              <div id="transformerZone" class="rounded-xl border border-dashed border-[var(--border)]/80 bg-[var(--background)]/45 p-2.5 text-center text-xs text-[var(--muted-foreground)] transition">
+                Бросьте файл → мгновенный экспорт (`.pdf` / `.webp` / `.zip`) на Полку
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ========================================================================
+    // PREDEFINED IMMUTABLE OS BOARDS + USER PROJECT SPACES
+    // ========================================================================
+    const systemBoards = [
+      {
+        id: 'sys_services',
+        name: 'System',
+        locked: true,
+        glow: '#7DC399',
+        services: [
+          { id: 'svc1', name: 'Giraffa Compositor', kind: 'Vulkan / Mode 1+2', status: '60 Hz · 42 MB VRAM', ok: true },
+          { id: 'svc2', name: 'Input HAL', kind: 'libinput / evdev', status: 'seat0 ready', ok: true },
+          { id: 'svc3', name: 'Powerbox Broker', kind: 'OsHandle IPC', status: '0 active xfers', ok: true },
+          { id: 'svc4', name: 'Trash & VFS Policy', kind: 'suffix / xattr / vault', status: 'policy: .trashed', ok: true },
+          { id: 'svc5', name: 'Theme Engine', kind: 'HTML+CSS tokens', status: 'hot-reload active', ok: true },
+          { id: 'svc6', name: 'Network & Audio', kind: 'OS Daemons', status: 'Wi-Fi 5GHz · 72%', ok: true }
+        ]
+      }
+    ];
+
+    const initialProjects = [
+      {
+        id: 'giraffa',
+        name: 'GiraffaOS',
+        glow: '#7798BD',
+        tabs: ['Projects:', 'Display:'],
+        activeTab: 0,
+        files: [
+          { id: 'g1', name: 'architecture.md', kind: 'doc', icon: 'MD', size: '14 KB' },
+          { id: 'g2', name: 'wayland_vk.cxx', kind: 'code', icon: 'CXX', size: '38 KB' },
+          { id: 'g3', name: 'Assets', kind: 'dir', icon: 'DIR', size: '9 items' },
+          { id: 'g4', name: 'old_dump.tmp', kind: 'temp', icon: 'TMP', size: '4 KB' }
+        ],
+        boardObjects: [],
+        notesTitle: 'sprint.md',
+        checklist: [
+          { text: 'Окно → Живой виджет на ┐-панели', done: true },
+          { text: 'Проекты вместо воркспейсов 1..4', done: true },
+          { text: 'Перенести в C++ (shared/config)', done: false }
+        ]
+      },
+      {
+        id: 'design',
+        name: 'Design',
+        glow: '#EAD39C',
+        tabs: ['Tokens:', 'Icons:'],
+        activeTab: 0,
+        files: [
+          { id: 'd1', name: 'material_tonal.css', kind: 'code', icon: 'CSS', size: '8 KB' },
+          { id: 'd2', name: 'giraffa_logo.svg', kind: 'img', icon: 'SVG', size: '12 KB' },
+          { id: 'd3', name: 'haiku_palette.json', kind: 'doc', icon: 'JSON', size: '3 KB' },
+          { id: 'd4', name: 'Exports', kind: 'dir', icon: 'DIR', size: '5 items' }
+        ],
+        boardObjects: [
+          { id: 'db1', name: 'color_spec.svg', kind: 'img', icon: 'SVG', size: '6 KB' }
+        ],
+        notesTitle: 'design_notes.md',
+        checklist: [
+          { text: '30px высота заголовков', done: true },
+          { text: 'Округлый скос R=24px', done: true },
+          { text: 'Проверить светлую тему', done: false }
+        ]
+      },
+      {
+        id: 'inbox',
+        name: 'Inbox',
+        glow: '#68978E',
+        tabs: ['Downloads:'],
+        activeTab: 0,
+        files: [
+          { id: 'i1', name: 'jenson_talk_notes.md', kind: 'doc', icon: 'MD', size: '5 KB' },
+          { id: 'i2', name: 'screenshot_01.png', kind: 'img', icon: 'PNG', size: '1.2 MB' }
+        ],
+        boardObjects: [],
+        notesTitle: 'ideas.md',
+        checklist: [
+          { text: 'Убить диалог Сохранить как', done: true },
+          { text: 'Виджет-трансформер в потоке', done: false }
+        ]
+      }
+    ];
+
+    const appIcons = {
+      filer: `<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M3 10.5h18"/></svg>`,
+      notes: `<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5" stroke-linecap="round"/></svg>`,
+      build: `<svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+    };
+
+    // Window state: mode = 'window' | 'widget' | 'closed'
+    const initialWinStates = {
+      filer: { id: 'filer', name: 'Filer', accent: '#D8B15D', mode: 'window', maximized: false },
+      notes: { id: 'notes', name: 'Notes', accent: '#68978E', mode: 'window', maximized: false },
+      build: { id: 'build', name: 'Build', accent: '#867DB3', mode: 'widget', maximized: false } // Starts as live companion widget!
+    };
+
+    let projects = structuredClone(initialProjects);
+    let activeProjectId = 'giraffa';
+    let winStates = structuredClone(initialWinStates);
+    let focusedWin = 'filer';
+    let shelfItems = [];
+    let trashed = [];
+    let railCollapsed = false;
+    let railCollapsedBeforeMax = false;
+    let dockPeeking = false;
+    let draggedPayload = null;
+
+    // Shredder 450ms guard
+    let shredArmTimer = null;
+    let shredArmStart = 0;
+    let shredArmed = false;
+
+    const monitorFrame = document.getElementById('monitorFrame');
+    const topPanelBar = document.getElementById('topPanelBar');
+    const projectsBar = document.getElementById('projectsBar');
+    const statusTicker = document.getElementById('statusTicker');
+    const mergedHeaderSlot = document.getElementById('mergedHeaderSlot');
+    const desktopArea = document.getElementById('desktopArea');
+    const liveObjectsLayer = document.getElementById('liveObjectsLayer');
+    const systemBoardLayer = document.getElementById('systemBoardLayer');
+    const filerWindow = document.getElementById('filerWindow');
+    const notesWindow = document.getElementById('notesWindow');
+    const buildWindow = document.getElementById('buildWindow');
+    const filerGrid = document.getElementById('filerGrid');
+    const filerTabsStrip = document.getElementById('filerTabsStrip');
+    const notesTabsStrip = document.getElementById('notesTabsStrip');
+    const notesBody = document.getElementById('notesBody');
+    const morphedWidgetsContainer = document.getElementById('morphedWidgetsContainer');
+    const morphDropBanner = document.getElementById('morphDropBanner');
+    const rightWidgetRail = document.getElementById('rightWidgetRail');
+    const railContent = document.getElementById('railContent');
+    const collapsedRailHandle = document.getElementById('collapsedRailHandle');
+    const miniWidgetsCol = document.getElementById('miniWidgetsCol');
+    const collapseRailIcon = document.getElementById('collapseRailIcon');
+    const shelfDropZone = document.getElementById('shelfDropZone');
+    const transformerWidget = document.getElementById('transformerWidget');
+    const transformerZone = document.getElementById('transformerZone');
+    const runningAppsDock = document.getElementById('runningAppsDock');
+    const bottomDockWrap = document.getElementById('bottomDockWrap');
+    const dockHotEdge = document.getElementById('dockHotEdge');
+    const trashDockBtn = document.getElementById('trashDockBtn');
+    const shredderDockBtn = document.getElementById('shredderDockBtn');
+    const shredProgressRing = document.getElementById('shredProgressRing');
+    const shredLabel = document.getElementById('shredLabel');
+    const trashBadge = document.getElementById('trashBadge');
+    const trashDrawer = document.getElementById('trashDrawer');
+    const trashList = document.getElementById('trashList');
+
+    function activeSysBoard() { return systemBoards.find((b) => b.id === activeProjectId) || null; }
+    function proj() { return projects.find((p) => p.id === activeProjectId) || projects[0]; }
+
+    function setStatus(msg, color = '#7DC399') {
+      statusTicker.innerHTML = `<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background:${color}"></span><span class="truncate">${msg}</span>`;
+    }
+
+    // Highlight ALL compatible drop zones the instant a Live Object drag begins! (Scott Jenson Fluid Data)
+    function setFlowHints(active) {
+      document.querySelectorAll('.flow-shelf-zone, .flow-transform-zone, .flow-app-drop').forEach((el) => {
+        el.classList.toggle('flow-target-hint', active);
+      });
+      document.querySelectorAll('.flow-trash-zone, .flow-shred-zone').forEach((el) => {
+        el.classList.toggle('flow-target-danger-hint', active);
+      });
+    }
+
+    function renderProjectsBar() {
+      projectsBar.innerHTML = '';
+
+      // 1) Predefined Immutable System Boards (cannot be deleted!)
+      for (const sb of systemBoards) {
+        const on = sb.id === activeProjectId;
+        const btn = document.createElement('button');
+        btn.title = 'Предопределённая системная доска ОС (нельзя удалить)';
+        btn.className = `m3-pill px-2.5 h-6 text-xs flex items-center gap-1.5 border ${
+          on
+            ? 'bg-[var(--card)] text-[var(--foreground)] border-[var(--border)] font-bold shadow-sm'
+            : 'border-transparent text-[var(--muted-foreground)] hover:bg-[var(--card)]/60 font-medium'
+        }`;
+        btn.innerHTML = `<span class="text-[10px]">🔒</span><span>${sb.name}</span>`;
+        btn.addEventListener('click', () => {
+          activeProjectId = sb.id;
+          desktopArea.style.setProperty('--proj-glow', sb.glow);
+          setStatus(`Системная доска «${sb.name}» — защищённые сервисы ОС (удаление запрещено)`, sb.glow);
+          renderAll();
+        });
+        projectsBar.appendChild(btn);
+      }
+
+      // Subtle divider between locked OS boards and user projects
+      const sep = document.createElement('span');
+      sep.className = 'w-px h-4 bg-[var(--border)] mx-0.5';
+      projectsBar.appendChild(sep);
+
+      // 2) User Project Spaces
+      for (const p of projects) {
+        const on = p.id === activeProjectId;
+        const btn = document.createElement('button');
+        btn.className = `m3-pill px-2.5 h-6 text-xs flex items-center gap-1.5 ${
+          on
+            ? 'bg-[var(--card)] text-[var(--foreground)] font-bold shadow-sm'
+            : 'text-[var(--muted-foreground)] hover:bg-[var(--card)]/60 font-medium'
+        }`;
+        btn.innerHTML = `<span class="w-2 h-2 rounded-full" style="background:${p.glow}"></span><span>${p.name}</span>`;
+        btn.addEventListener('click', () => {
+          activeProjectId = p.id;
+          desktopArea.style.setProperty('--proj-glow', p.glow);
+          setStatus(`Проект «${p.name}» — восстановлены файлы, чеклист и доска объектов`, p.glow);
+          renderAll();
+        });
+        projectsBar.appendChild(btn);
+      }
+      const addBtn = document.createElement('button');
+      addBtn.className = 'm3-pill w-6 h-6 text-[var(--muted-foreground)] hover:bg-[var(--card)]/70 font-bold flex items-center justify-center';
+      addBtn.textContent = '+';
+      addBtn.title = 'Создать новый Проект';
+      addBtn.addEventListener('click', () => {
+        const idx = projects.length + 1;
+        const np = {
+          id: 'proj_' + idx,
+          name: `Lab ${idx}`,
+          glow: '#DC8383',
+          tabs: ['Workspace:'],
+          activeTab: 0,
+          files: [{ id: 'n_' + Date.now(), name: 'readme.md', kind: 'doc', icon: 'MD', size: '1 KB' }],
+          boardObjects: [],
+          notesTitle: `lab${idx}.md`,
+          checklist: [{ text: 'Новый эксперимент GiraffaOS', done: false }]
+        };
+        projects.push(np);
+        activeProjectId = np.id;
+        desktopArea.style.setProperty('--proj-glow', np.glow);
+        setStatus(`Создан новый Проект «${np.name}»`, np.glow);
+        renderAll();
+      });
+      projectsBar.appendChild(addBtn);
+    }
+
+    function morphToWidget(winId) {
+      const w = winStates[winId];
+      if (!w) return;
+      if (w.maximized) {
+        w.maximized = false;
+        railCollapsed = false;
+      }
+      w.mode = 'widget';
+      if (railCollapsed) { railCollapsed = false; }
+      setStatus(`Окно ${w.name} превратилось в живой интерактивный виджет на ┐-панели!`, w.accent);
+      renderAll();
+    }
+
+    function restoreToWindow(winId) {
+      const w = winStates[winId];
+      if (!w) return;
+      w.mode = 'window';
+      focusedWin = winId;
+      setStatus(`Виджет ${w.name} расправлен обратно в окно`, w.accent);
+      renderAll();
+    }
+
+    function renderMorphedWidgets() {
+      morphedWidgetsContainer.innerHTML = '';
+      miniWidgetsCol.innerHTML = '';
+
+      const p = proj();
+
+      // Render morphed windows as live interactive compact widgets!
+      for (const w of Object.values(winStates)) {
+        if (w.mode !== 'widget') continue;
+
+        const card = document.createElement('div');
+        card.className = 'morph-pop m3-surface-card rounded-2xl overflow-hidden text-xs border border-[var(--border)]/60';
+
+        // Mini 32px representation
+        const mini = document.createElement('button');
+        mini.className = 'w-6 h-7 rounded-lg bg-[var(--card)] border border-[var(--border)] flex items-center justify-center';
+        mini.style.color = w.accent;
+        mini.title = `${w.name} (живой виджет — кликните чтобы раскрыть)`;
+        mini.innerHTML = appIcons[w.id];
+        miniWidgetsCol.appendChild(mini);
+
+        if (w.id === 'notes') {
+          card.innerHTML = `
+            <div class="h-7 px-2.5 flex items-center justify-between hdr-notes-y-active">
+              <span class="font-bold flex items-center gap-1.5">${appIcons.notes}<span>${p.notesTitle}</span></span>
+              <button class="pop-out-btn px-1.5 py-0.5 rounded bg-black/15 hover:bg-black/25 font-bold" title="Вытащить обратно в окно">↖</button>
+            </div>
+            <div class="p-2.5 space-y-1.5">
+              ${p.checklist.map((item, i) => `
+                <label class="flex items-start gap-2 cursor-pointer">
+                  <input type="checkbox" data-chk="${i}" ${item.done ? 'checked' : ''} class="mt-0.5 accent-[#68978E]" />
+                  <span class="${item.done ? 'line-through text-[var(--muted-foreground)]' : ''}">${item.text}</span>
+                </label>
+              `).join('')}
+            </div>
+          `;
+          card.querySelectorAll('input[data-chk]').forEach((cb) => {
+            cb.addEventListener('change', () => {
+              p.checklist[Number(cb.dataset.chk)].done = cb.checked;
+              renderNotesBody();
+              renderMorphedWidgets();
+            });
+          });
+        } else if (w.id === 'build') {
+          card.innerHTML = `
+            <div class="h-7 px-2.5 flex items-center justify-between hdr-build-y-active">
+              <span class="font-bold flex items-center gap-1.5">${appIcons.build}<span>Build</span></span>
+              <button class="pop-out-btn px-1.5 py-0.5 rounded bg-black/15 hover:bg-black/25 font-bold" title="Вытащить в полноценное окно">↖</button>
+            </div>
+            <div class="p-2.5 space-y-1.5">
+              <div class="flex justify-between font-mono text-[11px]">
+                <span class="text-[#7DC399]">6/6 tests OK</span>
+                <span class="text-[var(--muted-foreground)]">1.4s</span>
+              </div>
+              <div class="h-1.5 rounded-full bg-[var(--background)] overflow-hidden">
+                <div class="h-full rounded-full bg-[#7DC399]" style="width: 100%"></div>
+              </div>
+              <div class="font-mono text-[11px] text-[var(--muted-foreground)] truncate">window_manager ready</div>
+            </div>
+          `;
+        } else if (w.id === 'filer') {
+          card.innerHTML = `
+            <div class="h-7 px-2.5 flex items-center justify-between hdr-filer-y-active">
+              <span class="font-bold flex items-center gap-1.5">${appIcons.filer}<span>Filer · ${p.name}</span></span>
+              <button class="pop-out-btn px-1.5 py-0.5 rounded bg-black/15 hover:bg-black/25 font-bold" title="Вытащить обратно в окно">↖</button>
+            </div>
+            <div class="p-2.5 space-y-1">
+              ${p.files.slice(0, 3).map((f) => `<div class="flex justify-between font-mono text-[11px]"><span class="truncate">${f.name}</span><span class="text-[var(--muted-foreground)]">${f.icon}</span></div>`).join('')}
+            </div>
+          `;
+        }
+
+        card.querySelector('.pop-out-btn').addEventListener('click', () => restoreToWindow(w.id));
+        morphedWidgetsContainer.appendChild(card);
+      }
+
+      // Also add Shelf mini icon to 32px strip
+      const shelfMini = document.createElement('div');
+      shelfMini.className = 'w-6 py-1 rounded-lg bg-[var(--card)] border border-[var(--border)] flex flex-col items-center';
+      shelfMini.innerHTML = `<span class="text-[10px] font-mono font-bold text-[var(--primary)]">${shelfItems.length}</span>`;
+      miniWidgetsCol.appendChild(shelfMini);
+    }
+
+    function renderNotesBody() {
+      const p = proj();
+      notesBody.innerHTML = `
+        <div class="font-mono font-semibold text-[#68978E]"># ${p.notesTitle}</div>
+        <div class="space-y-1.5 pt-1">
+          ${p.checklist.map((item, i) => `
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" data-nchk="${i}" ${item.done ? 'checked' : ''} class="accent-[#68978E]" />
+              <span class="${item.done ? 'line-through text-[var(--muted-foreground)]' : ''}">${item.text}</span>
+            </label>
+          `).join('')}
+        </div>
+        <div class="pt-2 border-t border-[var(--border)]/50 text-[var(--muted-foreground)]">
+          Схватите за иконку слева и бросьте вправо на <strong>┐-панель</strong> → Notes станет компактным живым чеклистом!
+        </div>
+      `;
+      notesBody.querySelectorAll('input[data-nchk]').forEach((cb) => {
+        cb.addEventListener('change', () => {
+          p.checklist[Number(cb.dataset.nchk)].done = cb.checked;
+          renderNotesBody();
+        });
+      });
+    }
+
+    function renderFiles() {
+      const p = proj();
+      filerGrid.innerHTML = '';
+      if (p.files.length === 0) {
+        filerGrid.innerHTML = `<div class="col-span-full py-8 text-center text-xs text-[var(--muted-foreground)]">Папка проекта пуста</div>`;
+      } else {
+        for (const f of p.files) {
+          const isDir = f.kind === 'dir';
+          const card = document.createElement('div');
+          card.draggable = true;
+          card.className = 'cursor-grab active:cursor-grabbing rounded-2xl border border-[var(--border)]/70 bg-[var(--background)]/75 hover:border-[var(--primary)] p-2.5 flex flex-col gap-1.5 transition';
+          card.innerHTML = `
+            <div class="flex items-center justify-between">
+              <span class="px-1.5 py-0.5 rounded-md text-xs font-mono font-bold ${isDir ? 'bg-[#EAD39C]/25 text-[#D8B15D]' : 'bg-[var(--primary)]/18 text-[var(--primary)]'}">${f.icon}</span>
+              <span class="text-xs text-[var(--muted-foreground)] font-mono">${f.size}</span>
+            </div>
+            <div class="text-xs font-semibold truncate">${f.name}</div>
+          `;
+          card.addEventListener('dragstart', (e) => {
+            draggedPayload = { source: 'filer', file: f };
+            e.dataTransfer.setData('text/plain', f.id);
+            card.classList.add('opacity-45');
+            setFlowHints(true);
+          });
+          card.addEventListener('dragend', () => {
+            card.classList.remove('opacity-45');
+            setFlowHints(false);
+            resetShredderArm();
+          });
+          filerGrid.appendChild(card);
+        }
+      }
+      document.getElementById('filerStats').textContent = `${p.files.length} obj`;
+    }
+
+    function renderBoardObjects() {
+      const p = proj();
+      liveObjectsLayer.innerHTML = '';
+      for (const obj of p.boardObjects) {
+        const card = document.createElement('div');
+        card.draggable = true;
+        card.className = 'morph-pop cursor-grab m3-surface-card rounded-2xl border border-[var(--primary)]/40 p-2.5 space-y-1 text-xs';
+        card.innerHTML = `
+          <div class="flex items-center justify-between">
+            <span class="px-1.5 py-0.5 rounded bg-[var(--primary)]/15 text-[var(--primary)] font-mono font-bold">${obj.icon}</span>
+            <button class="ret-btn text-[var(--muted-foreground)] hover:text-[var(--foreground)] font-bold" title="Вернуть в Filer">↩</button>
+          </div>
+          <div class="font-semibold truncate">${obj.name}</div>
+          <div class="text-[11px] text-[var(--muted-foreground)] flex items-center gap-1">
+            <span class="w-1.5 h-1.5 rounded-full bg-[#7DC399]"></span><span>На доске · ${obj.size}</span>
+          </div>
+        `;
+        card.addEventListener('dragstart', () => { draggedPayload = { source: 'board', file: obj }; setFlowHints(true); });
+        card.addEventListener('dragend', () => setFlowHints(false));
+        card.querySelector('.ret-btn').addEventListener('click', () => {
+          p.boardObjects = p.boardObjects.filter((x) => x.id !== obj.id);
+          p.files.push(obj);
+          renderAll();
+        });
+        liveObjectsLayer.appendChild(card);
+      }
+    }
+
+    function renderShelf() {
+      if (shelfItems.length === 0) {
+        shelfDropZone.innerHTML = `<span class="text-[var(--muted-foreground)] text-center my-auto">Перетащите файл — сохраняется между Проектами</span>`;
+        return;
+      }
+      shelfDropZone.innerHTML = '';
+      for (const f of shelfItems) {
+        const chip = document.createElement('div');
+        chip.draggable = true;
+        chip.className = 'morph-pop cursor-grab px-2 py-1.5 rounded-lg bg-[var(--card)] border border-[var(--primary)]/50 flex items-center justify-between gap-2';
+        chip.innerHTML = `<span class="font-semibold truncate">${f.name}</span><span class="font-mono text-[var(--primary)]">${f.icon}</span>`;
+        chip.addEventListener('dragstart', () => { draggedPayload = { source: 'shelf', file: f }; setFlowHints(true); });
+        chip.addEventListener('dragend', () => setFlowHints(false));
+        shelfDropZone.appendChild(chip);
+      }
+    }
+
+    function renderDock() {
+      runningAppsDock.innerHTML = '';
+      for (const w of Object.values(winStates)) {
+        const isWin = w.mode === 'window';
+        const isWidget = w.mode === 'widget';
+        const btn = document.createElement('button');
+        btn.className = `flow-app-drop relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border transition text-xs ${
+          isWin && focusedWin === w.id
+            ? 'bg-[var(--card)] border-[var(--foreground)]/20 shadow-sm font-semibold'
+            : 'bg-transparent border-transparent hover:bg-[var(--card)]/70 text-[var(--muted-foreground)]'
+        }`;
+        btn.innerHTML = `
+          <span style="color:${w.accent}">${appIcons[w.id]}</span>
+          <span class="hidden sm:inline">${w.name}</span>
+          <span class="px-1.5 rounded-full text-[10px] font-mono ${
+            isWidget ? 'bg-[var(--primary)]/20 text-[var(--primary)]' : isWin ? 'bg-[var(--foreground)]/12 text-[var(--foreground)]' : 'opacity-40'
+          }">${isWidget ? '┐' : isWin ? '●' : '○'}</span>
+        `;
+        btn.title = isWidget ? `${w.name} сейчас живой виджет на ┐-панели (клик: вернуть в окно)` : `${w.name} (ЛКМ: фокус/открыть | СКМ: закрыть)`;
+        btn.addEventListener('click', () => restoreToWindow(w.id));
+        btn.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); w.mode = 'closed'; w.maximized = false; renderAll(); } });
+        runningAppsDock.appendChild(btn);
+      }
+    }
+
+    function renderMergedHeader(w) {
+      const p = proj();
+      const map = {
+        filer: ['hdr-filer-y-active', 'hdr-filer-s-active', 'hdr-filer-b-active', p.tabs],
+        notes: ['hdr-notes-y-active', 'hdr-notes-s-active', 'hdr-notes-b-active', [p.notesTitle]],
+        build: ['hdr-build-y-active', 'hdr-build-s-active', 'hdr-build-b-active', ['cmake --build']]
+      };
+      const [yCls, sCls, bCls, tabs] = map[w.id];
+      mergedHeaderSlot.className = `flex-1 min-w-0 win-hdr-h rounded-xl overflow-hidden flex items-stretch shadow-sm ${bCls}`;
+      mergedHeaderSlot.innerHTML = `
+        <div class="hdr-actions-wedge relative z-20 shrink-0 pl-2 pr-5 flex items-center gap-1.5 ${yCls}">
+          ${appIcons[w.id]}<span class="font-bold text-xs">${w.name}</span>
+        </div>
+        <div class="slant-stripe relative z-10 -ml-4 w-5 h-full shrink-0 ${sCls}"></div>
+        <div class="flex-1 flex items-stretch -ml-2 pr-1">
+          ${tabs.map((t, i) => `<div class="slant-tab ${i > 0 ? '-ml-2' : ''} h-full px-4 text-xs font-mono flex items-center ${i === 0 ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold' : 'bg-black/12 text-white/90'}">${t}</div>`).join('')}
+        </div>
+        <div class="flex items-stretch h-full shrink-0">
+          <button id="mergedUnmax" class="btn-soft-green w-8 h-full flex items-center justify-center text-xs font-bold">⤡</button>
+          <div class="w-px h-full bg-black/10"></div>
+          <button id="mergedClose" class="btn-soft-red w-8 h-full flex items-center justify-center text-xs font-bold">✕</button>
+        </div>
+      `;
+      mergedHeaderSlot.querySelector('#mergedUnmax').addEventListener('click', () => toggleMaximize(w.id));
+      mergedHeaderSlot.querySelector('#mergedClose').addEventListener('click', () => { w.mode = 'closed'; w.maximized = false; railCollapsed = railCollapsedBeforeMax; renderAll(); });
+    }
+
+    function toggleMaximize(winId) {
+      const w = winStates[winId];
+      if (!w) return;
+      const wasMax = Object.values(winStates).some((x) => x.mode === 'window' && x.maximized);
+      w.maximized = !w.maximized;
+      if (w.maximized) {
+        Object.values(winStates).forEach((x) => { if (x.id !== winId) x.maximized = false; });
+        focusedWin = winId;
+        if (!wasMax) { railCollapsedBeforeMax = railCollapsed; railCollapsed = true; }
+      } else {
+        railCollapsed = railCollapsedBeforeMax;
+      }
+      dockPeeking = false;
+      renderAll();
+    }
+
+    function syncRail() {
+      if (railCollapsed) {
+        rightWidgetRail.style.width = '32px';
+        rightWidgetRail.style.padding = '0';
+        railContent.classList.add('opacity-0', 'pointer-events-none');
+        collapsedRailHandle.classList.remove('hidden');
+        collapseRailIcon.style.transform = 'rotate(180deg)';
+      } else {
+        rightWidgetRail.style.width = '';
+        rightWidgetRail.style.padding = '';
+        railContent.classList.remove('opacity-0', 'pointer-events-none');
+        collapsedRailHandle.classList.add('hidden');
+        collapseRailIcon.style.transform = 'rotate(0deg)';
+      }
+    }
+
+    function syncWindows() {
+      const p = proj();
+      const maxWin = Object.values(winStates).find((x) => x.mode === 'window' && x.maximized) || null;
+
+      if (maxWin) {
+        statusTicker.classList.add('hidden'); statusTicker.classList.remove('md:flex');
+        mergedHeaderSlot.classList.remove('hidden');
+        renderMergedHeader(maxWin);
+        if (!dockPeeking) { bottomDockWrap.style.transform = 'translateY(105%)'; dockHotEdge.classList.remove('hidden'); }
+      } else {
+        mergedHeaderSlot.classList.add('hidden');
+        statusTicker.classList.remove('hidden'); statusTicker.classList.add('md:flex');
+        bottomDockWrap.style.transform = 'translateY(0)';
+        dockHotEdge.classList.add('hidden');
+      }
+
+      const sb = activeSysBoard();
+      if (sb) {
+        systemBoardLayer.classList.remove('hidden');
+        systemBoardLayer.innerHTML = sb.services.map((s) => `
+          <div class="morph-pop m3-surface-card rounded-2xl border border-[var(--border)]/70 p-3.5 space-y-2 text-xs">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-bold truncate">${s.name}</span>
+              <span class="px-2 py-0.5 rounded-full bg-[#7DC399]/20 text-[#7DC399] font-mono text-[10px] font-semibold">OS · 🔒</span>
+            </div>
+            <div class="text-[var(--muted-foreground)] font-mono text-[11px]">${s.kind}</div>
+            <div class="pt-1.5 border-t border-[var(--border)]/50 flex items-center justify-between">
+              <span class="flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-[#7DC399]"></span><span>${s.status}</span></span>
+              <span class="text-[10px] text-[var(--muted-foreground)]">Protected</span>
+            </div>
+          </div>
+        `).join('');
+        [filerWindow, notesWindow, buildWindow].forEach((el) => el.classList.add('hidden'));
+        liveObjectsLayer.classList.add('hidden');
+        document.getElementById('canvasProjectHint').textContent = 'Предопределённая доска сервисов ОС (нельзя удалить)';
+        return;
+      }
+
+      systemBoardLayer.classList.add('hidden');
+      liveObjectsLayer.classList.remove('hidden');
+      document.getElementById('canvasProjectHint').textContent = 'Бросьте файл на фон, чтобы закрепить как Живой объект';
+
+      const applyWin = (el, frameEl, hdrEl, yEl, sEl, w, clsPrefix) => {
+        const show = w.mode === 'window' && (!maxWin || maxWin.id === w.id);
+        el.classList.toggle('hidden', !show);
+        if (!show) return;
+        const foc = focusedWin === w.id;
+        el.style.zIndex = foc ? '25' : '20';
+        yEl.className = `hdr-actions-wedge relative z-20 shrink-0 pl-1.5 pr-5 flex items-center gap-1 ${foc ? `hdr-${clsPrefix}-y-active` : `hdr-${clsPrefix}-y-muted`}`;
+        sEl.className = `slant-stripe relative z-10 -ml-4 w-5 h-full shrink-0 ${foc ? `hdr-${clsPrefix}-s-active` : `hdr-${clsPrefix}-s-muted`}`;
+        hdrEl.className = `${w.maximized ? 'hidden' : 'flex'} relative w-full win-hdr-h items-stretch overflow-hidden border-b border-black/10 ${foc ? `hdr-${clsPrefix}-b-active` : `hdr-${clsPrefix}-b-muted`}`;
+        frameEl.className = `${foc ? 'window-focused' : 'window-unfocused'} bg-[var(--card)] ${
+          w.maximized ? 'border-0 rounded-none rounded-tr-[23px] h-full shadow-none' : 'border border-[var(--border)]/50 rounded-2xl'
+        } overflow-hidden flex flex-col transition-shadow`;
+        if (w.maximized) {
+          el.style.left = '0px'; el.style.right = '0px'; el.style.top = '0px'; el.style.bottom = '0px'; el.style.width = 'auto';
+        } else if (el.dataset.wasMax === '1') {
+          el.style.left = ''; el.style.right = ''; el.style.top = ''; el.style.bottom = ''; el.style.width = '';
+        }
+        el.dataset.wasMax = w.maximized ? '1' : '0';
+      };
+
+      applyWin(filerWindow, document.getElementById('filerFrame'), document.getElementById('filerBlueRail'), document.getElementById('filerTabHead'), document.getElementById('filerSlashAccent'), winStates.filer, 'filer');
+      applyWin(notesWindow, document.getElementById('notesFrame'), document.getElementById('notesBlueRail'), document.getElementById('notesTabHead'), document.getElementById('notesSlashAccent'), winStates.notes, 'notes');
+      applyWin(buildWindow, document.getElementById('buildFrame'), document.getElementById('buildBlueRail'), document.getElementById('buildTabHead'), document.getElementById('buildSlashAccent'), winStates.build, 'build');
+
+      // Tabs for Filer & Notes
+      filerTabsStrip.innerHTML = '';
+      p.tabs.forEach((t, idx) => {
+        const tb = document.createElement('button');
+        tb.className = `slant-tab ${idx > 0 ? '-ml-2' : ''} h-full px-4 text-xs font-mono flex items-center shrink-0 ${
+          idx === p.activeTab ? 'bg-[var(--card)] text-[var(--foreground)] font-semibold z-10' : 'bg-black/12 text-white/90'
+        }`;
+        tb.textContent = t;
+        tb.addEventListener('click', () => { p.activeTab = idx; syncWindows(); });
+        filerTabsStrip.appendChild(tb);
+      });
+
+      notesTabsStrip.innerHTML = `<div class="slant-tab h-full px-4 bg-[var(--card)] text-[var(--foreground)] text-xs font-mono font-semibold flex items-center">${p.notesTitle}</div>`;
+    }
+
+    function renderTrash() {
+      trashBadge.textContent = String(trashed.length);
+      trashList.innerHTML = trashed.length === 0
+        ? `<div class="text-center text-[var(--muted-foreground)] py-2">Корзина пуста</div>`
+        : trashed.map((it) => `
+            <div class="flex items-center justify-between gap-2 p-1.5 rounded-lg bg-[var(--background)] border border-[var(--border)]">
+              <span class="truncate font-mono">${it.name}.trashed</span>
+              <button data-rest="${it.id}" class="px-2 py-0.5 rounded bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold">Вернуть</button>
+            </div>`).join('');
+      trashList.querySelectorAll('button[data-rest]').forEach((b) => {
+        b.addEventListener('click', () => {
+          const idx = trashed.findIndex((x) => x.id === b.dataset.rest);
+          if (idx >= 0) {
+            proj().files.push(trashed.splice(idx, 1)[0]);
+            renderAll();
+          }
+        });
+      });
+    }
+
+    function renderAll() {
+      renderProjectsBar();
+      syncRail();
+      syncWindows();
+      renderMorphedWidgets();
+      renderFiles();
+      renderBoardObjects();
+      renderNotesBody();
+      renderShelf();
+      renderDock();
+      renderTrash();
+    }
+
+    // ========================================================================
+    // WINDOW DRAG + MORPH-INTO-WIDGET ON RIGHT ┐-PANEL!
+    // ========================================================================
+    let movingWin = null;
+    function attachDragMorph(btn, winEl, winId) {
+      btn.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || winStates[winId].maximized) return;
+        e.preventDefault();
+        focusedWin = winId;
+        syncWindows();
+        renderDock();
+        const deskRect = desktopArea.getBoundingClientRect();
+        const winRect = winEl.getBoundingClientRect();
+        movingWin = { el: winEl, id: winId, ox: e.clientX - winRect.left, oy: e.clientY - winRect.top, deskRect, w: winRect.width, h: winRect.height, overRail: false };
+      });
+      btn.addEventListener('auxclick', (e) => { if (e.button === 1) { e.preventDefault(); winStates[winId].mode = 'closed'; renderAll(); } });
+    }
+
+    document.addEventListener('mousemove', (e) => {
+      if (!movingWin) return;
+      const railRect = rightWidgetRail.getBoundingClientRect();
+      const nearRail = e.clientX >= railRect.left - 36;
+      movingWin.overRail = nearRail;
+
+      if (nearRail) {
+        if (railCollapsed) { railCollapsed = false; syncRail(); }
+        rightWidgetRail.classList.add('rail-morph-target');
+        morphDropBanner.classList.remove('hidden');
+        movingWin.el.style.opacity = '0.68';
+        movingWin.el.style.transform = 'scale(0.92)';
+      } else {
+        rightWidgetRail.classList.remove('rail-morph-target');
+        morphDropBanner.classList.add('hidden');
+        movingWin.el.style.opacity = '1';
+        movingWin.el.style.transform = 'scale(1)';
+      }
+
+      const nx = Math.max(4, Math.min(movingWin.deskRect.width - 80, e.clientX - movingWin.deskRect.left - movingWin.ox));
+      const ny = Math.max(4, Math.min(movingWin.deskRect.height - 60, e.clientY - movingWin.deskRect.top - movingWin.oy));
+      movingWin.el.style.left = `${nx}px`;
+      movingWin.el.style.top = `${ny}px`;
+      movingWin.el.style.right = 'auto';
+    });
+
+    document.addEventListener('mouseup', () => {
+      if (!movingWin) return;
+      const { el, id, overRail } = movingWin;
+      el.style.opacity = '';
+      el.style.transform = '';
+      rightWidgetRail.classList.remove('rail-morph-target');
+      morphDropBanner.classList.add('hidden');
+      movingWin = null;
+      if (overRail) morphToWidget(id);
+    });
+
+    attachDragMorph(document.getElementById('filerAppIconBtn'), filerWindow, 'filer');
+    attachDragMorph(document.getElementById('notesAppIconBtn'), notesWindow, 'notes');
+    attachDragMorph(document.getElementById('buildAppIconBtn'), buildWindow, 'build');
+
+    // Quick-morph arrow buttons inside headers
+    document.getElementById('actDockFiler').addEventListener('click', () => morphToWidget('filer'));
+    document.getElementById('actDockNotes').addEventListener('click', () => morphToWidget('notes'));
+    document.getElementById('actDockBuild').addEventListener('click', () => morphToWidget('build'));
+
+    // Focus on click
+    [filerWindow, notesWindow, buildWindow].forEach((el, i) => {
+      const id = ['filer', 'notes', 'build'][i];
+      el.addEventListener('mousedown', () => { if (focusedWin !== id) { focusedWin = id; syncWindows(); renderDock(); } });
+    });
+
+    // Maximize / Close buttons
+    document.getElementById('filerMaxBtn').addEventListener('click', () => toggleMaximize('filer'));
+    document.getElementById('notesMaxBtn').addEventListener('click', () => toggleMaximize('notes'));
+    document.getElementById('buildMaxBtn').addEventListener('click', () => toggleMaximize('build'));
+    document.getElementById('filerCloseBtn').addEventListener('click', () => { winStates.filer.mode = 'closed'; renderAll(); });
+    document.getElementById('notesCloseBtn').addEventListener('click', () => { winStates.notes.mode = 'closed'; renderAll(); });
+    document.getElementById('buildCloseBtn').addEventListener('click', () => { winStates.build.mode = 'closed'; renderAll(); });
+
+    // Filer quick actions
+    document.getElementById('actNewFolder').addEventListener('click', () => {
+      const p = proj();
+      p.files.push({ id: 'd_' + Date.now(), name: `Drawer_${p.files.length + 1}`, kind: 'dir', icon: 'DIR', size: '0 items' });
+      renderFiles();
+    });
+    document.getElementById('actNewTab').addEventListener('click', () => {
+      const p = proj();
+      p.tabs.push(`View_${p.tabs.length + 1}:`);
+      p.activeTab = p.tabs.length - 1;
+      syncWindows();
+    });
+
+    // Fluid Data Flow Drops: Shelf, Transformer, Board, Filer, Trash, Shredder
+    shelfDropZone.addEventListener('dragover', (e) => { e.preventDefault(); shelfDropZone.classList.add('flow-target-active'); });
+    shelfDropZone.addEventListener('dragleave', () => shelfDropZone.classList.remove('flow-target-active'));
+    shelfDropZone.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation(); shelfDropZone.classList.remove('flow-target-active');
+      if (draggedPayload?.file && !shelfItems.some((x) => x.id === draggedPayload.file.id)) {
+        const f = draggedPayload.file;
+        shelfItems.push(f);
+        proj().files = proj().files.filter((x) => x.id !== f.id);
+        proj().boardObjects = proj().boardObjects.filter((x) => x.id !== f.id);
+        setStatus(`Припарковано на Полку потока: ${f.name} (доступно во всех Проектах!)`, '#7798BD');
+        renderAll();
+      }
+    });
+
+    // Transformer Widget: converts dropped file on the fly and drops result onto Flow Shelf!
+    transformerWidget.addEventListener('dragover', (e) => { e.preventDefault(); transformerWidget.classList.add('flow-target-active'); });
+    transformerWidget.addEventListener('dragleave', () => transformerWidget.classList.remove('flow-target-active'));
+    transformerWidget.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation(); transformerWidget.classList.remove('flow-target-active');
+      if (!draggedPayload?.file) return;
+      const src = draggedPayload.file;
+      const base = src.name.replace(/\.[^.]+$/, '');
+      const ext = src.kind === 'img' ? 'webp' : src.kind === 'dir' ? 'zip' : 'pdf';
+      const out = { id: 'xf_' + Date.now(), name: `${base}.${ext}`, kind: 'doc', icon: ext.toUpperCase(), size: src.size };
+      shelfItems.unshift(out);
+      transformerZone.innerHTML = `<span class="text-[#7DC399] font-semibold">✓ ${src.name} → ${out.name} на Полке!</span>`;
+      setStatus(`Поток-трансформер: ${src.name} → ${out.name} готов на Полке потока`, '#7DC399');
+      renderShelf(); renderMorphedWidgets();
+    });
+
+    // Drop on empty desktop -> pins onto Project's Spatial Board
+    desktopArea.addEventListener('dragover', (e) => { if (e.target === desktopArea && draggedPayload?.file) e.preventDefault(); });
+    desktopArea.addEventListener('drop', (e) => {
+      if (e.target === desktopArea && draggedPayload?.file) {
+        e.preventDefault();
+        const f = draggedPayload.file;
+        proj().files = proj().files.filter((x) => x.id !== f.id);
+        shelfItems = shelfItems.filter((x) => x.id !== f.id);
+        if (!proj().boardObjects.some((x) => x.id === f.id)) proj().boardObjects.push(f);
+        setStatus(`Закреплено на доске проекта «${proj().name}»: ${f.name}`, '#7DC399');
+        renderAll();
+      }
+    });
+
+    // Drop into Filer grid (from Shelf, Board, or Notes Save widget)
+    filerGrid.addEventListener('dragover', (e) => { if (draggedPayload) { e.preventDefault(); filerGrid.classList.add('flow-target-active'); } });
+    filerGrid.addEventListener('dragleave', () => filerGrid.classList.remove('flow-target-active'));
+    filerGrid.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation(); filerGrid.classList.remove('flow-target-active');
+      if (draggedPayload?.source === 'titlebar-save') {
+        const name = proj().notesTitle;
+        proj().files.push({ id: 'sv_' + Date.now(), name, kind: 'doc', icon: 'MD', size: '2 KB' });
+        setStatus(`Powerbox: сохранён ${name} в проект «${proj().name}»`, '#7DC399');
+        renderFiles();
+      } else if (draggedPayload?.file && draggedPayload.source !== 'filer') {
+        const f = draggedPayload.file;
+        shelfItems = shelfItems.filter((x) => x.id !== f.id);
+        proj().boardObjects = proj().boardObjects.filter((x) => x.id !== f.id);
+        if (!proj().files.some((x) => x.id === f.id)) proj().files.push(f);
+        setStatus(`Перемещено в Filer (${proj().name}): ${f.name}`, '#7DC399');
+        renderAll();
+      }
+    });
+
+    document.getElementById('titlebarSaveWidget').addEventListener('dragstart', (e) => {
+      draggedPayload = { source: 'titlebar-save' };
+      e.dataTransfer.setData('text/plain', 'save');
+      setFlowHints(true);
+    });
+    document.getElementById('titlebarSaveWidget').addEventListener('dragend', () => setFlowHints(false));
+
+    // Trash & 450ms Safe Shredder
+    trashDockBtn.addEventListener('dragover', (e) => { e.preventDefault(); trashDockBtn.classList.add('flow-target-active'); });
+    trashDockBtn.addEventListener('dragleave', () => trashDockBtn.classList.remove('flow-target-active'));
+    trashDockBtn.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation(); trashDockBtn.classList.remove('flow-target-active');
+      if (!draggedPayload?.file) return;
+      const f = draggedPayload.file;
+      proj().files = proj().files.filter((x) => x.id !== f.id);
+      shelfItems = shelfItems.filter((x) => x.id !== f.id);
+      proj().boardObjects = proj().boardObjects.filter((x) => x.id !== f.id);
+      trashed.push(f);
+      setStatus(`В мусорку: ${f.name}.trashed`, '#EAD39C');
+      renderAll();
+    });
+    trashDockBtn.addEventListener('click', () => trashDrawer.classList.toggle('hidden'));
+    document.getElementById('closeTrashDrawer').addEventListener('click', () => trashDrawer.classList.add('hidden'));
+
+    function startShredderArm() {
+      if (shredArmTimer || shredArmed) return;
+      shredArmStart = performance.now();
+      shredderDockBtn.classList.add('drop-active-shred-arming');
+      shredLabel.textContent = 'Держите...';
+      shredArmTimer = setInterval(() => {
+        const pct = Math.min(1, (performance.now() - shredArmStart) / 450);
+        shredProgressRing.style.strokeDashoffset = String(62.83 * (1 - pct));
+        if (pct >= 1) {
+          clearInterval(shredArmTimer); shredArmTimer = null; shredArmed = true;
+          shredderDockBtn.classList.remove('drop-active-shred-arming');
+          shredderDockBtn.classList.add('drop-active-shred-armed');
+          shredLabel.textContent = 'Отпустите!';
+        }
+      }, 30);
+    }
+    function resetShredderArm() {
+      if (shredArmTimer) { clearInterval(shredArmTimer); shredArmTimer = null; }
+      shredArmed = false;
+      shredProgressRing.style.strokeDashoffset = '62.83';
+      shredLabel.textContent = 'Шредер';
+      shredderDockBtn.classList.remove('drop-active-shred-arming', 'drop-active-shred-armed');
+    }
+    shredderDockBtn.addEventListener('dragover', (e) => { e.preventDefault(); if (draggedPayload?.file) startShredderArm(); });
+    shredderDockBtn.addEventListener('dragleave', () => resetShredderArm());
+    shredderDockBtn.addEventListener('drop', (e) => {
+      e.preventDefault(); e.stopPropagation();
+      const ok = shredArmed; resetShredderArm();
+      if (!draggedPayload?.file) return;
+      if (ok) {
+        const f = draggedPayload.file;
+        proj().files = proj().files.filter((x) => x.id !== f.id);
+        shelfItems = shelfItems.filter((x) => x.id !== f.id);
+        proj().boardObjects = proj().boardObjects.filter((x) => x.id !== f.id);
+        setStatus(`ШРЕДЕР: ${f.name} уничтожен безвозвратно`, '#DC8383');
+        renderAll();
+      } else {
+        setStatus('Удержите файл над Шредером 0.45с для подтверждения', '#EAD39C');
+      }
+    });
+
+    // Rail collapse / Dock hot corner / Themes / 30px-36px / Reset
+    document.getElementById('collapseRailBtn').addEventListener('click', () => { railCollapsed = !railCollapsed; syncRail(); });
+    collapsedRailHandle.addEventListener('click', () => { railCollapsed = false; syncRail(); });
+
+    dockHotEdge.addEventListener('mouseenter', () => { dockPeeking = true; bottomDockWrap.style.transform = 'translateY(0)'; });
+    bottomDockWrap.addEventListener('mouseleave', () => {
+      if (Object.values(winStates).some((x) => x.mode === 'window' && x.maximized)) {
+        dockPeeking = false; bottomDockWrap.style.transform = 'translateY(105%)';
+      }
+    });
+
+    document.querySelectorAll('.sess-theme-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        monitorFrame.classList.remove('theme-material-dark', 'theme-material-light', 'theme-haiku-classic', 'theme-amiga-slate');
+        monitorFrame.classList.add(btn.dataset.theme);
+        document.querySelectorAll('.sess-theme-btn').forEach((b) => {
+          const on = b === btn;
+          b.className = on ? 'sess-theme-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold' : 'sess-theme-btn px-2 py-1 rounded-md text-[var(--muted-foreground)]';
+        });
+      });
+    });
+
+    document.querySelectorAll('.hdrh-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const h = Number(btn.dataset.hdrh);
+        monitorFrame.style.setProperty('--hdr-h', `${h}px`);
+        topPanelBar.style.height = `${h + 4}px`;
+        document.querySelectorAll('.hdrh-btn').forEach((b) => {
+          const on = b === btn;
+          b.className = on ? 'hdrh-btn px-2 py-1 rounded-md bg-[var(--primary)]/20 text-[var(--primary)] font-semibold' : 'hdrh-btn px-2 py-1 rounded-md text-[var(--muted-foreground)]';
+        });
+      });
+    });
+
+    // Native Project State Snapshot (.giraffa-project file export!)
+    document.getElementById('saveProjectBtn').addEventListener('click', () => {
+      const sb = activeSysBoard();
+      if (sb) {
+        setStatus('Системные доски ОС управляются системой и не экспортируются как проект', '#EAD39C');
+        return;
+      }
+      const p = proj();
+      const snapName = `${p.name.toLowerCase().replace(/\s+/g, '_')}.giraffa-project`;
+      const snapObj = {
+        id: 'snap_' + Date.now(),
+        name: snapName,
+        kind: 'doc',
+        icon: 'PRJ',
+        size: `${Object.values(winStates).filter((w) => w.mode !== 'closed').length} apps`
+      };
+      if (!shelfItems.some((x) => x.name === snapName)) {
+        shelfItems.unshift(snapObj);
+      }
+      setStatus(`Сохранён снапшот нативных приложений: ${snapName} → положен на Полку потока!`, '#7DC399');
+      renderShelf();
+      renderMorphedWidgets();
+    });
+
+    document.getElementById('langToggleBtn').addEventListener('click', (e) => {
+      e.target.textContent = e.target.textContent === 'RU' ? 'UK' : e.target.textContent === 'UK' ? 'EN' : 'RU';
+    });
+
+    document.getElementById('resetDemoBtn').addEventListener('click', () => {
+      projects = structuredClone(initialProjects);
+      activeProjectId = 'giraffa';
+      winStates = structuredClone(initialWinStates);
+      focusedWin = 'filer';
+      shelfItems = []; trashed = []; railCollapsed = false; dockPeeking = false;
+      [filerWindow, notesWindow, buildWindow].forEach((el) => { el.style.left = ''; el.style.top = ''; el.style.right = ''; el.style.bottom = ''; el.style.width = ''; });
+      transformerZone.textContent = 'Бросьте файл → мгновенный экспорт (.pdf / .webp / .zip) на Полку';
+      desktopArea.style.setProperty('--proj-glow', proj().glow);
+      renderAll();
+      setStatus('Демо сброшено', '#7DC399');
+    });
+
+    desktopArea.style.setProperty('--proj-glow', proj().glow);
+    renderAll();
+  </script>
+</body>
+</html>

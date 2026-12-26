@@ -1,0 +1,318 @@
+include "common.fbs";
+include "pixel_mode.fbs";
+include "document_mode.fbs";
+include "input.fbs";
+include "presentations.fbs";
+
+namespace giraffa.protocol;
+
+// ============================================================================
+// Client -> Server requests
+// ============================================================================
+
+table Hello {
+  protocol_version: uint32 = 1;
+  client_name: string;
+  requested_capabilities: uint32 = 0;
+}
+
+table CreateSurface {
+  surface_id: uint64;
+  mode: SurfaceMode = Document;
+  role: SurfaceRole = Toplevel;
+  size: Size;
+  /// Parent surface id for Popup / Subsurface roles (0 if none).
+  parent_surface_id: uint64 = 0;
+  title: string;
+  decoration: DecorationMode = Themed;
+  /// Stable application id (e.g. "giraffa.filer"): per-app header colors,
+  /// launch memory and `.giraffa-project` state matching.
+  app_id: string;
+  /// Surface participates in Native State Snapshot API (requires StatePersistence).
+  state_persistence: bool = false;
+  /// Opt-in raw keyboard/text/pointer input events for Mode 2 Document surfaces.
+  want_raw_input: bool = false;
+  /// Opt-in `AppStatusChanged` pushes (e.g. the Apps window shows Running /
+  /// On desktop / Recent and keeps them current).
+  want_app_status: bool = false;
+}
+
+table DestroySurface {
+  surface_id: uint64;
+}
+
+/// Dynamically switches a surface between Mode 1 (Pixel) and Mode 2 (Document).
+/// Takes effect on CommitSurface.
+table SetSurfaceMode {
+  surface_id: uint64;
+  mode: SurfaceMode = Document;
+}
+
+table SetSurfaceGeometry {
+  surface_id: uint64;
+  geometry: Rect;
+}
+
+table SetSurfaceTitle {
+  surface_id: uint64;
+  title: string (required);
+}
+
+/// Atomically applies all pending surface state (attached pixel buffer,
+/// loaded document, DOM patches, mode change, geometry).
+table CommitSurface {
+  surface_id: uint64;
+  /// Non-zero token requests a matching FrameDone callback after presentation.
+  frame_token: uint64 = 0;
+}
+
+table AckConfigure {
+  surface_id: uint64;
+  serial: uint64;
+}
+
+table Ping {
+  timestamp_ns: uint64;
+}
+
+/// Overrides the locale for a specific surface (null/empty inherits system locale).
+table SetSurfaceLocale {
+  surface_id: uint64;
+  locale: LocaleInfo;
+}
+
+/// The app wants the user to look at this window. It never takes the focus: the
+/// shell marks the window (and its workspace) until the user looks at it. A
+/// window that is already in front is not marked. `active = false` withdraws it.
+table RequestAttention {
+  surface_id: uint64;
+  active: bool = true;
+}
+
+union ClientMessage {
+  Hello,
+  CreateSurface,
+  DestroySurface,
+  SetSurfaceMode,
+  SetSurfaceGeometry,
+  SetSurfaceTitle,
+  CommitSurface,
+  AckConfigure,
+  Ping,
+  AttachBuffer,
+  LoadDocument,
+  ApplyDomPatch,
+  RegisterResource,
+  UnregisterResource,
+  SetSurfaceLocale,
+  SetDecorationMode,
+  SetTitlebarWidgets,
+  SetInputExpectation,
+  RegisterObjectActions,
+  UpdatePresentationState,
+  AcceptTransfer,
+  CompleteTransfer,
+  SubmitStateSnapshot,
+  OpenObject,
+  PublishShellItem,
+  RequestFilePick,
+  CompleteFilePick,
+  RequestAttention,
+}
+
+enum ShellItemSlot : ubyte { Tray = 0, QuickSettings = 1 }
+
+/// An app's item in the shell's tray or Quick Settings. Items are data, not
+/// surfaces: the shell draws them and sends ShellItemActivated on click.
+/// Items belong to the connection that published them (keyed by item_id per
+/// connection) and disappear when it disconnects. Publishing the same id again
+/// updates the item; `remove` deletes it.
+table PublishShellItem {
+  item_id: string (required);
+  slot: ShellItemSlot = Tray;
+  /// Shell icon name: wifi, bluetooth, moon, sun, bell, sync, build, folder...
+  /// Unknown names fall back to the label's first letter.
+  icon: string;
+  label: string;
+  value: string;
+  active: bool = false;
+  remove: bool = false;
+}
+
+/// Powerbox: the app asks the user to choose a file or folder. The session
+/// shows its picker (Filer in pick mode); the answer (FilePicked) goes to
+/// this connection only. The app never browses the file system itself.
+table RequestFilePick {
+  request_id: uint64;
+  title: string;
+  /// MIME patterns the choice must match ("image/*", "text/plain"); empty = any.
+  accept: [string];
+  folder: bool = false;
+}
+
+/// The picker (launched by the session with a one-time token) reports the
+/// user's choice. Empty `uri` = cancelled. Unknown tokens are ignored.
+table CompleteFilePick {
+  token: string (required);
+  uri: string;
+}
+
+/// Client asks the trusted session to open a live object / file / `.giraffa-project`
+/// or launch a trusted app by id. Commands are always resolved through AppRegistry.
+table OpenObject {
+  target_uri: string (required);
+  mime_type: string;
+  preferred_app_id: string;
+}
+
+/// Reply to RequestStateSnapshot. Always sent (status=Unsupported when the client
+/// cannot serialize), so the compositor never waits for the timeout needlessly.
+table SubmitStateSnapshot {
+  snapshot_id: uint64;
+  surface_id: uint64;
+  /// App-defined schema id, e.g. "giraffa.filer.v1".
+  schema_version: string;
+  status: SnapshotStatus = Ok;
+  state_bytes: [ubyte];
+  /// Optional out-of-band OsHandle index in ipc::Packet for large states (-1 = none).
+  state_handle_index: int32 = -1;
+  /// Command line used to relaunch the app when the project is reopened.
+  restore_command: string;
+  /// Exact byte length inside `state_handle_index` when using out-of-band SHM.
+  state_size: uint64 = 0;
+}
+
+table ClientEnvelope {
+  seq: uint64 = 0;
+  payload: ClientMessage (required);
+}
+
+// ============================================================================
+// Server -> Client events
+// ============================================================================
+
+table Welcome {
+  protocol_version: uint32 = 1;
+  server_name: string;
+  capabilities: uint32 = 0;
+  locale: LocaleInfo;
+  /// Start of this connection's surface id range: the client must allocate
+  /// surface ids in (surface_id_base, surface_id_base + 2^32). The compositor
+  /// rejects requests that reference surfaces outside of that range.
+  surface_id_base: uint64 = 0;
+}
+
+table LocaleChanged {
+  locale: LocaleInfo (required);
+}
+
+table ErrorEvent {
+  request_seq: uint64 = 0;
+  code: ProtocolErrorCode = Ok;
+  message: string;
+}
+
+table ConfigureSurface {
+  surface_id: uint64;
+  serial: uint64;
+  size: Size;
+  /// Logical-to-physical scale factor (e.g. 1.0, 1.5, 2.0).
+  scale_factor: float32 = 1.0;
+  /// Bitmask of SurfaceStateFlag.
+  states: uint32 = 0;
+}
+
+table FrameDone {
+  surface_id: uint64;
+  frame_token: uint64;
+  timestamp_ns: uint64;
+}
+
+table SurfaceClosed {
+  surface_id: uint64;
+}
+
+table Pong {
+  timestamp_ns: uint64;
+}
+
+/// Asks a native client to serialize its state (e.g. for `.giraffa-project`).
+table RequestStateSnapshot {
+  snapshot_id: uint64;
+  surface_id: uint64;
+  reason: SnapshotReason = ProjectSave;
+}
+
+/// Hands previously saved state back to a freshly created native surface.
+table RestoreStateSnapshot {
+  surface_id: uint64;
+  schema_version: string;
+  state_bytes: [ubyte];
+  state_handle_index: int32 = -1;
+  /// Exact byte length inside `state_handle_index` when using out-of-band SHM.
+  state_size: uint64 = 0;
+}
+
+/// Responsive Windows: the compositor morphed the surface (window <-> widget <-> mini).
+/// Mode 2 clients typically toggle `.giraffa-mode-widget` / `.giraffa-mode-mini`.
+table PresentationModeChanged {
+  surface_id: uint64;
+  mode: SurfacePresentationMode = Window;
+}
+
+/// Session app status for surfaces created with `want_app_status`.
+/// Sent once after creation and whenever one of the lists changes.
+table AppStatusChanged {
+  surface_id: uint64;
+  running: [string];
+  on_desktop: [string];
+  recent: [string]; // most recent first
+}
+
+/// The user clicked one of this connection's PublishShellItem items.
+table ShellItemActivated {
+  item_id: string;
+}
+
+/// The Settings app saved new values for this app's settings page
+/// (`page_id` == the app id): re-read config::app_settings_path(page_id).
+table SettingsChanged {
+  page_id: string;
+}
+
+/// Answer to RequestFilePick: a file:// URI, or empty when cancelled.
+table FilePicked {
+  request_id: uint64;
+  uri: string;
+}
+
+union ServerMessage {
+  Welcome,
+  ErrorEvent,
+  ConfigureSurface,
+  FrameDone,
+  BufferRelease,
+  SurfaceClosed,
+  InputEvent,
+  UiEvent,
+  Pong,
+  LocaleChanged,
+  PresentationPicked,
+  PresentationDropped,
+  TransferRequested,
+  TransferFinished,
+  PresentationActionInvoked,
+  TitlebarWidgetActivated,
+  RequestStateSnapshot,
+  RestoreStateSnapshot,
+  PresentationModeChanged,
+  AppStatusChanged,
+  ShellItemActivated,
+  SettingsChanged,
+  FilePicked,
+}
+
+table ServerEnvelope {
+  seq: uint64 = 0;
+  payload: ServerMessage (required);
+}

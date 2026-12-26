@@ -1,0 +1,35 @@
+# Declarative settings schema for Giraffa Filer.
+# Discovered automatically by giraffa-settings even when Filer is closed.
+
+[page]
+id = "giraffa-filer"
+title = "Filer"
+category = "Applications"
+description = "File manager defaults and directory browsing options."
+config_path = ".giraffa_state/settings/giraffa-filer.conf"
+
+[field.show_hidden]
+section = "view"
+key = "show_hidden"
+label = "Show Hidden Files"
+description = "Display dotfiles and hidden directories by default."
+type = "bool"
+default = "false"
+
+[field.sort_by]
+section = "view"
+key = "sort_by"
+label = "Default Sort"
+description = "Ordering applied when opening a directory."
+type = "choice"
+choices = ["name", "size", "type"]
+default = "name"
+
+[field.view_mode]
+section = "view"
+key = "view_mode"
+label = "Default Layout"
+description = "Preferred file listing presentation."
+type = "choice"
+choices = ["grid", "list"]
+default = "grid"

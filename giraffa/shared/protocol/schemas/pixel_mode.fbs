@@ -1,0 +1,46 @@
+include "common.fbs";
+
+namespace giraffa.protocol;
+
+/// Backing storage type for a Mode 1 pixel buffer.
+/// OS handles (e.g. POSIX memfd/dmabuf fd or custom kernel handle) are transferred
+/// out-of-band by the transport HAL and referenced via `handle_index`.
+enum BufferKind : uint8 {
+  /// Shared memory buffer referenced by out-of-band handle_index.
+  Shm = 0,
+  /// GPU/DMA buffer referenced by out-of-band handle_index.
+  DmaBuf = 1,
+  /// Small pixel payload carried directly inline (cursors, tests, no-SHM transports).
+  Inline = 2,
+}
+
+table PixelBufferDesc {
+  buffer_id: uint64;
+  kind: BufferKind = Shm;
+  width: uint32;
+  height: uint32;
+  stride: uint32;
+  offset: uint64 = 0;
+  format: PixelFormat = RGBA8888;
+  /// Index into the transport Packet's out-of-band OsHandle array (-1 if unused/Inline).
+  handle_index: int32 = -1;
+  /// Optional DMA-BUF format modifier (DRM_FORMAT_MOD_* on Linux; 0 if unused).
+  modifier: uint64 = 0;
+  /// Used only when kind == Inline.
+  inline_data: [uint8];
+}
+
+/// Attaches a new pixel buffer to a Mode 1 surface. Takes effect on CommitSurface.
+table AttachBuffer {
+  surface_id: uint64;
+  buffer: PixelBufferDesc (required);
+  /// Regions modified since the previous commit. Empty means full-surface damage.
+  damage: [Rect];
+}
+
+/// Server -> Client notification that a previously attached buffer is no longer in use
+/// by the compositor and may safely be overwritten or freed by the client.
+table BufferRelease {
+  surface_id: uint64;
+  buffer_id: uint64;
+}
