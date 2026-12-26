@@ -504,6 +504,8 @@ mod tests {
         /// Every second read meets a flush of this disk.
         slow: Option<Slice>,
         reads: AtomicU64,
+        released: AtomicU64,
+        closed: AtomicU64,
     }
 
     impl FsBackend for Arc<Debts> {
@@ -542,6 +544,12 @@ mod tests {
         }
         fn statvfs(&self) -> Result<fs::StatVfs, FsError> {
             Err(FsError::NoFile)
+        }
+        fn release(&mut self, _: NodeId) {
+            self.released.fetch_add(1, SeqCst);
+        }
+        fn closed(&mut self, _: NodeId) {
+            self.closed.fetch_add(1, SeqCst);
         }
         fn flush(&mut self) -> Result<(), FsError> {
             self.flushes.fetch_add(1, SeqCst);
@@ -621,6 +629,22 @@ mod tests {
             assert_eq!((job.moved, job.cut), (piece * FILL_CHUNK, 1));
         }
         assert_eq!(job.attempt(), Some(Ok((out.len() as u32, 0))));
+    }
+
+    /// The volume hears of every close: the next change of the file is a new
+    /// editing session. A flush only puts off the work with the disk.
+    #[test]
+    fn a_close_during_a_flush_is_not_lost() {
+        let slice = Slice::whole(Disk::shared(Box::new(MemDisk::new(8, 512))), false);
+        let backend = Arc::new(Debts { slow: Some(slice.clone()), ..Debts::default() });
+        let mut shared = crate::shared::SharedBackend(crate::shared::cell_on(Box::new(backend.clone()), slice.clone()));
+        let heard = || (backend.released.load(SeqCst), backend.closed.load(SeqCst));
+        shared.release(1);
+        assert_eq!(heard(), (1, 0));
+        slice.disk().flush(|| shared.release(1)).unwrap();
+        assert_eq!(heard(), (1, 1));
+        shared.release(1);
+        assert_eq!(heard(), (2, 1));
     }
 
     /// A program that writes and syncs without a pause must not put off the

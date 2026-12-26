@@ -742,7 +742,7 @@ impl<D: BlockDevice> Volume<D> {
     /// закрытым: мелкие файлы с `fsync` лягут на места вместе, а временный
     /// или заменённый до того — никогда.
     pub fn release(&mut self, oid: u64) {
-        self.sessions.remove(&oid);
+        self.closed(oid);
         if !self.pending.contains_key(&oid) {
             return;
         }
@@ -752,6 +752,12 @@ impl<D: BlockDevice> Volume<D> {
         }
         let all: Vec<u64> = if safe { self.logged.iter().copied().collect() } else { alloc::vec![oid] };
         let _ = all.into_iter().try_for_each(|oid| self.flush_noted(oid)).and_then(|()| self.settle_log());
+    }
+
+    /// Файл закрыли, а носитель занят: следующая правка — уже другой сеанс
+    /// ([`Volume::keep_if_due`]), остальное заберёт фиксация.
+    pub fn closed(&mut self, oid: u64) {
+        self.sessions.remove(&oid);
     }
 
     /// Пропало ли принятое у файла (`None` — у любого): ошибка — один раз,

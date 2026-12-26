@@ -215,6 +215,10 @@ pub trait KernelSeam {
     fn kernel_time_now(&mut self) -> Option<u64> {
         None // the host world's own answer; the real adapter overrides
     }
+    /// Unix time in ns, once srv-timer has published it (`TIME_REALTIME`).
+    fn kernel_unix_now(&mut self) -> Option<u64> {
+        None
+    }
     /// Maps `pages` fresh anonymous pages (`MEM_ANON`, 2026-12-08) from
     /// the server's pool at a *fixed* VA — the heap's window: any page
     /// count, no frame cap (the heap used to spend a cap per chunk).
@@ -653,6 +657,10 @@ impl KernelSeam for RealKernel {
         }
     }
 
+    fn kernel_unix_now(&mut self) -> Option<u64> {
+        nomad::time::time_realtime().ok().map(|ns| ns as u64)
+    }
+
     fn call(&mut self, ep: u64, data: &[u64; 4], caps: &[u64; 4]) -> (i64, [u64; 4], [u64; 4]) {
         let Some(session) = self.session(ep) else {
             return (0x100, [0; 4], [VOID_CAP; 4]);
@@ -758,6 +766,8 @@ pub(crate) mod fake {
         pub now_ns: u64,
         /// The kernel clock's answer, ns (`None` — it has none).
         pub clock_ns: Option<u64>,
+        /// The wall clock (`None`: not published).
+        pub unix_ns: Option<u64>,
         /// The frames' backing memory, by cap id (insert-only).
         frames: BTreeMap<u64, Vec<u8>>,
         /// The minted windows: cap id → (source frame, byte offset,
@@ -782,6 +792,7 @@ pub(crate) mod fake {
                 blocked_completion: None,
                 now_ns: 0,
                 clock_ns: None,
+                unix_ns: None,
                 frames: BTreeMap::new(),
                 mints: BTreeMap::new(),
                 fail_after: usize::MAX,
@@ -841,6 +852,10 @@ pub(crate) mod fake {
     impl KernelSeam for FakeKernel {
         fn kernel_time_now(&mut self) -> Option<u64> {
             self.clock_ns
+        }
+
+        fn kernel_unix_now(&mut self) -> Option<u64> {
+            self.unix_ns
         }
 
         fn map_frame(&mut self, frame: u64, writable: bool) -> Result<MapView, KernelError> {

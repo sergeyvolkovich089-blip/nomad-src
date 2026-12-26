@@ -275,6 +275,10 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         }
     }
 
+    fn closed(&mut self, node: NodeId) {
+        self.vol.borrow_mut().closed(node as u64);
+    }
+
     fn write(&mut self, node: NodeId, off: u64, data: &[u8], now_ms: u64) -> Result<u32, FsError> {
         self.require_writable()?;
         let mut vol = self.vol.borrow_mut();

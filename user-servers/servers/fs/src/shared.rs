@@ -193,9 +193,13 @@ impl FsBackend for SharedBackend {
     fn release(&mut self, node: NodeId) {
         // No reason to wait for a flush ([`FsBackend::tend`]).
         let engine = if self.0.stepped { self.0.lock_idle() } else { Some(self.0.lock()) };
-        if let Some(mut engine) = engine {
-            engine.release(node)
+        match engine {
+            Some(mut engine) => engine.release(node),
+            None => self.0.lock().closed(node),
         }
+    }
+    fn closed(&mut self, node: NodeId) {
+        self.0.lock().closed(node)
     }
     fn node_gen(&self, node: NodeId) -> Option<u64> {
         self.0.lock().node_gen(node)

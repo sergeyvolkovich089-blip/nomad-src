@@ -601,6 +601,19 @@ fn a_state_is_kept_once_between_closes_and_once_an_hour() {
     assert_eq!(sound(&vol.dev.media, "the end"), 0);
 }
 
+/// The file is closed while the disk is busy: what waits stays in memory, but
+/// the next change belongs to another session.
+#[test]
+fn a_close_that_writes_nothing_ends_the_session_too() {
+    let (mut vol, oid) = one(b"first");
+    vol.write(oid, 0, b"second").unwrap();
+    vol.write(oid, 0, b"third.").unwrap();
+    assert_eq!(vol.versions(oid).unwrap().len(), 1);
+    vol.closed(oid);
+    vol.write(oid, 0, b"fourth").unwrap();
+    assert_eq!((text(&mut vol, oid, 1), text(&mut vol, oid, 2)), ("first".into(), "third.".into()));
+}
+
 /// Dropping gives back exactly what no other state has.
 #[test]
 fn a_dropped_version_frees_what_only_it_held() {

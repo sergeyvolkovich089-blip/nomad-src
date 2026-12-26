@@ -324,6 +324,10 @@ pub trait FsBackend {
     /// close and a no-op.
     fn release(&mut self, _node: NodeId) {}
 
+    /// The same close when the disk is busy: only what needs memory alone.
+    /// The rest waits for the next fence.
+    fn closed(&mut self, _node: NodeId) {}
+
     /// The node's generation word, when the node is alive — the
     /// stale-Fid guard's other half. A backing that recycles slots
     /// bumps the generation on every free, so a Fid that captured
