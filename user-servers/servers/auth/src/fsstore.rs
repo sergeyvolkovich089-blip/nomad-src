@@ -240,7 +240,7 @@ impl FsStore {
                 let n = (n as usize).min(PAGE);
                 Ok(Some(self.scratch()[..n].to_vec()))
             }
-            Err(FS_E_NOT_FOUND) => Ok(None),
+            Err(fs::FS_E_NOATTR) => Ok(None),
             Err(e) => Err(e),
         }
     }
