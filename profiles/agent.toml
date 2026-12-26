@@ -1,0 +1,8 @@
+description = "консоль с сетью и агентом Claude: команда agent"
+inherits = "console"
+
+commands = [
+    "agent", "rust-net-smoke", "rust-scope-smoke",
+    "head", "tail", "grep", "wc", "hexdump", "find", "du", "df", "stat", "logread", "sha256sum",
+    "uptime", "free", "netstat", "resolve", "tcpcheck",
+]

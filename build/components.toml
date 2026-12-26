@@ -162,7 +162,23 @@ rust-std = ["--core", "-p", "nomad-rt", "--features", "smoke", "--bin", "rust-sm
 
 [program.rust-std-smoke]
 grants = ["fs"]
-rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-std-smoke"]
+
+# std::net; net_peer.py beside it is the other side.
+[program.rust-net-smoke]
+grants = ["fs", "net"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-net-smoke"]
+
+# A program that holds the ones it starts to one directory.
+[program.rust-scope-smoke]
+grants = ["fs"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-scope-smoke"]
+
+# Claude in the system. What it starts gets neither net nor anything
+# this list does not name.
+[program.agent]
+grants = ["fs", "net"]
+rust-std = ["--manifest-path", "native/agent/Cargo.toml", "--bin", "agent"]
 
 [program.srv-acpi]
 parts = [

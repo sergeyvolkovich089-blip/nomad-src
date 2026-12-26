@@ -96,7 +96,7 @@ static MAKE: &[Row] = &[
     (0x07, usage::key::F12),
     (0x09, usage::key::F10),
     (0x0A, usage::key::F8),
-    (0x0B, usage::key::F7),
+    (0x0B, usage::key::F6),
     (0x0C, usage::key::F4),
     (0x0D, usage::key::TAB),
     (0x0E, usage::key::GRAVE),
@@ -163,6 +163,7 @@ static MAKE: &[Row] = &[
     (0x73, usage::key::KP5),
     (0x74, usage::key::KP6),
     (0x75, usage::key::KP8),
+    (0x76, usage::key::ESC),
     (0x77, usage::key::NUM_LOCK),
     (0x78, usage::key::F11),
     (0x79, usage::key::KP_PLUS),
@@ -429,6 +430,17 @@ mod tests {
     }
 
     #[test]
+    fn no_key_of_the_main_block_is_missing() {
+        // A to F12 on the keyboard page (04 to 45), but for 32, which
+        // shares its key with the backslash.
+        for id in (0x04..=0x45).filter(|id| *id != 0x32) {
+            let usage = usage::usage(0x07, id);
+            let codes = MAKE.iter().filter(|row| row.1 == usage).count();
+            assert_eq!(codes, 1, "usage {usage:#x}");
+        }
+    }
+
+    #[test]
     fn the_pinned_rows() {
         // The standard MF II set, spot-checked against the published
         // tables (2026-12-08).
@@ -438,6 +450,8 @@ mod tests {
         press(&mut kbd, 0x5A, usage::key::ENTER);
         press(&mut kbd, 0x7E, usage::key::SCROLL_LOCK);
         press(&mut kbd, 0x83, usage::key::F7);
+        press(&mut kbd, 0x0B, usage::key::F6);
+        press(&mut kbd, 0x76, usage::key::ESC);
         // E0 is a prefix, never a press of its own.
         assert_eq!(kbd.feed(E0), None);
         press(&mut kbd, 0x75, usage::key::UP);
