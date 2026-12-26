@@ -8,16 +8,18 @@
 //!
 //! # The routing rule, in one breath
 //!
-//! An event's usage is first matched against the **SAS combination**:
-//! a usage the combo names is reserved — it reaches only the SAS
-//! holder, never the owner, an observer or a grab (the user who
-//! presses the combination is guaranteed to reach the real login
-//! screen, not a forgery). Every other usage reaches the **grab
-//! holder** of the device, if one stands (and then nobody else);
-//! otherwise the **owner** of the seat and, in parallel, every
-//! **observer** whose pages mask admits the usage's page. The keyboard
-//! and digitizer pages are never maskable in (INPUT.md §5): an
-//! observer cannot watch a password being typed.
+//! An event's usage is first matched against the **SAS combination**.
+//! The SAS holder gets every press and release of the usages the combo
+//! names. The press that *completes* the combo is **withheld**: it and
+//! its release reach only the SAS holder, never the owner, an observer
+//! or a grab (the user who presses the combination is guaranteed to
+//! reach the real login screen, not a forgery). Pressed apart, the same
+//! keys are ordinary: a desktop needs Ctrl, Alt and Delete. Everything
+//! not withheld reaches the **grab holder** of the device, if one
+//! stands (and then nobody else); otherwise the **owner** of the seat
+//! and, in parallel, every **observer** whose pages mask admits the
+//! usage's page. The keyboard and digitizer pages are never maskable in
+//! (INPUT.md §5): an observer cannot watch a password being typed.
 //!
 //! # The stream number
 //!
@@ -146,6 +148,9 @@ pub struct DeviceRec {
     /// The pressed-keys bitmap over the descriptor's element indexes
     /// (KEY/BUTTON elements only).
     keys: [u8; ELEMENTS_MAX / 8],
+    /// The pressed keys whose press completed the SAS combination: only
+    /// the SAS holder knows of them (a subset of `keys`).
+    withheld: [u8; ELEMENTS_MAX / 8],
     /// The ABS/SWITCH snapshot (one entry per value-holding element
     /// and slot; REL and OUTPUT elements hold no state).
     values: Vec<StateValue>,
@@ -174,6 +179,7 @@ impl DeviceRec {
             virtual_source,
             enabled: true,
             keys: [0; ELEMENTS_MAX / 8],
+            withheld: [0; ELEMENTS_MAX / 8],
             values,
             seq: 0,
         }
@@ -198,7 +204,12 @@ impl DeviceRec {
             self.keys[index / 8] |= 1 << (index % 8);
         } else {
             self.keys[index / 8] &= !(1 << (index % 8));
+            self.withheld[index / 8] &= !(1 << (index % 8));
         }
+    }
+
+    fn is_withheld(&self, index: usize) -> bool {
+        self.withheld[index / 8] & (1 << (index % 8)) != 0
     }
 
     /// One event folded into the live state. Unknown element indexes
@@ -223,24 +234,36 @@ impl DeviceRec {
 
     /// The `QUERY_STATE` record: the pressed bitmap over the
     /// descriptor's KEY/BUTTON element indexes and the ABS/SWITCH
-    /// values.
-    pub fn state(&self) -> DeviceState {
+    /// values. It says what the event stream says and no more: `admits`
+    /// is the caller's mask by usage, and a withheld key is not told.
+    pub fn state(&self, admits: impl Fn(u32) -> bool) -> DeviceState {
         let mut st = DeviceState::ZERO;
         st.device = self.id;
-        let count = self.desc.count as usize;
-        let bytes = count.div_ceil(8);
-        st.key_bytes = bytes as u32;
-        st.keys[..bytes].copy_from_slice(&self.keys[..bytes]);
-        let n = self.values.len().min(VALUES_MAX);
-        st.count = n as u32;
-        st.values[..n].copy_from_slice(&self.values[..n]);
+        st.key_bytes = (self.desc.count as usize).div_ceil(8) as u32;
+        for (usage, element) in self.seen_pressed() {
+            if admits(usage) {
+                st.keys[element as usize / 8] |= 1 << (element % 8);
+            }
+        }
+        let told = self.values.iter().filter(|v| admits(self.desc.elements[v.element as usize].usage));
+        for (at, value) in told.take(VALUES_MAX).enumerate() {
+            st.values[at] = *value;
+            st.count = at as u32 + 1;
+        }
         st
     }
 
-    /// The pressed element indexes, in descriptor order (the LEAVE,
-    /// ENTER and release frames' material).
-    fn pressed(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.desc.count as usize).filter(move |&i| self.key_is_set(i))
+    /// The pressed elements, `(usage, element)` in descriptor order.
+    fn pressed(&self) -> impl Iterator<Item = (u32, u16)> + '_ {
+        (0..self.desc.count as usize)
+            .filter(move |&i| self.key_is_set(i))
+            .map(move |i| (self.desc.elements[i].usage, i as u16))
+    }
+
+    /// The pressed elements the seat's viewers know of (the LEAVE and
+    /// ENTER frames' material): all but the withheld ones.
+    fn seen_pressed(&self) -> Vec<(u32, u16)> {
+        self.pressed().filter(|&(_, i)| !self.is_withheld(i as usize)).collect()
     }
 }
 
@@ -256,7 +279,7 @@ pub enum Role {
     Owner,
     /// A masked observer: read-only events of the admitted pages only.
     Observer { pages: u64 },
-    /// The SAS holder: only the reserved combination's usages.
+    /// The SAS holder: only the usages of the secure combination.
     Sas,
 }
 
@@ -311,7 +334,7 @@ pub struct InputCore {
     next_id: u32,
     /// The seat's model.
     pub seat: Seat,
-    /// The SAS combination (the reserved usages).
+    /// The SAS combination: the usages that must be down together.
     pub sas: Vec<u32>,
     /// The live subscriptions.
     pub subs: Vec<Subscription>,
@@ -387,9 +410,15 @@ impl InputCore {
         self.devices.iter().find(|d| d.id == id)
     }
 
-    /// A usage is reserved when it belongs to the SAS combination.
-    fn sas_reserved(&self, u: u32) -> bool {
+    /// Whether a usage belongs to the SAS combination.
+    fn in_sas(&self, u: u32) -> bool {
         self.sas.contains(&u)
+    }
+
+    /// Whether every usage of the SAS combination is down, on whatever
+    /// devices.
+    fn sas_complete(&self) -> bool {
+        self.sas.iter().all(|&u| self.any_pressed(u))
     }
 
     /// The pages mask admits a usage's page (bit 63 is the nomad vendor
@@ -466,15 +495,18 @@ impl InputCore {
     /// observer and the standing grab holder may read (it is how a
     /// `SYNC_LOST` consumer re-syncs).
     pub fn query_state(&self, badge: u64, device: u32) -> Result<DeviceState, u64> {
-        let ok = match self.role_of(badge) {
-            Some(Role::Owner) | Some(Role::Observer { .. }) => true,
-            Some(Role::Sas) => false,
-            None => self.seat.grab.map(|g| g.device == device && g.holder == badge).unwrap_or(false),
+        // An observer learns here what its stream would have told it:
+        // the keyboard must not be readable by asking again and again.
+        let pages = match self.role_of(badge) {
+            Some(Role::Owner) => None,
+            Some(Role::Observer { pages }) => Some(pages),
+            Some(Role::Sas) => return Err(INPUT_E_PERM),
+            None if self.seat.grab.is_some_and(|g| g.device == device && g.holder == badge) => None,
+            None => return Err(INPUT_E_PERM),
         };
-        if !ok {
-            return Err(INPUT_E_PERM);
-        }
-        self.device(device).map(|d| d.state()).ok_or(INPUT_E_NO_INSTANCE)
+        self.device(device)
+            .map(|d| d.state(|usage| pages.is_none_or(|mask| Self::pages_admit(mask, usage))))
+            .ok_or(INPUT_E_NO_INSTANCE)
     }
 
     /// `SET_OUTPUT` (LED, vibration): the owner or the standing grab
@@ -811,18 +843,32 @@ impl InputCore {
             // forge its events to look physical.
             ev.flags |= FLAG_SYNTHETIC as u32;
         }
+        let key = ev.element as usize;
+        let was_down = rec.key_is_set(key);
+        let was_withheld = rec.is_withheld(key);
         rec.fold(&ev);
+        let went_down = !was_down && rec.key_is_set(key);
         rec.seq = rec.seq.wrapping_add(1);
         // The record's own words (every routed copy shares them; only
         // the SYNC_LOST shadow is per subscription).
         let (value, element, slot, time, seq, flags) =
             (ev.value, ev.element, ev.slot, ev.time_ns, rec.seq, ev.flags);
 
-        // The SAS reservation first: a combo usage reaches only the
-        // SAS holder, whatever else the device is — the grab and the
-        // owner do not see it at all.
-        if self.sas_reserved(usage) {
+        // The SAS first: its holder follows every usage of the combo.
+        // The press that completes the combo, and all that key says
+        // until it is up again, stops there: the grab, the owner and
+        // the observers never learn of it.
+        let mut withheld = was_withheld;
+        if self.in_sas(usage) {
             self.deliver(ROLE_SAS, device, usage, value, element, slot, time, seq, flags, ctx);
+            if went_down && self.sas_complete() {
+                withheld = true;
+                if let Some(rec) = self.devices.iter_mut().find(|d| d.id == device) {
+                    rec.withheld[key / 8] |= 1 << (key % 8);
+                }
+            }
+        }
+        if withheld {
             return;
         }
         // The grab: the device is the grabber's alone.
@@ -926,25 +972,14 @@ impl InputCore {
     }
 
     /// The LEAVE frame: a synthetic release of every key the old owner
-    /// saw (SAS-reserved usages never reached it), one device frame
+    /// saw (a withheld one never reached it), one device frame
     /// each, then the sentinel record (device 0, usage 0,
     /// `LEAVE | FRAME_END`) — the "the seat is gone" word. The
     /// releases correct the leaving owner's *view*; the state keeps
     /// the keys pressed for the entering owner's snapshot.
     fn leave_frame<Ctx: Sinks + Clock>(&mut self, owner: u64, ctx: &mut Ctx) {
-        let snapshot: Vec<(u32, Vec<(u32, u16)>)> = self
-            .devices
-            .iter()
-            .map(|d| {
-                (
-                    d.id,
-                    d.pressed()
-                        .filter(|&i| !self.sas_reserved(d.desc.elements[i].usage))
-                        .map(|i| (d.desc.elements[i].usage, i as u16))
-                        .collect(),
-                )
-            })
-            .collect();
+        let snapshot: Vec<(u32, Vec<(u32, u16)>)> =
+            self.devices.iter().map(|d| (d.id, d.seen_pressed())).collect();
         for (device, pressed) in snapshot {
             let total = pressed.len();
             for (at, (usage, element)) in pressed.into_iter().enumerate() {
@@ -969,7 +1004,7 @@ impl InputCore {
 
     /// The ENTER frame: the pressed snapshot — one record per pressed
     /// element of each device the owner sees (a grabbed device is the
-    /// grabber's; SAS-reserved usages are not the owner's), each
+    /// grabber's; a withheld key is the SAS holder's), each
     /// device's last record closing its frame.
     fn enter_frame<Ctx: Sinks + Clock>(&mut self, owner: u64, ctx: &mut Ctx) {
         let grabbed = self.seat.grab.map(|g| g.device);
@@ -977,15 +1012,7 @@ impl InputCore {
             .devices
             .iter()
             .filter(|d| Some(d.id) != grabbed)
-            .map(|d| {
-                (
-                    d.id,
-                    d.pressed()
-                        .filter(|&i| !self.sas_reserved(d.desc.elements[i].usage))
-                        .map(|i| (d.desc.elements[i].usage, i as u16))
-                        .collect(),
-                )
-            })
+            .map(|d| (d.id, d.seen_pressed()))
             .collect();
         for (device, pressed) in snapshot {
             let total = pressed.len();
@@ -1002,45 +1029,32 @@ impl InputCore {
     /// frame — and the state clears (the device will never release
     /// them itself).
     fn release_frame<Ctx: Sinks + Clock>(&mut self, device: u32, ctx: &mut Ctx) {
-        // The pressed material, reserved usages aside.
-        let pressed: Vec<(u32, u16)> = match self.device(device) {
-            Some(d) => d
-                .pressed()
-                .filter(|&i| !self.sas_reserved(d.desc.elements[i].usage))
-                .map(|i| (d.desc.elements[i].usage, i as u16))
-                .collect(),
-            None => return,
-        };
-        if pressed.is_empty() {
-            return;
-        }
-        // The targets, by the routing rule (grab holder, else owner and
-        // the admitting observers).
-        let mut targets: Vec<u64> = Vec::new();
+        let Some(rec) = self.device(device) else { return };
+        let pressed: Vec<(u32, u16)> = rec.pressed().collect();
+        let seen = rec.seen_pressed();
+        let mut frames: Vec<(u64, Vec<(u32, u16)>)> = Vec::new();
+        frames.push((ROLE_SAS, pressed.iter().copied().filter(|&(u, _)| self.in_sas(u)).collect()));
         match self.seat.grab {
-            Some(g) if g.device == device => targets.push(g.holder),
+            Some(g) if g.device == device => frames.push((g.holder, seen)),
             _ => {
-                if self.seat.owner != 0 {
-                    targets.push(self.seat.owner);
-                }
                 for sub in &self.subs {
                     if let Role::Observer { pages } = sub.role {
-                        if pressed.iter().any(|(u, _)| Self::pages_admit(pages, *u)) {
-                            targets.push(sub.badge);
-                        }
+                        frames.push((sub.badge, seen.iter().copied().filter(|&(u, _)| Self::pages_admit(pages, u)).collect()));
                     }
                 }
+                frames.push((self.seat.owner, seen));
             }
         }
-        let total = pressed.len();
-        for (at, (usage, element)) in pressed.iter().enumerate() {
-            let extra = if at + 1 == total { FLAG_FRAME_END } else { 0 };
-            for &badge in &targets {
-                self.synthetic(badge, device, *usage, 0, *element, extra, ctx);
+        frames.retain(|(badge, _)| self.is_subscribed(*badge));
+        for (badge, keys) in frames {
+            for (at, &(usage, element)) in keys.iter().enumerate() {
+                let extra = if at + 1 == keys.len() { FLAG_FRAME_END } else { 0 };
+                self.synthetic(badge, device, usage, 0, element, extra, ctx);
             }
-            // The state clears with the last copy sent.
-            if let Some(rec) = self.devices.iter_mut().find(|d| d.id == device) {
-                rec.set_key(*element as usize, false);
+        }
+        if let Some(rec) = self.devices.iter_mut().find(|d| d.id == device) {
+            for (_, element) in pressed {
+                rec.set_key(element as usize, false);
             }
         }
     }
@@ -1166,6 +1180,11 @@ mod tests {
         fn of(&self, badge: u64) -> Vec<Event> {
             self.words.iter().filter(|(b, _)| *b == badge).map(|(_, e)| *e).collect()
         }
+
+        /// What a subscriber heard, as `(element, value)`.
+        fn said(&self, badge: u64) -> Vec<(u16, i32)> {
+            self.of(badge).iter().map(|e| (e.element, e.value)).collect()
+        }
     }
 
     const SRC: u64 = 0x5A5A_0001;
@@ -1255,7 +1274,7 @@ mod tests {
     }
 
     #[test]
-    fn the_default_sas_is_swallowed_and_reserved() {
+    fn the_press_that_completes_the_sas_reaches_its_holder_only() {
         let (mut core, mut world) = world();
         let id = core.register(SRC, kbd()).unwrap();
         core.seat_assign(ADMIN, ROLE_OWNER, &mut world).unwrap();
@@ -1266,16 +1285,76 @@ mod tests {
             core.event(SRC, id, ev(id, e, 1, false), &mut world);
         }
         core.event(SRC, id, ev(id, 3, 1, true), &mut world); // 'A'
-        // The owner saw 'A' only; the SAS holder saw the combo.
-        assert_eq!(world.of(ROLE_OWNER).len(), 1);
-        let sas = world.of(ROLE_SAS);
-        assert_eq!(sas.len(), 3, "the combo's usages are reserved");
-        assert!(sas.iter().all(|e| e.usage != usage::key::A));
-        // The keys are still in the state (the server folds everything).
-        let st = core.query_state(ROLE_OWNER, id).unwrap();
-        for e in [0usize, 1, 2, 3] {
-            assert_eq!(st.keys[e / 8] >> (e % 8) & 1, 1, "element {e} is pressed");
+        // The owner saw everything but Delete, and cannot ask for it
+        // either; the SAS holder saw the combo and nothing else.
+        assert_eq!(world.said(ROLE_OWNER), [(0, 1), (1, 1), (3, 1)]);
+        assert_eq!(world.said(ROLE_SAS), [(0, 1), (1, 1), (2, 1)]);
+        assert_eq!(core.query_state(ROLE_OWNER, id).unwrap().keys[0], 0b1011);
+        // A repeated press and the release of the withheld key stay
+        // withheld; the keys the owner saw go up for it.
+        world.words.clear();
+        for (e, value) in [(2, 1), (2, 0), (0, 0), (1, 0)] {
+            core.event(SRC, id, ev(id, e, value, true), &mut world);
         }
+        assert_eq!(world.said(ROLE_OWNER), [(0, 0), (1, 0)]);
+        assert_eq!(world.said(ROLE_SAS), [(2, 1), (2, 0), (0, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn the_keys_of_the_sas_are_ordinary_apart() {
+        let (mut core, mut world) = world();
+        let id = core.register(SRC, kbd()).unwrap();
+        core.seat_assign(ADMIN, ROLE_OWNER, &mut world).unwrap();
+        open(&mut core, &mut world, ROLE_OWNER);
+        // Ctrl+A, then Delete, then Ctrl+Delete: a desktop's shortcuts.
+        let typed = [(0, 1), (3, 1), (3, 0), (0, 0), (2, 1), (2, 0), (0, 1), (2, 1), (2, 0), (0, 0)];
+        for (e, value) in typed {
+            core.event(SRC, id, ev(id, e, value, true), &mut world);
+        }
+        assert_eq!(world.said(ROLE_OWNER), typed);
+    }
+
+    #[test]
+    fn the_sas_completes_in_any_order_and_across_keyboards() {
+        let (mut core, mut world) = world();
+        let one = core.register(SRC, kbd()).unwrap();
+        let two = core.register(SRC + 1, kbd()).unwrap();
+        core.seat_assign(ADMIN, ROLE_OWNER, &mut world).unwrap();
+        open(&mut core, &mut world, ROLE_OWNER);
+        // Delete first, on the other keyboard; Left Alt completes.
+        core.event(SRC + 1, two, ev(two, 2, 1, true), &mut world);
+        core.event(SRC, one, ev(one, 0, 1, true), &mut world);
+        core.event(SRC, one, ev(one, 1, 1, true), &mut world);
+        // Delete repeats while the combo is down: the owner saw it go
+        // down, so it hears the rest of it.
+        core.event(SRC + 1, two, ev(two, 2, 1, true), &mut world);
+        core.event(SRC + 1, two, ev(two, 2, 0, true), &mut world);
+        assert_eq!(world.said(ROLE_OWNER), [(2, 1), (0, 1), (2, 1), (2, 0)]);
+        // The next Delete completes the combo again.
+        core.event(SRC + 1, two, ev(two, 2, 1, true), &mut world);
+        assert_eq!(world.of(ROLE_OWNER).len(), 4);
+        // Unplugged with both in hand: the owner is told of Ctrl, not of
+        // the Alt it never saw.
+        world.words.clear();
+        core.unregister(SRC, one, &mut world).unwrap();
+        assert_eq!(world.said(ROLE_OWNER), [(0, 0)]);
+    }
+
+    #[test]
+    fn an_observer_cannot_ask_for_what_it_may_not_see() {
+        let (mut core, mut world) = world();
+        let kbd_id = core.register(SRC, kbd()).unwrap();
+        let ptr_id = core.register(SRC + 1, ptr()).unwrap();
+        core.seat_assign(ADMIN, ROLE_OWNER, &mut world).unwrap();
+        core.mint_observer(ADMIN, 1 << 9 /* Button page */, 0x9001).unwrap();
+        core.event(SRC, kbd_id, ev(kbd_id, 3, 1, true), &mut world);
+        core.event(SRC + 1, ptr_id, ev(ptr_id, 0, 1, true), &mut world);
+        core.event(SRC + 1, ptr_id, ev(ptr_id, 1, 700, true), &mut world);
+        assert_eq!(core.query_state(ROLE_OWNER, kbd_id).unwrap().keys[0], 0b1000);
+        assert_eq!(core.query_state(0x9001, kbd_id).unwrap().keys[0], 0, "no password by asking");
+        let seen = core.query_state(0x9001, ptr_id).unwrap();
+        assert_eq!((seen.keys[0], seen.count), (1, 0), "the button, not the axes");
+        assert_eq!(core.query_state(ROLE_OWNER, ptr_id).unwrap().count, 2);
     }
 
     #[test]
@@ -1320,7 +1399,7 @@ mod tests {
         let id = core.register(SRC, kbd()).unwrap();
         core.seat_assign(ADMIN, ROLE_OWNER, &mut world).unwrap();
         open(&mut core, &mut world, ROLE_OWNER);
-        // Hold 'A' and Left Ctrl (the latter is SAS-reserved).
+        // Hold Left Ctrl and 'A'.
         core.event(SRC, id, ev(id, 0, 1, false), &mut world);
         core.event(SRC, id, ev(id, 3, 1, true), &mut world);
         world.words.clear();
@@ -1328,32 +1407,31 @@ mod tests {
         // the new badge (0x77) opens and gets ENTER.
         core.seat_assign(ADMIN, 0x77, &mut world).unwrap();
         let leave = world.of(ROLE_OWNER);
-        // 'A' (element 3) released; Left Ctrl (reserved) is not the
-        // owner's to release; the sentinel last.
-        assert_eq!(leave.len(), 2, "one release + the sentinel");
-        assert_eq!(leave[0].usage, usage::key::A);
-        assert_eq!(leave[0].value, 0);
+        // Both are released, the sentinel comes last.
+        assert_eq!(leave.len(), 3, "two releases + the sentinel");
+        assert_eq!((leave[0].usage, leave[0].value), (usage::key::LEFT_CTRL, 0));
+        assert_eq!((leave[1].usage, leave[1].value), (usage::key::A, 0));
         assert_ne!(leave[0].flags & FLAG_LEAVE as u32, 0);
-        assert_ne!(leave[0].flags & FLAG_FRAME_END as u32, 0, "the only release closes the frame");
-        let sentinel = leave[1];
+        assert_eq!(leave[0].flags & FLAG_FRAME_END as u32, 0);
+        assert_ne!(leave[1].flags & FLAG_FRAME_END as u32, 0, "the last release closes the frame");
+        let sentinel = leave[2];
         assert_eq!((sentinel.device, sentinel.usage), (0, 0));
         assert_eq!(
             sentinel.flags & (FLAG_LEAVE | FLAG_FRAME_END) as u32,
             (FLAG_LEAVE | FLAG_FRAME_END) as u32
         );
-        // The new owner opens: the epoch bumped, the ENTER frame rides
-        // (only 'A' — the reserved Left Ctrl is not its press).
+        // The new owner opens: the epoch bumped, the ENTER frame rides.
         let epoch = core.open_seat(0x77, SEAT0, &mut world).unwrap();
         assert_eq!(epoch, 2, "one assign since the boot one");
         // The grab died with the seat: the new owner's grab stands.
         core.grab(0x77, id).expect("the grab right travelled with the seat");
         core.ungrab(0x77, id).unwrap();
         let enter = world.of(0x77);
-        assert_eq!(enter.len(), 1);
-        assert_eq!(enter[0].usage, usage::key::A);
-        assert_eq!(enter[0].value, 1);
-        assert_ne!(enter[0].flags & FLAG_ENTER as u32, 0);
-        assert_ne!(enter[0].flags & FLAG_FRAME_END as u32, 0);
+        assert_eq!(enter.len(), 2);
+        assert_eq!((enter[0].usage, enter[0].value), (usage::key::LEFT_CTRL, 1));
+        assert_eq!((enter[1].usage, enter[1].value), (usage::key::A, 1));
+        assert_ne!(enter[1].flags & FLAG_ENTER as u32, 0);
+        assert_ne!(enter[1].flags & FLAG_FRAME_END as u32, 0);
         // The physical keys stayed pressed in the state: the release
         // event for 'A' still routes to the new owner.
         world.words.clear();
@@ -1402,12 +1480,19 @@ mod tests {
         core.event(SRC, ptr_id, ev(ptr_id, 0, 1, true), &mut world);
         assert_eq!(world.of(0x9001).len(), 0, "exclusivity");
         assert_eq!(world.of(ROLE_OWNER).len(), 1, "the grabber still sees its stream");
-        // ... but the SAS preempts the grab for reserved usages.
+        // ... and the SAS preempts a grab: Delete, the key that
+        // completes the combo, does not reach the grabber.
         open(&mut core, &mut world, ROLE_SAS);
         let kbd_id = core.register(SRC + 5, kbd()).unwrap();
-        core.event(SRC + 5, kbd_id, ev(kbd_id, 0, 1, true), &mut world); // Left Ctrl: reserved
-        assert_eq!(world.of(ROLE_OWNER).len(), 1, "the reserved key goes to SAS only");
-        assert_eq!(world.of(ROLE_SAS).len(), 1);
+        core.ungrab(ROLE_OWNER, ptr_id).unwrap();
+        core.grab(ROLE_OWNER, kbd_id).unwrap();
+        for e in [0, 1, 2] {
+            core.event(SRC + 5, kbd_id, ev(kbd_id, e, 1, true), &mut world);
+        }
+        assert_eq!(world.of(ROLE_OWNER).len(), 3, "the button, Ctrl and Alt");
+        assert_eq!(world.of(ROLE_SAS).len(), 3);
+        core.ungrab(ROLE_OWNER, kbd_id).unwrap();
+        core.grab(ROLE_OWNER, ptr_id).unwrap();
         // A second grab refuses; a spent grab cannot release again.
         assert_eq!(core.grab(ROLE_OWNER, kbd_id), Err(INPUT_E_BUSY));
         core.ungrab(ROLE_OWNER, ptr_id).unwrap();

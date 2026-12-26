@@ -320,13 +320,15 @@ static void now(struct lw_clock *c) {
     c->year = (int)(yoe + era * 400 + (c->mon <= 2));
 }
 
-/* srv-input reserves the SAS usages and sends them on a private lane.
- * Merge the two streams in device order before applying modifiers. */
+/* srv-input sends the keys of Ctrl+Alt+Del on a private lane as well,
+ * and there only the press that completes them. The two streams are
+ * merged in device order; the private one drives nothing but the
+ * secure attention, the ordinary one everything else. */
 #define KEY_BATCH 32
 struct keyboard {
     struct nm_seat owner, sas;
     struct lw_keys keys;
-    bool del;
+    struct { bool ctrl, alt, del; } attention;
     /* The one park point (2026-12-08): the seats' wake lanes, the
      * session doors and the children's deaths all ring this handle. */
     struct nm_waiter waiter;
@@ -371,11 +373,20 @@ static size_t poll_keys(struct keyboard *kbd, struct key_event out[2 * KEY_BATCH
 }
 
 static bool secure_attention(struct keyboard *kbd, const struct nm_input_event *ev) {
-    bool armed = kbd->keys.lctrl && kbd->keys.lalt && kbd->del;
-    (void)lw_keys_layout(&kbd->keys, ev->usage, ev->value);
-    if (ev->usage == 0x7004c)
-        kbd->del = ev->value != 0;
-    return !armed && kbd->keys.lctrl && kbd->keys.lalt && kbd->del;
+    bool armed = kbd->attention.ctrl && kbd->attention.alt && kbd->attention.del;
+    switch (ev->usage) {
+    case 0x700e0: kbd->attention.ctrl = ev->value != 0; break;
+    case 0x700e2: kbd->attention.alt = ev->value != 0; break;
+    case 0x7004c: kbd->attention.del = ev->value != 0; break;
+    default: break;
+    }
+    return !armed && kbd->attention.ctrl && kbd->attention.alt && kbd->attention.del;
+}
+
+/* Nothing is held down (a fresh start, or events were lost). */
+static void release_keys(struct keyboard *kbd) {
+    lw_keys_init(&kbd->keys);
+    memset(&kbd->attention, 0, sizeof kbd->attention);
 }
 
 /* One call on the auth door without caps: the status word, or -1. */
@@ -414,8 +425,7 @@ static bool session_ended(struct keyboard *kbd) {
 static void forget_keys(struct keyboard *kbd) {
     struct key_event discarded[2 * KEY_BATCH];
     for (unsigned i = 0; i < 128 && poll_keys(kbd, discarded) > 0; ++i) {}
-    lw_keys_init(&kbd->keys);
-    kbd->del = false;
+    release_keys(kbd);
 }
 
 /* The user's file session after LOGON: the shell's image is opened in
@@ -941,10 +951,8 @@ static void lock_screen(struct shell *s) {
 /* Keys for the top session. */
 static void session_keys(struct shell *s, struct key_event *ev, size_t n) {
     for (size_t i = 0; i < n && !s->logoff; ++i) {
-        if (ev[i].raw.flags & 2u) {
-            lw_keys_init(&s->kbd->keys);
-            s->kbd->del = false;
-        }
+        if (ev[i].raw.flags & 2u)
+            release_keys(s->kbd);
         if (ev[i].reserved) {
             s->logoff = secure_attention(s->kbd, &ev[i].raw);
             continue;
@@ -1323,10 +1331,8 @@ int main(void) {
             }
         }
         for (size_t i = 0; i < n; i++) {
-            if (ev[i].raw.flags & 2u) {
-                lw_keys_init(&kbd.keys);
-                kbd.del = false;
-            }
+            if (ev[i].raw.flags & 2u)
+                release_keys(&kbd);
             if (ev[i].reserved) {
                 (void)secure_attention(&kbd, &ev[i].raw);
                 continue;
