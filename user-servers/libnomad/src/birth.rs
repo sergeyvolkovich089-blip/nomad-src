@@ -117,7 +117,13 @@ impl<'a> Birth<'a> {
 
     pub fn arg_section(&self) -> &'a [u8] { self.argv }
     pub fn env_section(&self) -> &'a [u8] { self.env }
-    pub fn cwd(&self) -> &'a str { self.cwd.unwrap_or("/") }
+    /// The launcher's word on the working directory: its context record,
+    /// or `PWD`, which is all that nsh and the C programs give.
+    pub fn cwd(&self) -> &'a str {
+        let pwd = || self.env().find_map(|row| row.strip_prefix(b"PWD="))
+            .and_then(|path| core::str::from_utf8(path).ok()).filter(|path| valid_cwd(path));
+        self.cwd.or_else(pwd).unwrap_or("/")
+    }
     pub fn stdio(&self) -> [Stdio; 3] { self.stdio }
 }
 
@@ -189,6 +195,16 @@ mod tests {
         let old = Birth::parse(b"prog\0\0A=B\0LIBPOSIX_FORK_PID=1\0\0map\0\0").unwrap();
         assert_eq!(old.cwd(), "/");
         assert_eq!(old.env().collect::<std::vec::Vec<_>>(), [b"A=B".as_slice()]);
+    }
+    #[test]
+    fn working_directory_of_a_c_launcher() {
+        let cwd = |blob| Birth::parse(blob).unwrap().cwd();
+        assert_eq!(cwd(b"prog\0\0A=B\0PWD=/home/user\0\0"), "/home/user");
+        assert_eq!(cwd(b"prog\0\0PWD=../user\0\0"), "/");
+        // The context record stands over the variable.
+        let mut buf = [0u8; 128];
+        let n = encode(&[b"prog"], &[b"PWD=/home"], "/tmp", &mut buf).unwrap();
+        assert_eq!(cwd(&buf[..n]), "/tmp");
     }
     #[test]
     fn stdio_round_trip() {

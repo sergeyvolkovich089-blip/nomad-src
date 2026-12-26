@@ -1,0 +1,5 @@
+#!/bin/sh
+# The C compiler of Rust crates that bring C sources (the cc crate):
+# objects for a native Nomad program, against libc's headers. The crate
+# must not need more of libc than Rust programs have, which is mem*.
+exec "$(dirname -- "$0")/nomad-clang" compile "$@"

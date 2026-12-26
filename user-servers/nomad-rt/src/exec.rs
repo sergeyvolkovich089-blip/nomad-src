@@ -3,6 +3,7 @@
 pub use permabi as wire;
 pub use nomad::birth::Stdio;
 use crate::{fs, lock::Lock, SysResult};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nomad::{
     cap::{self, CapHandle, CapKind, Rights},
     session::ClientSession,
@@ -33,6 +34,41 @@ struct Manager {
     broken: bool,
 }
 static MANAGER: Lock<Option<Manager>> = Lock::new(None);
+/// `RIGHT_*` that no child gets any more.
+static WITHHELD: AtomicU64 = AtomicU64::new(0);
+
+/// Every program started from now on goes without `rights` (`RIGHT_*`),
+/// whatever its manifest declares. There is no way back.
+pub fn withhold(rights: u64) {
+    WITHHELD.fetch_or(rights, Ordering::Relaxed);
+}
+
+/// The only directories the children see, as (handle, to read only).
+struct Scope {
+    dirs: [(u64, bool); PM_SCOPES_MAX],
+    len: usize,
+}
+static SCOPE: Lock<Scope> = Lock::new(Scope { dirs: [(0, false); PM_SCOPES_MAX], len: 0 });
+
+/// Every program started from now on, and all it starts, sees the
+/// directory `dir`, and nothing but the directories so named: to read
+/// only, or with this program's own rights there. The file server holds
+/// them to it. There is no way back.
+///
+/// The directory itself is meant, whatever its name becomes.
+pub fn scope(dir: &str, read_only: bool) -> Result<(), Error> {
+    let mut resolved = [0; fs::PAGE];
+    let node = fs::resolve(dir, true, &mut resolved, &mut false).map_err(Error::Fs)?;
+    let handle = Handle(node.handle);
+    if node.kind != fs::wire::FS_KIND_DIR { return Err(Error::Fs(fs::wire::FS_E_NOT_DIR)); }
+    SCOPE.with(|s| {
+        *s.dirs.get_mut(s.len).ok_or(Error::Bounds)? = (handle.0, read_only);
+        s.len += 1;
+        // Kept open for the launches to come.
+        core::mem::forget(handle);
+        Ok(())
+    })
+}
 
 impl Manager {
     fn connect() -> Result<Self, Error> {
@@ -108,6 +144,13 @@ impl Manager {
             for (id, ends) in passed {
                 if id != 0 { self.call(PM_OP_PIPE_PASS, id, ends, VOID)?; }
             }
+            // The next LAUNCH consumes the word, so nothing goes between.
+            let withheld = WITHHELD.load(Ordering::Relaxed);
+            if withheld != 0 { self.call(PM_OP_NARROW, withheld, 0, VOID)?; }
+            SCOPE.with(|s| s.dirs[..s.len].iter().try_for_each(|&(dir, read_only)| {
+                let word = if read_only { PM_ATTR_SCOPE_READ } else { PM_ATTR_SCOPE_FULL };
+                self.call(PM_OP_LAUNCH_ATTR, word, dir, VOID).map(drop)
+            }))?;
             // Void FS/purse: srv-exec uses our registered session and pool
             // and enforces the parent's grant ceiling.
             let r = self.call(PM_OP_LAUNCH, image, manifest, VOID)?;
@@ -212,4 +255,44 @@ pub fn wait(pid: u32) -> Result<u64, Error> {
             _ => return Err(Error::Transport),
         }
     }
+}
+
+/// A program of the process view (`tasks`).
+#[derive(Clone, Copy, Debug)]
+pub struct Process {
+    pub pid: u32,
+    /// Otherwise it ended and its launcher has not looked yet.
+    pub alive: bool,
+    /// This program started it.
+    pub own: bool,
+    /// Run time in `TIME_FREQ` ticks.
+    pub ticks: u64,
+    /// NUL-padded.
+    pub name: [u8; 16],
+}
+
+/// Every program the manager keeps. Only a view: a foreign program
+/// cannot be steered by its pid.
+pub fn processes(mut each: impl FnMut(Process)) -> Result<(), Error> {
+    let mut cursor = 0;
+    // The walk is over at pid 0; the bound is against a list that grows.
+    for _ in 0..4096 {
+        let row = with(|m| m.call(PM_OP_LIST, cursor, 0, VOID))?;
+        if row.word0 == 0 { break; }
+        cursor = row.word1 & 0xffff_ffff;
+        // One that ended in between has no details.
+        let info = |field| with(|m| m.call(PM_OP_INFO, row.word0, field, VOID));
+        let (Ok(cpu), Ok(label)) = (info(PM_INFO_CPU), info(PM_INFO_NAME)) else { continue };
+        let mut name = [0; 16];
+        name[..8].copy_from_slice(&label.word0.to_le_bytes());
+        name[8..].copy_from_slice(&label.word1.to_le_bytes());
+        each(Process {
+            pid: row.word0 as u32,
+            alive: row.word1 & PM_LIST_ALIVE != 0,
+            own: row.word1 & PM_LIST_MINE != 0,
+            ticks: cpu.word0,
+            name,
+        });
+    }
+    Ok(())
 }

@@ -9,6 +9,14 @@ edition = "2024"
 name = "rust-std-smoke"
 path = "main.rs"
 
+[[bin]]
+name = "rust-net-smoke"
+path = "net.rs"
+
+[[bin]]
+name = "rust-scope-smoke"
+path = "scope.rs"
+
 [profile.dev]
 panic = "abort"
 

@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""cargo for Nomad: the SDK's compiled std, its target and its C compiler.
+
+    nomad-cargo build --release      a program of Cargo.toml
+    nomad-cargo check, clippy, ...   any command that takes --target
+
+The std in the SDK is a library of one exact compiler: share/rust-version
+names it. The profile of the program needs `panic = "abort"`.
+"""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def main():
+    sdk = Path(__file__).resolve().parent.parent
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        sys.exit(__doc__)
+    release, commit, std = (sdk / "share/rust-version").read_text().split()
+    toolchain = [args.pop(0)] if args[0].startswith("+") else []
+    if not args:
+        sys.exit(__doc__)
+    try:
+        found = subprocess.check_output(["rustc", *toolchain, "-Vv"], text=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"nomad-cargo: no rustc: {error}")
+    if f"commit-hash: {commit}" not in found.splitlines():
+        sys.exit(f"nomad-cargo: this SDK needs rustc {release} ({commit[:9]}), and rustc is {found.splitlines()[0]}")
+    host = subprocess.check_output(["rustc", *toolchain, "--print", "sysroot"], text=True).strip()
+    triple = next(line.split()[1] for line in found.splitlines() if line.startswith("host:"))
+    env = os.environ.copy()
+    # The target is a file and std a private build: both are nightly's.
+    env["RUSTC_BOOTSTRAP"] = "1"
+    env["CARGO_UNSTABLE_JSON_TARGET_SPEC"] = "true"
+    # These flags reach the program only, not its build scripts. cargo
+    # does not look into a sysroot: the name of this std in the flags
+    # makes it build anew after another SDK.
+    flags = env.get("CARGO_TARGET_X86_64_UNKNOWN_NOMAD_RUSTFLAGS", "").split()
+    env["CARGO_TARGET_X86_64_UNKNOWN_NOMAD_RUSTFLAGS"] = " ".join([
+        "--sysroot", str(sdk / "rust"), f"-Clinker={host}/lib/rustlib/{triple}/bin/rust-lld", f"-Cmetadata={std}", *flags])
+    env.setdefault("CC_x86_64_unknown_nomad", str(sdk / "bin/nomad-rust-cc"))
+    env.setdefault("AR_x86_64_unknown_nomad", str(sdk / "bin/nomad-ar"))
+    # What stands after `--` is for the program or for the linter.
+    end = args.index("--") if "--" in args else len(args)
+    target = ["--target", str(sdk / "rust/x86_64-unknown-nomad.json"), "-Zjson-target-spec"]
+    os.execvpe("cargo", ["cargo", *toolchain, *args[:end], *target, *args[end:]], env)
+
+
+if __name__ == "__main__":
+    main()

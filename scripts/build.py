@@ -125,7 +125,7 @@ def main():
     port = tasks.add_parser("port", help="отдельный порт", parents=[common])
     port.add_argument("name", nargs="+", help=f"имя из user-servers/ports ({', '.join(ports.names())})")
     for name, text in (("kernel", "ELF ядра с отладочными символами"), ("bootloader", "BOOTX64.efi"),
-                       ("sdk", "SDK целиком: C, C++, POSIX, Zig, окна рабочего стола"), ("programs", "все программы на C"),
+                       ("sdk", "SDK целиком: C, C++, Rust, POSIX, Zig, окна рабочего стола"), ("programs", "все программы на C"),
                        ("test", "тесты user-servers на машине сборки"),
                        ("profiles", "показать профили"), ("fetch", "заранее скачать всё для сборки без сети"),
                        ("clean", "удалить out/")):

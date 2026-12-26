@@ -96,7 +96,7 @@ pub fn futex_wait(futex: &Futex, expected: u32, timeout: Option<Duration>) -> bo
     !matches!(outcome, SysResult::Ok(FUTEX_TIMEOUT_BADGE))
 }
 
-fn deadline(timeout: Option<Duration>) -> Option<usize> {
+pub(crate) fn deadline(timeout: Option<Duration>) -> Option<usize> {
     let Some(timeout) = timeout else {
         return Some(SLEEP_DEADLINE_FOREVER);
     };

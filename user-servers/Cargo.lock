@@ -1095,6 +1095,9 @@ version = "0.1.0"
 [[package]]
 name = "mimoza-netsockabi"
 version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "mimoza-nicabi"
@@ -1199,6 +1202,7 @@ dependencies = [
  "libshared",
  "mimoza-fs",
  "mimoza-libmalloc",
+ "mimoza-netsockabi",
  "mimoza-permabi",
  "mimoza-pipeabi",
  "rustc-std-workspace-alloc",

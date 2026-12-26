@@ -480,13 +480,19 @@ class Build:
             if "toolkit" in recipe:
                 parts.append(self.port(name)[1][recipe["toolkit"]])
         self.host_tool("build-bundle", "build-bundle")
+        rust = COMMON / "rust-sysroot"
+        std = self.cargo(rust / "libraries.txt", USER, [str(rust)], rule="rust_std",
+                         tool=[sys.executable, "-B", "tools/toolchain/rust-std/prepare.py", "--sysroot"])
+        version = toolchain.VERSIONS["rust"]
+        crates = [f for d in ("native/libpad/rust", "abi/padabi", "vendor/ring") for f in files_in(USER / d)]
         self.sources += [p for p in (USER / "sdk", *(USER / "sdk").rglob("*")) if p.is_dir()]
         done = COMMON / "sdk-full.stamp"
         self.step(done, "full-sdk",
                   ["--out", rel(OUT / "sdk"), "--stamp", rel(done), "--base", rel(COMMON / "sdk"),
                    "--bundle", self.bundle, "--zig", self.zig, "--zig-version", toolchain.VERSIONS["zig"]["version"],
+                   "--rust", rel(rust), "--rust-version", f"{version['version']} {version['commit']}",
                    *(w for part in parts for w in ("--toolkit", part))], "SDK целиком, с примерами",
-                  implicit=[stamp, *libs, self.bundle, *parts, *files_in(USER / "sdk")])
+                  implicit=[stamp, *libs, self.bundle, std, *parts, *files_in(USER / "sdk"), *crates])
         self.g.phony("sdk-full", done)
 
     def port_apps(self, name):

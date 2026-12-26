@@ -6,12 +6,15 @@ use nomad::cap::{CapHandle, CapKind};
 use nomad::tranche::{ROLE_ARGV, ROLE_POOL, ROLE_SELF_AS, Tranche};
 
 pub use libmalloc::global::System;
+/// The system interface itself, for programs that need more than std.
+pub use nomad;
 pub use nomad::{SysResult, log, task, time};
 pub mod alloc;
 pub mod clock;
 pub mod futex;
 pub mod fs;
 mod lock;
+pub mod net;
 pub mod process;
 pub mod exec;
 pub mod pipe;
@@ -22,7 +25,8 @@ pub mod c;
 
 static TRANCHE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 
-fn tranche() -> Option<Tranche<'static>> {
+/// The capabilities this program was started with.
+pub fn tranche() -> Option<Tranche<'static>> {
     let address = TRANCHE_ADDRESS.load(Ordering::Acquire);
     if address == 0 {
         return None;

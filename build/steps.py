@@ -167,9 +167,31 @@ def sdk(args):
     stamp(args.stamp, changed)
 
 
+def sdk_rust(args):
+    """std for Nomad, compiled, and the crates that are not on crates.io."""
+    toolchain = USER / "tools/toolchain"
+    files = {f"bin/{name}": toolchain / name for name in ("nomad-cargo", "nomad-rust-cc", "nomad-ar")}
+    std = hashlib.sha256((args.rust / "libraries.txt").read_bytes()).hexdigest()[:16]
+    files["share/rust-version"] = f"{args.rust_version} {std}\n".encode()
+    files["rust/x86_64-unknown-nomad.json"] = toolchain / "x86_64-unknown-nomad.json"
+    files |= {f"rust/{path.relative_to(args.rust)}": path for path in sorted(args.rust.rglob("*.rlib"))}
+    for source, name in ((USER / "native/libpad/rust", "nomad-pad"), (USER / "abi/padabi", "padabi"),
+                         (USER / "vendor/ring", "ring")):
+        files |= {f"share/rust/{name}/{path.relative_to(source)}": path
+                  for path in sorted(source.rglob("*")) if path.is_file() and "target" not in path.parts}
+    # In the tree the crates stand elsewhere, and padabi is one of a workspace.
+    for name, old, new in (("nomad-pad", "../../../abi/padabi", "../padabi"),
+                           ("padabi", "edition.workspace = true", 'edition = "2024"')):
+        manifest = files[f"share/rust/{name}/Cargo.toml"].read_text()
+        if old not in manifest:
+            raise BuildError(f"{name}/Cargo.toml: нет строки «{old}»")
+        files[f"share/rust/{name}/Cargo.toml"] = manifest.replace(old, new).encode()
+    return files
+
+
 def full_sdk(args):
     """The SDK for another machine: the graph's own one, the tool that
-    writes manifests, the examples and what the ports add (`toolkit`).
+    writes manifests, Rust, the examples and what the ports add (`toolkit`).
     Then the examples are built with nothing but it."""
     source = USER / "sdk"
     files = {str(path.relative_to(args.base)): path for path in sorted(args.base.rglob("*")) if path.is_file()}
@@ -178,6 +200,7 @@ def full_sdk(args):
     files["README.md"] = source / "README.md"
     files["bin/nomad-bundle"] = args.bundle
     files["share/zig-version"] = f"{args.zig_version}\n".encode()
+    files |= sdk_rust(args)
     for toolkit in args.toolkit:
         with tarfile.open(toolkit) as tar:
             files |= {member.name.removeprefix("./"): tar.extractfile(member).read() for member in tar if member.isfile()}
@@ -291,8 +314,8 @@ def main():
     step(bootloader, "prefix", zig={"required": True})
     step(libc_headers, "out")
     step(sdk, "out", "stamp", "libc_include", "protocols", "zig_lib", protocols_version={"required": True})
-    step(full_sdk, "out", "stamp", "base", "bundle", zig={"required": True}, zig_version={"required": True},
-         toolkit={"type": Path, "action": "append", "default": []})
+    step(full_sdk, "out", "stamp", "base", "bundle", "rust", zig={"required": True}, zig_version={"required": True},
+         rust_version={"required": True}, toolkit={"type": Path, "action": "append", "default": []})
     step(archive, "out", "base", zig={"required": True}, objects={**many, "type": Path})
     step(driver_key, "key")
     step(root_guid, "out", profile={"required": True}, inputs={**many, "type": Path})

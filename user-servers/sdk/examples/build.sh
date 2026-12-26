@@ -12,6 +12,8 @@ clang=$sdk/bin/nomad-clang
 "$clang" compile --cxx -O2 -Wall -Wextra "$here/cxx/hello.cxx" -o "$out/hello-cxx.o"
 "$clang" link --cxx "$out/hello-cxx.o" -o "$out/hello-cxx"
 "$sdk/bin/nomad-cc" -O2 -Wall -Wextra "$here/posix/list.c" -o "$out/list"
+CARGO_TARGET_DIR=$out/rust "$sdk/bin/nomad-cargo" build --release --offline --manifest-path "$here/rust/Cargo.toml"
+cp "$out/rust/x86_64-unknown-nomad/release/hello-rust" "$out/hello-rust"
 if [ -d "$sdk/lib/cmake/Giraffa" ]; then
     cmake -S "$here/window" -B "$out/window" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$sdk/share/cmake/nomad.cmake"
@@ -19,3 +21,4 @@ if [ -d "$sdk/lib/cmake/Giraffa" ]; then
     "$sdk/bin/nomad-bundle" manifest "$out/hello-window.mf" hello_window --grant wayland
 fi
 "$sdk/bin/nomad-bundle" manifest "$out/hello.mf" hello --grant fs
+"$sdk/bin/nomad-bundle" manifest "$out/hello-rust.mf" hello-rust --grant fs --grant net

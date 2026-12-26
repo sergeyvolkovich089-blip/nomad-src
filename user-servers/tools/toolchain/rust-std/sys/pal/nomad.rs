@@ -15,6 +15,19 @@ core::arch::global_asm!(
     start = sym start,
 );
 
+/// The canary of C code linked into a Rust program (nomad-clang compiles
+/// with the stack protector). A C program has these from its libc.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+static mut __stack_chk_guard: usize = 0;
+
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+extern "C" fn __stack_chk_fail() -> ! {
+    nomad_rt::console_write(b"stack smashing detected");
+    abort_internal()
+}
+
 #[cfg(not(test))]
 unsafe extern "C" fn start(tranche: usize) -> ! {
     unsafe extern "C" {
@@ -23,6 +36,14 @@ unsafe extern "C" fn start(tranche: usize) -> ! {
 
     // SAFETY: the Nomad loader passes the mapped read-only tranche in rdi.
     unsafe { nomad_rt::initialize(tranche) };
+    let mut guard = [0; size_of::<usize>()];
+    if nomad_rt::random_fill(&mut guard).is_err() {
+        abort_internal();
+    }
+    // The first byte in memory stays 0: a string cannot run over it.
+    guard[0] = 0;
+    // SAFETY: no C code and no second thread runs yet.
+    unsafe { __stack_chk_guard = usize::from_ne_bytes(guard) };
     // The arguments are exposed by sys::args directly from the birth blob.
     let status = unsafe { main(0, core::ptr::null()) };
     // SAFETY: main and runtime cleanup have returned. No Rust code resumes.
