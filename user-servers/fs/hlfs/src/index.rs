@@ -150,7 +150,8 @@ pub fn tokenize(bytes: &[u8], min_len: usize, out: &mut BTreeMap<Vec<u8>, u16>) 
 fn push_term(word: &mut Vec<u8>, min_len: usize, out: &mut BTreeMap<Vec<u8>, u16>) {
     if word.len() >= min_len {
         word.truncate(INDEX_TERM_LEN_MAX);
-        *out.entry(core::mem::take(&mut *word)).or_insert(0) += 1;
+        let n = out.entry(core::mem::take(&mut *word)).or_insert(0);
+        *n = n.saturating_add(1);
     } else {
         word.clear();
     }
@@ -297,8 +298,19 @@ impl TermIndex {
 
     /// Имени у объекта нет, а содержимое хранит история ([`crate::history`]).
     /// Из поиска такой документ выпадает сам: пути к нему нет.
+    /// Ниже по дереву без имени — то же самое.
     pub fn is_gone(&self, oid: u64) -> bool {
-        self.docs.get(&oid).is_some_and(|doc| doc.parent == OID_DEFECTS)
+        self.above(oid).skip(1).any(|at| at == OID_DEFECTS)
+    }
+
+    /// Лежит ли объект под каталогом `top`, или он сам и есть.
+    pub fn is_under(&self, oid: u64, top: u64) -> bool {
+        self.above(oid).any(|at| at == top)
+    }
+
+    /// Объект и каталоги над ним.
+    pub(crate) fn above(&self, oid: u64) -> impl Iterator<Item = u64> + '_ {
+        core::iter::successors(Some(oid), |at| self.docs.get(at).map(|doc| doc.parent)).take(self.docs.len() + 2)
     }
 
     /// Снимок состояния.

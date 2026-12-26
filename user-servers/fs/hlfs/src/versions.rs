@@ -16,7 +16,7 @@ use crate::format::extent::Extent;
 use crate::format::head::Head;
 use crate::format::kv::Key;
 use crate::format::objects::ObjEntry;
-use crate::format::version::{LineRec, VersionRec};
+use crate::format::version::{valid_label, LineRec, VersionRec};
 use crate::history::line_key;
 use crate::volume::{HeadRef, Volume};
 use alloc::boxed::Box;
@@ -35,6 +35,8 @@ pub struct Version {
     pub size: u64,
     /// Сохранена по просьбе, а не сама.
     pub pinned: bool,
+    /// Метка, пусто — её нет.
+    pub label: Vec<u8>,
 }
 
 /// Где лежит состояние документа.
@@ -191,7 +193,7 @@ impl<D: BlockDevice> Volume<D> {
                 true => Ok(None),
                 false => self.kv_get(version_key(oid, ver.wrapping_add(1))),
             };
-            match readable.and_then(|_| self.mutate(|v| v.freeze(oid, 0))) {
+            match readable.and_then(|_| self.mutate(|v| v.freeze(oid, 0, &[]))) {
                 Ok(no) => ver = no,
                 Err(HlfsError::Corrupt(_)) if alone || self.grouped => self.unkept += 1,
                 Err(e) => return Err(e),
@@ -202,12 +204,12 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Нынешнее состояние — версия; возвращает её номер.
-    fn freeze(&mut self, oid: u64, flags: u32) -> HlfsResult<u32> {
+    fn freeze(&mut self, oid: u64, flags: u32, label: &[u8]) -> HlfsResult<u32> {
         let mut head = self.head_for_write(oid)?;
         // Номеру хватит места и в документе.
         head.ver_base.checked_add(head.ver_cur).and_then(|n| n.checked_add(2)).ok_or(HlfsError::Range)?;
         let no = head.ver_cur + 1;
-        let rec = VersionRec { time: self.wall_ns, age: self.ledger.age, mtime: head.mtime, size: head.size, lba: head.self_lba, gen: head.gen, flags };
+        let rec = VersionRec { time: self.wall_ns, age: self.ledger.age, mtime: head.mtime, size: head.size, lba: head.self_lba, gen: head.gen, flags, label: label.to_vec() };
         self.kv_put(version_key(oid, no), &rec.pack())?;
         self.hold(&mut head, 1);
         if flags & VER_PINNED != 0 {
@@ -226,17 +228,38 @@ impl<D: BlockDevice> Volume<D> {
     /// Сохранить нынешнее содержимое по просьбе. Не менялось с прошлой
     /// версии — она и есть искомая.
     pub fn keep(&mut self, oid: u64) -> HlfsResult<u32> {
+        self.keep_as(oid, &[])
+    }
+
+    /// [`Volume::keep`] с меткой; пустая оставляет прежнюю, если она была. Двух
+    /// одинаковых у документа не бывает: по метке находят одно состояние.
+    pub fn keep_as(&mut self, oid: u64, label: &[u8]) -> HlfsResult<u32> {
         self.guard_user_file(oid)?;
         self.changeable(oid)?;
+        if !(label.is_empty() || valid_label(label)) {
+            return Err(HlfsError::Inval("метка: до 64 байт, не с цифры, без пробелов и знаков ; / *".into()));
+        }
         self.settle(oid)?;
+        if !label.is_empty() {
+            let same = match &*self.load_head(&self.entry_of(oid)?)? {
+                HeadRef::Full(h) if h.ver_last != 0 && h.gen == h.ver_gen => Some(h.ver_base + h.ver_last),
+                _ => None,
+            };
+            if self.versions(oid)?.iter().any(|v| v.label == label && Some(v.no) != same) {
+                return Err(HlfsError::Exists);
+            }
+        }
         self.kv_create()?;
         self.mutate(|v| {
             let mut head = v.head_for_write(oid)?;
             if head.ver_last == 0 || head.gen != head.ver_gen {
-                return Ok(head.ver_base + v.freeze(oid, VER_PINNED)?);
+                return Ok(head.ver_base + v.freeze(oid, VER_PINNED, label)?);
             }
             let mut rec = v.version_rec(oid, head.ver_last)?;
             rec.flags |= VER_PINNED;
+            if !label.is_empty() {
+                rec.label = label.to_vec();
+            }
             v.kv_put(version_key(oid, head.ver_last), &rec.pack())?;
             v.pin(&mut head);
             v.write_head(&head);
@@ -244,7 +267,48 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
+    /// Версия больше не закреплена и стареет вместе с остальными; метка
+    /// уходит тоже.
+    pub fn unkeep(&mut self, oid: u64, no: u32) -> HlfsResult<()> {
+        let Found::Version(oid, no) = self.find(oid, no)? else { return Ok(()) };
+        self.mutate(|v| {
+            let mut rec = v.version_rec(oid, no)?;
+            (rec.flags, rec.label) = (rec.flags & !VER_PINNED, Vec::new());
+            v.kv_put(version_key(oid, no), &rec.pack())?;
+            v.unpin_last(oid)
+        })
+    }
+
+    /// Закреплённых версий у файла могло не остаться.
+    fn unpin_last(&mut self, oid: u64) -> HlfsResult<()> {
+        let mut head = self.head_for_write(oid)?;
+        if head.pinned() && !self.version_recs(oid)?.iter().any(|(_, r)| r.flags & (VER_PINNED | VER_DYING) == VER_PINNED) {
+            self.unpin(&mut head)?;
+            self.write_head(&head);
+        }
+        Ok(())
+    }
+
     // ---- Чтение ------------------------------------------------------------------
+
+    /// Состояние, названное после `;`: номер, `0` — нынешнее, `-K` — на K
+    /// раньше него среди сохранившихся, иначе — метка. `None` — нынешнее.
+    pub fn which(&mut self, oid: u64, named: &str) -> HlfsResult<Option<u32>> {
+        let all = self.versions(oid)?;
+        let found = match named.parse::<i64>() {
+            Ok(0) => return Ok(None),
+            Ok(back) if back < 0 => usize::try_from(back.unsigned_abs()).ok().and_then(|back| all.len().checked_sub(back)).map(|at| all[at].no),
+            Ok(no) if no == i64::from(self.load_head(&self.entry_of(oid)?)?.number()?) => return Ok(None),
+            Ok(no) => all.iter().map(|v| v.no).find(|&at| i64::from(at) == no),
+            Err(_) => all.iter().find(|v| !v.label.is_empty() && v.label == named.as_bytes()).map(|v| v.no),
+        };
+        found.map(Some).ok_or(HlfsError::Noent)
+    }
+
+    /// Номер, под которым числится нынешнее содержимое файла.
+    pub fn number(&mut self, oid: u64) -> HlfsResult<u32> {
+        self.load_head(&self.entry_of(oid)?)?.number()
+    }
 
     /// Записи о версиях файла, ранние первыми, — и о тех, что удаляются.
     pub(crate) fn version_recs(&mut self, oid: u64) -> HlfsResult<Vec<(u32, VersionRec)>> {
@@ -326,7 +390,7 @@ impl<D: BlockDevice> Volume<D> {
     /// Состояние, которое было последним у прежнего файла документа.
     fn state(&mut self, no: u32, rec: &LineRec) -> HlfsResult<Version> {
         let st = self.stat_stored(rec.oid)?;
-        Ok(Version { no, time: rec.time, mtime: st.mtime, size: st.size, pinned: false })
+        Ok(Version { no, time: rec.time, mtime: st.mtime, size: st.size, pinned: false, label: Vec::new() })
     }
 
     /// Где состояние `no` документа.
@@ -383,13 +447,31 @@ impl<D: BlockDevice> Volume<D> {
             }
             Found::File(line, rec) => {
                 if self.has_versions(rec.oid)? {
-                    return Err(HlfsError::Inval("сначала — более ранние версии того же файла".into()));
+                    return Err(HlfsError::Held);
                 }
                 self.purge_state(line, no)?;
             }
         }
         self.bury();
         Ok(())
+    }
+
+    /// Уничтожить прежние состояния документа, ранние первыми и не больше
+    /// `most`; возвращает, сколько ещё осталось. Закреплённые остаются, а с
+    /// ними — и содержимое прежнего файла, у которого есть такая версия.
+    pub fn forget(&mut self, oid: u64, most: usize) -> HlfsResult<usize> {
+        let mut left = self.versions(oid)?;
+        left.retain(|v| !v.pinned);
+        let (mut done, mut left) = (0, left.into_iter());
+        while done < most {
+            let Some(v) = left.next() else { break };
+            match self.drop_version(oid, v.no) {
+                Ok(()) => done += 1,
+                Err(HlfsError::Held) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(left.len())
     }
 
     /// Пометить версию удалённой.
@@ -577,6 +659,13 @@ impl<D: BlockDevice> Volume<D> {
 
 impl Version {
     fn new(no: u32, rec: &VersionRec) -> Version {
-        Version { no, time: rec.time, mtime: rec.mtime, size: rec.size, pinned: rec.flags & VER_PINNED != 0 }
+        Version {
+            no,
+            time: rec.time,
+            mtime: rec.mtime,
+            size: rec.size,
+            pinned: rec.flags & VER_PINNED != 0,
+            label: rec.label.clone(),
+        }
     }
 }

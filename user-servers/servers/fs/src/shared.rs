@@ -286,6 +286,9 @@ impl FsBackend for SharedBackend {
     fn native_forks(&self) -> bool {
         self.0.lock().native_forks()
     }
+    fn carries_forks(&self) -> bool {
+        self.0.lock().carries_forks()
+    }
     fn xattr_get(&self, node: NodeId, name: &str) -> Result<Vec<u8>, FsError> {
         self.0.lock().xattr_get(node, name)
     }

@@ -2185,7 +2185,7 @@ impl Vfs {
         let parent = self.walk_backend_checked(backend, &comps, scoped)?;
         Self::require_directory(self.backends[backend].as_ref(), parent, scoped)?;
         let parent_generation = self.generation_of(backend, parent)?;
-        let emulated = !self.backends[backend].native_forks();
+        let emulated = self.moves_forks(backend);
         if emulated {
             // A directory that holds nothing but its entries' fork
             // home is empty to every client: the home goes first.
@@ -2448,7 +2448,7 @@ impl Vfs {
             .ok_or(FS_E_NOT_FOUND)?
             .rename(old_node, old_name, new_node, new_name, now_ms)
             .map_err(|e| e.status())?;
-        if !self.backends[old_backend].native_forks() && (old_node, old_name) != (new_node, new_name) {
+        if self.moves_forks(old_backend) && (old_node, old_name) != (new_node, new_name) {
             self.move_entry_forks(old_backend, old_node, old_name, new_node, new_name, now_ms);
         }
         // The event plane rides AFTER the move: one RENAME per affected
@@ -2958,6 +2958,11 @@ impl Vfs {
         let b = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
         let forks = b.lookup(parent, FORK_DIR).map_err(|_| FS_E_NOATTR)?;
         b.lookup(forks, &name).map_err(|_| FS_E_NOATTR)
+    }
+
+    /// Whether an entry's emulated forks follow it by the core's hand.
+    fn moves_forks(&self, backend: usize) -> bool {
+        self.backends.get(backend).is_some_and(|b| !b.native_forks() && !b.carries_forks())
     }
 
     fn check_fork_name(name: &str) -> Result<(), u64> {

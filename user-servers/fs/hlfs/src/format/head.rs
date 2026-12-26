@@ -193,9 +193,11 @@ impl Head {
                 "head @{at_lba}: oid {oid} != expected {expect_oid}"
             )));
         }
-        // 160 — автор, этап Г (§4.6): пока нули.
         check_zero(&buf[144..148], "head rsv")?;
-        check_zero(&buf[154..HEAD_DEAD.start], "head rsv (author)")?;
+        // 160..176 — автор состояния (§4.6). Здесь он ещё не пишется, но том,
+        // где его запишет следующая версия, этой читать и править можно:
+        // после правки он нули, то есть «неизвестен».
+        check_zero(&buf[154..160], "head rsv")?;
         let (ver_cur, ver_last, dead_root) = (get_u32(buf, 44), get_u32(buf, 100), get_u64(buf, 136));
         let dead_n = usize::from(get_u16(buf, 152));
         if dead_n > DEAD_INLINE || ver_last > ver_cur || (ver_last == 0 && (dead_n > 0 || dead_root != 0)) {
@@ -549,5 +551,32 @@ impl Hlp1Block {
             bitmap,
             slots,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_versions_author_is_not_corruption() {
+        let packed = |head: &Head| {
+            let mut block = [0; BLK];
+            head.pack_into(&mut block);
+            block
+        };
+        let mut head = Head::new_dir(40, 1);
+        head.self_lba = 7;
+        let mut block = packed(&head);
+        let with = |at: usize, block: &mut [u8; BLK]| {
+            block[at] = 1;
+            crate::format::seal_crc(&mut block[..]);
+        };
+        with(160, &mut block);
+        with(175, &mut block);
+        let head = Head::parse(&block, 7, 40).unwrap();
+        assert!(packed(&head)[160..176].iter().all(|&b| b == 0), "unknown after a change");
+        with(159, &mut block);
+        assert!(Head::parse(&block, 7, 40).is_err());
     }
 }

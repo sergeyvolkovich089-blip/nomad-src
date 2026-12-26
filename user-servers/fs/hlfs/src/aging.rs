@@ -19,6 +19,7 @@ use crate::err::{HlfsError, HlfsResult};
 use crate::format::kv::Key;
 use crate::format::version::{GoneRec, LineRec, VersionRec};
 use crate::history::{gone_key, line_key};
+use crate::tree::Count;
 use crate::versions::version_key;
 use crate::volume::Volume;
 use alloc::collections::BinaryHeap;
@@ -32,6 +33,8 @@ pub const KEEP_DAYS: u64 = 30;
 /// Записей дерева за один вызов [`Volume::tidy`] и удалений в нём.
 const PIECE: usize = 256;
 const DROPS: usize = 16;
+/// Объектов удалённого дерева, которые [`Volume::tidy`] считает за раз.
+const COUNT: usize = 128;
 /// Самых старых состояний, которые помнят между вытеснениями: шестьдесят
 /// четвёртая доля всех, чтобы проходов по дереву хватало таких же немногих,
 /// сколько бы истории ни было.
@@ -75,6 +78,14 @@ pub(crate) struct Aging {
     marked: Vec<u64>,
     /// Объект, который как раз возвращают из корзины.
     pub(crate) spared: u64,
+    /// [`Volume::bury`] сделал свою часть, но не всё.
+    pub(crate) unburied: bool,
+    /// Деревья корзины, чьи блоки ещё не посчитаны, и начатый подсчёт
+    /// последнего.
+    pub(crate) uncounted: Vec<(u64, u64)>,
+    count: Option<Count>,
+    /// Деревья, оставшиеся с прошлого монтирования, уже искали.
+    looked: bool,
 }
 
 /// Состояние возраста `age` отжило: `next` — следующее в том же документе.
@@ -101,7 +112,7 @@ fn item_of(key: Key, value: &[u8]) -> HlfsResult<Option<(u64, Item, bool)>> {
         KV_LINE => Some((LineRec::parse(value)?.age, Item::State { line: key.a, no: no()? }, false)),
         KV_GONE => {
             let rec = GoneRec::parse(value)?;
-            Some((rec.age, Item::Gone { dir: key.a, oid: key.seq }, rec.held))
+            Some((rec.age, Item::Gone { dir: key.a, oid: key.seq }, rec.pinned() != 0))
         }
         _ => None,
     })
@@ -122,9 +133,16 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Через сколько нс пора снова звать [`Self::tidy`]: проход — после
     /// монтирования, затем раз в сутки, а если история растёт — раз в час.
-    /// `None` — стареть нечему.
+    /// Недоделанное удаление и непосчитанное дерево не ждут. `None` — делать
+    /// нечего.
     pub fn tidy_due(&self) -> Option<u64> {
-        if self.ledger.kept == 0 || self.poisoned || self.grouped {
+        if self.poisoned || self.grouped {
+            return None;
+        }
+        if self.aging.unburied || !self.aging.uncounted.is_empty() {
+            return Some(0);
+        }
+        if self.ledger.kept == 0 {
             return None;
         }
         let Some(last) = self.aging.last.filter(|_| self.aging.pass.is_none()) else { return Some(0) };
@@ -138,13 +156,29 @@ impl<D: BlockDevice> Volume<D> {
         if self.tidy_due() != Some(0) {
             return Ok(false);
         }
+        if self.aging.unburied {
+            self.bury();
+            return Ok(true);
+        }
+        if let Some(&(dir, oid)) = self.aging.uncounted.last() {
+            let r = self.count_tree(dir, oid, COUNT);
+            if !matches!(r, Ok(false)) {
+                self.aging.uncounted.pop();
+                self.aging.count = None;
+            }
+            // Испорченное не посчитать: оно уйдёт по сроку.
+            return match r {
+                Err(HlfsError::Corrupt(_) | HlfsError::Noent) | Ok(_) => Ok(true),
+                Err(e) => Err(e),
+            };
+        }
         let from = self.aging.pass.take().unwrap_or_else(|| {
             (self.aging.last, self.aging.grew) = (Some(self.ledger.age), false);
             Key { kind: 0, a: 0, seq: 0 }
         });
         let r = self.tidy_from(from);
         self.bury_marked();
-        r
+        Ok(r? || self.tidy_due() == Some(0))
     }
 
     fn tidy_from(&mut self, from: Key) -> HlfsResult<bool> {
@@ -156,6 +190,11 @@ impl<D: BlockDevice> Volume<D> {
                 return Ok(true);
             }
             let Some((age, item, stays)) = item_of(*key, value)? else { continue };
+            if let Item::Gone { dir, oid } = item {
+                if GoneRec::parse(value)?.uncounted && !self.aging.uncounted.contains(&(dir, oid)) {
+                    self.aging.uncounted.push((dir, oid));
+                }
+            }
             // Срок в корзине один для всех.
             if (!stays || matches!(item, Item::Gone { .. })) && self.is_outlived(age, item, recs.get(i + 1))? {
                 drops += 1;
@@ -163,6 +202,55 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok(false)
+    }
+
+    /// Ушедшее в корзину из каталога `dir` посчитают в простое, если это
+    /// дерево.
+    pub(crate) fn count_later(&mut self, dir: u64, oid: u64) {
+        if self.dir_entry_count(oid).is_ok_and(|n| n != 0) {
+            self.aging.uncounted.push((dir, oid));
+        }
+    }
+
+    /// Кусок подсчёта дерева в корзине; `true` — его блоки в записи и в книге.
+    fn count_tree(&mut self, dir: u64, oid: u64, most: usize) -> HlfsResult<bool> {
+        let rec = self.kv_get(gone_key(dir, oid))?.map(|value| GoneRec::parse(&value)).transpose()?;
+        // Его вернули или уничтожили.
+        let Some(rec) = rec.filter(|rec| rec.uncounted) else { return Ok(true) };
+        let mut count = self.aging.count.take().unwrap_or_else(|| Count::of([oid, rec.forks]));
+        let whole = self.count_on(&mut count, most)?;
+        if whole {
+            let new = GoneRec { blocks: count.blocks, held: count.held, uncounted: false, ..rec.clone() };
+            self.mutate(|v| {
+                v.kv_put(gone_key(dir, oid), &new.pack())?;
+                v.book(new.blocks as i64 - rec.blocks as i64, new.pinned() as i64 - rec.pinned() as i64);
+                Ok(())
+            })?;
+        }
+        self.aging.count = Some(count);
+        Ok(whole)
+    }
+
+    /// Операции не хватает места, а в корзине лежат непосчитанные деревья: они
+    /// уступают его, как всё остальное, но сперва их надо посчитать. `true` —
+    /// такие были.
+    pub(crate) fn count_trees(&mut self) -> HlfsResult<bool> {
+        if self.grouped || self.settling || self.aging.busy {
+            return Ok(false);
+        }
+        if !core::mem::replace(&mut self.aging.looked, true) {
+            let all = self.trash(None).unwrap_or_default();
+            self.aging.uncounted = all.into_iter().filter(|gone| gone.blocks.is_none()).map(|gone| (gone.dir, gone.oid)).collect();
+            self.aging.count = None;
+        }
+        let mut any = false;
+        let busy = core::mem::replace(&mut self.aging.busy, true);
+        while let Some((dir, oid)) = self.aging.uncounted.pop() {
+            any |= self.count_tree(dir, oid, usize::MAX).is_ok();
+            self.aging.count = None;
+        }
+        self.aging.busy = busy;
+        Ok(any)
     }
 
     /// Проход целиком и сейчас (утилиты).
@@ -227,6 +315,11 @@ impl<D: BlockDevice> Volume<D> {
     /// нечего. Свободными блоки станут на checkpoint.
     pub(crate) fn evict(&mut self, round: u32) -> HlfsResult<bool> {
         let (want, most) = (self.portion(round), ROUND << round.min(32));
+        if self.aging.unburied {
+            // Место уже отдано, осталось его освободить.
+            self.bury();
+            return Ok(true);
+        }
         let was = self.ledger.kept;
         // Освобождено; сколько могут дать помеченные версии, и сколько их.
         let (mut freed, mut items) = (0, 0);
@@ -345,7 +438,7 @@ impl<D: BlockDevice> Volume<D> {
                 self.bury_marked();
             }
             Item::Gone { oid, .. } if oid == self.aging.spared => {}
-            Item::Gone { dir, oid } => self.purge(dir, oid)?,
+            Item::Gone { dir, oid } => self.purge_one(dir, oid)?,
         }
         Ok(0)
     }

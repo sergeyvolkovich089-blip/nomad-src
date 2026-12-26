@@ -119,6 +119,9 @@ impl<D: BlockDevice> HlfsBackend<D> {
     fn hlfs_err(e: HlfsError) -> FsError {
         match e {
             HlfsError::Noent => FsError::NoFile,
+            HlfsError::Exists => FsError::Exists,
+            HlfsError::NotEmpty => FsError::DirNotEmpty,
+            HlfsError::Held => FsError::Held,
             HlfsError::NotDir => FsError::NotDir,
             HlfsError::IsDir => FsError::NotFile,
             // Inval: a malformed argument; Range: past the object's end
@@ -143,8 +146,7 @@ impl<D: BlockDevice> HlfsBackend<D> {
     /// The name check the trait contract calls defence in depth: the
     /// core already validated the component upstream, the backing
     /// re-checks (the same rule ConstFs applies — a malformed name is
-    /// a BadPath, never a walk surprise). hlfs's own `;`-version
-    /// grammar (M3) refuses past this as Unsupported.
+    /// a BadPath, never a walk surprise).
     fn check_name(name: &str) -> Result<(), FsError> {
         if !fs::valid_component(name) {
             return Err(FsError::BadPath);
@@ -506,6 +508,10 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
 
     fn group_abort(&mut self) {
         self.vol.borrow_mut().group_abort();
+    }
+
+    fn carries_forks(&self) -> bool {
+        true
     }
 
     /// SEARCH (v10): the volume's term index (0.4 §13) — always exact
@@ -1250,11 +1256,11 @@ mod tests {
         let words = fs::batch_read_entry(bytes, 0).unwrap();
         assert_eq!(
             [words[0], words[1]],
-            [21, fs::FS_E_BAD_PATH],
+            [21, fs::FS_E_EXISTS],
             "the first entry answers the failure's word (atomic)"
         );
         let words = fs::batch_read_entry(bytes, 1).unwrap();
-        assert_eq!([words[0], words[1]], [22, fs::FS_E_BAD_PATH]);
+        assert_eq!([words[0], words[1]], [22, fs::FS_E_EXISTS]);
         // g3 never happened; g1/g2 untouched.
         assert_eq!(open_inline(&mut srv, 7, "/g3").status, fs::FS_E_NOT_FOUND);
         assert_eq!(open_inline(&mut srv, 7, "/g1").status, fs::FS_OK);

@@ -152,6 +152,9 @@ pub enum FsError {
     /// page budget, plan #15): the backing is fine, the *server*
     /// refuses to spend another page right now.
     Busy,
+    /// Something else holds the node; it goes first (HLFS: a former file
+    /// of a document whose own older versions are still there).
+    Held,
     /// No such attribute (v4, the attribute plane): a named attribute
     /// the node does not carry — the POSIX `ENODATA` word.
     NoAttr,
@@ -171,7 +174,7 @@ impl FsError {
             FsError::ReadOnly => FS_E_READ_ONLY,
             FsError::Unsupported => FS_E_UNSUPPORTED,
             FsError::NoSpace => FS_E_NOSPC,
-            FsError::Busy => FS_E_BUSY,
+            FsError::Busy | FsError::Held => FS_E_BUSY,
             FsError::NoAttr => FS_E_NOATTR,
         }
     }
@@ -563,6 +566,15 @@ pub trait FsBackend {
     /// them, the boot module tree) gets them from the core: a hidden
     /// `.forks/<file>/<fork>` tree beside the file (server.rs).
     fn native_forks(&self) -> bool {
+        false
+    }
+
+    /// Whether the backing moves that hidden tree along itself: a rename or
+    /// a removal of an entry takes its `.forks/<file>` with it in the same
+    /// transaction, and a directory that holds nothing else is empty. The
+    /// core then only reads and writes the forks. (HLFS: a trashed file must
+    /// come back with its label.)
+    fn carries_forks(&self) -> bool {
         false
     }
 

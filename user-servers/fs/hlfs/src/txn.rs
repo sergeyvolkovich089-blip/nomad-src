@@ -205,6 +205,9 @@ impl<D: BlockDevice> Volume<D> {
             self.checkpoint(SB_DIRTY)?;
             r = self.attempt(&mut op);
         }
+        if matches!(r, Err(HlfsError::NoSpace)) && !self.ring_short && self.count_trees()? {
+            r = self.attempt(&mut op);
+        }
         let mut round = 0;
         while matches!(r, Err(HlfsError::NoSpace)) && self.may_evict() {
             let found = self.evict(round)?;

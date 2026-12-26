@@ -559,8 +559,10 @@ fn check_allocator<D: BlockDevice>(vol: &mut Volume<D>, rep: &mut FsckReport) {
     // Инвариант I7: одна ссылка (родитель, имя) на живой объект.
     let mut links: Vec<u64> = Vec::new();
     for e in vol.obj_table().to_vec() {
-        if e.kind == KIND_DIR as u8 {
-            if let Ok(es) = vol.readdir(e.oid) {
+        // Каталог без имени ещё держит то, чего не отпустил.
+        let dying = e.kind == KIND_DYING as u8 && vol.load_head(&e).is_ok_and(|hr| hr.kind() == KIND_DIR);
+        if e.kind == KIND_DIR as u8 || dying {
+            if let Ok(es) = vol.entries_of(&e) {
                 links.extend(es.iter().map(|x| x.oid));
             }
         }
@@ -583,7 +585,7 @@ fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], n
     let mut lines: BTreeSet<u64> = BTreeSet::new();
     let mut pinned_lines: BTreeSet<u64> = BTreeSet::new();
     for (key, value) in recs {
-        let mut held = false;
+        let mut gone = None;
         let of = match key.kind {
             KV_VERSION | KV_RULE => {
                 if vol.obj_index(key.a).is_none() {
@@ -592,8 +594,9 @@ fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], n
                 continue;
             }
             KV_GONE => GoneRec::parse(value).map(|r| {
-                held = r.held;
-                (key.seq, r.kind, r.blocks)
+                let of = (key.seq, r.kind, r.blocks);
+                gone = Some(r);
+                of
             }),
             KV_LINE => {
                 lines.insert(key.a);
@@ -616,14 +619,24 @@ fn check_history<D: BlockDevice>(vol: &mut Volume<D>, recs: &[(Key, Vec<u8>)], n
                 pinned += blocks;
                 pinned_lines.insert(key.a);
             }
-            if key.kind == KV_GONE {
-                pinned += if held { blocks } else { 0 };
-                // Наоборот бывает: закреплённую версию удалили уже из корзины.
-                if hr.holds() && !held {
-                    return bad(format!("объект {oid} хранит закреплённое, а запись о нём не знает"));
+            let mut now = vol.blocks_of(&oe)?;
+            if let Some(rec) = &gone {
+                pinned += rec.pinned();
+                if rec.forks != 0 {
+                    if nameless.insert(rec.forks, *key).is_some() || named.binary_search(&rec.forks).is_ok() {
+                        return bad(format!("форки {} объекта {oid} — ещё чьи-то", rec.forks));
+                    }
+                    vol.entry_of(rec.forks)?;
+                }
+                if !rec.uncounted {
+                    let (all, holds) = vol.tree_cost([oid, rec.forks])?;
+                    now = all;
+                    // Наоборот бывает: закреплённую версию удалили уже из корзины.
+                    if holds && !rec.held {
+                        return bad(format!("объект {oid} хранит закреплённое, а запись о нём не знает"));
+                    }
                 }
             }
-            let now = vol.blocks_of(&oe)?;
             if (oe.kind, now) != (kind, blocks) {
                 return bad(format!("объект {oid} вида {}, блоков {now}, а в записи — {kind} и {blocks}", oe.kind));
             }
