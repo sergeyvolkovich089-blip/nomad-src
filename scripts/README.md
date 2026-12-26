@@ -61,6 +61,17 @@ Cargo, запущенный вручную в `kernel/` и `user-servers/`, пи
 
 Имя команды, драйвера или порта, которого нет в каталоге, — ошибка до начала сборки. Чтобы добавить команду, опишите её в `build/components.toml` и впишите имя в профиль.
 
+## Рабочий стол
+
+Профиль `desktop` запускает GiraffaDesktop вместо консоли. Его исходники — форк в отдельном репозитории `GiraffaDesktop-nomad`, который лежит рядом с этим (`tree` в `user-servers/ports/giraffa/recipe.toml`). Правки в форке подхватывает следующая сборка.
+
+```sh
+python3 scripts/build.py image --profile desktop
+python3 scripts/debug.py run --profile desktop --cpus 4 --memory 2048 --window --usb-kbd --qemu "-device usb-mouse,bus=xhci.0"
+```
+
+Что уже работает и чего ещё нет — в [DISPLAY.md](../user-servers/DISPLAY.md), §11.
+
 ## Сетевой профиль
 
 Профиль от `netcfg` передаётся через `--net-profile`. Скопируйте файл из гостя на машину сборки или создайте текстовый файл с одной строкой `dhcp` либо `static 10.0.2.20/24 10.0.2.2 10.0.2.3`. Шлюз и DNS можно опустить, указав `-` в соответствующем поле.

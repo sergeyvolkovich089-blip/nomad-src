@@ -1,0 +1,20 @@
+description = "GiraffaDesktop: графическая сессия поверх srv-display и srv-input (DISPLAY.md §11)"
+inherits = "base"
+
+boot = [
+    { name = "ps2", role = "platform:PNP0303", priority = 115, image = "drv-ps2" },
+    { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
+    { name = "input", role = "input", priority = 112, image = "srv-input" },
+    { name = "display", role = "display", priority = 101, image = "srv-display" },
+    { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
+    { name = "compositor", role = "compositor", priority = 100, image = "giraffa" },
+]
+
+drivers = ["gpu"]
+
+# Themes, fonts and settings. In memory: the image starts from any medium.
+[root]
+in_memory = true
+size_mib = 64
+dirs = ["system/configs", "home/giraffa"]
+files = { "system/configs/session.nsh" = "profiles/files/session.nsh" }

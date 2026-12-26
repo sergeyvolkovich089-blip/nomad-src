@@ -1,0 +1,40 @@
+# GiraffaDesktop: the graphical session (DISPLAY.md §11). srv-init starts it in
+# the `compositor` role from the boot pack, so it needs no manifest of an app.
+version = "0.1"
+prefix = "system/giraffa"
+grants = []
+files = ["giraffa-desktop"]
+tools = ["cmake", "ninja", "c++"]
+source = []
+sdk = ["libc++.a", "libnomad.a"]
+prepare = []
+# The Nomad fork, a repository of its own next to this one. Its branch `nomad`
+# takes the changes of the original by merge.
+tree = "../GiraffaDesktop-nomad"
+
+# On the root volume, under the prefix: what the program looks for there.
+[data]
+"config/session.conf" = "config/session-nomad.conf"
+"themes" = "themes"
+"share" = "share"
+"fonts/Roboto-Regular.ttf" = "extern/nanovg/example/Roboto-Regular.ttf"
+"fonts/Roboto-Bold.ttf" = "extern/nanovg/example/Roboto-Bold.ttf"
+"fonts/Roboto-Light.ttf" = "extern/nanovg/example/Roboto-Light.ttf"
+
+# The code generator of the FlatBuffers schemas runs on this machine.
+[[build]]
+run = '''
+cmake -S "$TREE/extern/flatbuffers" -B flatc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=c++ \
+    -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_INSTALL=OFF -DFLATBUFFERS_BUILD_FLATLIB=OFF
+cmake --build flatc --target flatc --parallel "$JOBS"
+'''
+
+[[build]]
+run = '''
+cmake -S "$TREE" -B desktop -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$TREE/cmake/nomad.cmake" -DNOMAD_SDK="$NOMAD_SDK" \
+    -DGIRAFFA_HOST_FLATC="$PWD/flatc/flatc" -DGIRAFFA_BUILD_TESTS=OFF
+cmake --build desktop --target window_manager --parallel "$JOBS"
+cp desktop/display/window_manager/window_manager "$DEST/giraffa-desktop"
+'''
