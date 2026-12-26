@@ -1,3 +1,4 @@
+#include "files.h"
 #include "utils.h"
 #include "sha256.h"
 
@@ -19,11 +20,6 @@
 
 /* The file client lives in libnomad-c (nomad/fsc.h). */
 
-struct path_parts {
-    size_t parent_len;
-    const char *name;
-};
-
 static const char *status_text(uint64_t status) {
     switch (status) {
     case NM_FS_E_NOT_FOUND: return "not found";
@@ -42,18 +38,19 @@ static const char *status_text(uint64_t status) {
     case NM_FS_E_NOATTR: return "no such fork";
     case NM_FS_E_HANDLES: return "too many open files";
     case NM_FS_E_NFILE: return "too many open files in system";
+    case NM_FS_E_XDEV: return "another filesystem";
     default: return "filesystem I/O error";
     }
 }
 
-static int report(struct pad *out, const char *cmd, const char *path, uint64_t status) {
+int fs_report(struct pad *out, const char *cmd, const char *path, uint64_t status) {
     if (status == NM_FS_OK)
         return 0;
     pad_text(out, PAD_ERROR, "%s: %s: %s", cmd, path, status_text(status));
     return 1;
 }
 
-static int usage(struct pad *out, const char *syntax) {
+int fs_usage(struct pad *out, const char *syntax) {
     pad_text(out, PAD_ERROR, "usage: %s", syntax);
     return 2;
 }
@@ -65,7 +62,7 @@ static uint64_t le64(const void *p) {
     return value;
 }
 
-static int fs_connect(struct nm_fs *fs, struct pad *out, const char *cmd) {
+int fs_connect(struct nm_fs *fs, struct pad *out, const char *cmd) {
     if (nm_fs_connect(fs, FS_RING_VA) == 0)
         return 0;
     pad_text(out, PAD_ERROR, "%s: cannot connect to filesystem", cmd);
@@ -89,38 +86,36 @@ static void close_file(struct nm_fs *fs, uint64_t handle) {
     nm_fs_close(fs, handle);
 }
 
-/* Paths start at the session root. A relative path is taken from the
- * working directory the launcher passed in PWD (the root without one). */
-static uint64_t open_file(struct nm_fs *fs, const char *path, size_t len, uint64_t *handle) {
+uint64_t fs_open(struct nm_fs *fs, const char *path, size_t len, uint64_t *handle) {
     return nm_fs_open(fs, getenv("PWD"), path, len, handle);
 }
 
 static uint64_t open_path(struct nm_fs *fs, const char *path, uint64_t *handle) {
-    return open_file(fs, path, strlen(path), handle);
+    return fs_open(fs, path, strlen(path), handle);
 }
 
-static bool valid_name(const char *name) {
+bool fs_valid_name(const char *name) {
     return name[0] && strlen(name) <= NM_FS_NAME_MAX && !strchr(name, '/') &&
            strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
 }
 
-static uint64_t split_path(const char *path, struct path_parts *parts) {
+uint64_t fs_split_path(const char *path, struct path_parts *parts) {
     const char *slash = strrchr(path, '/');
     *parts = (struct path_parts){.parent_len = slash ? (size_t)(slash + 1 - path) : 0,
                                 .name = slash ? slash + 1 : path};
-    return valid_name(parts->name) ? NM_FS_OK : NM_FS_E_BAD_PATH;
+    return fs_valid_name(parts->name) ? NM_FS_OK : NM_FS_E_BAD_PATH;
 }
 
-static uint64_t open_parent(struct nm_fs *fs, const char *path, struct path_parts parts, uint64_t *handle) {
-    return parts.parent_len ? open_file(fs, path, parts.parent_len, handle) : open_path(fs, ".", handle);
+uint64_t fs_open_parent(struct nm_fs *fs, const char *path, struct path_parts parts, uint64_t *handle) {
+    return parts.parent_len ? fs_open(fs, path, parts.parent_len, handle) : open_path(fs, ".", handle);
 }
 
 static uint64_t create(struct nm_fs *fs, const char *path, unsigned kind, uint64_t *handle) {
     struct path_parts parts;
-    uint64_t status = split_path(path, &parts);
+    uint64_t status = fs_split_path(path, &parts);
     uint64_t parent;
     if (status == NM_FS_OK)
-        status = open_parent(fs, path, parts, &parent);
+        status = fs_open_parent(fs, path, parts, &parent);
     if (status != NM_FS_OK)
         return status;
 
@@ -193,7 +188,7 @@ static const char *fork_of(const char *path, size_t *file_len) {
 
 static uint64_t fork_name_to_page(struct nm_fs *fs, const char *name, size_t *name_len) {
     size_t n = strlen(name);
-    if (!valid_name(name))
+    if (!fs_valid_name(name))
         return NM_FS_E_BAD_PATH;
     memcpy(fs->page, name, n + 1);
     *name_len = n;
@@ -220,7 +215,7 @@ static uint64_t fork_get(struct nm_fs *fs, uint64_t file, const char *name, size
 /* XSET from fork_buf. */
 static uint64_t fork_set(struct nm_fs *fs, uint64_t file, const char *name, size_t len) {
     size_t n = strlen(name);
-    if (!valid_name(name))
+    if (!fs_valid_name(name))
         return NM_FS_E_BAD_PATH;
     if (n + 1 + len > PAGE)
         return NM_FS_E_BOUNDS;
@@ -239,7 +234,7 @@ static uint64_t fork_remove(struct nm_fs *fs, uint64_t file, const char *name) {
 
 /* Opens the file part of `path` (`fork` was split off by fork_of). */
 static uint64_t open_fork_file(struct nm_fs *fs, const char *path, size_t file_len, uint64_t *handle) {
-    return open_file(fs, path, file_len, handle);
+    return fs_open(fs, path, file_len, handle);
 }
 
 /* The whole file (at most one page) into fork_buf. */
@@ -352,7 +347,7 @@ static int copy_fork(struct pad *out, const char *src, const char *dst) {
     const char *src_fork = fork_of(src, &src_len);
     const char *dst_fork = fork_of(dst, &dst_len);
     if ((src_fork && !*src_fork) || (dst_fork && !*dst_fork))
-        return report(out, "cpf", src_fork && !*src_fork ? src : dst, NM_FS_E_BAD_PATH);
+        return fs_report(out, "cpf", src_fork && !*src_fork ? src : dst, NM_FS_E_BAD_PATH);
     struct nm_fs fs;
     if (fs_connect(&fs, out, "cpf") != 0)
         return 1;
@@ -387,7 +382,7 @@ static int copy_fork(struct pad *out, const char *src, const char *dst) {
         }
     }
     fs_disconnect(&fs);
-    return report(out, "cpf", failed, status);
+    return fs_report(out, "cpf", failed, status);
 }
 
 /* `mvf a::x b::y` / `chn a::x y`: the fork moves (set, then remove). */
@@ -396,7 +391,7 @@ static int move_fork(struct pad *out, const char *cmd, const char *src, const ch
     const char *src_fork = fork_of(src, &src_len);
     const char *dst_fork = same_file ? dst : fork_of(dst, &dst_len);
     if (!src_fork || !*src_fork || !dst_fork || !*dst_fork)
-        return report(out, cmd, src_fork && *src_fork ? dst : src, NM_FS_E_BAD_PATH);
+        return fs_report(out, cmd, src_fork && *src_fork ? dst : src, NM_FS_E_BAD_PATH);
     if (same_file) {
         dst = src;
         dst_len = src_len;
@@ -426,12 +421,12 @@ static int move_fork(struct pad *out, const char *cmd, const char *src, const ch
         close_file(&fs, from);
     }
     fs_disconnect(&fs);
-    return report(out, cmd, failed, status);
+    return fs_report(out, cmd, failed, status);
 }
 
 int ld(struct pad *out, int argc, char **argv) {
     if (argc > 1)
-        return usage(out, "ld [directory | file::[fork]]");
+        return fs_usage(out, "ld [directory | file::[fork]]");
     const char *path = argc == 1 ? argv[0] : ".";
     struct nm_fs fs;
     if (fs_connect(&fs, out, "ld") != 0)
@@ -445,7 +440,7 @@ int ld(struct pad *out, int argc, char **argv) {
             close_file(&fs, file);
         }
         fs_disconnect(&fs);
-        return report(out, "ld", path, status);
+        return fs_report(out, "ld", path, status);
     }
     uint64_t dir;
     uint64_t status = open_path(&fs, path, &dir);
@@ -474,7 +469,7 @@ int ld(struct pad *out, int argc, char **argv) {
         close_file(&fs, dir);
     }
     fs_disconnect(&fs);
-    return report(out, "ld", path, status);
+    return fs_report(out, "ld", path, status);
 }
 
 static uint64_t show_text_from(struct pad *out, struct nm_fs *fs, uint64_t file, uint64_t offset) {
@@ -515,7 +510,7 @@ static uint64_t show_text_from(struct pad *out, struct nm_fs *fs, uint64_t file,
 
 int catf(struct pad *out, int argc, char **argv) {
     if (argc != 1)
-        return usage(out, "catf file[::fork]");
+        return fs_usage(out, "catf file[::fork]");
     struct nm_fs fs;
     if (fs_connect(&fs, out, "catf") != 0)
         return 1;
@@ -531,7 +526,7 @@ int catf(struct pad *out, int argc, char **argv) {
             close_file(&fs, file);
         }
         fs_disconnect(&fs);
-        return report(out, "catf", argv[0], status);
+        return fs_report(out, "catf", argv[0], status);
     }
     uint64_t file;
     uint64_t status = open_path(&fs, argv[0], &file);
@@ -543,7 +538,7 @@ int catf(struct pad *out, int argc, char **argv) {
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, "catf", argv[0], status);
+    return fs_report(out, "catf", argv[0], status);
 }
 
 /* The data-area copy: a whole area per READ_DATA and WRITE_DATA. */
@@ -635,7 +630,7 @@ static uint64_t copy_file(struct nm_fs *fs, uint64_t from, uint64_t to, bool *wr
 
 int cpf(struct pad *out, int argc, char **argv) {
     if (argc != 2)
-        return usage(out, "cpf source[::fork] destination[::fork]");
+        return fs_usage(out, "cpf source[::fork] destination[::fork]");
     {
         size_t n;
         if (fork_of(argv[0], &n) || fork_of(argv[1], &n))
@@ -673,12 +668,12 @@ int cpf(struct pad *out, int argc, char **argv) {
         close_file(&fs, from);
     }
     fs_disconnect(&fs);
-    return report(out, "cpf", failed_path, status);
+    return fs_report(out, "cpf", failed_path, status);
 }
 
 int crd(struct pad *out, int argc, char **argv) {
     if (argc != 1)
-        return usage(out, "crd directory");
+        return fs_usage(out, "crd directory");
     struct nm_fs fs;
     if (fs_connect(&fs, out, "crd") != 0)
         return 1;
@@ -687,12 +682,12 @@ int crd(struct pad *out, int argc, char **argv) {
     if (status == NM_FS_OK)
         close_file(&fs, dir);
     fs_disconnect(&fs);
-    return report(out, "crd", argv[0], status);
+    return fs_report(out, "crd", argv[0], status);
 }
 
 int dlf(struct pad *out, int argc, char **argv) {
     if (argc != 1)
-        return usage(out, "dlf file[::fork]");
+        return fs_usage(out, "dlf file[::fork]");
     struct nm_fs fs;
     if (fs_connect(&fs, out, "dlf") != 0)
         return 1;
@@ -705,7 +700,7 @@ int dlf(struct pad *out, int argc, char **argv) {
             close_file(&fs, file);
         }
         fs_disconnect(&fs);
-        return report(out, "dlf", argv[0], status);
+        return fs_report(out, "dlf", argv[0], status);
     }
     uint64_t file;
     uint64_t status = open_path(&fs, argv[0], &file);
@@ -720,34 +715,34 @@ int dlf(struct pad *out, int argc, char **argv) {
             close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, "dlf", argv[0], status);
+    return fs_report(out, "dlf", argv[0], status);
 }
 
 static int rename_path(struct pad *out, const char *cmd, const char *old_path, const char *new_path, bool same_dir) {
     struct path_parts old, new;
-    uint64_t status = split_path(old_path, &old);
+    uint64_t status = fs_split_path(old_path, &old);
     if (status != NM_FS_OK)
-        return report(out, cmd, old_path, status);
+        return fs_report(out, cmd, old_path, status);
     if (same_dir) {
         new = (struct path_parts){.parent_len = old.parent_len, .name = new_path};
-        status = valid_name(new.name) ? NM_FS_OK : NM_FS_E_BAD_PATH;
+        status = fs_valid_name(new.name) ? NM_FS_OK : NM_FS_E_BAD_PATH;
     } else {
-        status = split_path(new_path, &new);
+        status = fs_split_path(new_path, &new);
     }
     if (status != NM_FS_OK)
-        return report(out, cmd, new_path, status);
+        return fs_report(out, cmd, new_path, status);
 
     struct nm_fs fs;
     if (fs_connect(&fs, out, cmd) != 0)
         return 1;
     uint64_t from, to;
-    status = open_parent(&fs, old_path, old, &from);
+    status = fs_open_parent(&fs, old_path, old, &from);
     const char *failed_path = old_path;
     if (status == NM_FS_OK) {
         to = from;
         failed_path = new_path;
         if (!same_dir)
-            status = open_parent(&fs, new_path, new, &to);
+            status = fs_open_parent(&fs, new_path, new, &to);
         if (status == NM_FS_OK) {
             strcpy((char *)fs.page, old.name);
             strcpy((char *)fs.page + strlen(old.name) + 1, new.name);
@@ -760,12 +755,12 @@ static int rename_path(struct pad *out, const char *cmd, const char *old_path, c
         close_file(&fs, from);
     }
     fs_disconnect(&fs);
-    return report(out, cmd, failed_path, status);
+    return fs_report(out, cmd, failed_path, status);
 }
 
 int mvf(struct pad *out, int argc, char **argv) {
     if (argc != 2)
-        return usage(out, "mvf source[::fork] destination[::fork]");
+        return fs_usage(out, "mvf source[::fork] destination[::fork]");
     size_t n;
     if (fork_of(argv[0], &n) || fork_of(argv[1], &n))
         return move_fork(out, "mvf", argv[0], argv[1], false);
@@ -774,7 +769,7 @@ int mvf(struct pad *out, int argc, char **argv) {
 
 int chn(struct pad *out, int argc, char **argv) {
     if (argc != 2)
-        return usage(out, "chn path[::fork] new-name");
+        return fs_usage(out, "chn path[::fork] new-name");
     size_t n;
     if (fork_of(argv[0], &n))
         return move_fork(out, "chn", argv[0], argv[1], true);
@@ -783,7 +778,7 @@ int chn(struct pad *out, int argc, char **argv) {
 
 int lvolfs(struct pad *out, int argc, char **argv) {
     if (argc > 1)
-        return usage(out, "lvolfs [path]");
+        return fs_usage(out, "lvolfs [path]");
     const char *path = argc == 1 ? argv[0] : ".";
     struct nm_fs fs;
     if (fs_connect(&fs, out, "lvolfs") != 0)
@@ -814,12 +809,12 @@ int lvolfs(struct pad *out, int argc, char **argv) {
         close_file(&fs, handle);
     }
     fs_disconnect(&fs);
-    return report(out, "lvolfs", path, status);
+    return fs_report(out, "lvolfs", path, status);
 }
 
 int df(struct pad *out, int argc, char **argv) {
     if (argc > 1)
-        return usage(out, "df [PATH]");
+        return fs_usage(out, "df [PATH]");
     const char *path = argc ? argv[0] : "/";
     struct nm_fs fs;
     if (fs_connect(&fs, out, "df") != 0)
@@ -844,7 +839,7 @@ int df(struct pad *out, int argc, char **argv) {
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, "df", path, status);
+    return fs_report(out, "df", path, status);
 }
 
 static uint64_t stat_file(struct nm_fs *fs, uint64_t file) {
@@ -859,7 +854,7 @@ static uint64_t stat_file(struct nm_fs *fs, uint64_t file) {
 
 int nomad_stat(struct pad *out, int argc, char **argv) {
     if (argc != 1)
-        return usage(out, "stat PATH");
+        return fs_usage(out, "stat PATH");
     struct nm_fs fs;
     if (fs_connect(&fs, out, "stat") != 0)
         return 1;
@@ -876,7 +871,7 @@ int nomad_stat(struct pad *out, int argc, char **argv) {
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, "stat", argv[0], status);
+    return fs_report(out, "stat", argv[0], status);
 }
 
 static bool line_args(int argc, char **argv, uint64_t *count, const char **path) {
@@ -928,7 +923,7 @@ int tail(struct pad *out, int argc, char **argv) {
     uint64_t count;
     const char *path;
     if (!line_args(argc, argv, &count, &path))
-        return usage(out, "tail [-n COUNT] FILE");
+        return fs_usage(out, "tail [-n COUNT] FILE");
     struct nm_fs fs;
     if (fs_connect(&fs, out, "tail") != 0)
         return 1;
@@ -939,7 +934,7 @@ int tail(struct pad *out, int argc, char **argv) {
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, "tail", path, status);
+    return fs_report(out, "tail", path, status);
 }
 
 /* srv-log's own volume spelling (its volume_path): the first stick is
@@ -996,7 +991,7 @@ static uint64_t open_active_log(struct nm_fs *fs, uint64_t *file) {
 
 int logread(struct pad *out, int argc, char **argv) {
     if (argc > 1)
-        return usage(out, "logread [FILE]");
+        return fs_usage(out, "logread [FILE]");
     struct nm_fs fs;
     if (fs_connect(&fs, out, "logread") != 0)
         return 1;
@@ -1013,7 +1008,7 @@ int logread(struct pad *out, int argc, char **argv) {
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, "logread", argc ? argv[0] : "nomad.log", status);
+    return fs_report(out, "logread", argc ? argv[0] : "nomad.log", status);
 }
 
 static int read_lines(struct pad *out, const char *command, const char *path,
@@ -1025,7 +1020,7 @@ static int read_lines(struct pad *out, const char *command, const char *path,
     uint64_t status = open_path(&fs, path, &file);
     if (status != NM_FS_OK) {
         fs_disconnect(&fs);
-        report(out, command, path, status);
+        fs_report(out, command, path, status);
         return literal ? 2 : 1;
     }
     char *line = nullptr;
@@ -1077,7 +1072,7 @@ static int read_lines(struct pad *out, const char *command, const char *path,
     close_file(&fs, file);
     fs_disconnect(&fs);
     if (status != NM_FS_OK) {
-        report(out, command, path, status);
+        fs_report(out, command, path, status);
         return literal ? 2 : 1;
     }
     return literal && !matched ? 1 : 0;
@@ -1087,14 +1082,14 @@ int head(struct pad *out, int argc, char **argv) {
     uint64_t count;
     const char *path;
     if (!line_args(argc, argv, &count, &path))
-        return usage(out, "head [-n COUNT] FILE");
+        return fs_usage(out, "head [-n COUNT] FILE");
     return read_lines(out, "head", path, nullptr, count);
 }
 
 int grep(struct pad *out, int argc, char **argv) {
     int start = argc > 0 && strcmp(argv[0], "-F") == 0 ? 1 : 0;
     if (argc - start != 2)
-        return usage(out, "grep [-F] LITERAL FILE");
+        return fs_usage(out, "grep [-F] LITERAL FILE");
     return read_lines(out, "grep", argv[start + 1], argv[start], UINT64_MAX);
 }
 
@@ -1144,7 +1139,7 @@ static uint64_t inspect_bytes(struct pad *out, struct nm_fs *fs, uint64_t file, 
 static int inspect_file(struct pad *out, int argc, char **argv, bool hex) {
     const char *command = hex ? "hexdump" : "wc";
     if (argc != 1)
-        return usage(out, hex ? "hexdump FILE" : "wc FILE");
+        return fs_usage(out, hex ? "hexdump FILE" : "wc FILE");
     struct nm_fs fs;
     if (fs_connect(&fs, out, command) != 0)
         return 1;
@@ -1155,7 +1150,7 @@ static int inspect_file(struct pad *out, int argc, char **argv, bool hex) {
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, command, argv[0], status);
+    return fs_report(out, command, argv[0], status);
 }
 
 int wc(struct pad *out, int argc, char **argv) {
@@ -1252,7 +1247,7 @@ static uint64_t visit_tree(struct pad *out, struct nm_fs *fs, uint64_t dir,
 static int walk_tree(struct pad *out, int argc, char **argv, bool listing) {
     const char *command = listing ? "find" : "du";
     if (argc > 1)
-        return usage(out, listing ? "find [PATH]" : "du [PATH]");
+        return fs_usage(out, listing ? "find [PATH]" : "du [PATH]");
     const char *path = argc ? argv[0] : ".";
     struct nm_fs fs;
     if (fs_connect(&fs, out, command) != 0)
@@ -1274,7 +1269,7 @@ static int walk_tree(struct pad *out, int argc, char **argv, bool listing) {
     if (!listing && status == NM_FS_OK)
         pad_text(out, PAD_NORMAL, "%llu logical bytes\t%s", (unsigned long long)bytes, path);
     fs_disconnect(&fs);
-    return report(out, command, path, status);
+    return fs_report(out, command, path, status);
 }
 
 int find(struct pad *out, int argc, char **argv) {
@@ -1287,7 +1282,7 @@ int du(struct pad *out, int argc, char **argv) {
 
 int sha256sum(struct pad *out, int argc, char **argv) {
     if (argc != 1)
-        return usage(out, "sha256sum FILE");
+        return fs_usage(out, "sha256sum FILE");
     struct nm_fs fs;
     if (fs_connect(&fs, out, "sha256sum") != 0)
         return 1;
@@ -1323,5 +1318,5 @@ int sha256sum(struct pad *out, int argc, char **argv) {
         close_file(&fs, file);
     }
     fs_disconnect(&fs);
-    return report(out, "sha256sum", argv[0], status);
+    return fs_report(out, "sha256sum", argv[0], status);
 }

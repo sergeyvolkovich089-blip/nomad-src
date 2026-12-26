@@ -22,6 +22,7 @@ boot = [
 commands = [
     "ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr",
     "chpass", "salvol", "invol", "devtree", "visuedit", "vistaskmgr", "policyedit", "netcfg", "nsh",
+    "dlt", "vers", "keepv", "trash", "undel", "purge", "hist",
 ]
 
 # user-servers/ports/<name>/recipe.toml
