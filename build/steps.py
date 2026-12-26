@@ -132,6 +132,8 @@ def sdk(args):
     files["include/nomad.h"] = USER.parent / "kernel/userspace/libuserspace/include/nomad.h"
     # The wire headers; session.h is libposix's C transport, not libc's.
     tree(USER / "include/nomad", "include/nomad", skip=("session.h",))
+    # The native client layer (lib/libnomad.a): doors, sessions, seat0.
+    tree(USER / "native/libnomad-c/include", "include")
     tree(USER / "libwayland/c/include", "include")
     tree(USER / "libposix/include", "posix/include", skip=("README",))
     toolchain = USER / "tools/toolchain"
@@ -148,7 +150,8 @@ def sdk(args):
     files |= wayland_metadata(args.protocols, args.protocols_version)
     files["lib/libc.exports"] = contents.shared_exports().encode()
     # Owned by the graph: kept.
-    for name in ("crt1.o", "crt1-shared.o", "libc.a", "libc.so", "libmalloc.a", "libposix.a", "libposix.so", "libc++.a", "libc++.so"):
+    for name in ("crt1.o", "crt1-shared.o", "libc.a", "libc.so", "libmalloc.a", "libposix.a", "libposix.so", "libc++.a", "libc++.so",
+                 "libnomad.a"):
         if (lib := args.out / "lib" / name).is_file():
             files[f"lib/{name}"] = lib
     changed = sync_tree(args.out, files)

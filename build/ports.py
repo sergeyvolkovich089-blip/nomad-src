@@ -1,5 +1,6 @@
 """Port recipes: user-servers/ports/<name>/recipe.toml (format: ports/README.md)."""
 
+import filecmp
 import os
 from pathlib import Path
 import shutil
@@ -7,10 +8,12 @@ import subprocess
 import tomllib
 
 import fetch
-from common import PORTS, BuildError, clean_env
+from common import PORTS, ROOT, BuildError, clean_env
 
 KEYS = {"version": str, "prefix": str, "grants": list, "files": list, "tools": list, "source": list,
         "prepare": list, "build": list}
+# What `sdk` may ask for: every port gets the C library anyway.
+SDK_LIBS = ("libc++.a", "libnomad.a")
 
 
 def names():
@@ -28,7 +31,7 @@ def load(name):
     for key, kind in KEYS.items():
         if not isinstance(recipe.get(key), kind):
             raise BuildError(f"{path}: нужен ключ «{key}» ({kind.__name__})")
-    if wrong := recipe.keys() - KEYS.keys() - {"posix_root", "plugin_dirs"}:
+    if wrong := recipe.keys() - KEYS.keys() - {"posix_root", "plugin_dirs", "tree", "data", "sdk"}:
         raise BuildError(f"{path}: неизвестный ключ «{wrong.pop()}»")
     if "posix_root" in recipe and not isinstance(recipe["posix_root"], bool):
         raise BuildError(f"{path}: posix_root должен быть true или false")
@@ -37,6 +40,13 @@ def load(name):
         raise BuildError(f"{path}: plugin_dirs — список абсолютных каталогов")
     if recipe.get("posix_root") and ("fs" not in recipe["grants"] or recipe["prefix"] != "system/posix/bin"):
         raise BuildError(f"{path}: POSIX-порту нужны grant fs и prefix system/posix/bin")
+    if not set(recipe.get("sdk", [])) <= set(SDK_LIBS):
+        raise BuildError(f"{path}: sdk — это список из {', '.join(SDK_LIBS)}")
+    if not isinstance(recipe.get("tree", ""), str):
+        raise BuildError(f"{path}: tree — это каталог относительно корня репозитория")
+    data = recipe.get("data", {})
+    if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()) or data and "tree" not in recipe:
+        raise BuildError(f"{path}: [data] — это «путь на томе» = «путь в tree»")
     for source in recipe["source"]:
         if source.keys() not in ({"dir", "url", "sha256"}, {"dir", "git", "rev"}):
             raise BuildError(f"{path}: source — это dir и url+sha256 либо git+rev")
@@ -46,14 +56,34 @@ def load(name):
     return recipe
 
 
+def tree(recipe):
+    """The working tree of a port that lives in a repository of its own."""
+    return (ROOT / recipe["tree"]).resolve() if "tree" in recipe else None
+
+
+def data(recipe):
+    """{path on the volume, under the prefix: file} of `[data]`."""
+    found = {}
+    for dest, source in recipe.get("data", {}).items():
+        path = tree(recipe) / source
+        if path.is_dir():
+            found |= {f"{dest}/{p.relative_to(path)}": p for p in sorted(path.rglob("*")) if p.is_file()}
+        else:
+            found[dest] = path
+    return found
+
+
 def run_steps(name, phase, work, sdk, zig, dest=None):
     """Runs the recipe's steps. Their output goes to a log; its end is
     shown only when a step fails."""
     recipe = load(name)
     port = PORTS / name
+    source = tree(recipe)
+    if source and not source.is_dir():
+        raise BuildError(f"порт {name} собирается из рабочего дерева {source}, а его нет")
     env = clean_env(
         NOMAD_SDK=sdk, ZIG=zig, ZIG_GLOBAL_CACHE_DIR=os.environ["ZIG_GLOBAL_CACHE_DIR"], CC=sdk / "bin/nomad-cc",
-        CLANG=sdk / "bin/nomad-clang", PORT=port, WORK=work, DEST=dest or "", JOBS=os.cpu_count() or 1)
+        CLANG=sdk / "bin/nomad-clang", PORT=port, TREE=source or "", WORK=work, DEST=dest or "", JOBS=os.cpu_count() or 1)
     log = work.parent / f"{phase}.log"
     with open(log, "wb") as out:
         for number, step in enumerate(recipe[phase], 1):
@@ -87,6 +117,11 @@ def build(name, work, sdk, zig, dest):
     files = load(name)["files"]
     if missing := [f for f in files if not (stage / f).is_file()]:
         raise BuildError(f"порт {name} не собрал: {', '.join(missing)}")
+    # The steps of a working tree run every time: a file that came out the
+    # same keeps its date, so nothing after it is made again.
+    if dest.is_dir() and all((dest / f).is_file() and filecmp.cmp(stage / f, dest / f, shallow=False) for f in files):
+        shutil.rmtree(stage)
+        return
     if dest.exists():
         shutil.rmtree(dest)
     Path(stage).rename(dest)

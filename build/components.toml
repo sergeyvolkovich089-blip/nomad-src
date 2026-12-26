@@ -109,6 +109,14 @@ link = ["--cxx"]
 grants = ["fs"]
 parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/cxx-smoke.cpp", "libcxx/tests/cxx-throw.cpp"] }]
 
+# The `compositor` role from C++ (DISPLAY.md §11), in place of the desktop.
+[program.role-smoke]
+link = ["--cxx"]
+parts = [
+    { flavor = "smoke-cxx", sources = ["libcxx/tests/role-smoke.cpp"] },
+    { flavor = "client", sources = ["native/libnomad-c/src/nm.c"] },
+]
+
 [program.cxx-shared-smoke]
 link = ["--cxx", "--libc-shared"]
 libs = ["libcxx.so", "libc.so"]

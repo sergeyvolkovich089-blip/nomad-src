@@ -133,7 +133,7 @@ class Build:
                pool="cargo_kernel", description="CARGO $what")
         g.rule("rust_std", f"{step} cargo --target-dir {rel(COMMON / 'cargo/user')} $args", restat=1, pool="cargo_user",
                description="RUST-STD $what")
-        g.rule("port", f"env {cache} {step} port $args", pool="port", description="ПОРТ $what")
+        g.rule("port", f"env {cache} {step} port $args", pool="port", restat=1, description="ПОРТ $what")
         g.rule("libc_cxx", f"env {cache} {zig} clang -x c++ $flags -MD -MF $out.d -c $in -o $out", depfile="$out.d",
                deps="gcc", description="LIBC $in")
         g.rule("cc", f"{clang} compile $flags -MD -MF $out.d $in -o $out", depfile="$out.d", deps="gcc",
@@ -238,7 +238,8 @@ class Build:
             ["--out", rel(sdk), "--stamp", rel(COMMON / "sdk.stamp"), "--libc-include", rel(out / "include"),
              "--protocols", protocols, "--protocols-version", pin["version"], "--zig-lib", self.lib_dir], "SDK",
             implicit=[headers, protocols, USER / "libc/contents.py", USER / "libc/iso-c.txt", USER / "libcxx/libcxx.py", *files_in(USER / "libcxx/include"), *files_in(USER / "libcxx/platform"), KERNEL / "userspace/libuserspace/include/nomad.h",
-                      *files_in(USER / "include/nomad"), *files_in(USER / "libwayland/c/include"),
+                      *files_in(USER / "include/nomad"), *files_in(USER / "native/libnomad-c/include"),
+                      *files_in(USER / "libwayland/c/include"),
                       *files_in(USER / "libposix/include"), USER / "tools/toolchain",
                       *sorted((USER / "tools/toolchain").glob("nomad-*")), *files_in(USER / "tools/toolchain/zig")])
         self.sdk_stamp = stamp
@@ -274,6 +275,10 @@ class Build:
             self.libc.append(self.step(
                 lib / f"{name}.a", "archive", ["--out", rel(lib / f"{name}.a"), "--base", base, "--zig", self.zig, *extra],
                 "AR", implicit=[base, *extra], order_only=[stamp]))
+        # The system's own client layer for native programs built outside
+        # this graph (ports). Programs of the tree compile it themselves.
+        self.native = g.build(lib / "libnomad.a", "ar", [*self.flavored(
+            {"flavor": "client", "sources": ["native/libnomad-c/src/nm.c"]})], order_only=[stamp])
         # C++'s runtime: one archive, outside self.libc so that a C
         # program does not wait for it.
         sources = libcxx.objects(self.lib_dir, self.local)
@@ -284,7 +289,7 @@ class Build:
                                   mode=command("shared", "--soname", "libcxx.so", "--eh-frame-hdr",
                                                "--gc-sections"),
                                   libs=command("--no-as-needed", self.shared_libc), implicit=[self.shared_libc, stamp])
-        return stamp, [*self.libc, self.libcxx, self.shared_crt, self.shared_libc, self.shared_cxx]
+        return stamp, [*self.libc, self.libcxx, self.native, self.shared_crt, self.shared_libc, self.shared_cxx]
 
     @staticmethod
     def local(flag):
@@ -373,7 +378,11 @@ class Build:
 
     def flat(self, name):
         """A boot image: the loader's flat memory image."""
-        elf = self.program(name)[0] or self.rust_boot(name)
+        elf = self.program(name)[0]
+        if elf is None and name in ports.names():
+            recipe, built = self.port(name)
+            elf = built[recipe["files"][0]]
+        elf = elf or self.rust_boot(name)
         out = rel(COMMON / "images" / name)
         return self.make(out, "flatten", [elf, out], [elf])
 
@@ -435,17 +444,30 @@ class Build:
     def port(self, name):
         """(the recipe, {file name: path}) of a port."""
         recipe, place = ports.load(name), COMMON / "ports" / name
-        stamp, libs = self.sdk_stamp, self.libc
+        stamp = self.sdk_stamp
+        libs = [*self.libc, *(rel(COMMON / "sdk/lib" / lib) for lib in recipe.get("sdk", []))]
         archives = [self.fetch(s) for s in recipe["source"]]
         own = [*files_in(PORTS / name), BUILD / "ports.py"]
         args = command("--dir", rel(place), "--sdk", rel(COMMON / "sdk"), "--zig", self.zig, "--name", name)
         prepared = self.g.build(place / "prepared.stamp", "port", implicit=[*own, *archives, stamp], order_only=libs,
                                 args=f"{args} --phase prepare", what=f"{name}: подготовка")
         files = {f: rel(place / "files" / f) for f in recipe["files"]}
-        self.g.build(list(files.values()), "port", implicit=[prepared, *libs], args=f"{args} --phase build",
+        # A working tree changes without a word: its own build system knows
+        # what is out of date.
+        always = ["always"] if "tree" in recipe else []
+        self.g.build(list(files.values()), "port", implicit=[prepared, *libs, *always], args=f"{args} --phase build",
                      what=f"{name}: сборка")
         self.g.phony(f"port/{name}", *files.values())
         return recipe, files
+
+    def port_data(self, name):
+        """{path on the volume: file} of what a port takes from its tree as it is."""
+        recipe = ports.load(name)
+        for source in recipe.get("data", {}).values():
+            path = ports.tree(recipe) / source
+            if path.is_dir():
+                self.sources += [path, *(p for p in sorted(path.rglob("*")) if p.is_dir())]
+        return {f"{recipe['prefix']}/{dest}": str(path) for dest, path in ports.data(recipe).items()}
 
     # --- profiles ----------------------------------------------------------------
 
@@ -581,6 +603,10 @@ class Build:
             app(prefix, file, manifest)
             files |= {f"{prefix}/{name}": source for name, source in data.items()}
             files |= {f"system/posix/lib/{Path(lib).name}": lib for lib in libs}
+        # A port may also be a boot image: its program rides in the boot pack.
+        booted = [e["image"] for e in profile.get("boot", ()) if e["image"] in ports.names()]
+        for port in dict.fromkeys([*profile.get("ports", ()), *booted]):
+            files |= self.port_data(port)
         plan = self.written(out / "root.json", json.dumps({"dirs": sorted(dirs), "files": files}, indent=1, sort_keys=True))
         held = [files[k] for k in sorted(files)]
         stamp = self.step(out / "root.stamp", "root-tree",
