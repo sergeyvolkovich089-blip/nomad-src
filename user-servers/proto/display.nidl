@@ -100,15 +100,28 @@
 /// shows on the boot framebuffer. A monitor plugged into a card moves the
 /// picture there: EVENT_HOTPLUG with a new generation and **without**
 /// EVENT_DEVICE_LOST. For the client it is the same start from GET_INFO.
-protocol display version 5;
+///
+/// **v6 (2026-12-26): one master at a time.** Several clients may hold a
+/// master door, told apart by the high half of the badge, and one of them
+/// holds the screen: only it presents, commits and moves the cursor, the
+/// others get E_NOT_HOLDER. The master whose high half is zero is the
+/// screen's keeper (the login screen; in a system without one, the only
+/// master). The screen is the keeper's at first. SCREEN_GIVE hands it to
+/// another master or takes it back; a master that holds it may only
+/// return it. It comes back by itself when the holder is gone.
+/// EVENT_SCREEN tells both sides, FEATURE_SCREEN says whose it is now.
+/// The old picture stays on the first lit output until the new holder
+/// presents; the old holder's other outputs go dark and its cursor goes.
+protocol display version 6;
 prefix DISPLAY;
 out rust "abi/displayabi/src/proto.rs";
 out c "include/nomad/proto/display.h";
 
 /// The brand of an ordinary client's service cap.
 const SERVICE_BRAND: u64 = tag("dsrv");
-/// The brand of the master's service cap. Only srv-init mints it,
-/// for the graphical session's compositor.
+/// The brand of the master's service cap. Only srv-init mints it, for
+/// the screen's keeper (the badge's high half is zero) and for the
+/// desktop the keeper starts.
 const MASTER_BRAND: u64 = tag("dmst");
 
 /// 32-bit pixels, blue in the lowest byte (`B, G, R, X` in memory).
@@ -147,6 +160,10 @@ const FEATURE_VBLANK: u64 = 8;
 /// The outputs have a cursor (CURSOR_SET, CURSOR_MOVE).
 const FEATURE_CURSOR: u64 = 16;
 
+/// The desktop's master: the high half of its badge (the keeper's is 0).
+const MASTER_DESKTOP: u64 = 1;
+/// The screen is the caller's: its presents are shown (v6).
+const FEATURE_SCREEN: u64 = 32;
 /// A cursor image is this many pixels wide and tall.
 const CURSOR_SIZE: u64 = 64;
 
@@ -158,6 +175,9 @@ const EVENT_HOTPLUG: u64 = 1;
 const EVENT_DEVICE_LOST: u64 = 2;
 /// A PRESENT_QUEUE of the caller is over: ask PRESENT_STATE.
 const EVENT_PRESENT: u64 = 4;
+/// The screen became the caller's, or was taken from it: GET_INFO's
+/// FEATURE_SCREEN says which. The new holder draws everything anew.
+const EVENT_SCREEN: u64 = 8;
 /// The identities that may be subscribed at once.
 const SUBSCRIBERS_MAX: u64 = 32;
 
@@ -187,6 +207,8 @@ status E_NOT_SUPPORTED = 9;
 /// The video card stopped answering. Its outputs are gone until
 /// EVENT_HOTPLUG.
 status E_DEVICE_LOST = 10;
+/// Another master holds the screen (SCREEN_GIVE).
+status E_NOT_HOLDER = 11;
 
 /// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
 const OP_PENDING: u64 = 0;
@@ -437,5 +459,15 @@ op CURSOR_MOVE = 17 {
         a output: u64;
         /// `x | y << 32`.
         b position: u64;
+    }
+}
+
+/// Hand the screen to a master (v6). The keeper gives it to anyone and
+/// takes it back whenever it likes; the master that holds it may return
+/// it. Once it answers, the old holder's requests are refused.
+op SCREEN_GIVE = 18 {
+    request {
+        /// The high half of the master's badge; zero is the keeper.
+        a to: u64;
     }
 }

@@ -43,9 +43,15 @@ extern "C" {
  */
 #define NM_INPUT_SERVICE_BRAND UINT64_C(0x76736e69) /* tag("insv") */
 /*
- * A seat owner's cap badge.
+ * A seat owner's cap badge. More than one owner's door may exist, told
+ * apart by the high half (a login screen's is 0); the seat belongs to one
+ * of them at a time.
  */
 #define NM_INPUT_ROLE_OWNER UINT64_C(0x6e776f69) /* tag("iown") */
+/*
+ * The high half of the desktop's owner badge.
+ */
+#define NM_INPUT_OWNER_DESKTOP UINT64_C(0x1)
 /*
  * An observer's cap badge (the pages mask rides the OPEN_SEAT of the
  * cap it was minted for — `MINT_OBSERVER` registers the pair).

@@ -380,9 +380,12 @@ impl RealWorld {
         self.map_rights(cap, va, pages, Rights::READ)
     }
 
+    /// Pinned: the frames are a client's or a driver's, which may die or
+    /// take them back at any moment. The mapping stays until this server
+    /// drops it, and what it still writes there goes nowhere.
     fn map_rights(&self, cap: u64, va: u64, _pages: usize, rights: Rights) -> bool {
         matches!(
-            nomad::mem::mem_map(
+            nomad::mem::mem_map_pinned(
                 nomad::caps::handle_of(cap),
                 nomad::caps::kind_of(cap),
                 self.as_cap,
@@ -612,12 +615,16 @@ impl World for RealWorld {
             return None;
         }
         let mut buf = [0u8; 32];
-        match nomad::cap::cap_info(
+        let info = nomad::cap::cap_info(
             nomad::caps::handle_of(cap),
             nomad::caps::kind_of(cap),
             buf.as_mut_ptr() as usize,
             buf.len(),
-        ) {
+        );
+        // Its badge was all it said: a login screen hands the seat over
+        // again and again.
+        self.burn(cap);
+        match info {
             SysResult::Ok(_) => Some(nomad::cap::parse_cap_info(&buf).badge),
             SysResult::Err(_) => None,
         }

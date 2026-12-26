@@ -3,6 +3,7 @@
 
 #include <nomad.h>
 #include <nomad/proto/fs.h>
+#include <nomad/proto/users.h>
 #include <string.h>
 
 /* The birth blob srv-exec bakes: argv, an empty string, envp, an empty
@@ -43,6 +44,7 @@ static void blob_put(struct blob *b, const char *text) {
 
 int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const struct nm_launch_request *what) {
     uint64_t image, sidecar, out[2], sender = what->sender;
+    uint64_t seat = what->op == NM_PM_OP_LAUNCH_DESKTOP ? what->seat : NM_VOID_CAP;
     int64_t result = -7; /* PM_E_RESOURCES */
     int64_t session = -1, purse = -1;
     if (nm_fs_open(fs, nullptr, what->image, strlen(what->image), &image) != NM_FS_OK) {
@@ -87,11 +89,11 @@ int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const st
     }
     /* The caps go without gaps: a launch on the own session has the sender first. */
     const uint64_t caps[4] = {own ? sender : (uint64_t)session, own ? NM_VOID_CAP : (uint64_t)purse,
-                              own ? NM_VOID_CAP : sender, NM_VOID_CAP};
+                              own ? NM_VOID_CAP : sender, seat};
     uint64_t proc = NM_VOID_CAP;
     int64_t status = nm_pm_call_caps(pm, what->op, image, sidecar, caps, out, &proc);
     session = purse = -1; /* conveyed: spent whatever the answer */
-    sender = NM_VOID_CAP;
+    sender = seat = NM_VOID_CAP;
     if (proc != NM_VOID_CAP)
         (void)nomad_cap_destroy(proc);
     result = status == 0 ? (int64_t)out[0] : status > 0 ? -status : -7;
@@ -106,5 +108,33 @@ close:
 spend:
     if (sender != NM_VOID_CAP)
         (void)nomad_cap_destroy(sender);
+    if (seat != NM_VOID_CAP)
+        (void)nomad_cap_destroy(seat);
     return result;
+}
+
+uint64_t nm_services_held(void) {
+    /* The dictionary of abi/permabi: under what badge each service comes.
+     * Some have one brand for all, some a tag above the program's pid. */
+    static const struct {
+        uint64_t brand, right;
+        uint16_t tag;
+    } services[] = {
+        {NM_TAG('f', 's', 'e', 's'), NM_USERS_RIGHT_FS, 0},
+        {NM_TAG('n', 'e', 't', 'e'), NM_USERS_RIGHT_NET, 'n' | 't' << 8},
+        {NM_TAG('t', 'm', 'e', 'p'), NM_USERS_RIGHT_TIMER, 0},
+        {0, NM_USERS_RIGHT_AUTH, 'a' | 'u' << 8},
+        {0, NM_USERS_RIGHT_MEDIA, 'f' | 'm' << 8},
+        {0, NM_USERS_RIGHT_DEVICES, 'd' | 'v' << 8},
+        {0, NM_USERS_RIGHT_WAYLAND, 'w' | 'l' << 8},
+    };
+    /* A desktop has the door its programs' `wayland` leads to. */
+    uint64_t held = nm_tranche_find(NM_ROLE_DOORBELL, NM_TAG('w', 'a', 'y', 'l'), 0) ? NM_USERS_RIGHT_WAYLAND : 0;
+    const struct nm_entry *e;
+    for (unsigned i = 0; (e = nm_tranche_find(NM_ROLE_SERVICE, 0, i)); i++)
+        for (size_t k = 0; k < sizeof services / sizeof *services; k++)
+            if ((services[k].brand && e->badge == services[k].brand) ||
+                (services[k].tag && e->badge >> 48 == services[k].tag))
+                held |= services[k].right;
+    return held;
 }

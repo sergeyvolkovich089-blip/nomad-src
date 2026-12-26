@@ -9,7 +9,7 @@ description = "SRV.Sys.Init — the root task: the machine's process keeper and 
 # (`required-features` keeps it out of host builds and tests). One init
 # for every stand: what it raises comes from the boot pack's plan
 # (facts.rs), never from build features.
-boot = ["dep:authabi", "dep:devabi", "dep:fs", "dep:netsockabi", "dep:permabi", "dep:timerabi", "dep:platabi", "dep:inputabi", "dep:pci", "dep:bootpak"]
+boot = ["dep:authabi", "dep:devabi", "dep:fs", "dep:netsockabi", "dep:permabi", "dep:timerabi", "dep:platabi", "dep:inputabi", "dep:displayabi", "dep:pci", "dep:bootpak"]
 
 [[bin]]
 name = "srv-init"
@@ -41,6 +41,7 @@ fs = { package = "mimoza-fs", path = "../../abi/fs", optional = true }
 permabi = { package = "mimoza-permabi", path = "../../abi/permabi", optional = true }
 platabi = { package = "mimoza-platabi", path = "../../abi/platabi", optional = true }
 inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi", optional = true }
+displayabi = { package = "mimoza-displayabi", path = "../../abi/displayabi", optional = true }
 pci = { package = "mimoza-pci", path = "../../abi/pcicfg", default-features = false, optional = true }
 # The boot pack's reader (the servers, their facts pages, the plan).
 bootpak = { package = "mimoza-bootpak", path = "../../abi/bootpak", optional = true }

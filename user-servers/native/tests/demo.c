@@ -5,6 +5,7 @@
 #include <nomad/gfx.h>
 #include <nomad/pad.h>
 
+#include "../desklogin/src/view.h"
 #include "../lwsyslogin/src/login.h"
 
 #include <stdio.h>
@@ -57,6 +58,27 @@ int main(int argc, char **argv) {
     lw_login_result(&l, false);
     lw_draw_screen(&s, &l, &clock);
     save(dir, "login-3");
+
+    /* The desktop's login. */
+    struct dl_view v = {.page = DL_LOGIN, .form = &l, .clock = clock, .user = "sergey", .chosen = DL_LOCK};
+    lw_login_init(&l);
+    type(&l, "sergey");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "secret");
+    dl_draw(&s, &v, DL_ALL);
+    save(dir, "desk-login");
+    v.page = DL_MENU;
+    dl_draw(&s, &v, DL_ALL);
+    save(dir, "desk-menu");
+    v.page = DL_LOCKED;
+    lw_login_for(&l, "sergey");
+    lw_login_again(&l, "The password is wrong.");
+    dl_draw(&s, &v, DL_ALL);
+    save(dir, "desk-locked");
+    v.page = DL_PASSWORD;
+    lw_login_ask_new(&l, "The new password is too short.");
+    dl_draw(&s, &v, DL_ALL);
+    save(dir, "desk-password");
 
     /* What a utility's records look like on the console. */
     gfx_fill(&s, (struct gfx_rect){0, 0, W, H}, 0);

@@ -57,7 +57,7 @@ include = ["native/libnomad-c/include", "include"]
 
 [flavor.login]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/libconsole/include", "native/libconsole/src", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["native/liblogon/src", "native/libconsole/include", "native/libconsole/src", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
 
 [flavor.utility]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
@@ -194,8 +194,33 @@ parts = [{ flavor = "login", sources = [
     "native/libconsole/src/panel.c",
     "native/libconsole/src/term.c",
     "native/libconsole/src/terminal.c",
+    "native/liblogon/src/account.c",
+    "native/liblogon/src/clock.c",
+    "native/liblogon/src/form.c",
+    "native/liblogon/src/seats.c",
     "native/lwsyslogin/src/login.c",
     "native/lwsyslogin/src/main.c",
+] }]
+
+# The login of the graphical system, the `login` role (DISPLAY.md §11).
+[program.desklogin]
+parts = [{ flavor = "login", sources = [
+    "native/libgfx/src/gfx.c",
+    "native/libgfx/src/font8x16.c",
+    "native/libpad/src/pad.c",
+    "native/libnomad-c/src/nm.c",
+    "native/libnomad-c/src/fsc.c",
+    "native/libnomad-c/src/launch.c",
+    "native/libnomad-c/src/screen.c",
+    "native/libconsole/src/keymap.c",
+    "native/libconsole/src/panel.c",
+    "native/liblogon/src/account.c",
+    "native/liblogon/src/clock.c",
+    "native/liblogon/src/form.c",
+    "native/liblogon/src/seats.c",
+    "native/desklogin/src/font.c",
+    "native/desklogin/src/view.c",
+    "native/desklogin/src/main.c",
 ] }]
 
 # The shell as a program (2026-12-15): a pad client of the console, it

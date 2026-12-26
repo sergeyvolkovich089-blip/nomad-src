@@ -69,6 +69,9 @@ using namespace giraffa;
 constexpr raster::SurfaceId kDesktopSurfaceId = 9000;
 
 std::filesystem::path resolve_project_path(std::string_view raw_path) {
+  if (const char *home = std::getenv("HOME"); home && *home && raw_path.starts_with("~/")) {
+    return std::filesystem::path(home) / raw_path.substr(2);
+  }
   std::filesystem::path p(raw_path);
   if (p.is_absolute() || std::filesystem::exists(p)) {
     return p;
@@ -355,7 +358,10 @@ int main(int argc, char **argv) {
       {"GIRAFFA_STATE_DIR", std::filesystem::absolute(state_dir).string()},
       {"GIRAFFA_CONFIG", std::filesystem::absolute(resolved_cfg_path).string()}};
 #if defined(__nomad__)
-  app_env.emplace_back("HOME", "/home/giraffa"); // this program is born without variables
+  // A program here is born with the variables its launcher names, no others.
+  for (const char *name : {"HOME", "USER"}) {
+    if (const char *value = std::getenv(name)) app_env.emplace_back(name, value);
+  }
 #endif
   auto app_launcher = apps::create_session_launcher();
 

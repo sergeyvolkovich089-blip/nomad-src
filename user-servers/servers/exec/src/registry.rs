@@ -92,6 +92,13 @@ pub struct App {
     pub job: u64,
     /// The launcher's `WAIT` has reported [`Self::job`].
     pub job_reported: bool,
+    /// v17: the desktop the program runs in: its pid, a desktop's own for
+    /// itself, 0 outside any. Inherited from the launching program.
+    pub desktop: u64,
+    /// v17: a desktop's own door, the channel its programs' `wayland`
+    /// grants send to. The manager owns it for as long as the desktop
+    /// lives; 0 for every other program.
+    pub desk_door: u64,
 }
 
 /// The process view's name: argv[0] of a birth blob (the first
@@ -240,6 +247,12 @@ impl Apps {
     /// The rows of group `pgid` (v10), living and zombie.
     pub fn group(&self, pgid: u64) -> impl Iterator<Item = App> + '_ {
         self.slots.iter().flatten().filter(move |a| a.pgid == pgid).copied()
+    }
+
+    /// The door of the desktop `app` runs in; 0 outside a desktop, or once
+    /// the desktop is gone.
+    pub fn desk_door(&self, app: &App) -> u64 {
+        self.by_pid(app.desktop).filter(|d| d.exit.is_none()).map_or(0, |d| d.desk_door)
     }
 
     /// Every row (the realm scans of `kill(-1)` and `SETPGID`).

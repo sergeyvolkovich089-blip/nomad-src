@@ -174,8 +174,9 @@ impl FrameReadSeam for FrameReadReal {
         if nomad::cap::parse_cap_info(&info).object_type != nomad::cap::kobj::FRAME_RANGE as u64 {
             return None;
         }
-        // One page, read-only, this server's own space.
-        match nomad::mem::mem_map(
+        // One page, read-only, this server's own space. Pinned: the
+        // caller may die meanwhile.
+        match nomad::mem::mem_map_pinned(
             CapHandle(cap as usize),
             CapKind::Ref,
             self.as_cap,

@@ -103,16 +103,29 @@
 //! shows on the boot framebuffer. A monitor plugged into a card moves the
 //! picture there: EVENT_HOTPLUG with a new generation and **without**
 //! EVENT_DEVICE_LOST. For the client it is the same start from GET_INFO.
+//!
+//! **v6 (2026-12-26): one master at a time.** Several clients may hold a
+//! master door, told apart by the high half of the badge, and one of them
+//! holds the screen: only it presents, commits and moves the cursor, the
+//! others get E_NOT_HOLDER. The master whose high half is zero is the
+//! screen's keeper (the login screen; in a system without one, the only
+//! master). The screen is the keeper's at first. SCREEN_GIVE hands it to
+//! another master or takes it back; a master that holds it may only
+//! return it. It comes back by itself when the holder is gone.
+//! EVENT_SCREEN tells both sides, FEATURE_SCREEN says whose it is now.
+//! The old picture stays on the first lit output until the new holder
+//! presents; the old holder's other outputs go dark and its cursor goes.
 
 /// The protocol version this schema describes.
-pub const DISPLAY_VERSION: u64 = 5;
+pub const DISPLAY_VERSION: u64 = 6;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
 /// The brand of an ordinary client's service cap.
 pub const DISPLAY_SERVICE_BRAND: u64 = 0x7672_7364; // tag("dsrv")
-/// The brand of the master's service cap. Only srv-init mints it,
-/// for the graphical session's compositor.
+/// The brand of the master's service cap. Only srv-init mints it, for
+/// the screen's keeper (the badge's high half is zero) and for the
+/// desktop the keeper starts.
 pub const DISPLAY_MASTER_BRAND: u64 = 0x7473_6d64; // tag("dmst")
 /// 32-bit pixels, blue in the lowest byte (`B, G, R, X` in memory).
 pub const DISPLAY_FORMAT_XRGB8888: u64 = 1;
@@ -147,6 +160,10 @@ pub const DISPLAY_FEATURE_HARDWARE: u64 = 4;
 pub const DISPLAY_FEATURE_VBLANK: u64 = 8;
 /// The outputs have a cursor (CURSOR_SET, CURSOR_MOVE).
 pub const DISPLAY_FEATURE_CURSOR: u64 = 16;
+/// The desktop's master: the high half of its badge (the keeper's is 0).
+pub const DISPLAY_MASTER_DESKTOP: u64 = 1;
+/// The screen is the caller's: its presents are shown (v6).
+pub const DISPLAY_FEATURE_SCREEN: u64 = 32;
 /// A cursor image is this many pixels wide and tall.
 pub const DISPLAY_CURSOR_SIZE: u64 = 64;
 /// The monitors or their modes changed, or, under a new generation,
@@ -157,6 +174,9 @@ pub const DISPLAY_EVENT_HOTPLUG: u64 = 1;
 pub const DISPLAY_EVENT_DEVICE_LOST: u64 = 2;
 /// A PRESENT_QUEUE of the caller is over: ask PRESENT_STATE.
 pub const DISPLAY_EVENT_PRESENT: u64 = 4;
+/// The screen became the caller's, or was taken from it: GET_INFO's
+/// FEATURE_SCREEN says which. The new holder draws everything anew.
+pub const DISPLAY_EVENT_SCREEN: u64 = 8;
 /// The identities that may be subscribed at once.
 pub const DISPLAY_SUBSCRIBERS_MAX: u64 = 32;
 /// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
@@ -195,6 +215,8 @@ pub const DISPLAY_E_NOT_SUPPORTED: u64 = 9;
 /// The video card stopped answering. Its outputs are gone until
 /// EVENT_HOTPLUG.
 pub const DISPLAY_E_DEVICE_LOST: u64 = 10;
+/// Another master holds the screen (SCREEN_GIVE).
+pub const DISPLAY_E_NOT_HOLDER: u64 = 11;
 
 // Opcodes: stable, never renumbered.
 
@@ -248,13 +270,17 @@ pub const DISPLAY_OP_PRESENT_STATE: u64 = 15;
 pub const DISPLAY_OP_CURSOR_SET: u64 = 16;
 /// Move an output's cursor (master only).
 pub const DISPLAY_OP_CURSOR_MOVE: u64 = 17;
+/// Hand the screen to a master (v6). The keeper gives it to anyone and
+/// takes it back whenever it likes; the master that holds it may return
+/// it. Once it answers, the old holder's requests are refused.
+pub const DISPLAY_OP_SCREEN_GIVE: u64 = 18;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 17] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS, super::DISPLAY_OP_PRESENT_OUTPUT, super::DISPLAY_OP_SUBSCRIBE, super::DISPLAY_OP_EVENTS, super::DISPLAY_OP_PRESENT_QUEUE, super::DISPLAY_OP_PRESENT_STATE, super::DISPLAY_OP_CURSOR_SET, super::DISPLAY_OP_CURSOR_MOVE];
+    pub const ALL: [u64; 18] = [super::DISPLAY_OP_GET_INFO, super::DISPLAY_OP_BUF_CREATE, super::DISPLAY_OP_BUF_PIECES, super::DISPLAY_OP_BUF_DESTROY, super::DISPLAY_OP_PRESENT, super::DISPLAY_OP_OUTPUT_INFO, super::DISPLAY_OP_MODE_INFO, super::DISPLAY_OP_ATOMIC_TEST, super::DISPLAY_OP_ATOMIC_COMMIT, super::DISPLAY_OP_ATOMIC_STATUS, super::DISPLAY_OP_PRESENT_OUTPUT, super::DISPLAY_OP_SUBSCRIBE, super::DISPLAY_OP_EVENTS, super::DISPLAY_OP_PRESENT_QUEUE, super::DISPLAY_OP_PRESENT_STATE, super::DISPLAY_OP_CURSOR_SET, super::DISPLAY_OP_CURSOR_MOVE, super::DISPLAY_OP_SCREEN_GIVE];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS | super::DISPLAY_OP_PRESENT_OUTPUT | super::DISPLAY_OP_SUBSCRIBE | super::DISPLAY_OP_EVENTS | super::DISPLAY_OP_PRESENT_QUEUE | super::DISPLAY_OP_PRESENT_STATE | super::DISPLAY_OP_CURSOR_SET | super::DISPLAY_OP_CURSOR_MOVE)
+        matches!(opcode, super::DISPLAY_OP_GET_INFO | super::DISPLAY_OP_BUF_CREATE | super::DISPLAY_OP_BUF_PIECES | super::DISPLAY_OP_BUF_DESTROY | super::DISPLAY_OP_PRESENT | super::DISPLAY_OP_OUTPUT_INFO | super::DISPLAY_OP_MODE_INFO | super::DISPLAY_OP_ATOMIC_TEST | super::DISPLAY_OP_ATOMIC_COMMIT | super::DISPLAY_OP_ATOMIC_STATUS | super::DISPLAY_OP_PRESENT_OUTPUT | super::DISPLAY_OP_SUBSCRIBE | super::DISPLAY_OP_EVENTS | super::DISPLAY_OP_PRESENT_QUEUE | super::DISPLAY_OP_PRESENT_STATE | super::DISPLAY_OP_CURSOR_SET | super::DISPLAY_OP_CURSOR_MOVE | super::DISPLAY_OP_SCREEN_GIVE)
     }
 }
 
@@ -1118,6 +1144,47 @@ pub mod msg {
     }
 
     impl CursorMoveReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// Hand the screen to a master (v6). The keeper gives it to anyone and
+    /// takes it back whenever it likes; the master that holds it may return
+    /// it. Once it answers, the old holder's requests are refused.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ScreenGiveRequest {
+        pub tag: u64,
+        /// The high half of the master's badge; zero is the keeper.
+        pub to: u64,
+    }
+
+    impl ScreenGiveRequest {
+        pub const OPCODE: u64 = DISPLAY_OP_SCREEN_GIVE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.to, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], to: data[2] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ScreenGiveReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl ScreenGiveReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

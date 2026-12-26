@@ -5,6 +5,8 @@
 #include <nomad/proto/pad.h>
 
 #include "../libconsole/src/keymap.h"
+#include "../desklogin/src/font.h"
+#include "../desklogin/src/view.h"
 #include "../lwsyslogin/src/login.h"
 #include "../libconsole/src/panel.h"
 #include "../libconsole/src/term.h"
@@ -576,6 +578,86 @@ static void test_login_screen(void) {
     CHECK(memcmp(px, px2, sizeof px) == 0);
 }
 
+/* --- liblogon and desklogin ------------------------------------------ */
+
+static void test_login_given(void) {
+    struct lw_login l;
+    lw_login_for(&l, "anna");
+    CHECK(l.fixed && l.field == LW_FIELD_PASSWORD && l.login_len == 4);
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_NONE && l.field == LW_FIELD_PASSWORD);
+    type(&l, "wrong");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_SUBMIT);
+    lw_login_again(&l, "no");
+    CHECK(l.field == LW_FIELD_PASSWORD && l.pass[0] == 0 && l.failures == 1);
+    CHECK_STR(l.login, "anna");
+    CHECK_STR(l.msg, "no");
+    type(&l, "x");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_CANCEL && l.pass[0] == 0 && l.msg[0] == 0);
+    CHECK_STR(l.login, "anna");
+    /* Half way through a new password as well. */
+    lw_login_ask_new(&l, "");
+    type(&l, "x");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_CANCEL && !l.change && l.fresh[0] == 0);
+    CHECK(l.field == LW_FIELD_PASSWORD);
+
+    struct lw_clock c;
+    lw_clock_at(&c, 1798288331); /* 2026-12-26 12:32:11 UTC */
+    CHECK(c.year == 2026 && c.mon == 12 && c.day == 26 && c.hour == 12 && c.min == 32);
+    lw_clock_at(&c, 951782400); /* 2000-02-29 */
+    CHECK(c.year == 2000 && c.mon == 2 && c.day == 29 && c.hour == 0);
+    lw_clock_at(&c, -5);
+    CHECK(c.year == 1970 && c.mon == 1 && c.day == 1);
+}
+
+static void test_desklogin_view(void) {
+    enum { W = 1024, H = 768 };
+    static uint32_t px[W * H], other[W * H];
+    struct gfx_surface s = {px, W, W, H, GFX_FMT_XRGB8888}, t = {other, W, W, H, GFX_FMT_XRGB8888};
+    struct lw_login l;
+    lw_login_init(&l);
+    type(&l, "sergey");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "hunter2");
+    struct dl_view v = {.page = DL_LOGIN, .form = &l, .clock = {2026, 12, 26, 12, 32}};
+    struct gfx_rect all = dl_draw(&s, &v, DL_ALL);
+    CHECK(all.x == 0 && all.y == 0 && all.w == W && all.h == H);
+    /* Only that something is typed shows, not how much. */
+    lw_login_key(&l, LW_KEY_CHAR, '3');
+    dl_draw(&t, &v, DL_ALL);
+    CHECK(memcmp(px, other, sizeof px) == 0);
+    /* A part drawn over the whole changes nothing outside its rectangle,
+     * and the whole again gives the same picture. */
+    lw_login_again(&l, "refused");
+    struct gfx_rect card = dl_draw(&s, &v, DL_CARD);
+    CHECK(card.w > 0 && card.w < W && card.h > 0 && card.h < H);
+    bool outside = false, within = false;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            if (px[y * W + x] != other[y * W + x]) {
+                bool in = x >= card.x && x < card.x + card.w && y >= card.y && y < card.y + card.h;
+                *(in ? &within : &outside) = true;
+            }
+    CHECK(within && !outside);
+    dl_draw(&t, &v, DL_ALL);
+    CHECK(memcmp(px, other, sizeof px) == 0);
+    /* Every page fits every screen, however small. */
+    v.user = "sergey";
+    v.line = "Logging off";
+    for (int page = DL_LOGIN; page <= DL_WAIT; page++)
+        for (int w = 40; w <= W; w += 328) {
+            struct gfx_surface small = {px, (size_t)w, w, w / 2, GFX_FMT_XBGR8888};
+            v.page = (enum dl_page)page;
+            v.chosen = DL_LOGOFF;
+            for (int part = DL_ALL; part <= DL_TIME; part++) {
+                struct gfx_rect r = dl_draw(&small, &v, (enum dl_part)part);
+                CHECK(r.x >= 0 && r.y >= 0 && r.x + r.w <= w && r.y + r.h <= w / 2);
+            }
+        }
+    const struct dl_font *f = dl_font(DL_TEXT, false);
+    CHECK(dl_text_width(f, "ab", 2) == dl_text_width(f, "a", 1) + dl_text_width(f, "b", 1));
+    CHECK(dl_text_width(f, "\u0436", 2) > 0 && dl_text_width(f, "\u4e00", 3) == dl_text_width(f, "?", 1));
+}
+
 /* --- nsh ------------------------------------------------------------- */
 
 static void test_nsh_parse(void) {
@@ -1000,6 +1082,8 @@ int main(void) {
     test_login();
     test_login_plain();
     test_login_screen();
+    test_login_given();
+    test_desklogin_view();
     test_nsh_parse();
     test_nsh_path();
     test_nsh_run();

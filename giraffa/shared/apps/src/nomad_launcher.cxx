@@ -25,9 +25,9 @@ namespace {
 constexpr std::uint64_t kFileSessionVa = 0x5A6000000000;
 constexpr std::uint64_t kManagerSessionVa = 0x5A6100000000;
 
-/// Programs through srv-exec: each is read from the desktop's file session,
-/// gets a copy of that session and a part of the desktop's memory pool, and
-/// besides them only what its signed manifest names.
+/// Programs through srv-exec: each runs in the session of the user who logged
+/// in, as the desktop does, on a part of the desktop's memory pool. It has the
+/// services its signed manifest names, as far as the desktop has them itself.
 ///
 /// srv-exec has one loop, and a program is read, checked and mapped whole
 /// before it answers. The desktop launches with its state locked and asks for
@@ -52,20 +52,11 @@ public:
 
   /// False: this session was started without a process manager.
   bool open() {
-    for (unsigned i = 0; const nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, 0, i); ++i) {
-      if (static_cast<std::uint32_t>(e->badge) == NM_FS_SERVICE_BRAND) {
-        m_FileDoor = e->handle;
-        break;
-      }
-    }
-    if (m_FileDoor == 0 || nm_tranche_find(NM_ROLE_SERVICE, NM_PM_BRAND, 0) == nullptr) {
-      return false;
-    }
     if (nm_waiter_init(&m_Waiter) != 0) {
       m_Waiter.sync = NM_VOID_CAP;
       return false;
     }
-    if (nm_fs_connect_door(&m_Files, m_FileDoor, kFileSessionVa) != 0) {
+    if (nm_fs_connect(&m_Files, kFileSessionVa) != 0) {
       return false;
     }
     if (nm_pm_open(&m_Manager, kManagerSessionVa) != 0) {
@@ -186,9 +177,10 @@ private:
     what.envp = envp.data();
     what.op = NM_PM_OP_LAUNCH;
     what.sender = NM_VOID_CAP;
+    what.withheld = ~nm_services_held();
 
     const std::int64_t begun = nomad_time_now();
-    const std::int64_t pid = nm_launch(&m_Manager, &m_Files, m_FileDoor, &what);
+    const std::int64_t pid = nm_launch(&m_Manager, &m_Files, NM_VOID_CAP, &what);
     if (pid <= 0) {
       std::cerr << "[apps] " << job.argv.front() << ": not started, code " << -pid << "\n";
       std::lock_guard lock(m_Mutex);
@@ -219,7 +211,6 @@ private:
   // The worker's own.
   nm_fs m_Files{};
   nm_pm m_Manager{};
-  std::uint64_t m_FileDoor = 0;
   std::unordered_map<std::uint64_t, ProcessId> m_Children; // by srv-exec's pid
 };
 

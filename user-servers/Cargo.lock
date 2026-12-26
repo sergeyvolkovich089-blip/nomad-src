@@ -1539,6 +1539,7 @@ dependencies = [
  "mimoza-authabi",
  "mimoza-bootpak",
  "mimoza-devabi",
+ "mimoza-displayabi",
  "mimoza-fs",
  "mimoza-gio",
  "mimoza-inputabi",

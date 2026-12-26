@@ -340,6 +340,14 @@ pub struct InputCore {
     pub subs: Vec<Subscription>,
 }
 
+/// Whether the badge is one of the seat owners' doors init mints: the
+/// login screen's `iown`, and the desktop's with a word in the high half.
+/// A door that lost the seat stays an owner's door: its holder is neither
+/// a driver nor an observer.
+const fn is_owner_door(badge: u64) -> bool {
+    badge & 0xFFFF_FFFF == ROLE_OWNER
+}
+
 impl Default for InputCore {
     fn default() -> Self {
         Self::new()
@@ -399,6 +407,7 @@ impl InputCore {
             && badge != ROLE_SEAT_ADMIN
             && badge != ROLE_SAS
             && badge != ROLE_INJECT
+            && !is_owner_door(badge)
             && self.role_of(badge).is_none()
     }
 
@@ -682,7 +691,7 @@ impl InputCore {
             || observer == ROLE_SEAT_ADMIN
             || observer == ROLE_SAS
             || observer == ROLE_INJECT
-            || observer == ROLE_OWNER
+            || is_owner_door(observer)
             || observer == self.seat.owner
         {
             return Err(INPUT_E_BAD_FRAME);
@@ -1391,6 +1400,32 @@ mod tests {
         // The reserved words are not mintable.
         assert_eq!(core.mint_observer(ADMIN, 0, ROLE_SAS), Err(INPUT_E_BAD_FRAME));
         assert_eq!(core.mint_observer(ADMIN, 0, ROLE_OWNER), Err(INPUT_E_BAD_FRAME));
+    }
+
+    /// The login screen (`iown`) lends the seat to a desktop
+    /// (`iown | 1 << 32`) and takes it back.
+    #[test]
+    fn a_desktop_that_lost_the_seat_has_nothing_left() {
+        const DESKTOP: u64 = ROLE_OWNER | 1 << 32;
+        let (mut core, mut world) = world();
+        let id = core.register(SRC, kbd()).unwrap();
+        // The seat is nobody's yet: only the login screen may take it.
+        assert_eq!(core.open_seat(DESKTOP, SEAT0, &mut world), Err(INPUT_E_PERM));
+        open(&mut core, &mut world, ROLE_OWNER);
+        assert_eq!(core.seat_assign(DESKTOP, DESKTOP, &mut world), Err(INPUT_E_PERM));
+        core.seat_assign(ADMIN, DESKTOP, &mut world).unwrap();
+        open(&mut core, &mut world, DESKTOP);
+        core.seat_assign(ADMIN, ROLE_OWNER, &mut world).unwrap();
+        open(&mut core, &mut world, ROLE_OWNER);
+        world.words.clear();
+        core.event(SRC, id, ev(id, 3, 1, true), &mut world);
+        assert_eq!((world.of(DESKTOP).len(), world.of(ROLE_OWNER).len()), (0, 1), "the password's keys");
+        assert_eq!(core.open_seat(DESKTOP, SEAT0, &mut world), Err(INPUT_E_PERM));
+        assert!(core.query_state(DESKTOP, id).is_err());
+        assert!(core.describe(DESKTOP, id).is_err());
+        // Its door is no way to type into the login screen, nor to listen.
+        assert_eq!(core.register(DESKTOP, kbd()), Err(INPUT_E_PERM));
+        assert_eq!(core.mint_observer(ADMIN, 0, DESKTOP), Err(INPUT_E_BAD_FRAME));
     }
 
     #[test]

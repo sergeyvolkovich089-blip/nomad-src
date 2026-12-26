@@ -174,7 +174,9 @@
 /// v13: `SOCK_PASS` — net sockets handed to the child. v14: shared
 /// memory objects (`MEMFD_*`). v15: cancel pending launch context.
 /// v16: pipe grants have a distinct tranche role (24, not library pins).
-pub const PM_VERSION: u64 = 16;
+/// v17: `LAUNCH_DESKTOP`; the `wayland` grant is the door of the desktop
+/// the app runs in.
+pub const PM_VERSION: u64 = 17;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -404,6 +406,15 @@ pub const PM_OP_MEMFD_PASS: u64 = 38;
 /// Discard only this brand's pending launch context, if any. No child
 /// is started; another brand's pending launch is never affected.
 pub const PM_OP_ARGV_RESET: u64 = 39;
+/// `LAUNCH_DESKTOP` (v17): `LAUNCH` of a user's desktop, from a boot
+/// program alone (the login screen). `caps` = the user's FS session, the
+/// purse, SRV.Display's master door, the seat owner's door at SRV.Input;
+/// the last two reach the child as services under their brands (the low
+/// 32 bits of their badges). The child also gets a door of its own, a
+/// `ROLE_DOORBELL` entry badged [`PM_WAYLAND_BRAND`]: the `wayland`
+/// grant of every program that descends from it is a sender of that door.
+/// It takes half of the purse, for itself and for all it starts.
+pub const PM_OP_LAUNCH_DESKTOP: u64 = 40;
 /// Objects the manager keeps at most.
 pub const PM_MEMFDS_MAX: usize = 1024;
 /// Objects one app holds at most.
@@ -564,6 +575,11 @@ pub const PM_LIST_MINE: u64 = 1 << 33;
 /// `INFO` fields.
 pub const PM_INFO_CPU: u64 = 0;
 pub const PM_INFO_NAME: u64 = 1;
+
+/// Whether the opcode starts a program.
+pub const fn launch_opcode(opcode: u64) -> bool {
+    opcode == PM_OP_LAUNCH || opcode == PM_OP_LAUNCH_DESKTOP || console_launch(opcode)
+}
 
 /// Whether a launch opcode conveys a console sender in caps[2].
 pub const fn console_launch(opcode: u64) -> bool {
@@ -835,14 +851,14 @@ pub const fn media_app_brand(pid: u64) -> u64 {
 /// reads the `dv` tag (`devabi::DEV_VIEWER_TAG`) and refuses every
 /// acting word.
 pub const SERVICE_DEVICES: &str = "devices";
-/// The `wayland` service: the session compositor's public door — the
-/// Wayland clients' and the desktop's own (the CONNECT word says which,
-/// proto/stream.nidl). The manager holds the door from Init
-/// ([`PM_WAYLAND_BRAND`]) and mints each app its own badge
-/// ([`wayland_app_brand`]): the compositor knows the process behind a
-/// connection.
+/// The `wayland` service: the public door of the desktop the app was
+/// started in ([`PM_OP_LAUNCH_DESKTOP`]) — for Wayland clients and the
+/// desktop's own protocol (the CONNECT word says which, proto/stream.nidl).
+/// Outside a desktop there is no such service. The manager mints each app
+/// its own badge ([`wayland_app_brand`]): the desktop knows the process
+/// behind a connection.
 pub const SERVICE_WAYLAND: &str = "wayland";
-/// The brand of the compositor's door Init grants the manager.
+/// The badge under which a desktop finds its own door.
 pub const PM_WAYLAND_BRAND: u64 = u32::from_le_bytes(*b"wayl") as u64;
 /// The tag of an app's own badge at the compositor's door.
 pub const WAYLAND_APP_TAG: u16 = u16::from_le_bytes(*b"wl");
@@ -1082,6 +1098,7 @@ impl Request {
                 | PM_OP_MEMFD_CLOSE
                 | PM_OP_MEMFD_PASS
                 | PM_OP_ARGV_RESET
+                | PM_OP_LAUNCH_DESKTOP
         )
     }
 }
@@ -1246,7 +1263,8 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 2048);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 16, "distinct pipe grant role");
+        assert_eq!(PM_VERSION, 17, "a desktop per login session");
+        assert_eq!(PM_OP_LAUNCH_DESKTOP, 40);
         let (a, b) = memfd_map_words(0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000);
         assert_eq!(memfd_map_unpack(a, b), (0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000));
         assert_eq!(PM_OP_SOCK_PASS, 32, "31 is kept for the plugin gate");

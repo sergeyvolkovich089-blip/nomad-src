@@ -380,7 +380,9 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // без сисколла: безродительские группы — привилегия boot); init — её
     // член и держатель root-капа: дальше init строит подгруппы сервисов и
     // раздаёт их капы загрузчикам (mint с сужением, план 3.3).
-    TASK_GROUPS.call_once(|| system_types::task_group::TaskGroupTable::new(256));
+    // Every program has a group of its own (srv-exec, srv-dev): room for one
+    // per process, the services' groups and those of the dying.
+    TASK_GROUPS.call_once(|| system_types::task_group::TaskGroupTable::new(512));
     let root_group = TASK_GROUPS
         .get()
         .unwrap()

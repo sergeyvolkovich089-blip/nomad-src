@@ -16,9 +16,10 @@ struct nm_launch_request {
     const char *image;       /* its path in the file session */
     const char *const *argv; /* to a null pointer, as envp */
     const char *const *envp;
-    uint64_t op;             /* NM_PM_OP_LAUNCH, _LAUNCH_PAD or _LAUNCH_TERMINAL */
+    uint64_t op;             /* NM_PM_OP_LAUNCH, _LAUNCH_PAD, _LAUNCH_TERMINAL or _LAUNCH_DESKTOP */
     uint64_t sender;         /* the pad's or the terminal's, moved; else NM_VOID_CAP */
     uint64_t withheld;       /* services the program must not get, whatever its manifest says */
+    uint64_t seat;           /* _LAUNCH_DESKTOP, moved: the owner's door of seat0; `sender` is the master's of the screen */
 };
 
 /* `fs` is connected through `fs_door`: the program is read in that session
@@ -30,8 +31,14 @@ struct nm_launch_request {
  * srv-exec knows its file session and its pool. `fs` is then connected as
  * nm_fs_connect does it.
  *
- * The pid, or a negative PM status; `sender` is spent either way. */
+ * The pid, or a negative PM status; `sender` and a desktop's `seat` are spent
+ * either way. */
 int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const struct nm_launch_request *what);
+
+/* The services this program has itself, bits as in `withheld`. srv-exec
+ * refuses a program whose manifest asks for more than its launcher has; with
+ * `withheld = ~nm_services_held()` it starts, without them. */
+uint64_t nm_services_held(void);
 
 #ifdef __cplusplus
 }

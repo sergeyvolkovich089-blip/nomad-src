@@ -35,8 +35,12 @@ pub const VOID_CAP: u64 = u64::MAX;
 /// The brand SRV.Sys.Init mints the server's service endpoint with
 /// (discovery by `SYS_CAP_ENUM`).
 pub const INPUT_SERVICE_BRAND: u64 = 0x7673_6e69; // tag("insv")
-/// A seat owner's cap badge.
+/// A seat owner's cap badge. More than one owner's door may exist, told
+/// apart by the high half (a login screen's is 0); the seat belongs to one
+/// of them at a time.
 pub const INPUT_ROLE_OWNER: u64 = 0x6e77_6f69; // tag("iown")
+/// The high half of the desktop's owner badge.
+pub const INPUT_OWNER_DESKTOP: u64 = 1;
 /// An observer's cap badge (the pages mask rides the OPEN_SEAT of the
 /// cap it was minted for — `MINT_OBSERVER` registers the pair).
 pub const INPUT_ROLE_OBSERVER: u64 = 0x7362_6f69; // tag("iobs")

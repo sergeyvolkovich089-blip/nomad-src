@@ -36,9 +36,6 @@ constexpr std::uint64_t kManagerSessionVa = 0x5A6100000000;
 constexpr std::uint64_t kConsoleWake = 2;
 
 constexpr const char *kShell = "/system/binaries/nsh";
-/// What the shell's manifest asks for and this program's does not have:
-/// net, auth, media (abi/permabi, the dictionary's bits).
-constexpr std::uint64_t kWithheld = 2 | 8 | 16;
 
 // USB HID usages, page 7.
 constexpr std::uint32_t kUsagePage = 7U << 16;
@@ -165,7 +162,7 @@ private:
       what.envp = envp;
       what.op = NM_PM_OP_LAUNCH_PAD;
       what.sender = static_cast<std::uint64_t>(sender);
-      what.withheld = kWithheld;
+      what.withheld = ~nm_services_held(); // net, auth, media: this window has none
       pid = nm_launch(&m_Manager, &m_Files, NM_VOID_CAP, &what);
     }
     m_Shell = pid;

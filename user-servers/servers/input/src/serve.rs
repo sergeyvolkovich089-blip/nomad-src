@@ -53,8 +53,8 @@ pub trait World: crate::core::Sinks + crate::core::Clock + crate::core::Outputs 
     /// Decode the SAS combo a conveyed frame carries (SET_SAS).
     fn read_combo(&mut self, cap: u64) -> Option<SasCombo>;
     /// The badge a conveyed cap carries (SEAT_ASSIGN's owner cap,
-    /// MINT_OBSERVER's observer cap). `None` — the cap is void or
-    /// unknown (`E_BAD_FRAME`).
+    /// MINT_OBSERVER's observer cap), which this spends. `None` — the
+    /// cap is void or unknown (`E_BAD_FRAME`).
     fn badge_of(&mut self, cap: u64) -> Option<u64>;
     /// Map and **stamp** a conveyed client ring, registered under
     /// `badge` (the server is the stream's producer —

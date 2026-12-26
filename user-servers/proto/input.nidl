@@ -31,8 +31,12 @@ out c "include/nomad/proto/input.h";
 /// The brand SRV.Sys.Init mints the server's service endpoint with
 /// (discovery by `SYS_CAP_ENUM`).
 const SERVICE_BRAND: u64 = tag("insv");
-/// A seat owner's cap badge.
+/// A seat owner's cap badge. More than one owner's door may exist, told
+/// apart by the high half (a login screen's is 0); the seat belongs to one
+/// of them at a time.
 const ROLE_OWNER: u64 = tag("iown");
+/// The high half of the desktop's owner badge.
+const OWNER_DESKTOP: u64 = 1;
 /// An observer's cap badge (the pages mask rides the OPEN_SEAT of the
 /// cap it was minted for — `MINT_OBSERVER` registers the pair).
 const ROLE_OBSERVER: u64 = tag("iobs");

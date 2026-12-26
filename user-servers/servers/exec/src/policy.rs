@@ -28,8 +28,9 @@ pub struct GrantPlan {
     pub mask: u64,
 }
 
-/// The manager's own service doors (`0` — Init granted none): the
-/// grants that ride no cap of the request.
+/// The manager's own service doors (`0` — Init granted none, or, for
+/// `wayland`, the launcher runs in no desktop): the grants that ride no
+/// cap of the request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Doors {
     pub auth: u64,
@@ -65,6 +66,7 @@ impl GrantPlan {
         let mut grants = [(None, VOID_CAP); permabi::SERVICE_COUNT];
         let mut len = 0usize;
         let mut mask = 0u64;
+        let desktop = req.opcode == permabi::PM_OP_LAUNCH_DESKTOP;
         for word in manifest.services() {
             let Some(word) = word else { continue };
             let right = permabi::service_right(word).unwrap_or(0);
@@ -78,9 +80,14 @@ impl GrantPlan {
                 doors.media
             } else if word == permabi::SERVICE_DEVICES {
                 doors.devices
+            } else if word == permabi::SERVICE_WAYLAND && desktop {
+                // The desktop's door is made with it. The word is here for
+                // the ceiling of what the desktop starts.
+                req.caps[2]
             } else if word == permabi::SERVICE_WAYLAND {
                 doors.wayland
-            } else if permabi::console_launch(req.opcode) && slot == 2 {
+            } else if (permabi::console_launch(req.opcode) && slot == 2) || (desktop && slot >= 2) {
+                // The slot carries something else than a service.
                 VOID_CAP
             } else {
                 req.caps.get(slot).copied().unwrap_or(VOID_CAP)

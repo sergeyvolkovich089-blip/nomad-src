@@ -32,6 +32,8 @@ constexpr std::uint64_t kDescriptor = 0x5A5000000000;
 constexpr std::uint64_t kPage = 4096;
 
 constexpr std::uint64_t kWakeScreen = 1;
+/// While the login screen has the screen: how often the desktop's loop turns.
+constexpr unsigned kBehindMs = 250;
 
 // The output has no refresh signal of its own without FEATURE_VBLANK.
 constexpr std::chrono::microseconds kFrame{16667};
@@ -103,6 +105,8 @@ struct NomadBackend::Impl {
   std::uint32_t buffer = 0; // 0: none
   std::uint32_t pitch = 0;
   bool screen_stale = true; // start over from GET_INFO
+  bool in_front = false;    // the screen is this desktop's, not the login screen's
+  bool seat_changed = false; // what was held on the old seat is to be let go
   bool shown = false;       // a frame has reached the screen
 
   nm_seat seat{};
@@ -152,6 +156,7 @@ struct NomadBackend::Impl {
     const auto h = static_cast<std::uint32_t>(info.r0 >> 16U & 0xFFFF);
     const auto f = static_cast<std::uint32_t>(info.r0 >> 32U & 0xFF);
     features = info.r0 >> 40U;
+    in_front = (features & NM_DISPLAY_FEATURE_SCREEN) != 0;
     revision = static_cast<std::uint32_t>(info.r1);
     if (buffer != 0 && w == width && h == height && f == format) {
       renderer.invalidate_output();
@@ -207,6 +212,24 @@ struct NomadBackend::Impl {
     if (events.status != NM_DISPLAY_OK || (events.r0 & NM_DISPLAY_EVENT_HOTPLUG) != 0) {
       screen_stale = true;
     }
+    if (events.status != NM_DISPLAY_OK || (events.r0 & NM_DISPLAY_EVENT_SCREEN) != 0) {
+      change_hands();
+    }
+  }
+
+  /// The login screen takes the screen and seat0 (Ctrl+Alt+Delete) and gives
+  /// them back, the seat first: once the screen is here, the seat can be
+  /// opened. It is always opened anew: both may have been away and back
+  /// before this desktop has heard of it.
+  void change_hands() {
+    screen_stale = open_screen() != nullptr;
+    nm_seat_close(&seat);
+    seat_open = false;
+    seat_changed = true;
+    if (in_front && !open_seat()) {
+      say("giraffa: no keyboard and mouse (seat0)");
+    }
+    next_frame = Clock::now();
   }
 
   std::uint64_t present(const RectI &r) {
@@ -223,6 +246,11 @@ struct NomadBackend::Impl {
         return false;
       }
       screen_stale = false;
+    }
+    if (!in_front) {
+      // Nobody sees a frame now. The programs go on, at a slow pace.
+      (void)nm_waiter_wait(&waiter, nm_deadline_ms(kBehindMs));
+      return true;
     }
     std::vector<RectI> changed = renderer.render(&list);
     const auto order = format == NM_DISPLAY_FORMAT_XBGR8888 ? SoftwareRenderer::PixelOrder::Rgbx
@@ -243,7 +271,7 @@ struct NomadBackend::Impl {
         // The picture did not arrive: all of it goes out again.
         renderer.invalidate_output();
         screen_stale = true;
-        if (!screen_moved(status)) {
+        if (!screen_moved(status) && status != NM_DISPLAY_E_NOT_HOLDER) {
           say("giraffa: PRESENT refused (%llu)", static_cast<unsigned long long>(status));
         }
         return false;
@@ -335,6 +363,8 @@ struct NomadBackend::Impl {
         modifiers, time});
   }
 
+  static bool is_modifier(std::uint32_t usage) { return (usage & 0xFFFF) >= 0xE0 && (usage & 0xFFFF) <= 0xE7; }
+
   /// Events were lost: what is held now is not known, so nothing is.
   void let_go(std::uint64_t time, std::vector<input::InputEvent> &out) {
     auto ups = held_keys.release_all(keymap.get());
@@ -350,6 +380,9 @@ struct NomadBackend::Impl {
       let_go(e.time_ns, out);
     }
     const std::uint32_t page = e.usage >> 16U;
+    if ((e.flags & NM_INPUT_FLAG_ENTER) != 0 && (page == kPageButton || (page == kPageKeyboard && !is_modifier(e.usage)))) {
+      return; // down before the seat came here: pressed for another picture
+    }
     if (page == kPageKeyboard) {
       on_key(e, out);
     } else if (page == kPageButton) {
@@ -407,10 +440,8 @@ bool NomadBackend::initialize(std::uint32_t /*width*/, std::uint32_t /*height*/,
 
 void NomadBackend::shutdown() {
   Impl &m = *m_Impl;
-  if (m.seat_open) {
-    nm_session_close(&m.seat.owner);
-    m.seat_open = false;
-  }
+  nm_seat_close(&m.seat);
+  m.seat_open = false;
   if (m.display_open) {
     nm_session_close(&m.display); // the server frees the buffers with it
     m.display_open = false;
@@ -420,12 +451,12 @@ void NomadBackend::shutdown() {
 void NomadBackend::poll_events(input::InputQueue &out_queue) {
   Impl &m = *m_Impl;
   m.hear_screen();
-  if (!m.seat_open) {
-    return;
-  }
   std::vector<input::InputEvent> events;
+  if (std::exchange(m.seat_changed, false)) {
+    m.let_go(static_cast<std::uint64_t>(nomad_time_now()), events);
+  }
   nm_input_event batch[64];
-  while (const std::size_t n = nm_seat_poll(&m.seat, batch, std::size(batch))) {
+  while (const std::size_t n = m.seat_open ? nm_seat_poll(&m.seat, batch, std::size(batch)) : 0) {
     for (std::size_t i = 0; i < n; ++i) {
       m.take(batch[i], events);
     }

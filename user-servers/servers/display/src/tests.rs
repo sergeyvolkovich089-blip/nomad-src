@@ -153,6 +153,8 @@ impl Backend for FakeOutput {
 }
 
 const MASTER: u64 = DISPLAY_MASTER_BRAND;
+/// The master the keeper (MASTER) lends the screen to.
+const DESKTOP: u64 = DISPLAY_MASTER_BRAND | 1 << 32;
 const CLIENT: u64 = DISPLAY_SERVICE_BRAND | 7 << 32;
 const OTHER: u64 = DISPLAY_SERVICE_BRAND | 8 << 32;
 
@@ -173,13 +175,91 @@ fn present<B: Backend>(d: &mut Display<FakeMemory, B>, badge: u64, id: u64, dama
 }
 
 #[test]
+fn one_master_at_a_time_shows() {
+    let mut d = display();
+    let give = |d: &mut Display<FakeMemory, FakeOutput>, badge, to| {
+        d.serve(badge, [DISPLAY_OP_SCREEN_GIVE, 1, to, 0], [VOID_CAP; 4]).data[1]
+    };
+    let holds = |d: &mut Display<FakeMemory, FakeOutput>, badge| {
+        let info = d.serve(badge, [DISPLAY_OP_GET_INFO, 1, 0, 0], [VOID_CAP; 4]);
+        ModeWord::from_word(info.data[2]).features & DISPLAY_FEATURE_SCREEN != 0
+    };
+    let events = |d: &mut Display<FakeMemory, FakeOutput>, badge| {
+        d.serve(badge, [DISPLAY_OP_EVENTS, 1, 0, 0], [VOID_CAP; 4]).data[2]
+    };
+    for (badge, lane) in [(MASTER, 0x51), (DESKTOP, 0x52), (CLIENT, 0x53)] {
+        d.serve(badge, [DISPLAY_OP_SUBSCRIBE, 1, 0, 0], [lane, VOID_CAP, VOID_CAP, VOID_CAP]);
+    }
+    let login = create(&mut d, MASTER, 1920, 1080).data[2];
+    let desk = create(&mut d, DESKTOP, 1920, 1080).data[2];
+
+    // The keeper's at first; the desktop cannot take it, only be given it.
+    assert_eq!((holds(&mut d, MASTER), holds(&mut d, DESKTOP)), (true, false));
+    assert_eq!(present(&mut d, DESKTOP, desk, 0).data[1], DISPLAY_E_NOT_HOLDER);
+    assert_eq!(give(&mut d, DESKTOP, 1), DISPLAY_E_DENIED);
+    assert_eq!(give(&mut d, DESKTOP, 0), DISPLAY_E_DENIED, "it has nothing to return");
+    assert_eq!(give(&mut d, CLIENT, 0), DISPLAY_E_DENIED);
+    assert_eq!(give(&mut d, MASTER, 1 << 32), DISPLAY_E_BAD_ARG);
+    assert!(d.memory.wakes.is_empty());
+
+    assert_eq!(give(&mut d, MASTER, 1), DISPLAY_OK);
+    assert_eq!(d.memory.wakes, [0x51, 0x52], "the two it is about");
+    assert_eq!((events(&mut d, MASTER), events(&mut d, DESKTOP)), (DISPLAY_EVENT_SCREEN, DISPLAY_EVENT_SCREEN));
+    assert_eq!((holds(&mut d, MASTER), holds(&mut d, DESKTOP)), (false, true));
+    assert_eq!(present(&mut d, DESKTOP, desk, 0).data[1], DISPLAY_OK);
+    assert_eq!(present(&mut d, MASTER, login, 0).data[1], DISPLAY_E_NOT_HOLDER);
+    assert_eq!(present(&mut d, CLIENT, login, 0).data[1], DISPLAY_E_DENIED);
+    assert_eq!(give(&mut d, DESKTOP, 2), DISPLAY_E_DENIED, "it may not pass it on");
+
+    // Locked: the desktop lives, and draws for nobody.
+    assert_eq!(give(&mut d, MASTER, 0), DISPLAY_OK);
+    assert_eq!(present(&mut d, DESKTOP, desk, 0).data[1], DISPLAY_E_NOT_HOLDER);
+    assert_eq!(present(&mut d, MASTER, login, 0).data[1], DISPLAY_OK);
+    assert_eq!(give(&mut d, MASTER, 1), DISPLAY_OK);
+    // The holder may return it, and returns it by going.
+    assert_eq!(give(&mut d, DESKTOP, 0), DISPLAY_OK);
+    assert!(holds(&mut d, MASTER));
+    give(&mut d, MASTER, 1);
+    events(&mut d, MASTER);
+    assert_eq!(present(&mut d, DESKTOP, desk, 0).data[1], DISPLAY_OK);
+    d.disconnected(DESKTOP);
+    assert_eq!((holds(&mut d, MASTER), events(&mut d, MASTER)), (true, DISPLAY_EVENT_SCREEN));
+    // Without a keeper nobody shows until the next one says who.
+    give(&mut d, MASTER, 1);
+    let desk = create(&mut d, DESKTOP, 1920, 1080).data[2];
+    d.disconnected(MASTER);
+    assert_eq!(present(&mut d, DESKTOP, desk, 0).data[1], DISPLAY_E_NOT_HOLDER);
+}
+
+/// The keeper gives the screen first and starts the desktop then. The death
+/// of the last desktop, noticed only now, must not take it from the new one.
+#[test]
+fn a_dead_predecessor_takes_its_buffers_and_not_the_screen() {
+    let mut d = display();
+    let give = |d: &mut Display<FakeMemory, FakeOutput>, to| {
+        assert_eq!(d.serve(MASTER, [DISPLAY_OP_SCREEN_GIVE, 1, to, 0], [VOID_CAP; 4]).data[1], DISPLAY_OK);
+    };
+    give(&mut d, 1);
+    let old = create(&mut d, DESKTOP, 1920, 1080).data[2];
+    assert_eq!(present(&mut d, DESKTOP, old, 0).data[1], DISPLAY_OK);
+    // It is killed, and the server does not know.
+    give(&mut d, 0);
+    give(&mut d, 1);
+    d.disconnected(DESKTOP);
+    assert_eq!(d.buffers().count(), 0, "the last picture is gone");
+    assert_eq!(present(&mut d, DESKTOP, old, 0).data[1], DISPLAY_E_BAD_BUFFER);
+    let new = create(&mut d, DESKTOP, 1920, 1080).data[2];
+    assert_eq!(present(&mut d, DESKTOP, new, 0).data[1], DISPLAY_OK, "the screen is the new one's");
+}
+
+#[test]
 fn get_info_reports_the_mode_the_role_and_the_revisions() {
     let mut d = display();
     let a = d.serve(MASTER, [DISPLAY_OP_GET_INFO, 9, 0, 0], [VOID_CAP; 4]);
     assert_eq!(a.data[..2], [9, DISPLAY_OK]);
     let mode = ModeWord::from_word(a.data[2]);
     assert_eq!((mode.width, mode.height, mode.format), (1920, 1080, DISPLAY_FORMAT_XRGB8888));
-    assert_eq!(mode.features, DISPLAY_FEATURE_PRESENT_SYNC | DISPLAY_FEATURE_MASTER);
+    assert_eq!(mode.features, DISPLAY_FEATURE_PRESENT_SYNC | DISPLAY_FEATURE_MASTER | DISPLAY_FEATURE_SCREEN);
     assert_eq!(a.data[3], revision_word(3, 1));
     let a = d.serve(CLIENT, [DISPLAY_OP_GET_INFO, 9, 0, 0], [VOID_CAP; 4]);
     assert_eq!(ModeWord::from_word(a.data[2]).features, DISPLAY_FEATURE_PRESENT_SYNC);

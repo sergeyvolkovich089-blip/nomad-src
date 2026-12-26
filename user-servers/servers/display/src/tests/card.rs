@@ -448,7 +448,8 @@ fn a_present_lights_the_monitor_with_the_clients_pixels() {
     let info = s.d.serve(MASTER, [DISPLAY_OP_GET_INFO, 1, 0, 0], [VOID_CAP; 4]);
     let mode = ModeWord::from_word(info.data[2]);
     assert_eq!((mode.width, mode.height), (1366, 768), "the monitor's own size");
-    assert_eq!(mode.features, DISPLAY_FEATURE_PRESENT_SYNC | DISPLAY_FEATURE_MASTER | DISPLAY_FEATURE_HARDWARE | DISPLAY_FEATURE_CURSOR);
+    assert_eq!(mode.features, DISPLAY_FEATURE_PRESENT_SYNC | DISPLAY_FEATURE_MASTER | DISPLAY_FEATURE_SCREEN
+        | DISPLAY_FEATURE_HARDWARE | DISPLAY_FEATURE_CURSOR);
     // 1376 pixels a row: the pitch is not the width, and the image
     // spans three pieces.
     let id = s.buffer(MASTER, 1366, 768);
@@ -975,6 +976,41 @@ fn a_cursor_is_refused_what_it_cannot_be() {
     let r = gop.serve(MASTER, [DISPLAY_OP_BUF_CREATE, 1, size_word(64, 64), DISPLAY_FORMAT_ARGB8888], NONE);
     assert_eq!(r.data[1], DISPLAY_E_NOT_SUPPORTED);
     assert_eq!(gop.serve(MASTER, [DISPLAY_OP_CURSOR_MOVE, 1, 1, 0], NONE).data[1], DISPLAY_E_NOT_SUPPORTED);
+}
+
+/// The screen is taken from a master with two monitors and a cursor: the
+/// first keeps its picture until the new holder's present and is not
+/// switched, the second must not go on showing it.
+#[test]
+fn a_taken_screen_shows_nothing_more_of_its_old_holder() {
+    let mut s = stand(&[(1280, 800, true), (1024, 768, true)]);
+    let (a, b) = (s.buffer(DESKTOP, 1280, 800), s.buffer(DESKTOP, 1024, 768));
+    let arrow = s.cursor_buffer(DESKTOP, 64, 64);
+    let login = s.buffer(MASTER, 1280, 800);
+    for (id, colour) in [(a, 11), (b, 12), (login, 13)] {
+        s.draw(id, 1, 1, colour);
+    }
+    assert_eq!(s.ask(MASTER, DISPLAY_OP_SCREEN_GIVE, 1, 0)[1], DISPLAY_OK);
+    let cap = send(&mut s.d, 0xA000, &[(1, mode_id(1280, 800), a as u32), (2, mode_id(1024, 768), b as u32)]);
+    let revision = s.d.card.backend.topology().revision as u64 | (GENERATION as u64) << 32;
+    let config = s.d.card.config as u64;
+    let commit = [DISPLAY_OP_ATOMIC_COMMIT, 1, revision, config];
+    assert_eq!(s.d.serve(DESKTOP, commit, [cap, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], DISPLAY_OK);
+    assert_eq!(s.cursor(DESKTOP, 1, arrow, (0, 0), (9, 9)), DISPLAY_OK);
+    assert_eq!((s.pixel(0, 1, 1), s.pixel(1, 1, 1)), (Some(11), Some(12)));
+
+    assert_eq!(s.ask(MASTER, DISPLAY_OP_SCREEN_GIVE, 0, 0)[1], DISPLAY_OK);
+    assert_eq!((s.pixel(0, 1, 1), s.pixel(1, 1, 1)), (Some(11), None));
+    assert_eq!(s.shown_cursor(0), None);
+    assert_eq!(s.cursor(DESKTOP, 1, arrow, (0, 0), (9, 9)), DISPLAY_E_NOT_HOLDER);
+    assert_eq!(s.ask(DESKTOP, DISPLAY_OP_CURSOR_MOVE, 1, 0)[1], DISPLAY_E_NOT_HOLDER);
+    s.device.borrow_mut().log.clear();
+    assert_eq!(present(&mut s.d, MASTER, login, 0).data[1], DISPLAY_OK);
+    assert_eq!(s.pixel(0, 1, 1), Some(13));
+    assert!(s.d.card.lit_mode(2).is_none());
+    // The desktop's old buffers are its own again, and off the outputs.
+    let destroy = |s: &mut Stand, id| s.ask(DESKTOP, DISPLAY_OP_BUF_DESTROY, id, 0)[1];
+    assert_eq!((destroy(&mut s, a), destroy(&mut s, b)), (DISPLAY_OK, DISPLAY_OK));
 }
 
 #[test]

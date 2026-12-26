@@ -1,8 +1,9 @@
-# GiraffaDesktop: the graphical session (DISPLAY.md §11). srv-init starts it in
-# the `compositor` role from the boot pack, so it needs no manifest of an app.
+# GiraffaDesktop: the graphical session (DISPLAY.md §11). desklogin starts it
+# through srv-exec in the user's session, with the screen and seat0 beside the
+# services named here, which are the ceiling of what its programs may have.
 version = "0.1"
 prefix = "system/giraffa"
-grants = []
+grants = ["fs", "wayland", "devices"]
 # The session's list of apps ([apps] below) lies beside it.
 files = [
     "giraffa-desktop",

@@ -142,6 +142,14 @@ pub const fn role_of(badge: u64) -> u64 {
     badge & 0xFFFF_FFFF
 }
 
+/// Which of the masters a badge names: its high half.
+pub const fn master_of(badge: u64) -> u64 {
+    badge >> 32
+}
+
+/// The master that lends the screen and takes it back.
+const KEEPER: u64 = 0;
+
 /// Whether the badge carries the master role.
 pub const fn is_master(badge: u64) -> bool {
     role_of(badge) == DISPLAY_MASTER_BRAND
@@ -213,6 +221,12 @@ pub struct Display<M: Memory, B: Backend> {
     /// What the subscribers were last told: the generation and revision
     /// of the topology, and whether the card is lost.
     told: ((u32, u32), bool),
+    /// The master the screen belongs to: the high half of its badge,
+    /// zero for the keeper.
+    holder: u64,
+    /// The holder has spoken since the screen was given to it. Until then
+    /// a master of the same badge that goes is its predecessor.
+    came: bool,
 }
 
 /// An identity with a wake lane.
@@ -256,6 +270,8 @@ impl<M: Memory, B: Backend> Display<M, B> {
             finished: Vec::new(),
             answers: Vec::new(),
             told,
+            holder: KEEPER,
+            came: false,
         }
     }
 
@@ -396,6 +412,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// Serves one request from `badge`. Every cap the request carried
     /// is dropped before the answer leaves.
     pub fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Served {
+        self.came |= is_master(badge) && master_of(badge) == self.holder;
         let served = match data {
             [DISPLAY_OP_PRESENT | DISPLAY_OP_PRESENT_OUTPUT, tag, ..] => {
                 self.drop_caps(caps);
@@ -460,6 +477,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
                 Err(status) => Answer::status(tag, status),
             },
             DISPLAY_OP_PRESENT_STATE => self.present_state(badge, tag, a),
+            DISPLAY_OP_SCREEN_GIVE => self.screen_give(badge, tag, a),
             DISPLAY_OP_CURSOR_SET => self.cursor(badge, tag, Cursor::from_words(a, b), true),
             DISPLAY_OP_CURSOR_MOVE => {
                 let output = u32::try_from(a).unwrap_or(0);
@@ -482,7 +500,56 @@ impl<M: Memory, B: Backend> Display<M, B> {
         for id in ids {
             self.destroy(id);
         }
+        // The screen of a master that is gone is the keeper's again. So is
+        // anybody's when the keeper goes: its successor decides.
+        let held = master_of(badge) == self.holder && self.came;
+        if is_master(badge) && (held || master_of(badge) == KEEPER) {
+            self.hand_screen(KEEPER);
+        }
         self.announce();
+    }
+
+    /// Whether `badge` may change what the outputs show.
+    fn may_show(&self, badge: u64) -> Result<(), u64> {
+        if !is_master(badge) {
+            return Err(DISPLAY_E_DENIED);
+        }
+        if master_of(badge) != self.holder {
+            return Err(DISPLAY_E_NOT_HOLDER);
+        }
+        Ok(())
+    }
+
+    fn screen_give(&mut self, badge: u64, tag: u64, to: u64) -> Answer {
+        let caller = master_of(badge);
+        let allowed = caller == KEEPER || (caller == self.holder && to == KEEPER);
+        if !is_master(badge) || !allowed {
+            return Answer::status(tag, DISPLAY_E_DENIED);
+        }
+        if to > u32::MAX as u64 {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        }
+        self.hand_screen(to);
+        Answer::ok(tag, 0, 0)
+    }
+
+    /// The screen goes to the master `to`; both sides are told.
+    fn hand_screen(&mut self, to: u64) {
+        self.came = false;
+        if to == self.holder {
+            return;
+        }
+        let from = core::mem::replace(&mut self.holder, to);
+        let theirs = |badge: u64| is_master(badge) && master_of(badge) == from;
+        let ids: Vec<u32> = self.buffers().filter(|b| theirs(b.owner)).map(|b| b.id).collect();
+        self.card.hand_over(&|id| ids.contains(&id));
+        self.land();
+        for s in self.subscribers.iter_mut().filter(|s| is_master(s.badge)) {
+            if master_of(s.badge) == from || master_of(s.badge) == to {
+                s.events |= DISPLAY_EVENT_SCREEN;
+                s.due = true;
+            }
+        }
     }
 
     fn get_info(&mut self, badge: u64, tag: u64) -> Answer {
@@ -492,6 +559,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
         for (on, bit) in [
             (traits.sync, DISPLAY_FEATURE_PRESENT_SYNC),
             (is_master(badge), DISPLAY_FEATURE_MASTER),
+            (self.may_show(badge).is_ok(), DISPLAY_FEATURE_SCREEN),
             (!traits.copies, DISPLAY_FEATURE_HARDWARE),
             (traits.vblank, DISPLAY_FEATURE_VBLANK),
             (traits.cursor, DISPLAY_FEATURE_CURSOR),
@@ -690,8 +758,8 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// ATOMIC_TEST / ATOMIC_COMMIT: read the configuration frame, hand
     /// it to the card's modeset, and (commit) run the accepted commit.
     fn atomic(&mut self, badge: u64, op: u64, tag: u64, revision: u64, config: u64, frame: u64) -> Answer {
-        if op == DISPLAY_OP_ATOMIC_COMMIT && !is_master(badge) {
-            return Answer::status(tag, DISPLAY_E_DENIED);
+        if op == DISPLAY_OP_ATOMIC_COMMIT && let Err(status) = self.may_show(badge) {
+            return Answer::status(tag, status);
         }
         let mut raw = [0u8; AtomicFrame::LEN];
         if frame == VOID_CAP || self.memory.read_frame(frame, &mut raw).is_err() {
@@ -858,9 +926,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
                 (Some(output), damage)
             }
         };
-        if !is_master(badge) {
-            return Err(DISPLAY_E_DENIED);
-        }
+        self.may_show(badge)?;
         if (target >> 32) as u32 != self.card.config {
             return Err(DISPLAY_E_STALE);
         }
@@ -941,8 +1007,8 @@ impl<M: Memory, B: Backend> Display<M, B> {
 
     /// CURSOR_SET (`set`) and CURSOR_MOVE.
     fn cursor(&mut self, badge: u64, tag: u64, cursor: Cursor, set: bool) -> Answer {
-        if !is_master(badge) {
-            return Answer::status(tag, DISPLAY_E_DENIED);
+        if let Err(status) = self.may_show(badge) {
+            return Answer::status(tag, status);
         }
         if self.card.is_lost() {
             return Answer::status(tag, DISPLAY_E_DEVICE_LOST);

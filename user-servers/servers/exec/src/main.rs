@@ -97,10 +97,10 @@ const ARGV_COPY_WINDOW: u64 = 0x0000_6600_0000_0000;
 const LIB_PINS_COPY_WINDOW: u64 = 0x0000_6900_0000_0000;
 
 
-/// One page per FS read — the image's page budget (a bigger image
-/// refuses; the dev load stage's own bound).
-const LOAD_IMAGE_ORDER: usize = 10;
-const LOAD_IMAGE_PAGES: usize = 1 << LOAD_IMAGE_ORDER;
+/// The largest image, 64 MiB: the size of its window. The buffer grows
+/// with the reads, on the launcher's purse, so a small program costs what
+/// it is. (The desktop is 8 MiB.)
+const LOAD_IMAGE_PAGES: usize = 1 << 14;
 const IMAGE_SCRATCH: u64 = IMAGE_SPAN_BASE + (LOAD_IMAGE_PAGES * 4096) as u64;
 const SIDECAR_SCRATCH: u64 = IMAGE_SCRATCH + 8192;
 /// The sidecar read's page budget (one sidecar is one page — the FS
@@ -243,40 +243,75 @@ mod tasks {
     extern crate alloc;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
+    use nomad::cap::{CapHandle, CapKind};
+    use nomad::SysResult;
 
     /// Every live child's row (grows with the children; the old fixed
     /// 16 rows silently skipped the 17th live app, whose kill then could
     /// not stop its context).
-    struct Table(UnsafeCell<Vec<(u64, u64)>>);
+    struct Table(UnsafeCell<(Vec<Row>, Vec<CapHandle>)>);
+
+    /// A child: its space, the group its threads are in, its main
+    /// thread's context once it has one.
+    pub struct Row {
+        space: u64,
+        pub group: CapHandle,
+        pub ctx: Option<u64>,
+    }
 
     // SAFETY: single-threaded (the run loop's world).
     unsafe impl Sync for Table {}
 
-    static TABLE: Table = Table(UnsafeCell::new(Vec::new()));
+    static TABLE: Table = Table(UnsafeCell::new((Vec::new(), Vec::new())));
 
-    fn rows() -> &'static mut Vec<(u64, u64)> {
+    fn rows() -> &'static mut Vec<Row> {
         // SAFETY: the single thread; no caller keeps the borrow.
-        unsafe { &mut *TABLE.0.get() }
+        unsafe { &mut (*TABLE.0.get()).0 }
     }
 
-    pub fn record(as_cap: u64, ctx: u64) {
-        let t = rows();
-        match t.iter_mut().find(|(a, _)| *a == as_cap) {
-            Some(row) => row.1 = ctx,
-            None => t.push((as_cap, ctx)),
+    pub fn born(space: u64, group: CapHandle) {
+        rows().push(Row { space, group, ctx: None });
+    }
+
+    fn of(space: u64) -> Option<&'static mut Row> {
+        rows().iter_mut().find(|r| r.space == space)
+    }
+
+    pub fn record(space: u64, ctx: u64) {
+        if let Some(row) = of(space) {
+            row.ctx = Some(ctx);
         }
     }
 
-    /// Drops the task's row, answering its context (the caller
-    /// destroys the context's cap).
-    pub fn forget(as_cap: u64) -> Option<u64> {
+    /// Drops the task's row (the caller destroys the context's cap and
+    /// buries the group).
+    pub fn forget(space: u64) -> Option<Row> {
         let t = rows();
-        let at = t.iter().position(|(a, _)| *a == as_cap)?;
-        Some(t.swap_remove(at).1)
+        let at = t.iter().position(|r| r.space == space)?;
+        Some(t.swap_remove(at))
     }
 
-    pub fn ctx_of(as_cap: u64) -> Option<u64> {
-        rows().iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
+    pub fn ctx_of(space: u64) -> Option<u64> {
+        of(space)?.ctx
+    }
+
+    pub fn group_of(space: u64) -> Option<CapHandle> {
+        of(space).map(|r| r.group)
+    }
+
+    /// A killed thread runs on to its next safe point, and the kernel
+    /// lets a group go only when it is empty. Nobody waits for that: the
+    /// groups left over go with a later birth or death.
+    pub fn bury(group: Option<CapHandle>) {
+        // SAFETY: as in `rows`.
+        let graves = unsafe { &mut (*TABLE.0.get()).1 };
+        graves.extend(group);
+        graves.retain(|g| {
+            matches!(
+                nomad::task_group::task_group_destroy(*g, CapKind::Owned),
+                SysResult::Err(nomad::abi::code::TASK_GROUP_NOT_EMPTY)
+            )
+        });
     }
 }
 
@@ -984,6 +1019,23 @@ impl LaunchSeam for RealSeam {
         Ok(())
     }
 
+    fn desk_sender_grant(&mut self, receiver: u64, door: u64, brand: u64) -> Result<u64, u64> {
+        let handle = self.mint_into(receiver, door, Rights::WRITE.union(Rights::TRANSFER), brand)?;
+        grant_log::push(grant_log::Entry { receiver, role: tranche::ROLE_SERVICE, handle, badge: brand, aux: 0 });
+        Ok(handle)
+    }
+
+    fn desk_service_grant(&mut self, receiver: u64, sender: u64) -> Result<(), u64> {
+        let badge = self.sink_badge(sender).filter(|badge| *badge != 0).ok_or(0u64)?;
+        let handle = self.mint_into(receiver, sender, Rights::WRITE, badge)?;
+        // The high half of the badge tells one desktop's door from the login
+        // screen's; the program looks its services up by the brand.
+        grant_log::push(grant_log::Entry {
+            receiver, role: tranche::ROLE_SERVICE, handle, badge: badge & 0xFFFF_FFFF, aux: 0,
+        });
+        Ok(())
+    }
+
     fn keeper_set(&mut self, _proc: u64, _start_cap: u64) -> Result<(), u64> {
         // KERNEL GAP (PORT.md — the fault plane): the old keeper
         // designation has no nomad lift before the child's context
@@ -1051,11 +1103,7 @@ impl LaunchSeam for RealSeam {
     }
 
     fn fork_space(&mut self, source: u64, pool: u64, linked: bool) -> Result<u64, (u64, u64)> {
-        let group = nomad::caps::Cap::from_word(self.group);
-        let child = match mem::as_create(group.handle(), group.kind()) {
-            SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(code) => return Err((permabi::PM_E_RESOURCES, code as u64)),
-        };
+        let child = new_space(self.group).map_err(|code| (permabi::PM_E_RESOURCES, code as u64))?;
         let proc = nomad::caps::owned_word(child.0);
         let pool_cap = nomad::caps::Cap::from_word(pool);
         self.purse = pool;
@@ -1183,7 +1231,7 @@ impl LaunchSeam for RealSeam {
     }
 
     fn task_destroy(&mut self, proc: u64) -> Result<(), u64> {
-        // The kill path: the context dies first (nomad kills contexts,
+        // The kill path: the threads die first (nomad kills contexts,
         // not spaces), then the space's ownership is revoked — the
         // kernel's reap+teardown refunds the grants — and the frames
         // the load drew go back to the purse.
@@ -1197,7 +1245,7 @@ impl LaunchSeam for RealSeam {
     }
 
     fn task_release(&mut self, proc: u64) {
-        // Dead already: no context to stop.
+        // The main thread is dead already.
         release_child(proc);
     }
 
@@ -1331,7 +1379,7 @@ impl LaunchSeam for RealSeam {
         let _ = self.cap_drop(fs_cap);
     }
 
-    fn pool_split(&mut self, parent_pool: u64) -> Option<u64> {
+    fn pool_split(&mut self, parent_pool: u64, desktop: bool) -> Option<u64> {
         if parent_pool == 0 || parent_pool == VOID_CAP {
             return None;
         }
@@ -1351,7 +1399,9 @@ impl LaunchSeam for RealSeam {
         if spare < APP_POOL_MIN_PAGES {
             return None;
         }
-        let quota = (spare / 2).min(APP_POOL_MAX_PAGES).max(APP_POOL_MIN_PAGES);
+        // A desktop's share serves its programs too, each with a part of it.
+        let most = if desktop { usize::MAX } else { APP_POOL_MAX_PAGES };
+        let quota = (spare / 2).min(most).max(APP_POOL_MIN_PAGES);
         match nomad::mem::pool_split(handle, kind, quota, usize::MAX) {
             SysResult::Ok(h) => Some(nomad::caps::Cap::owned(h).word()),
             SysResult::Err(_) => None,
@@ -1519,13 +1569,8 @@ impl LaunchSeam for RealSeam {
                 }
             }
         }
-        // 4. The child: a fresh address space in the task group.
-        let child = match mem::as_create(nomad::caps::handle_of(self.group as u64), nomad::caps::kind_of(self.group as u64)) {
-            SysResult::Ok(h) => {
-                CapHandle(h)
-            }
-            SysResult::Err(_) => return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES)),
-        };
+        // 4. The child: a fresh address space in a group of its own.
+        let child = new_space(self.group).map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;
         let result = (|| {
             // 5. The segments: the loader's placement — PIE images at the
             //    IMAGE_BASE arena (RIP-relative code resolves as
@@ -1665,15 +1710,45 @@ impl LaunchSeam for RealSeam {
     }
 }
 
-/// Everything the manager holds for a child goes back: the space
+/// A child's space, in a group of its own under the applications'
+/// (`group`): the name all its threads die by.
+fn new_space(group: u64) -> Result<CapHandle, u32> {
+    tasks::bury(None);
+    let parent = nomad::caps::Cap::from_word(group);
+    let own = match nomad::task_group::task_group_create(parent.handle(), parent.kind()) {
+        SysResult::Ok(h) => CapHandle(h),
+        SysResult::Err(code) => return Err(code),
+    };
+    match mem::as_create(own, CapKind::Owned) {
+        SysResult::Ok(h) => {
+            tasks::born(nomad::caps::owned_word(h), own);
+            Ok(CapHandle(h))
+        }
+        SysResult::Err(code) => {
+            tasks::bury(Some(own));
+            Err(code)
+        }
+    }
+}
+
+/// Everything the manager holds for a child goes back: its threads (the
+/// main one's end ends the program), the space
 /// (revoked, then dropped — a half-built child with live grant refs
 /// refuses the drop; the revoke already killed them), the context's
 /// cap, the grant log rows.
 fn release_child(proc: u64) {
+    if let Some(group) = tasks::group_of(proc) {
+        // One call marks as many as the kernel's queue takes; it is empty
+        // again when the next one comes.
+        while matches!(nomad::task_group::task_group_kill(group, CapKind::Owned), SysResult::Ok(1..)) {}
+    }
     let _ = nomad::cap::cap_revoke(nomad::caps::handle_of(proc as u64));
     let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(proc as u64));
-    if let Some(ctx) = tasks::forget(proc) {
-        let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(ctx as u64));
+    if let Some(row) = tasks::forget(proc) {
+        if let Some(ctx) = row.ctx {
+            let _ = nomad::cap::cap_destroy_owned(nomad::caps::handle_of(ctx as u64));
+        }
+        tasks::bury(Some(row.group));
     }
     // The child's memory is anonymous: it dies with its space.
     grant_log::clear_for(proc);
@@ -1695,7 +1770,9 @@ fn copy_fs_window(as_cap: u64, frame: u64, dest: u64, len: u64) -> Result<(), u6
     const SUBWINDOW: usize = IMAGE_SCRATCH as usize + 4096;
     let cap = CapHandle(frame as usize);
     let aspace = nomad::caps::Cap::from_word(as_cap);
-    let mapped = mem::mem_map(cap, CapKind::Ref, aspace.handle(), aspace.kind(), SUBWINDOW, Rights::READ);
+    // Pinned: the page is from the file server the caller named, and may
+    // go with it at any moment.
+    let mapped = mem::mem_map_pinned(cap, CapKind::Ref, aspace.handle(), aspace.kind(), SUBWINDOW, Rights::READ);
     if let SysResult::Ok(_) = mapped {
         // Both windows are mapped and the READ reply was bounded to one page.
         unsafe { core::ptr::copy_nonoverlapping(SUBWINDOW as *const u8, dest as *mut u8, len as usize) };
@@ -2183,10 +2260,6 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         .all(tranche::ROLE_SERVICE)
         .find(|e| e.badge == permabi::PM_DEVICES_BRAND)
         .map_or(0, |e| e.handle);
-    let wayland_door = tranche
-        .all(tranche::ROLE_SERVICE)
-        .find(|e| e.badge == permabi::PM_WAYLAND_BRAND)
-        .map_or(0, |e| e.handle);
     let remote =
         perm_door.and_then(|d| RemoteGate::new(d, nomad::caps::handle_of(pool.handle as u64), as_cap));
     let local;
@@ -2249,7 +2322,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         // parks on (a notification arriving between requests queues on
         // it; one parked wait serves both kinds) — the dev server's
         // wiring. The watch itself is the kernel-gap round's.
-        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell, auth_door, media_door, net_door, devices_door, wayland_door },
+        authority: LaunchAuthority { keeper_start, service_ep: sender, death_ep: doorbell, auth_door, media_door, net_door, devices_door },
         // The verdict source: SRV.Perm's door when the birthright
         // conveys it, the compiled-in local gate otherwise.
         gate,

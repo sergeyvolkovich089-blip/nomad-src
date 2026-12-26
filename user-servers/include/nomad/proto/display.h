@@ -103,6 +103,18 @@
  * shows on the boot framebuffer. A monitor plugged into a card moves the
  * picture there: EVENT_HOTPLUG with a new generation and **without**
  * EVENT_DEVICE_LOST. For the client it is the same start from GET_INFO.
+ *
+ * **v6 (2026-12-26): one master at a time.** Several clients may hold a
+ * master door, told apart by the high half of the badge, and one of them
+ * holds the screen: only it presents, commits and moves the cursor, the
+ * others get E_NOT_HOLDER. The master whose high half is zero is the
+ * screen's keeper (the login screen; in a system without one, the only
+ * master). The screen is the keeper's at first. SCREEN_GIVE hands it to
+ * another master or takes it back; a master that holds it may only
+ * return it. It comes back by itself when the holder is gone.
+ * EVENT_SCREEN tells both sides, FEATURE_SCREEN says whose it is now.
+ * The old picture stays on the first lit output until the new holder
+ * presents; the old holder's other outputs go dark and its cursor goes.
  */
 #ifndef NOMAD_PROTO_DISPLAY_H
 #define NOMAD_PROTO_DISPLAY_H
@@ -113,14 +125,15 @@
 extern "C" {
 #endif
 
-#define NM_DISPLAY_VERSION UINT64_C(5)
+#define NM_DISPLAY_VERSION UINT64_C(6)
 /*
  * The brand of an ordinary client's service cap.
  */
 #define NM_DISPLAY_SERVICE_BRAND UINT64_C(0x76727364) /* tag("dsrv") */
 /*
- * The brand of the master's service cap. Only srv-init mints it,
- * for the graphical session's compositor.
+ * The brand of the master's service cap. Only srv-init mints it, for
+ * the screen's keeper (the badge's high half is zero) and for the
+ * desktop the keeper starts.
  */
 #define NM_DISPLAY_MASTER_BRAND UINT64_C(0x74736d64) /* tag("dmst") */
 /*
@@ -185,6 +198,14 @@ extern "C" {
  */
 #define NM_DISPLAY_FEATURE_CURSOR UINT64_C(0x10)
 /*
+ * The desktop's master: the high half of its badge (the keeper's is 0).
+ */
+#define NM_DISPLAY_MASTER_DESKTOP UINT64_C(0x1)
+/*
+ * The screen is the caller's: its presents are shown (v6).
+ */
+#define NM_DISPLAY_FEATURE_SCREEN UINT64_C(0x20)
+/*
  * A cursor image is this many pixels wide and tall.
  */
 #define NM_DISPLAY_CURSOR_SIZE UINT64_C(0x40)
@@ -202,6 +223,11 @@ extern "C" {
  * A PRESENT_QUEUE of the caller is over: ask PRESENT_STATE.
  */
 #define NM_DISPLAY_EVENT_PRESENT UINT64_C(0x4)
+/*
+ * The screen became the caller's, or was taken from it: GET_INFO's
+ * FEATURE_SCREEN says which. The new holder draws everything anew.
+ */
+#define NM_DISPLAY_EVENT_SCREEN UINT64_C(0x8)
 /*
  * The identities that may be subscribed at once.
  */
@@ -267,6 +293,10 @@ extern "C" {
  * EVENT_HOTPLUG.
  */
 #define NM_DISPLAY_E_DEVICE_LOST UINT64_C(10)
+/*
+ * Another master holds the screen (SCREEN_GIVE).
+ */
+#define NM_DISPLAY_E_NOT_HOLDER UINT64_C(11)
 
 /* Opcodes: stable, never renumbered. */
 /*
@@ -353,6 +383,12 @@ extern "C" {
  * Move an output's cursor (master only).
  */
 #define NM_DISPLAY_OP_CURSOR_MOVE UINT64_C(17)
+/*
+ * Hand the screen to a master (v6). The keeper gives it to anyone and
+ * takes it back whenever it likes; the master that holds it may return
+ * it. Once it answers, the old holder's requests are refused.
+ */
+#define NM_DISPLAY_OP_SCREEN_GIVE UINT64_C(18)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_display_known_opcode(uint64_t opcode) {
@@ -374,6 +410,7 @@ static inline bool nm_display_known_opcode(uint64_t opcode) {
     case NM_DISPLAY_OP_PRESENT_STATE:
     case NM_DISPLAY_OP_CURSOR_SET:
     case NM_DISPLAY_OP_CURSOR_MOVE:
+    case NM_DISPLAY_OP_SCREEN_GIVE:
         return true;
     default:
         return false;
@@ -1517,6 +1554,60 @@ static inline void nm_display_cursor_move_reply_encode(const struct nm_display_c
 }
 
 static inline void nm_display_cursor_move_reply_decode(struct nm_display_cursor_move_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Hand the screen to a master (v6). The keeper gives it to anyone and
+ * takes it back whenever it likes; the master that holds it may return
+ * it. Once it answers, the old holder's requests are refused.
+ */
+struct nm_display_screen_give_request {
+    uint64_t tag;
+    /*
+     * The high half of the master's badge; zero is the keeper.
+     */
+    uint64_t to;
+};
+
+static inline void nm_display_screen_give_request_encode(const struct nm_display_screen_give_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_SCREEN_GIVE;
+    data[1] = m->tag;
+    data[2] = m->to;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_screen_give_request_decode(struct nm_display_screen_give_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_SCREEN_GIVE) return false;
+    m->tag = data[1];
+    m->to = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_screen_give_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_screen_give_reply_encode(const struct nm_display_screen_give_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_screen_give_reply_decode(struct nm_display_screen_give_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

@@ -90,6 +90,12 @@ impl<M: Memory, B: Backend> Handler for DisplayHandler<'_, M, B> {
     fn disconnected(&mut self, badge: u64) {
         self.display.disconnected(badge);
     }
+
+    /// A killed client says no BYE, and the next desktop has its badge: the
+    /// buffers of the last one, with its picture, go before this one comes.
+    fn sweep_on_connect(&self, _principal: u64) -> bool {
+        true
+    }
 }
 
 /// How often a server that waits for the card looks for itself: the

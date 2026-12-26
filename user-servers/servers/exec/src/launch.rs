@@ -181,6 +181,18 @@ pub trait LaunchSeam {
     }
 
     fn endpoint_grant(&mut self, receiver: u64, conveyed: u64, brand: u64) -> Result<u64, u64>;
+
+    /// v17: a sender of a desktop's door (a channel the manager owns)
+    /// under `brand`. Never the receiving end: that one is the desktop's.
+    fn desk_sender_grant(&mut self, receiver: u64, door: u64, brand: u64) -> Result<u64, u64> {
+        self.endpoint_grant(receiver, door, brand)
+    }
+
+    /// v17: a door the login screen conveyed for the desktop (the screen's
+    /// master, the seat's owner), as a service under its own brand.
+    fn desk_service_grant(&mut self, _receiver: u64, _sender: u64) -> Result<(), u64> {
+        Err(0)
+    }
     /// The keeper designation: `start_cap` becomes the task named by
     /// `proc`'s keeper (nomad's fault plane — see the module's gap
     /// notes).
@@ -306,9 +318,10 @@ pub trait LaunchSeam {
         let _ = fs_cap;
     }
     /// Carves a bounded memory sub-pool for one app from `parent_pool`
-    /// (`POOL_SPLIT`). `None` falls back to direct delegation.
-    fn pool_split(&mut self, parent_pool: u64) -> Option<u64> {
-        let _ = parent_pool;
+    /// (`POOL_SPLIT`); a `desktop`'s is the session's whole memory. `None`
+    /// falls back to direct delegation.
+    fn pool_split(&mut self, parent_pool: u64, desktop: bool) -> Option<u64> {
+        let _ = (parent_pool, desktop);
         None
     }
     /// Reserve the lazy portion of the stack against the child's runtime pool.
@@ -399,8 +412,6 @@ pub struct LaunchAuthority {
     /// SRV.Dev's door for the apps' `devices` grants (Init's grant under
     /// `PM_DEVICES_BRAND`, delegable). `0` = none.
     pub devices_door: u64,
-    /// The Wayland compositor's public endpoint (0 when absent).
-    pub wayland_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -419,6 +430,17 @@ impl Launched {
     pub fn abort(self, seam: &mut impl LaunchSeam) {
         let _ = seam.cap_drop(self.launcher_proc);
         rollback_launch(seam, self.app.proc_cap, self.app.fs_session, self.app.app_pool, self.app.service);
+        if self.app.desk_door != 0 {
+            let _ = seam.cap_drop(self.app.desk_door);
+        }
+    }
+}
+
+/// A dead program's channels: its service channel, and a desktop's door.
+pub(crate) fn drop_doors(seam: &mut impl LaunchSeam, app: &App) {
+    let _ = seam.cap_drop(app.service);
+    if app.desk_door != 0 {
+        let _ = seam.cap_drop(app.desk_door);
     }
 }
 
@@ -437,14 +459,14 @@ pub(crate) fn rollback_launch(seam: &mut impl LaunchSeam, proc: u64, fs_session:
 
 /// The supervisor's canonical sources. A launch can also use delegated
 /// sources, whose authority cannot be reconstructed from its service mask.
-fn fork_service(auth: &LaunchAuthority, name: &str, pid: u64) -> Option<(u64, u64)> {
+fn fork_service(auth: &LaunchAuthority, desk_door: u64, name: &str, pid: u64) -> Option<(u64, u64)> {
     use permabi::*;
     let (cap, badge) = match name {
         SERVICE_AUTH => (auth.auth_door, auth_app_brand(pid)),
         SERVICE_MEDIA => (auth.media_door, media_app_brand(pid)),
         SERVICE_NET => (auth.net_door, net_app_brand(pid)),
         SERVICE_DEVICES => (auth.devices_door, devices_app_brand(pid)),
-        SERVICE_WAYLAND => (auth.wayland_door, wayland_app_brand(pid)),
+        SERVICE_WAYLAND => (desk_door, wayland_app_brand(pid)),
         _ => return None,
     };
     (cap != 0 && cap != VOID_CAP).then_some((cap, badge))
@@ -465,9 +487,10 @@ pub(crate) fn fork<S: LaunchSeam>(
     tls: u64,
     linked: bool,
     grants: &[FdGrant],
+    desk_door: u64,
 ) -> Result<App, (u64, u64)> {
     let resource = |detail| (permabi::PM_E_RESOURCES, detail);
-    let pool = seam.pool_split(parent.app_pool).filter(|pool| *pool != 0).ok_or(resource(0))?;
+    let pool = seam.pool_split(parent.app_pool, false).filter(|pool| *pool != 0).ok_or(resource(0))?;
     let proc = match seam.fork_space(parent.proc_cap, pool, linked) {
         Ok(proc) => proc,
         Err(error) => {
@@ -487,8 +510,12 @@ pub(crate) fn fork<S: LaunchSeam>(
         seam.endpoint_grant(proc, fs_session, word_brand(permabi::SERVICE_FS)).map_err(resource)?;
         for name in FORK_SERVICES {
             if parent.fork_grants & permabi::service_right(name).unwrap_or(0) != 0 {
-                let (source, badge) = fork_service(auth, name, pid).ok_or((permabi::PM_E_NO_SERVICE, 0))?;
-                seam.endpoint_grant(proc, source, badge).map_err(resource)?;
+                let (source, badge) = fork_service(auth, desk_door, name, pid).ok_or((permabi::PM_E_NO_SERVICE, 0))?;
+                if name == permabi::SERVICE_WAYLAND {
+                    seam.desk_sender_grant(proc, source, badge).map_err(resource)?;
+                } else {
+                    seam.endpoint_grant(proc, source, badge).map_err(resource)?;
+                }
                 if name == permabi::SERVICE_NET {
                     // v13: the child holds every socket the parent does.
                     seam.net_word(source, netsockabi::NS_OP_CLONE, parent.pid, pid)
@@ -517,6 +544,7 @@ pub(crate) fn fork<S: LaunchSeam>(
             app_pool: pool,
             pgid: parent.pgid,
             sid: parent.sid,
+            desktop: parent.desktop,
             ignored: parent.ignored,
             blocked: parent.blocked,
             ..App::default()
@@ -558,6 +586,9 @@ pub struct Limits {
     /// A respawn (`execve`): the old session's advisory locks move to the
     /// new one (POSIX keeps them across exec).
     pub move_locks: bool,
+    /// v17: the door of the desktop the caller runs in, the source of the
+    /// child's `wayland`; 0 outside a desktop.
+    pub desk_door: u64,
 }
 
 /// The most capabilities one launch hands on as descriptors.
@@ -589,6 +620,7 @@ impl Limits {
         ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX],
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
         socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0, keep_socks: false, move_locks: false,
+        desk_door: 0,
     };
 }
 
@@ -613,6 +645,29 @@ pub fn launch<S: LaunchSeam>(
     oracle: &dyn GateOracle,
     limits: Limits,
 ) -> Result<Launched, (u64, u64)> {
+    let mut desk_door = 0;
+    let launched = launch_with(seam, auth, req, brand, blob, pid, oracle, limits, &mut desk_door);
+    if launched.is_err() && desk_door != 0 {
+        let _ = seam.cap_drop(desk_door);
+    }
+    launched
+}
+
+/// [`launch`], but a desktop's door made on the way (`desk_door`) is the
+/// caller's to drop when it fails.
+#[allow(clippy::too_many_arguments)]
+fn launch_with<S: LaunchSeam>(
+    seam: &mut S,
+    auth: &LaunchAuthority,
+    req: &Request,
+    brand: u64,
+    blob: &[u8],
+    pid: u64,
+    oracle: &dyn GateOracle,
+    limits: Limits,
+    desk_door: &mut u64,
+) -> Result<Launched, (u64, u64)> {
+    let desktop = req.opcode == permabi::PM_OP_LAUNCH_DESKTOP;
     // The request's shape: the FS cap and the purse must live (the
     // reads and the load both need them; a void slot is the request
     // that never armed the server).
@@ -666,7 +721,7 @@ pub fn launch<S: LaunchSeam>(
         media: auth.media_door,
         net: auth.net_door,
         devices: auth.devices_door,
-        wayland: auth.wayland_door,
+        wayland: limits.desk_door,
     };
     let plan = match GrantPlan::plan(&manifest, req, doors, limits.withhold) {
         Ok(plan) => plan,
@@ -719,7 +774,7 @@ pub fn launch<S: LaunchSeam>(
     //    slots). From here, every failure destroys the task and closes
     //    any cloned FS session, pool, and owned service channel.
     let mut app_fs_session: u64 = 0;
-    let app_pool = seam.pool_split(req.caps[1]).unwrap_or(0);
+    let app_pool = seam.pool_split(req.caps[1], desktop).unwrap_or(0);
     let pool_src = if app_pool != 0 { app_pool } else { req.caps[1] };
     if let Err(e) = seam.reserve_stack(app_proc, pool_src, stack_top) {
         rollback_launch(seam, app_proc, app_fs_session, app_pool, 0);
@@ -756,6 +811,20 @@ pub fn launch<S: LaunchSeam>(
     let mut lock_move: Option<(u64, u64)> = None;
     for (word, conveyed) in plan.grants[..plan.len].iter() {
         let word = word.unwrap_or("");
+        if word == permabi::SERVICE_WAYLAND {
+            // Each app its own badge: the desktop learns which process
+            // connects. The desktop itself declares the service for its
+            // apps' sake and takes no sender of its own door.
+            if !desktop {
+                let brand = permabi::wayland_app_brand(pid);
+                if let Err(e) = seam.desk_sender_grant(app_proc, *conveyed, brand) {
+                    rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+                    return Err((permabi::PM_E_RESOURCES, e));
+                }
+                fork_grants |= permabi::RIGHT_WAYLAND;
+            }
+            continue;
+        }
         // `fs`: each app gets its own cloned FS session (`FS_OP_CLONE_SESSION`)
         // instead of sharing the launcher's session; closed on death/respawn.
         let (grant_cap, brand) = if word == permabi::SERVICE_FS {
@@ -797,10 +866,6 @@ pub fn launch<S: LaunchSeam>(
             // `devices`: each app its own viewer badge (SRV.Dev answers
             // the `dv` tag the read-only catalog words alone).
             (*conveyed, permabi::devices_app_brand(pid))
-        } else if word == permabi::SERVICE_WAYLAND {
-            // `wayland`: each app its own badge (the compositor learns
-            // which process connects).
-            (*conveyed, permabi::wayland_app_brand(pid))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
             // keys the sockets by it). v13: the caller's sockets the child
@@ -827,7 +892,7 @@ pub fn launch<S: LaunchSeam>(
             }
         }
         if (word == permabi::SERVICE_FS && app_fs_session != 0)
-            || fork_service(auth, word, pid) == Some((grant_cap, brand))
+            || fork_service(auth, limits.desk_door, word, pid) == Some((grant_cap, brand))
         {
             fork_grants |= permabi::service_right(word).unwrap_or(0);
         }
@@ -841,6 +906,22 @@ pub fn launch<S: LaunchSeam>(
         if let Err(detail) = seam.console_grant(app_proc, req.caps[2], role) {
             rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
             return Err((permabi::PM_E_NO_AUTHORITY, detail));
+        }
+    }
+    if desktop {
+        for conveyed in [req.caps[2], req.caps[3]] {
+            if let Err(detail) = seam.desk_service_grant(app_proc, conveyed) {
+                rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+                return Err((permabi::PM_E_NO_AUTHORITY, detail));
+            }
+        }
+        let made = seam.endpoint_create(permabi::PM_WAYLAND_BRAND).and_then(|door| {
+            *desk_door = door;
+            seam.endpoint_grant(app_proc, door, permabi::PM_WAYLAND_BRAND)
+        });
+        if let Err(e) = made {
+            rollback_launch(seam, app_proc, app_fs_session, app_pool, service_ep);
+            return Err((permabi::PM_E_RESOURCES, e));
         }
     }
     for grant in limits.fd_grants.iter().flatten() {
@@ -936,7 +1017,10 @@ pub fn launch<S: LaunchSeam>(
             exit: None,
             name: crate::registry::app_name(blob),
             fs_session: app_fs_session,
-            app_pool, ..Default::default()
+            app_pool,
+            desk_door: *desk_door,
+            desktop: if desktop { pid } else { 0 },
+            ..Default::default()
         },
         launcher_proc,
     })

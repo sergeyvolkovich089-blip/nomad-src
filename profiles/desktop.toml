@@ -7,11 +7,12 @@ boot = [
     { name = "input", role = "input", priority = 112, image = "srv-input" },
     { name = "display", role = "display", priority = 101, image = "srv-display" },
     { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
-    # The desktop's apps: the signature check, then the loader, which holds
-    # the compositor's door before the compositor runs.
+    # Before exec: Init hands the manager its door.
+    { name = "srv-auth", role = "auth", priority = 74, image = "srv-auth", facts = "auth" },
     { name = "perm", role = "perm", priority = 82, image = "srv-perm", facts = "perm" },
     { name = "exec", role = "exec", priority = 80, image = "srv-exec" },
-    { name = "compositor", role = "compositor", priority = 100, image = "giraffa" },
+    # Starts the desktop (the port below) in the session of who logs in.
+    { name = "desklogin", role = "login", priority = 100, image = "desklogin" },
 ]
 
 drivers = ["gpu"]
@@ -22,9 +23,16 @@ commands = [
     "find", "du", "df", "stat", "date", "load", "tasks", "pst", "uptime", "free", "devtree", "visuedit", "vistaskmgr",
 ]
 
-# Themes, fonts and settings. In memory: the image starts from any medium.
+# The desktop, its apps, themes, fonts and settings.
+ports = ["giraffa"]
+
+# The account of the first start: sergey / s3cret.
+[facts]
+auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+
+# In memory: the image starts from any medium.
 [root]
 in_memory = true
 size_mib = 64
-dirs = ["system/configs", "home/giraffa"]
+dirs = ["system/configs", "home"]
 files = { "system/configs/session.nsh" = "profiles/files/session-desktop.nsh" }

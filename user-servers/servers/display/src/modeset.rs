@@ -580,6 +580,18 @@ impl<B: Backend> Modeset<B> {
     /// Takes every buffer `gone` names off the outputs: its owner left.
     /// The outputs go dark, the others keep their picture.
     pub fn retire(&mut self, gone: &dyn Fn(u32) -> bool) {
+        self.take_off(gone, None);
+    }
+
+    /// The owner of the buffers `gone` names lost the screen: its cursors
+    /// go and its outputs go dark, but the first lit one keeps the picture
+    /// until the next owner's first present, with no switch in between.
+    pub fn hand_over(&mut self, gone: &dyn Fn(u32) -> bool) {
+        let first = self.live.first().map(|a| a.output);
+        self.take_off(gone, first);
+    }
+
+    fn take_off(&mut self, gone: &dyn Fn(u32) -> bool, keep: Option<u32>) {
         if self.flights.iter().any(|f| gone(f.buffer)) || self.live.iter().any(|a| gone(a.buffer)) {
             self.poll_flights(true);
         }
@@ -591,11 +603,12 @@ impl<B: Backend> Modeset<B> {
                 self.give_up();
             }
         }
-        if self.lost || !self.live.iter().any(|a| gone(a.buffer)) {
+        let dark = |a: &Active| gone(a.buffer) && Some(a.output) != keep;
+        if self.lost || !self.live.iter().any(dark) {
             return;
         }
         let (mut live, mut lit) = (Vec::new(), Vec::new());
-        for (a, m) in self.live.iter().zip(&self.lit).filter(|(a, _)| !gone(a.buffer)) {
+        for (a, m) in self.live.iter().zip(&self.lit).filter(|(a, _)| !dark(a)) {
             live.push(*a);
             lit.push(*m);
         }

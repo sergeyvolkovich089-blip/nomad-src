@@ -17,7 +17,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use permabi::{
     PM_ARGV_MAX, PM_DEATH_SUPPRESS, PM_E_ARGS, PM_E_BAD_FLAGS, PM_E_BAD_OPCODE, PM_E_BAD_TICKET,
-    PM_E_NO_TASK, PM_E_RESOURCES, PM_E_TABLE_FULL, PM_OP_ARGV, PM_OP_KILL, PM_OP_LAUNCH,
+    PM_E_NO_TASK, PM_E_RESOURCES, PM_E_TABLE_FULL, PM_OP_ARGV, PM_OP_KILL,
     PM_OP_RESPAWN, PM_OP_SIGNAL, PM_OP_STATUS, PM_OP_UNWATCH, PM_OP_WAIT, PM_OP_WATCH,
     PM_OP_WATCH_TICKET, PM_SIGNAL_MARK, PM_WAIT_FLAG_NOHANG, PM_WAIT_FLAG_PARK, PM_WAIT_PARKED,
     Reply, Request, VOID_CAP,
@@ -553,7 +553,7 @@ fn descends(registry: &Apps, t: &App, ancestor: u64) -> bool {
 /// parked waiters hear it.
 fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u64) -> Result<(), u64> {
     seam.task_destroy(app.proc_cap)?;
-    let _ = seam.cap_drop(app.service);
+    crate::launch::drop_doors(seam, &app);
     if app.fs_session != 0 {
         seam.fs_end_session(app.fs_session);
     }
@@ -794,6 +794,15 @@ fn setpgid(registry: &mut Apps, me: App, pid: u64, group: u64) -> Result<u64, u6
 /// app's PM-session badge is its own pid, the manager's own mint).
 pub fn serve<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, brand: u64) -> Reply {
     let reply = serve_one(state, seam, req, brand);
+    // What a launch conveyed was the source of the child's own caps: the
+    // manager keeps none of it, launched or refused.
+    if permabi::launch_opcode(req.opcode) {
+        for cap in req.caps {
+            if cap != VOID_CAP {
+                let _ = seam.cap_drop(cap);
+            }
+        }
+    }
     state.registry.drop_orphans();
     // The watch plane's delivery rides every pass of the loop: an
     // event a request produced (a kill, an exec) leaves now, an event a
@@ -905,6 +914,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 .flatten().collect();
             let child = match crate::launch::fork(
                 seam, &state.authority, parent, pid, req.arg, req.arg2, tls, flags & 1 != 0, &grants,
+                state.registry.desk_door(&parent),
             ) {
                 Ok(child) => child,
                 Err((code, detail)) => return Reply::err_detail(req.tag, code, detail),
@@ -924,7 +934,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             Reply::status(req.tag, pid, child.granted_mask)
         }
 
-        PM_OP_LAUNCH | permabi::PM_OP_LAUNCH_TERMINAL | permabi::PM_OP_LAUNCH_PAD => {
+        op if permabi::launch_opcode(op) => {
             // The conveyor consumes whole: the blob and the armed
             // respawn word, success or refusal (a retry re-sends).
             let (blob, blob_len, displace, withhold, attrs) = state.pending.consume_all(brand);
@@ -935,6 +945,12 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // labels) and bills the caller's memory; the child's
             // services never exceed the caller's.
             let parent = state.registry.by_pid(brand).filter(|p| p.pid == brand && p.exit.is_none());
+            // v17: the login screen's word alone, a launch of its own.
+            if req.opcode == permabi::PM_OP_LAUNCH_DESKTOP
+                && (brand != permabi::PM_SERVICE_BRAND || displace.is_some() || req.caps.contains(&VOID_CAP))
+            {
+                return Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY);
+            }
             let mut req = req;
             let mut limits = Limits { ceiling: u64::MAX, withhold, ..Limits::NONE };
             // v11: the pipe ends the child gets — still the caller's to give.
@@ -980,6 +996,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     req.caps[1] = p.app_pool;
                 }
                 limits.ceiling = p.granted_mask;
+                limits.desk_door = state.registry.desk_door(&p);
             }
             // v10: the group and session the child starts in — its
             // launcher's, unless the attributes say otherwise; a launcher
@@ -1042,6 +1059,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     let signals = attrs.signals.unwrap_or(0);
                     launched.app.pgid = pgid;
                     launched.app.sid = sid;
+                    if let Some(p) = parent {
+                        launched.app.desktop = p.desktop;
+                    }
                     launched.app.ignored = signals as u32;
                     launched.app.blocked = (signals >> 32) as u32;
                     // Without fork every child is a new image: POSIX's
@@ -1617,7 +1637,7 @@ mod tests {
 
     use super::*;
     use crate::launch::LoadRefusal;
-    use permabi::PM_OK;
+    use permabi::{PM_OK, PM_OP_LAUNCH};
     use permgate::{Admit, LocalGate};
     use std::vec;
     use std::vec::Vec;
@@ -1683,6 +1703,11 @@ mod tests {
         split_from: Vec<u64>,
         /// The console senders granted (sender, role).
         consoles: Vec<(u64, u64)>,
+        /// v17: the last split was a desktop's; the senders of a desktop's
+        /// door (door, brand) and the login screen's doors granted.
+        split_for_desktop: bool,
+        desk_senders: Vec<(u64, u64)>,
+        desk_services: Vec<u64>,
     }
 
     impl FakeSeam {
@@ -1721,6 +1746,9 @@ mod tests {
                 give_refusal: None,
                 split_from: Vec::new(),
                 consoles: Vec::new(),
+                split_for_desktop: false,
+                desk_senders: Vec::new(),
+                desk_services: Vec::new(),
             }
         }
     }
@@ -1747,8 +1775,20 @@ mod tests {
             self.consoles.push((sender, role));
             Ok(())
         }
-        fn pool_split(&mut self, parent_pool: u64) -> Option<u64> {
+        fn desk_sender_grant(&mut self, _receiver: u64, door: u64, brand: u64) -> Result<u64, u64> {
+            self.desk_senders.push((door, brand));
+            Ok(0)
+        }
+        fn desk_service_grant(&mut self, _receiver: u64, sender: u64) -> Result<(), u64> {
+            if self.fail_step == Some("desk") {
+                return Err(77);
+            }
+            self.desk_services.push(sender);
+            Ok(())
+        }
+        fn pool_split(&mut self, parent_pool: u64, desktop: bool) -> Option<u64> {
             self.split_from.push(parent_pool);
+            self.split_for_desktop = desktop;
             self.app_pool
         }
         fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64> {
@@ -2018,7 +2058,6 @@ mod tests {
                 media_door: 0,
                 net_door: 0,
                 devices_door: 0,
-                wayland_door: 0,
             },
             gate: gate(),
         }
@@ -2088,6 +2127,76 @@ mod tests {
         assert_eq!(go(Ok(Some(fs | timer | permabi::RIGHT_NET))).0, PM_OK);
         assert_eq!(go(Ok(Some(fs))), (permabi::PM_E_NO_AUTHORITY, timer));
         assert_eq!(go(Err(6)), (permabi::PM_E_NO_AUTHORITY, fs | timer));
+    }
+
+    /// v17: the login screen starts a user's desktop with the screen and
+    /// the seat; the `wayland` of what the desktop starts is a sender of
+    /// the desktop's own door, and nobody else's.
+    #[test]
+    fn a_desktop_is_the_door_of_its_programs() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let void = [permabi::VOID_CAP; 4];
+        let app = b"<app name=\"a\"><grant service=\"fs\"/><grant service=\"wayland\"/></app>";
+        let seam_for = |text: &[u8]| {
+            let mut seam = FakeSeam::new();
+            seam.files.push((9, signed_sidecar(text, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.fs_clone = Some(0x800);
+            seam.app_pool = Some(0x900);
+            seam
+        };
+        let caps = [0x40, 0x51, 0x62, 0x73];
+        let desk = Request { opcode: permabi::PM_OP_LAUNCH_DESKTOP, caps, ..launch_req() };
+        let screen = permabi::PM_SERVICE_BRAND;
+
+        // `timer` rides no slot here: the seat's door is never one.
+        let timer = b"<app name=\"d\"><grant service=\"fs\"/><grant service=\"timer\"/></app>";
+        assert_eq!(serve(&mut perm, &mut seam_for(timer), desk, screen).status, permabi::PM_E_NO_SERVICE);
+        // A half-made desktop leaves nothing behind.
+        let mut seam = seam_for(app);
+        seam.fail_step = Some("desk");
+        assert_eq!(serve(&mut perm, &mut seam, desk, screen).status, permabi::PM_E_NO_AUTHORITY);
+        assert!(caps.iter().all(|c| seam.drops.contains(c)));
+        let void_seat = Request { caps: [0x40, 0x51, 0x62, permabi::VOID_CAP], ..desk };
+        assert_eq!(serve(&mut perm, &mut seam_for(app), void_seat, screen).status, permabi::PM_E_NO_AUTHORITY);
+
+        let mut seam = seam_for(app);
+        let d = serve(&mut perm, &mut seam, desk, screen);
+        assert_eq!((d.status, d.word1), (PM_OK, permabi::RIGHT_FS | permabi::RIGHT_WAYLAND));
+        assert!(seam.split_for_desktop);
+        assert_eq!(seam.desk_services, [0x62, 0x73]);
+        assert!(seam.desk_senders.is_empty(), "no sender of its own door");
+        assert!(caps.iter().all(|c| seam.drops.contains(c)), "the manager keeps no conveyed cap");
+        let desktop = perm.registry.by_pid(d.word0).unwrap();
+        assert_eq!(desktop.desktop, desktop.pid);
+        assert_ne!(desktop.desk_door, 0);
+        assert_ne!(desktop.desk_door, desktop.service, "the runtime drains its service channel");
+
+        // Its program, and that one's program.
+        let mut by = desktop.pid;
+        for _ in 0..2 {
+            let mut seam = seam_for(app);
+            let c = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, by);
+            assert_eq!(c.status, PM_OK);
+            assert!(!seam.split_for_desktop);
+            assert_eq!(seam.desk_senders, [(desktop.desk_door, permabi::wayland_app_brand(c.word0))]);
+            by = c.word0;
+        }
+        // No program makes a desktop, and outside one there is no such service.
+        assert_eq!(serve(&mut perm, &mut seam_for(app), desk, by).status, permabi::PM_E_NO_AUTHORITY);
+        let outside = serve(&mut perm, &mut seam_for(app), launch_req(), screen);
+        assert_eq!((outside.status, outside.word0), (permabi::PM_E_NO_SERVICE, permabi::RIGHT_WAYLAND));
+
+        // The desktop ends: its door goes, and nobody can be given it.
+        let mut seam = seam_for(app);
+        let kill = Request { opcode: PM_OP_KILL, arg: desktop.pid, caps: void, ..launch_req() };
+        assert_eq!(serve(&mut perm, &mut seam, kill, screen).status, PM_OK);
+        assert!(seam.drops.contains(&desktop.desk_door) && seam.drops.contains(&desktop.service));
+        let orphan = serve(&mut perm, &mut seam_for(app), Request { caps: void, ..launch_req() }, by);
+        assert_eq!((orphan.status, orphan.word0), (permabi::PM_E_NO_SERVICE, permabi::RIGHT_WAYLAND));
     }
 
     /// B.3: a program launches a program. The child takes the parent's
@@ -2395,6 +2504,10 @@ mod tests {
             assert_eq!(reply.status, PM_E_RESOURCES);
             assert!(perm.registry.is_empty());
             assert!(seam.log.contains(&"destroy"));
+            // What the request conveyed goes last, whatever happened.
+            let conveyed = launch_req().caps;
+            assert!(seam.drops.ends_with(&conveyed));
+            seam.drops.truncate(seam.drops.len() - conveyed.len());
             if step == "reserve" {
                 assert!(!seam.log.contains(&"ep"));
                 assert!(seam.drops.is_empty());
@@ -2611,7 +2724,6 @@ mod tests {
                 media_door: 0,
                 net_door: 0,
                 devices_door: 0,
-                wayland_door: 0,
             },
             gate: &off,
         };
@@ -3433,7 +3545,9 @@ mod tests {
         seam.images.push((7, image_digest(b"image bytes")));
         let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
         assert_eq!(reply.status, PM_E_TABLE_FULL);
-        assert_eq!(seam.drops.len(), 2, "the channel and launcher view are released");
+        let conveyed = launch_req().caps;
+        assert_eq!(seam.drops.len(), 2 + conveyed.len(), "the channel and launcher view are released");
+        assert!(seam.drops.ends_with(&conveyed));
         assert_eq!(
             seam.log.last(),
             Some(&"destroy"),

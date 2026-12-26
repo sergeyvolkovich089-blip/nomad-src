@@ -528,7 +528,8 @@ impl Memory for KernelMemory {
 
     fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<(), KernelError> {
         // One page is all a configuration needs (AtomicFrame is 144 bytes).
-        checked(nomad::mem::mem_map(
+        // Pinned: the client may die meanwhile.
+        checked(nomad::mem::mem_map_pinned(
             nomad::caps::handle_of(cap),
             nomad::caps::kind_of(cap),
             self.as_cap,

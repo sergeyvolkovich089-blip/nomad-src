@@ -66,7 +66,7 @@ Cargo, запущенный вручную в `kernel/` и `user-servers/`, пи
 
 ## Рабочий стол
 
-Профиль `desktop` запускает GiraffaDesktop вместо консоли. Его исходники лежат в [giraffa/](../giraffa/README.md), правки в них подхватывает следующая сборка.
+Профиль `desktop` запускает GiraffaDesktop вместо консоли. Сначала появляется экран входа: на стенде это `sergey` с паролем `s3cret`. Ctrl+Alt+Delete открывает меню, где можно заблокировать экран, сменить пароль или выйти. Его исходники лежат в [giraffa/](../giraffa/README.md), правки в них подхватывает следующая сборка.
 
 ```sh
 python3 scripts/build.py image --profile desktop

@@ -81,8 +81,16 @@ uint64_t nm_stream_desktop_door(void) {
 }
 
 uint64_t nm_stream_own_door(void) {
-    const struct nm_entry *e = nm_tranche_find(NM_ROLE_DOORBELL, 0, 0);
-    return e ? e->handle : 0;
+    /* A desktop srv-exec started has two: every program's own, where its
+     * signals come, and the one its programs knock at. */
+    const struct nm_entry *e, *first = nullptr;
+    for (unsigned i = 0; (e = nm_tranche_find(NM_ROLE_DOORBELL, 0, i)); i++) {
+        if (e->badge == NM_TAG('w', 'a', 'y', 'l'))
+            return e->handle;
+        if (!first)
+            first = e;
+    }
+    return first ? first->handle : 0;
 }
 
 /* --- Words ------------------------------------------------------------- */

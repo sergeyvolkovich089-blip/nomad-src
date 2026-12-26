@@ -87,13 +87,14 @@ impl<I: StoreIo> UsersServe<I> {
     }
 
     /// Runs `f` over the request frame mapped read-write; the frame
-    /// reference is consumed.
+    /// reference is consumed. Pinned: a caller killed now takes its
+    /// memory with it, not this server.
     fn with_frame<R>(&mut self, cap: u64, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
         if cap == VOID_CAP {
             return None;
         }
         let frame = CapHandle(cap as usize);
-        let mapped = nomad::mem::mem_map(
+        let mapped = nomad::mem::mem_map_pinned(
             frame,
             CapKind::Ref,
             self.as_cap,

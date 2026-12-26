@@ -100,8 +100,9 @@ impl FrameSeam for FrameReadReal {
             return false;
         }
         // One page, read-only, this server's own space — the call's
-        // own window, unmapped before the reply.
-        if let SysResult::Err(_) = mem::mem_map(
+        // own window, unmapped before the reply. Pinned: the caller may
+        // die meanwhile.
+        if let SysResult::Err(_) = mem::mem_map_pinned(
             CapHandle(cap as usize),
             CapKind::Ref,
             self.as_cap,
