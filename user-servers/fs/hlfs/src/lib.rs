@@ -14,7 +14,8 @@
 //! уровня 2 и стенд внедрения сбоев `CrashDevice` (§10.1).
 //!
 //! M2.6 (0.6): экстенты по страницам и их дерево `HLX1` (§4.3, `extents`),
-//! счётчики живых страниц групп (§4.8). Версии и корзина — §4.6, ещё нет.
+//! счётчики живых страниц групп (§4.8), версии (§4.6, `versions`), правила
+//! истории и корзина (§4.6, `history`), её прореживание и вытеснение (`aging`).
 //!
 //! Хеш-дерево, `COMMIT`-версии и `имя;N` — M3 (§11 спецификации).
 //! Термовый индекс и поиск — 0.4 (§13, `crate::index`).
@@ -24,6 +25,7 @@
 extern crate std;
 extern crate alloc;
 
+pub mod aging;
 pub mod block;
 pub mod cache;
 pub mod consts;
@@ -34,6 +36,7 @@ pub mod extents;
 pub mod format;
 pub mod allocator;
 pub mod fsck;
+pub mod history;
 pub mod index;
 pub mod kv;
 #[cfg(test)]

@@ -259,6 +259,21 @@ const QUIET_MS: u64 = 1000;
 /// may see it a [`QUIET_MS`] late, asleep over another volume. НФТ-3 gives
 /// five seconds: the rest is for the flush itself.
 const OVERDUE_MS: u64 = 3000;
+/// Old history is thinned once nobody changed the volume for this long.
+const IDLE_MS: u64 = 10_000;
+/// A volume that is never left alone is thinned all the same, once a pass has
+/// been due for this long: a piece of it at a time, this far apart.
+const LATE_MS: u64 = 3_600_000;
+const LATE_GAP_MS: u64 = 1000;
+
+/// What the log should hear of a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum News {
+    /// It does not take its writes.
+    Refused(FsError),
+    /// So many changes left no earlier state behind: its history is damaged.
+    Unkept(u64),
+}
 
 /// A volume whose changes a flusher makes durable: a program that wants more
 /// asks for FSYNC, the others lose the last seconds at most.
@@ -267,8 +282,17 @@ pub struct Watched {
     owed: Option<Owed>,
     /// The refusal was reported; the next one is the same story.
     refused: bool,
-    /// Lost writes the log knows of.
+    /// Lost writes the log knows of, and states that were not kept.
     losses: u64,
+    unkept: u64,
+    /// Since when nobody has changed it, and the mark of what the thinning
+    /// of its history did meanwhile.
+    idle: Option<u64>,
+    mine: Option<u64>,
+    /// When a pass that is due stops waiting for that, and when a busy volume
+    /// is asked about it again.
+    late: Option<u64>,
+    ask: u64,
 }
 
 struct Owed {
@@ -279,7 +303,7 @@ struct Owed {
 
 impl Watched {
     pub fn new(cell: BackendCell) -> Self {
-        Self { cell, owed: None, refused: false, losses: 0 }
+        Self { cell, owed: None, refused: false, losses: 0, unkept: 0, idle: None, mine: None, late: None, ask: 0 }
     }
 
     pub fn is(&self, cell: &BackendCell) -> bool {
@@ -288,14 +312,39 @@ impl Watched {
 
     /// When to look again (`None`: it owes nothing), or that its time to be
     /// flushed has come. Without a clock (`now_ms`: `None`) every change is
-    /// due.
+    /// due. A volume that is always busy has its history thinned meanwhile,
+    /// but never in place of a flush.
     fn turn(&mut self, now_ms: Option<u64>) -> Turn {
+        match (self.due(now_ms), now_ms) {
+            (Turn::Look(_), Some(now)) if self.is_late(now) => Turn::Tidy,
+            (turn, _) => turn,
+        }
+    }
+
+    fn is_late(&mut self, now: u64) -> bool {
+        if now < self.ask {
+            return false;
+        }
+        self.ask = now.saturating_add(LATE_GAP_MS);
+        if self.cell.lock().tidy_due(crate::sync::unix_ms()) != Some(0) {
+            self.late = None;
+            return false;
+        }
+        now >= *self.late.get_or_insert(now.saturating_add(LATE_MS))
+    }
+
+    fn due(&mut self, now_ms: Option<u64>) -> Turn {
         let now = now_ms.unwrap_or(0);
-        let engine = self.cell.lock();
+        let mut engine = self.cell.lock();
         let Some(mark) = engine.unsynced() else {
             self.owed = None;
-            return Turn::Look(None);
+            let (Some(_), Some(due)) = (now_ms, engine.tidy_due(crate::sync::unix_ms())) else { return Turn::Look(None) };
+            let at = now.saturating_add(due).max(*self.idle.get_or_insert(now) + IDLE_MS);
+            return if at <= now { Turn::Tidy } else { Turn::Look(Some(at)) };
         };
+        if self.mine != Some(mark) {
+            self.idle = None;
+        }
         if now_ms.is_none() || engine.pressed() {
             return Turn::Fence;
         }
@@ -312,7 +361,7 @@ impl Watched {
 
     /// The fence that began at `since` is over. Answers when to look again
     /// and a refusal nobody has heard of.
-    fn fenced(&mut self, since: u64, now: u64, result: Result<bool, FsError>) -> (Option<u64>, Option<FsError>) {
+    fn fenced(&mut self, since: u64, now: u64, result: Result<bool, FsError>) -> (Option<u64>, Option<News>) {
         let refused = result.is_err();
         let told = core::mem::replace(&mut self.refused, refused);
         // What changed while the disk was at it waits for the next one. A
@@ -320,19 +369,41 @@ impl Watched {
         // given up (a dead one): `unsynced` tells.
         let since = if refused { now } else { since };
         let look = (now + QUIET_MS).min(since + OVERDUE_MS).max(now + 1);
-        let engine = self.cell.lock();
+        let mut engine = self.cell.lock();
         self.owed = engine.unsynced().map(|mark| Owed { since, mark, look });
         // A lost write stays for its file's FSYNC: the log only hears of it.
         let losses = engine.losses();
         let lost = losses > core::mem::replace(&mut self.losses, losses);
         let news = result.err().filter(|_| !told).or(lost.then_some(FsError::Io));
-        (self.owed.as_ref().map(|owed| owed.look), news)
+        // Nothing left to do but, some day, to thin its history.
+        let look = self.owed.as_ref().map(|owed| owed.look).or(engine.tidy_due(crate::sync::unix_ms()).map(|_| look));
+        (look, news.map(News::Refused).or_else(|| Self::unkept(&mut self.unkept, engine.unkept())))
+    }
+
+    /// States were not kept since the log last heard of it.
+    fn unkept(known: &mut u64, now: u64) -> Option<News> {
+        (now > core::mem::replace(known, now)).then_some(News::Unkept(now))
+    }
+
+    /// A piece of the thinning is over (`None`: not now): when to look again.
+    /// The changes that wait for a flush do not wait longer for it.
+    fn tidied(&mut self, now: u64, result: Option<Result<(), FsError>>) -> (Option<u64>, Option<News>) {
+        let mut engine = self.cell.lock();
+        self.mine = engine.unsynced();
+        if engine.tidy_due(crate::sync::unix_ms()) != Some(0) {
+            self.late = None;
+        }
+        let refused = result.and_then(Result::err).filter(|_| !core::mem::replace(&mut self.refused, true));
+        let look = now + if result.is_none() { QUIET_MS } else { 1 };
+        let look = self.owed.as_ref().map_or(look, |owed| look.min(owed.look)).max(now + 1);
+        (Some(look), refused.map(News::Refused).or_else(|| Self::unkept(&mut self.unkept, engine.unkept())))
     }
 }
 
 enum Turn {
     Look(Option<u64>),
     Fence,
+    Tidy,
 }
 
 /// The flusher's look at its volumes: those whose time has come are flushed.
@@ -341,7 +412,7 @@ enum Turn {
 pub fn look(
     volumes: &Lock<Vec<Watched>>,
     clock: &dyn Fn() -> Option<u64>,
-    refused: &mut dyn FnMut(FsError),
+    tell: &mut dyn FnMut(News),
 ) -> Option<u64> {
     let mut next: Option<u64> = None;
     let cells: Vec<BackendCell> = volumes.lock().iter().map(|v| v.cell.clone()).collect();
@@ -357,9 +428,15 @@ pub fn look(
                 let after = clock().unwrap_or(0);
                 let known = volumes.lock().iter_mut().find(|v| v.is(&cell)).map(|v| v.fenced(now.unwrap_or(0), after, result));
                 let Some((again, news)) = known else { continue };
-                if let Some(error) = news {
-                    refused(error);
-                }
+                news.into_iter().for_each(&mut *tell);
+                again
+            }
+            Some(Turn::Tidy) => {
+                let result = cell.tidy();
+                let after = clock().unwrap_or(0);
+                let known = volumes.lock().iter_mut().find(|v| v.is(&cell)).map(|v| v.tidied(after, result));
+                let Some((again, news)) = known else { continue };
+                news.into_iter().for_each(&mut *tell);
                 again
             }
         };
@@ -501,9 +578,14 @@ mod tests {
         refuse: AtomicU64,
         pressed: AtomicU64,
         during: AtomicU64,
+        /// Pieces of thinning left, and how many were done.
+        old: AtomicU64,
+        tidied: AtomicU64,
         /// Every second read meets a flush of this disk.
         slow: Option<Slice>,
         reads: AtomicU64,
+        released: AtomicU64,
+        closed: AtomicU64,
     }
 
     impl FsBackend for Arc<Debts> {
@@ -543,6 +625,12 @@ mod tests {
         fn statvfs(&self) -> Result<fs::StatVfs, FsError> {
             Err(FsError::NoFile)
         }
+        fn release(&mut self, _: NodeId) {
+            self.released.fetch_add(1, SeqCst);
+        }
+        fn closed(&mut self, _: NodeId) {
+            self.closed.fetch_add(1, SeqCst);
+        }
         fn flush(&mut self) -> Result<(), FsError> {
             self.flushes.fetch_add(1, SeqCst);
             if self.refuse.load(SeqCst) != 0 {
@@ -553,6 +641,21 @@ mod tests {
         }
         fn pressed(&self) -> bool {
             self.pressed.load(SeqCst) != 0
+        }
+        fn tidy_due(&mut self, now_ms: Option<u64>) -> Option<u64> {
+            assert!(now_ms.is_some());
+            match self.old.load(SeqCst) {
+                0 => (self.tidied.load(SeqCst) != 0).then_some(3_600_000),
+                _ => Some(0),
+            }
+        }
+        fn tidy(&mut self) -> Result<(), FsError> {
+            self.old.fetch_sub(1, SeqCst);
+            // Every second piece finds something to drop.
+            if self.tidied.fetch_add(1, SeqCst) % 2 == 1 {
+                self.mark.fetch_add(100, SeqCst);
+            }
+            Ok(())
         }
         fn unsynced(&self) -> Option<u64> {
             Some(self.mark.load(SeqCst)).filter(|&m| m != 0)
@@ -565,9 +668,9 @@ mod tests {
     }
 
     /// One look: when the next is due, and the refusal it told of.
-    fn turn(volumes: &Lock<Vec<Watched>>, now: Option<u64>) -> (Option<u64>, Option<FsError>) {
+    fn turn(volumes: &Lock<Vec<Watched>>, now: Option<u64>) -> (Option<u64>, Option<News>) {
         let mut told = None;
-        let next = look(volumes, &|| now, &mut |error| told = Some(error));
+        let next = look(volumes, &|| now, &mut |news| told = Some(news));
         (next, told)
     }
 
@@ -606,6 +709,91 @@ mod tests {
         assert_eq!(debts.flushes.load(SeqCst), 1);
     }
 
+    /// History is thinned when nobody has changed the volume for a while; what
+    /// that changes itself does not count, what others change does.
+    #[test]
+    fn old_history_waits_for_a_quiet_volume() {
+        let (debts, volumes) = watched();
+        debts.old.store(4, SeqCst);
+        debts.mark.store(1, SeqCst);
+        let mut now = 0;
+        let mut run = |until: u64| {
+            while let Some(next) = turn(&volumes, Some(now)).0.filter(|&next| next <= until) {
+                assert!(next > now, "a look that does not wait");
+                now = next;
+            }
+            debts.tidied.load(SeqCst)
+        };
+        assert_eq!(run(1_000), 0);
+        assert_eq!(debts.flushes.load(SeqCst), 1);
+        assert_eq!(run(10_900), 0);
+        // Two pieces, a fence for what the second one dropped, two more.
+        assert_eq!(run(11_500), 2);
+        debts.mark.store(500, SeqCst);
+        assert_eq!(run(20_000), 2, "somebody is at work again");
+        assert_eq!(run(30_000), 4);
+        assert_eq!(run(3_000_000), 4);
+        assert_eq!(turn(&volumes, Some(3_000_000)).0, Some(6_600_000), "the next pass");
+    }
+
+    /// Somebody writes all the time: the history of such a volume grows old
+    /// all the same, and its changes are flushed no later for it.
+    #[test]
+    fn old_history_does_not_wait_for_ever() {
+        let (debts, volumes) = watched();
+        debts.old.store(3, SeqCst);
+        let mut early = 0;
+        for now in (0..LATE_MS + 60_000).step_by(250) {
+            debts.mark.store(now + 1, SeqCst);
+            let before = debts.flushes.load(SeqCst);
+            while turn(&volumes, Some(now)).0.is_some_and(|next| next <= now + 1) {}
+            if now % (OVERDUE_MS + 250) == 0 && now != 0 {
+                assert!(debts.flushes.load(SeqCst) > early, "at {now}");
+                early = debts.flushes.load(SeqCst);
+            }
+            assert!(debts.flushes.load(SeqCst) <= before + 1);
+            if now < LATE_MS {
+                assert_eq!(debts.tidied.load(SeqCst), 0, "at {now}");
+            }
+        }
+        assert_eq!((debts.old.load(SeqCst), debts.tidied.load(SeqCst)), (0, 3));
+    }
+
+    /// The disk is busy with another volume whenever a piece is late: the
+    /// changes are flushed when they are due all the same, looked at only when
+    /// the volume asked for it. One that is pressed is flushed first.
+    #[test]
+    fn late_thinning_never_takes_the_place_of_a_flush() {
+        let debts = Arc::new(Debts::default());
+        let mut volume = Watched::new(crate::shared::cell(Box::new(debts.clone())));
+        debts.old.store(3, SeqCst);
+        debts.mark.store(1, SeqCst);
+        assert!(matches!(volume.turn(Some(0)), Turn::Look(_)));
+        let (mut now, mut last, mut fences, mut refused) = (LATE_MS, LATE_MS, 0, 0);
+        while now < LATE_MS + 60_000 {
+            // Somebody writes before every look.
+            debts.mark.fetch_add(1, SeqCst);
+            let next = match volume.turn(Some(now)) {
+                Turn::Look(next) => next,
+                Turn::Fence => {
+                    assert!(now - last <= OVERDUE_MS + 1, "{last} to {now}");
+                    (last, fences) = (now, fences + 1);
+                    volume.fenced(now, now, Ok(true)).0
+                }
+                Turn::Tidy => {
+                    refused += 1;
+                    volume.tidied(now, None).0
+                }
+            };
+            let next = next.unwrap();
+            assert!(next > now);
+            now = next;
+        }
+        assert!(fences >= 19 && refused >= 19, "{fences} {refused}");
+        debts.pressed.store(1, SeqCst);
+        assert!(matches!(volume.turn(Some(now + LATE_MS)), Turn::Fence));
+    }
+
     /// A long read that gets one piece further between two flushes never
     /// comes to hold the volume through one.
     #[test]
@@ -621,6 +809,22 @@ mod tests {
             assert_eq!((job.moved, job.cut), (piece * FILL_CHUNK, 1));
         }
         assert_eq!(job.attempt(), Some(Ok((out.len() as u32, 0))));
+    }
+
+    /// The volume hears of every close: the next change of the file is a new
+    /// editing session. A flush only puts off the work with the disk.
+    #[test]
+    fn a_close_during_a_flush_is_not_lost() {
+        let slice = Slice::whole(Disk::shared(Box::new(MemDisk::new(8, 512))), false);
+        let backend = Arc::new(Debts { slow: Some(slice.clone()), ..Debts::default() });
+        let mut shared = crate::shared::SharedBackend(crate::shared::cell_on(Box::new(backend.clone()), slice.clone()));
+        let heard = || (backend.released.load(SeqCst), backend.closed.load(SeqCst));
+        shared.release(1);
+        assert_eq!(heard(), (1, 0));
+        slice.disk().flush(|| shared.release(1)).unwrap();
+        assert_eq!(heard(), (1, 1));
+        shared.release(1);
+        assert_eq!(heard(), (2, 1));
     }
 
     /// A program that writes and syncs without a pause must not put off the

@@ -129,6 +129,15 @@ impl Engine {
         }
     }
 
+    /// A piece of [`FsBackend::tidy`]; `None`: the disk is flushing.
+    pub fn tidy(&self) -> Option<Result<(), FsError>> {
+        let mut engine = self.lock_idle()?;
+        if self.closed.load(Ordering::Relaxed) {
+            return Some(Ok(()));
+        }
+        Some(engine.tidy())
+    }
+
     /// See [`Disk::courtesy`](crate::disk::Disk::courtesy): for a call that
     /// will flush, before it locks the volume.
     pub fn courtesy(&self) {
@@ -193,9 +202,13 @@ impl FsBackend for SharedBackend {
     fn release(&mut self, node: NodeId) {
         // No reason to wait for a flush ([`FsBackend::tend`]).
         let engine = if self.0.stepped { self.0.lock_idle() } else { Some(self.0.lock()) };
-        if let Some(mut engine) = engine {
-            engine.release(node)
+        match engine {
+            Some(mut engine) => engine.release(node),
+            None => self.0.lock().closed(node),
         }
+    }
+    fn closed(&mut self, node: NodeId) {
+        self.0.lock().closed(node)
     }
     fn node_gen(&self, node: NodeId) -> Option<u64> {
         self.0.lock().node_gen(node)
@@ -242,6 +255,15 @@ impl FsBackend for SharedBackend {
     }
     fn losses(&self) -> u64 {
         self.0.lock().losses()
+    }
+    fn tidy_due(&mut self, now_ms: Option<u64>) -> Option<u64> {
+        self.0.lock().tidy_due(now_ms)
+    }
+    fn tidy(&mut self) -> Result<(), FsError> {
+        self.0.lock().tidy()
+    }
+    fn unkept(&self) -> u64 {
+        self.0.lock().unkept()
     }
     fn group_begin(&mut self) -> Result<bool, FsError> {
         self.0.lock().group_begin()

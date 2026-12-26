@@ -136,6 +136,9 @@ fn open_hlfs(slice: &Slice) -> Option<Backing> {
             if volume.losses > 0 {
                 say(&format!("fs: hlfs: synced bytes of {} files have nowhere to go: a page or a map is damaged", volume.losses));
             }
+            if volume.unkept > 0 {
+                say("fs: hlfs: the history is damaged: earlier states of files are not kept");
+            }
             Some(Box::new(HlfsBackend::with_read_only(volume, slice.read_only())))
         }
         Err(error) => {

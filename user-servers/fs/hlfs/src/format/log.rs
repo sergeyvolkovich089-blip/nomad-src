@@ -42,9 +42,11 @@
 //! | 6 группа (0.6) | lba:u64, живых страниц:u16 (0 — записи о ней нет) |
 //! | 7 байты файла (0.6) | oid:u64, off:u64, mtime:u64, записей:u32, n:u32, n байт |
 //! | 8 байты на месте (0.6) | oid:u64 — записи 7 о нём, что были раньше, не нужны |
+//! | 9 книга истории (0.6) | [`Ledger`] — вся, не разница |
 
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
+use crate::format::ledger::Ledger;
 use crate::format::objects::ObjEntry;
 use crate::format::{check_crc, check_zero, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, seal_crc};
 use crate::sip::siphash13;
@@ -77,12 +79,16 @@ pub enum Record {
     Bytes { oid: u64, off: u64, time: u64, writes: u32, data: Vec<u8> },
     /// Всё, что записано в файл до этой транзакции, — на диске.
     Settled(u64),
+    /// Возраст тома и место истории после этой транзакции; одна на неё.
+    Ledger(Ledger),
 }
 
-/// Верхняя граница размера записи в потоке, кроме [`Record::Bytes`].
+/// Верхняя граница размера записи в потоке, кроме [`Record::Bytes`] и
+/// [`Record::Ledger`].
 pub const RECORD_MAX: usize = 23;
 /// То же для неё, без самих байт.
 pub const BYTES_HDR: usize = 33;
+pub const LEDGER_REC: usize = 1 + Ledger::LEN;
 
 impl Record {
     pub fn pack(&self, out: &mut Vec<u8>) {
@@ -124,6 +130,10 @@ impl Record {
                 out.push(8);
                 out.extend_from_slice(&oid.to_le_bytes());
             }
+            Record::Ledger(ledger) => {
+                out.push(9);
+                out.extend_from_slice(&ledger.pack());
+            }
         }
     }
 
@@ -148,6 +158,7 @@ impl Record {
                 (Record::Bytes { oid: u64_at(1)?, off, time: u64_at(17)?, writes: u32_at(25)?, data }, BYTES_HDR + n)
             }
             8 => (Record::Settled(u64_at(1)?), 9),
+            9 => (Record::Ledger(Ledger::parse(buf.get(1..LEDGER_REC)?)), LEDGER_REC),
             _ => return None,
         })
     }
@@ -298,6 +309,7 @@ mod tests {
                 let data = alloc::vec![i as u8; 1 + i as usize * 37 % 5000];
                 want.push(Record::Bytes { oid: i, off: i * 11, time: i + 5, writes: i as u32, data });
             }
+            want.push(Record::Ledger(Ledger { age: 1, wall: 2, kept: 3, pinned: 4 }));
             want.extend([Record::Image(40), Record::Image(41)]);
             let mut stream = Vec::new();
             want.iter().for_each(|r| r.pack(&mut stream));

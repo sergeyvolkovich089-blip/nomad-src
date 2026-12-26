@@ -12,6 +12,8 @@ use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
 use crate::extents::{Groups, Map, MapLimits};
 use crate::format::extent::{pages_of, Extent, Place};
 use crate::format::head::{Head, Hlp1Block, MiniHead};
+use crate::aging::Aging;
+use crate::format::ledger::Ledger;
 use crate::format::log::Record;
 use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
@@ -93,6 +95,35 @@ impl HeadRef {
             HeadRef::Mini(_) => 0,
         }
     }
+    pub(crate) fn pinned(&self) -> bool {
+        matches!(self, HeadRef::Full(h) if h.pinned())
+    }
+    pub(crate) fn holds(&self) -> bool {
+        matches!(self, HeadRef::Full(h) if h.holds())
+    }
+    pub(crate) fn line(&self) -> u64 {
+        match self {
+            HeadRef::Full(h) => h.line,
+            HeadRef::Mini(_) => 0,
+        }
+    }
+    /// Линия, к которой файл `oid` относится или с него начнётся.
+    pub(crate) fn line_of(&self, oid: u64) -> u64 {
+        match self.line() {
+            0 => oid,
+            line => line,
+        }
+    }
+    pub(crate) fn ver_base(&self) -> u32 {
+        match self {
+            HeadRef::Full(h) => h.ver_base,
+            HeadRef::Mini(_) => 0,
+        }
+    }
+    /// Номер нынешнего состояния в документе.
+    pub(crate) fn number(&self) -> HlfsResult<u32> {
+        self.ver_base().checked_add(self.ver_cur()).and_then(|n| n.checked_add(1)).ok_or(HlfsError::Range)
+    }
     /// Где лежат страницы файла.
     pub(crate) fn map(&self) -> Map<'_> {
         match self {
@@ -111,6 +142,7 @@ pub struct StatOut {
     pub size: u64,
     pub mtime: u64,
     pub ctime: u64,
+    /// Сколько прежних состояний было у документа.
     pub ver_cur: u32,
     pub ident: Option<[u8; 32]>, // None = не зафиксировано
     pub head_lba: u64,
@@ -157,13 +189,20 @@ pub struct Volume<D: BlockDevice> {
     /// Последней операции не хватило кольца, а не места на томе: по
     /// частям она пройдёт.
     pub(crate) ring_short: bool,
+    /// Последней операции не хватило места потому, что остальное — доля
+    /// истории: ни checkpoint, ни вытеснение тут не помогут.
+    pub(crate) share_short: bool,
     /// Файлы без имени, чьи блоки ещё не свободны ([`KIND_DYING`]).
     pub(crate) dying: Vec<u64>,
     /// Файлы, которые правят, не закрывая: номер прошлой версии и время,
     /// когда решали, нужна ли новая ([`crate::versions`]).
     pub(crate) sessions: alloc::collections::BTreeMap<u64, (u32, u64)>,
-    /// Правок, перед которыми прежнее содержимое не сохранилось: история
-    /// испорчена.
+    /// Правила истории: объект → сохранять ли ([`crate::history`]).
+    pub(crate) rules: alloc::collections::BTreeMap<u64, bool>,
+    pub(crate) aging: Aging,
+    /// Возраст тома и место истории, вместе с незафиксированным.
+    pub(crate) ledger: Ledger,
+    /// Сколько раз прежнее содержимое не сохранилось: история испорчена.
     pub unkept: u64,
     /// Записей в голове и узлах карты файла (меньше предела — для тестов).
     #[doc(hidden)]
@@ -274,6 +313,7 @@ impl<D: BlockDevice> Volume<D> {
         };
         sb.oid_next = replayed.oid_next.unwrap_or(sb.oid_next);
         sb.obj_root = replayed.obj_root.unwrap_or(sb.obj_root);
+        let ledger = replayed.ledger.unwrap_or(sb.ledger);
         let mut meta = MetaView { dev: &mut dev, cache: &replayed.log.cache };
         let (mut table, mut objs) = Table::load(&mut meta, &sb)?;
         let mut alloc = Allocator::load(&mut meta, &sb)?;
@@ -290,8 +330,8 @@ impl<D: BlockDevice> Volume<D> {
                 Record::Taken { lba, n } => alloc.take(lba, n)?,
                 Record::Freed { lba, n } => alloc.hold(lba, n),
                 Record::Group { lba, live } => alloc.set_group(lba, (live > 0).then_some(live.into())),
-                // Образы и байты файлов журнал отдал отдельно.
-                Record::Image(_) | Record::Bytes { .. } | Record::Settled(_) => {}
+                // Образы, байты файлов и книгу журнал отдал отдельно.
+                Record::Image(_) | Record::Bytes { .. } | Record::Settled(_) | Record::Ledger(_) => {}
             }
         }
         let mount_count = sb.mount_count.wrapping_add(1);
@@ -316,8 +356,12 @@ impl<D: BlockDevice> Volume<D> {
             changes: 0,
             tended: false,
             ring_short: false,
+            share_short: false,
             dying,
             sessions: Default::default(),
+            rules: Default::default(),
+            aging: Aging::default(),
+            ledger,
             unkept: 0,
             map_limits: MapLimits::default(),
             kv_room: crate::format::kv::KV_ROOM,
@@ -339,6 +383,7 @@ impl<D: BlockDevice> Volume<D> {
             index_undo: Vec::new(),
             index_repair: false,
         };
+        vol.load_rules()?;
         vol.index = vol.index_load(replayed_changes);
         for (oid, logged) in replayed.bytes {
             vol.recall(oid, logged)?;
@@ -504,7 +549,7 @@ impl<D: BlockDevice> Volume<D> {
                 HeadRef::Full(h) => h.ctime,
                 HeadRef::Mini(m) => m.ctime,
             },
-            ver_cur: hr.ver_cur(),
+            ver_cur: hr.ver_base().saturating_add(hr.ver_cur()),
             ident: match &*hr {
                 HeadRef::Full(h) if h.ident.iter().any(|&b| b != 0) => Some(h.ident),
                 _ => None,

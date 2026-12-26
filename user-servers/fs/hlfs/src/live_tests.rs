@@ -1058,7 +1058,7 @@ fn promised(seeds: impl Iterator<Item = u64>, versioned: bool) -> [f64; 4] {
         }
         let oids: Vec<u64> = (0..8).map(|i| vol.create(&format!("/{i}"), &alloc::vec![i as u8; rnd(500_000) as usize]).unwrap()).collect();
         if versioned {
-            oids.iter().for_each(|&oid| vol.set_versioned(oid, true).unwrap());
+            oids.iter().for_each(|&oid| vol.set_history(oid, Some(true)).unwrap());
         }
         for round in 0..25 {
             // Закрытый файл следующая запись сохранит.

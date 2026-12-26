@@ -49,7 +49,7 @@ fn a_deletion_goes_on_while_the_file_changes() {
         vol.map_limits = MapLimits { head: 4, leaf: 4 + seed as usize % 5, inner: 4, dead: 1 + seed as usize % 6 };
         let mut now = alloc::vec![0u8; 24 * BLK];
         let oid = vol.create("/a", &now).unwrap();
-        vol.set_versioned(oid, true).unwrap();
+        vol.set_history(oid, Some(true)).unwrap();
         let mut old: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         let mut going: BTreeSet<u32> = BTreeSet::new();
         for step in 0..400u64 {
@@ -104,12 +104,14 @@ fn a_deletion_goes_on_while_the_file_changes() {
         let empty = {
             let mut vol = volume();
             let oid = vol.create("/a", b"").unwrap();
-            vol.set_versioned(oid, true).unwrap();
+            vol.set_history(oid, Some(true)).unwrap();
             vol.remove("/a").unwrap();
+            vol.purge(OID_ROOT, oid).unwrap();
             vol.commit().unwrap();
             vol.df().free_blocks
         };
         vol.remove("/a").unwrap();
+        vol.purge(OID_ROOT, oid).unwrap();
         vol.commit().unwrap();
         assert_eq!((vol.df().free_blocks, issues(&vol).len()), (empty, 0), "зерно {seed}");
     }
@@ -123,9 +125,10 @@ fn a_drop_that_frees_nothing_needs_nothing() {
     let mut vol = volume();
     let mut now = alloc::vec![1u8; 9 * BLK];
     let oid = vol.create("/a", &now).unwrap();
-    vol.set_versioned(oid, true).unwrap();
     let mut states = Vec::new();
     for pages in [&[0usize][..], &[2, 4, 6]] {
+        // Закреплённые места не уступят, а без правила нет и доли.
+        vol.keep(oid).unwrap();
         states.push(now.clone());
         for &page in pages {
             now[page * BLK..(page + 1) * BLK].fill(2);
@@ -138,6 +141,7 @@ fn a_drop_that_frees_nothing_needs_nothing() {
     assert_eq!(full, Some(HlfsError::NoSpace));
     vol.commit().unwrap();
     assert!(vol.create("/one more", b"x").is_err());
+    assert!(vol.df().free_blocks < 12, "{:?}", vol.df());
     let HeadRef::Full(head) = vol.head_of(oid).unwrap() else { unreachable!() };
     assert_eq!((head.dead.len(), head.dead_root), (3, 0));
     let lba = vol.version_recs(oid).unwrap()[1].1.lba;
@@ -155,7 +159,7 @@ fn with_history() -> (Vol, u64, [Vec<u8>; 4]) {
     vol.map_limits.dead = 4;
     let mut states = [(); 4].map(|_| alloc::vec![0u8; 40 * BLK]);
     let oid = vol.create("/a", &states[0]).unwrap();
-    vol.set_versioned(oid, true).unwrap();
+    vol.set_history(oid, Some(true)).unwrap();
     for n in 1..4 {
         states[n] = states[n - 1].clone();
         for page in (n..40).step_by(4) {
@@ -211,7 +215,7 @@ fn a_file_with_a_small_head_is_kept_too() {
         assert!(matches!(vol.head_of(oid).unwrap(), HeadRef::Mini(_)) && issues(&vol).is_empty(), "{:?}", issues(&vol));
         match asked {
             true => assert_eq!(vol.keep(oid), Ok(1)),
-            false => vol.set_versioned(oid, true).unwrap(),
+            false => vol.set_history(oid, Some(true)).unwrap(),
         }
         let old = now.clone();
         now[BLK..2 * BLK].fill(4);
@@ -255,17 +259,16 @@ fn a_damaged_tree_does_not_stop_the_file() {
     spoil(&mut vol, root);
     let mut vol = remounted(vol);
     assert!(matches!(vol.versions(oid), Err(HlfsError::Corrupt(_))));
-    let missed = vol.unkept;
+    // Где ведётся история, тоже не прочесть: на этот раз — нигде.
+    assert_eq!(vol.unkept, 1);
     vol.write(oid, 100, b"after").unwrap();
     now[100..105].copy_from_slice(b"after");
     vol.release(oid);
-    assert_eq!(vol.unkept, missed + 1);
     vol.group_begin().unwrap();
     vol.write(oid, 200, b"in a group").unwrap();
     now[200..210].copy_from_slice(b"in a group");
     vol.create("/b", b"beside").unwrap();
     vol.group_commit().unwrap();
-    assert_eq!(vol.unkept, missed + 2);
     vol.release(oid);
     vol.truncate(oid, 39 * BLK as u64 + 7).unwrap();
     now.truncate(39 * BLK + 7);
@@ -291,7 +294,7 @@ fn a_damaged_list_does_not_stop_the_file() {
     let mut vol = remounted(vol);
     let mut now = states[3].clone();
     // Той же версии: нового узла хватило бы и в прежнем.
-    vol.set_versioned(oid, false).unwrap();
+    vol.set_history(oid, Some(false)).unwrap();
     for page in 0..20 {
         now[page * BLK..(page + 1) * BLK].fill(0xee);
         vol.write(oid, (page * BLK) as u64, &[0xee; BLK]).unwrap();

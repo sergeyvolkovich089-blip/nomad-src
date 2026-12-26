@@ -84,15 +84,16 @@ fn a_volume_filled_to_95_percent_is_rewritten_forever() {
 }
 
 /// Свободных блоков нет, а версии удаляются: каждая отдаёт то, что держала
-/// одна, и ни одного блока для этого не просит.
+/// одна, и ни одного блока для этого не просит. Версии закреплены, а правила
+/// нет: сами они места не уступят, и доли, что осталась бы свободной, тоже нет.
 #[test]
 fn a_full_volume_gets_room_from_old_versions() {
     let mut vol = volume(6_000);
     let page = |n: usize| [n as u8; 4096];
     let mut states = vec![vec![0u8; 600 * 4096]];
     let oid = vol.create("/a", &states[0]).unwrap();
-    vol.set_versioned(oid, true).unwrap();
     for n in 1..6 {
+        assert_eq!(vol.keep(oid).unwrap(), n as u32);
         // Страницы вразброс: в голове столько прогонов не поместится.
         let mut now = states[n - 1].clone();
         for p in (n % 2..600).step_by(2) {
@@ -113,7 +114,9 @@ fn a_full_volume_gets_room_from_old_versions() {
     vol.commit().unwrap();
     healthy(&vol, "full");
     assert_eq!(vol.write(oid, 0, &vec![7; 200 * 4096]), Err(HlfsError::NoSpace));
+    assert_eq!(vol.versions(oid).unwrap().len(), 5);
     let mut left = vol.df().free_blocks;
+    assert!(left < 30, "{:?}", vol.df());
     for no in [3u32, 1, 5, 4, 2] {
         vol.drop_version(oid, no).unwrap_or_else(|e| panic!("drop {no}: {e:?}"));
         vol.commit().unwrap();

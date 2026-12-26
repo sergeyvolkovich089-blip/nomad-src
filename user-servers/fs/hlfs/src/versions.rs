@@ -16,7 +16,8 @@ use crate::format::extent::Extent;
 use crate::format::head::Head;
 use crate::format::kv::Key;
 use crate::format::objects::ObjEntry;
-use crate::format::version::VersionRec;
+use crate::format::version::{LineRec, VersionRec};
+use crate::history::line_key;
 use crate::volume::{HeadRef, Volume};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -36,7 +37,15 @@ pub struct Version {
     pub pinned: bool,
 }
 
-fn key(oid: u64, no: u32) -> Key {
+/// Где лежит состояние документа.
+enum Found {
+    /// Версия объекта и её номер у него.
+    Version(u64, u32),
+    /// Содержимое прежнего файла линии.
+    File(u64, LineRec),
+}
+
+pub(crate) fn version_key(oid: u64, no: u32) -> Key {
     Key { kind: KV_VERSION, a: oid, seq: no.into() }
 }
 
@@ -49,6 +58,7 @@ impl<D: BlockDevice> Volume<D> {
         let last = head.ver_last;
         let (held, own): (Vec<Extent>, Vec<Extent>) = gone.into_iter().filter(|e| !e.is_hole()).partition(|e| e.born <= last);
         self.lose(own)?;
+        let mut kept: u64 = held.iter().map(|e| u64::from(e.pages)).sum();
         let mut runs = Vec::new();
         held.into_iter().for_each(|e| e.push(&mut runs));
         let mut dead: Vec<Dead> = runs.into_iter().map(Dead::Pages).collect();
@@ -57,6 +67,10 @@ impl<D: BlockDevice> Volume<D> {
                 true => dead.push(Dead::Node { lba, born }),
                 false => self.drop_run(lba, 1),
             }
+        }
+        kept += dead.iter().filter(|d| matches!(d, Dead::Node { .. })).count() as u64;
+        if kept != 0 {
+            self.hold(head, kept as i64);
         }
         self.note_dead(head, dead, None)?;
         Ok(())
@@ -119,8 +133,10 @@ impl<D: BlockDevice> Volume<D> {
         self.put_block(node.self_lba, buf);
     }
 
-    /// Прогоны, которых больше никто не держит.
-    fn free_dead(&mut self, dead: Vec<Dead>) -> HlfsResult<()> {
+    /// Прогоны, которых больше никто не держит; возвращает, сколько в них
+    /// блоков.
+    fn free_dead(&mut self, dead: Vec<Dead>) -> HlfsResult<i64> {
+        let blocks: u64 = dead.iter().map(Dead::blocks).sum();
         let mut pages = Vec::with_capacity(dead.len());
         for d in dead {
             match d {
@@ -128,7 +144,8 @@ impl<D: BlockDevice> Volume<D> {
                 Dead::Node { lba, .. } => self.drop_run(lba, 1),
             }
         }
-        self.lose(pages)
+        self.lose(pages)?;
+        Ok(blocks as i64)
     }
 
     /// Голова, чьи экстенты уже на месте: правится только список и номера.
@@ -140,43 +157,30 @@ impl<D: BlockDevice> Volume<D> {
 
     // ---- Заморозка ---------------------------------------------------------------
 
-    /// Прежние состояния файла сохраняются при правке (`on`) или больше
-    /// нет; версии, которые уже есть, остаются. Первый такой файл заводит
-    /// на томе историю, а это — не в группе.
-    pub fn set_versioned(&mut self, oid: u64, on: bool) -> HlfsResult<()> {
-        self.guard_user_file(oid)?;
-        if on {
-            self.kv_create()?;
-        }
-        self.mutate(|v| {
-            let mut head = v.head_for_write(oid)?;
-            match on {
-                true => head.flags |= HEAD_VERSIONED,
-                false => head.flags &= !HEAD_VERSIONED,
-            }
-            v.put_head(&mut head)
-        })
-    }
-
     /// Файл сейчас изменят. Если его прежнее содержимое пора сохранить, оно
     /// становится версией: пора — когда файл после прошлой правки закрывали
     /// или прошлой версии больше часа. Испорченная история файлу не помеха:
     /// он меняется без версии.
     pub(crate) fn keep_if_due(&mut self, oid: u64) -> HlfsResult<()> {
+        if self.rules.is_empty() {
+            return Ok(());
+        }
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
-        let HeadRef::Full(h) = &*hr else { return Ok(()) };
-        if h.flags & HEAD_VERSIONED == 0 || h.kind != KIND_FILE || !h.crooked.is_empty() {
+        let (mut ver, kept_gen, odd) = match &*hr {
+            HeadRef::Full(h) => (h.ver_cur, h.ver_gen, !h.crooked.is_empty()),
+            HeadRef::Mini(m) => (m.ver_cur, 0, false),
+        };
+        let now = self.ledger.age;
+        if self.sessions.get(&oid).is_some_and(|&(last, time)| last == ver && now.saturating_sub(time) < VERSION_EVERY_NS) {
             return Ok(());
         }
-        let now = self.wall_ns;
-        if self.sessions.get(&oid).is_some_and(|&(ver, time)| ver == h.ver_cur && now.saturating_sub(time) < VERSION_EVERY_NS) {
+        if odd || hr.kind() != KIND_FILE || !self.has_history(oid) {
             return Ok(());
         }
-        let size = self.pending.get(&oid).map_or(h.size, |p| p.size);
+        let size = self.pending.get(&oid).map_or(hr.size(), |p| p.size);
         let waits = self.pending.contains_key(&oid) || self.logged.contains(&oid);
-        let mut ver = h.ver_cur;
-        if size > 0 && (waits || h.gen != h.ver_gen) {
+        if size > 0 && (waits || hr.gen() != kept_gen) {
             // Ждущее принадлежит состоянию, которое сохраняется.
             if waits {
                 self.flush_noted(oid)?;
@@ -185,7 +189,7 @@ impl<D: BlockDevice> Volume<D> {
             let alone = !self.grouped;
             let readable = match alone {
                 true => Ok(None),
-                false => self.kv_get(key(oid, ver.wrapping_add(1))),
+                false => self.kv_get(version_key(oid, ver.wrapping_add(1))),
             };
             match readable.and_then(|_| self.mutate(|v| v.freeze(oid, 0))) {
                 Ok(no) => ver = no,
@@ -200,9 +204,15 @@ impl<D: BlockDevice> Volume<D> {
     /// Нынешнее состояние — версия; возвращает её номер.
     fn freeze(&mut self, oid: u64, flags: u32) -> HlfsResult<u32> {
         let mut head = self.head_for_write(oid)?;
-        let no = head.ver_cur.checked_add(1).ok_or(HlfsError::Range)?;
-        let rec = VersionRec { time: self.wall_ns, mtime: head.mtime, size: head.size, lba: head.self_lba, gen: head.gen, flags };
-        self.kv_put(key(oid, no), &rec.pack())?;
+        // Номеру хватит места и в документе.
+        head.ver_base.checked_add(head.ver_cur).and_then(|n| n.checked_add(2)).ok_or(HlfsError::Range)?;
+        let no = head.ver_cur + 1;
+        let rec = VersionRec { time: self.wall_ns, age: self.ledger.age, mtime: head.mtime, size: head.size, lba: head.self_lba, gen: head.gen, flags };
+        self.kv_put(version_key(oid, no), &rec.pack())?;
+        self.hold(&mut head, 1);
+        if flags & VER_PINNED != 0 {
+            self.pin(&mut head);
+        }
         head.self_lba = self.take_run(rec.lba, 1)?;
         (head.ver_cur, head.ver_last, head.ver_gen) = (no, no, head.gen);
         head.dead.clear();
@@ -217,17 +227,20 @@ impl<D: BlockDevice> Volume<D> {
     /// версии — она и есть искомая.
     pub fn keep(&mut self, oid: u64) -> HlfsResult<u32> {
         self.guard_user_file(oid)?;
+        self.changeable(oid)?;
         self.settle(oid)?;
         self.kv_create()?;
         self.mutate(|v| {
-            let head = v.head_for_write(oid)?;
+            let mut head = v.head_for_write(oid)?;
             if head.ver_last == 0 || head.gen != head.ver_gen {
-                return v.freeze(oid, VER_PINNED);
+                return Ok(head.ver_base + v.freeze(oid, VER_PINNED)?);
             }
             let mut rec = v.version_rec(oid, head.ver_last)?;
             rec.flags |= VER_PINNED;
-            v.kv_put(key(oid, head.ver_last), &rec.pack())?;
-            Ok(head.ver_last)
+            v.kv_put(version_key(oid, head.ver_last), &rec.pack())?;
+            v.pin(&mut head);
+            v.write_head(&head);
+            Ok(head.ver_base + head.ver_last)
         })
     }
 
@@ -235,15 +248,35 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Записи о версиях файла, ранние первыми, — и о тех, что удаляются.
     pub(crate) fn version_recs(&mut self, oid: u64) -> HlfsResult<Vec<(u32, VersionRec)>> {
-        self.kv_range(key(oid, 0), Some(key(oid + 1, 0)), usize::MAX)?
+        self.kv_range(version_key(oid, 0), Some(version_key(oid + 1, 0)), usize::MAX)?
             .into_iter()
             .map(|(key, value)| Ok((u32::try_from(key.seq).map_err(|_| HlfsError::Range)?, VersionRec::parse(&value)?)))
             .collect()
     }
 
+    /// Первая из удаляемых версий файла, начиная с `from`, и запись за ней.
+    /// Дальше неё не читает: версий у файла бывают тысячи.
+    fn next_dying(&mut self, oid: u64, from: u32) -> HlfsResult<Option<(u32, VersionRec, Option<(u32, VersionRec)>)>> {
+        const PIECE: usize = 64;
+        let mut found: Option<(u32, VersionRec)> = None;
+        let mut from = Some(version_key(oid, from));
+        while let Some(key) = from {
+            let recs = self.kv_range(key, Some(version_key(oid + 1, 0)), PIECE)?;
+            from = recs.last().filter(|_| recs.len() == PIECE).and_then(|(key, _)| key.next());
+            for (key, value) in recs {
+                let (no, rec) = (u32::try_from(key.seq).map_err(|_| HlfsError::Range)?, VersionRec::parse(&value)?);
+                if let Some((dying, its)) = found {
+                    return Ok(Some((dying, its, Some((no, rec)))));
+                }
+                found = (rec.flags & VER_DYING != 0).then_some((no, rec));
+            }
+        }
+        Ok(found.map(|(no, rec)| (no, rec, None)))
+    }
+
     /// Версия, которую можно читать.
     fn version_rec(&mut self, oid: u64, no: u32) -> HlfsResult<VersionRec> {
-        let value = self.kv_get(key(oid, no))?.ok_or(HlfsError::Noent)?;
+        let value = self.kv_get(version_key(oid, no))?.ok_or(HlfsError::Noent)?;
         Some(VersionRec::parse(&value)?).filter(|r| r.flags & VER_DYING == 0).ok_or(HlfsError::Noent)
     }
 
@@ -260,21 +293,72 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
-    /// Версии файла, ранние первыми.
+    /// Прежние состояния документа, ранние первыми: версии прежних файлов
+    /// его линии ([`crate::history`]), сами эти файлы и свои версии. Номера —
+    /// общие для всего документа.
     pub fn versions(&mut self, oid: u64) -> HlfsResult<Vec<Version>> {
-        self.entry_of(oid)?;
+        let hr = self.load_head(&self.entry_of(oid)?)?;
+        let base = hr.ver_base();
+        let mut out = Vec::new();
+        if base != 0 {
+            for (key, value) in self.kv_range(line_key(hr.line(), 0), Some(line_key(hr.line(), base).next().ok_or(HlfsError::Range)?), usize::MAX)? {
+                let rec = LineRec::parse(&value)?;
+                let old = self.load_head(&self.entry_of(rec.oid)?)?.ver_base();
+                self.own_versions(rec.oid, old, &mut out)?;
+                out.push(self.state(key.seq as u32, &rec)?);
+            }
+        }
+        self.own_versions(oid, base, &mut out)?;
+        Ok(out)
+    }
+
+    fn own_versions(&mut self, oid: u64, base: u32, out: &mut Vec<Version>) -> HlfsResult<()> {
         let recs = self.version_recs(oid)?;
-        Ok(recs.into_iter().filter(|(_, r)| r.flags & VER_DYING == 0).map(|(no, r)| Version::new(no, &r)).collect())
+        out.extend(recs.into_iter().filter(|(_, r)| r.flags & VER_DYING == 0).map(|(no, r)| Version::new(base + no, &r)));
+        Ok(())
+    }
+
+    /// Есть ли у файла версии, кроме удаляемых.
+    pub(crate) fn has_versions(&mut self, oid: u64) -> HlfsResult<bool> {
+        Ok(self.version_recs(oid)?.iter().any(|(_, r)| r.flags & VER_DYING == 0))
+    }
+
+    /// Состояние, которое было последним у прежнего файла документа.
+    fn state(&mut self, no: u32, rec: &LineRec) -> HlfsResult<Version> {
+        let st = self.stat_stored(rec.oid)?;
+        Ok(Version { no, time: rec.time, mtime: st.mtime, size: st.size, pinned: false })
+    }
+
+    /// Где состояние `no` документа.
+    fn find(&mut self, oid: u64, no: u32) -> HlfsResult<Found> {
+        let hr = self.load_head(&self.entry_of(oid)?)?;
+        let own = |base: u32| no.checked_sub(base).filter(|&no| no > 0);
+        if let Some(no) = own(hr.ver_base()) {
+            return Ok(Found::Version(oid, no));
+        }
+        let end = line_key(hr.line(), hr.ver_base()).next();
+        let (key, value) = self.kv_range(line_key(hr.line(), no), end, 1)?.pop().ok_or(HlfsError::Noent)?;
+        let rec = LineRec::parse(&value)?;
+        if key.seq == u64::from(no) {
+            return Ok(Found::File(hr.line(), rec));
+        }
+        let old = self.load_head(&self.entry_of(rec.oid)?)?.ver_base();
+        Ok(Found::Version(rec.oid, own(old).ok_or(HlfsError::Noent)?))
     }
 
     pub fn stat_version(&mut self, oid: u64, no: u32) -> HlfsResult<Version> {
-        self.entry_of(oid)?;
-        Ok(Version::new(no, &self.version_rec(oid, no)?))
+        match self.find(oid, no)? {
+            Found::Version(at, own) => Ok(Version::new(no, &self.version_rec(at, own)?)),
+            Found::File(_, rec) => self.state(no, &rec),
+        }
     }
 
     /// Байты версии; весь диапазон — внутри неё.
     pub fn read_version(&mut self, oid: u64, no: u32, off: u64, out: &mut [u8]) -> HlfsResult<()> {
-        self.entry_of(oid)?;
+        let (oid, no) = match self.find(oid, no)? {
+            Found::Version(at, own) => (at, own),
+            Found::File(_, rec) => return self.read_stored(rec.oid, off, out),
+        };
         let rec = self.version_rec(oid, no)?;
         let head = self.version_head(oid, no, &rec)?;
         if off.checked_add(out.len() as u64).is_none_or(|end| end > head.size) {
@@ -289,10 +373,21 @@ impl<D: BlockDevice> Volume<D> {
     // ---- Удаление ----------------------------------------------------------------
 
     /// Удалить версию. Её больше не видно сразу, а место освобождают шаги
-    /// [`Volume::bury`]; оборванные продолжит следующее монтирование.
+    /// [`Volume::bury`]; оборванные продолжит следующее монтирование. Прежний
+    /// файл документа хранит и свои версии: он уходит после них.
     pub fn drop_version(&mut self, oid: u64, no: u32) -> HlfsResult<()> {
-        self.condemn(oid, no)?;
-        self.dying.push(oid);
+        match self.find(oid, no)? {
+            Found::Version(at, own) => {
+                self.condemn(at, own)?;
+                self.dying.push(at);
+            }
+            Found::File(line, rec) => {
+                if self.has_versions(rec.oid)? {
+                    return Err(HlfsError::Inval("сначала — более ранние версии того же файла".into()));
+                }
+                self.purge_state(line, no)?;
+            }
+        }
         self.bury();
         Ok(())
     }
@@ -302,12 +397,18 @@ impl<D: BlockDevice> Volume<D> {
         self.mutate(|v| {
             let mut head = v.head_for_write(oid)?;
             let mut rec = v.version_rec(oid, no)?;
+            let was = (head.ver_gen, head.flags);
             rec.flags |= VER_DYING;
-            v.kv_put(key(oid, no), &rec.pack())?;
+            v.kv_put(version_key(oid, no), &rec.pack())?;
             if head.ver_last == no {
                 // Нынешнее содержимое теперь не сохранено ни в одной версии.
                 head.ver_gen = 0;
-                v.put_head(&mut head)?;
+            }
+            if rec.flags & VER_PINNED != 0 && !v.version_recs(oid)?.iter().any(|(_, r)| r.flags & (VER_PINNED | VER_DYING) == VER_PINNED) {
+                v.unpin(&mut head)?;
+            }
+            if was != (head.ver_gen, head.flags) {
+                v.write_head(&head);
             }
             let oe = v.entry_of(oid)?;
             v.set_object(oid, Some(ObjEntry { dropping: true, ..oe }));
@@ -326,18 +427,19 @@ impl<D: BlockDevice> Volume<D> {
     /// целиком достаётся `w`.
     pub(crate) fn drop_part(&mut self, oe: &ObjEntry, step: usize) -> HlfsResult<bool> {
         let oid = oe.oid;
-        let recs = self.version_recs(oid)?;
-        let Some(at) = recs.iter().position(|(_, r)| r.flags & VER_DYING != 0) else {
+        let Some((no, rec, after)) = self.next_dying(oid, 0)? else {
             self.set_object(oid, Some(ObjEntry { dropping: false, ..oe.clone() }));
             return Ok(true);
         };
-        let (no, rec) = &recs[at];
-        let mut v = self.version_head(oid, *no, rec)?;
-        let mut w = match recs.get(at + 1) {
-            Some((next, rec)) => self.version_head(oid, *next, rec)?,
-            None => self.head_for_write(oid)?,
+        let mut v = self.version_head(oid, no, &rec)?;
+        // Счёт блоков — у нынешнего состояния, даже когда `w` — не оно.
+        let mut now = self.head_for_write(oid)?;
+        let mut next = match after {
+            Some((next, rec)) => Some(self.version_head(oid, next, &rec)?),
+            None => None,
         };
-        if w.ver_last != *no {
+        let w = next.as_mut().unwrap_or(&mut now);
+        if w.ver_last != no {
             return Err(HlfsError::Corrupt(alloc::format!("obj {oid}: перед состоянием {} не версия {no}, а {}", w.ver_cur + 1, w.ver_last)));
         }
         let u = v.ver_last;
@@ -349,10 +451,12 @@ impl<D: BlockDevice> Volume<D> {
                 room -= usize::from(now);
                 now
             });
-            self.free_dead(free)?;
+            let freed = self.free_dead(free)?;
             node.list = rest;
             if node.list.iter().any(only) {
                 self.put_dead(&node);
+                self.hold(&mut now, -freed);
+                self.write_head(&now);
                 return Ok(false);
             }
             // Остаток — в узел `v`, а не помещается — узел целиком.
@@ -372,21 +476,23 @@ impl<D: BlockDevice> Volume<D> {
                 }
             }
             self.write_head(&v);
-            self.write_head(&w);
+            self.hold(&mut now, -freed);
+            next.iter().chain([&now]).for_each(|head| self.write_head(head));
             return Ok(false);
         }
         let (free, mut rest): (Vec<Dead>, Vec<Dead>) = core::mem::take(&mut w.dead).into_iter().partition(only);
-        self.free_dead(free)?;
+        let freed = self.free_dead(free)?;
         rest.append(&mut v.dead);
         w.dead_root = v.dead_root;
         w.ver_last = v.ver_last;
         // Узлу, если он нужен, — блок самой удалённой головы.
-        if let Some(lba) = self.note_dead(&mut w, rest, Some(v.self_lba))? {
+        if let Some(lba) = self.note_dead(w, rest, Some(v.self_lba))? {
             self.drop_run(lba, 1);
         }
-        self.write_head(&w);
-        self.kv_remove(key(oid, *no))?;
-        let more = recs[at + 1..].iter().any(|(_, r)| r.flags & VER_DYING != 0);
+        self.hold(&mut now, -freed - 1);
+        next.iter().chain([&now]).for_each(|head| self.write_head(head));
+        self.kv_remove(version_key(oid, no))?;
+        let more = self.next_dying(oid, no)?.is_some();
         self.set_object(oid, Some(ObjEntry { dropping: more, ..self.entry_of(oid)? }));
         Ok(!more)
     }
@@ -400,35 +506,40 @@ impl<D: BlockDevice> Volume<D> {
         if h.ver_last == 0 {
             return Ok(true);
         }
-        let mut room = step;
-        for (at, value) in self.kv_range(key(oe.oid, 0), Some(key(oe.oid + 1, 0)), step)? {
+        let (mut room, mut freed) = (step, 0);
+        let mut now = h.clone();
+        for (at, value) in self.kv_range(version_key(oe.oid, 0), Some(version_key(oe.oid + 1, 0)), step)? {
             let rec = VersionRec::parse(&value)?;
             let mut head = self.version_head(oe.oid, at.seq as u32, &rec)?;
-            if !self.free_list(&mut head, &mut room)? {
+            if !self.free_list(&mut head, &mut room, &mut freed)? {
                 self.write_head(&head);
+                self.hold(&mut now, -freed);
+                self.write_head(&now);
                 return Ok(false);
             }
             self.drop_run(head.self_lba, 1);
             self.kv_remove(at)?;
+            freed += 1;
         }
         // Записей больше, чем прочли, — от `room` ничего не осталось: каждая
         // берёт из него хоть единицу.
-        let mut head = h.clone();
-        let done = self.free_list(&mut head, &mut room)?;
+        let done = self.free_list(&mut now, &mut room, &mut freed)?;
+        self.hold(&mut now, -freed);
         if done {
-            (head.ver_last, head.ver_gen) = (0, 0);
+            (now.ver_last, now.ver_gen) = (0, 0);
+            now.flags &= !HEAD_PINNED;
         }
-        self.write_head(&head);
+        self.write_head(&now);
         Ok(done)
     }
 
     /// Освободить список состояния, не больше `room` прогонов (голова в
-    /// счёт тоже идёт); `true` — он пуст.
-    fn free_list(&mut self, head: &mut Head, room: &mut usize) -> HlfsResult<bool> {
+    /// счёт тоже идёт); `true` — он пуст. `freed` растёт на освобождённое.
+    fn free_list(&mut self, head: &mut Head, room: &mut usize, freed: &mut i64) -> HlfsResult<bool> {
         while let Some(mut node) = self.dead_node(head.oid, head.dead_root)? {
             let gone = node.list.split_off(node.list.len().saturating_sub(*room));
             *room -= gone.len();
-            self.free_dead(gone)?;
+            *freed += self.free_dead(gone)?;
             if !node.list.is_empty() {
                 self.put_dead(&node);
                 return Ok(false);
@@ -438,7 +549,7 @@ impl<D: BlockDevice> Volume<D> {
         }
         let gone = head.dead.split_off(head.dead.len().saturating_sub(*room));
         *room -= gone.len();
-        self.free_dead(gone)?;
+        *freed += self.free_dead(gone)?;
         if *room == 0 {
             return Ok(false);
         }

@@ -3,6 +3,7 @@
 
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
+use crate::format::ledger::Ledger;
 use crate::format::{check_crc, check_zero, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, seal_crc};
 
 pub const SB_OFF_INCOMPAT: usize = 8;
@@ -27,7 +28,9 @@ pub const SB_OFF_SB_C_LBA: usize = 112;
 pub const SB_OFF_LOG_TAIL: usize = 120;
 pub const SB_OFF_LOG_TXN: usize = 128;
 pub const SB_OFF_LOG_PREV: usize = 136;
-pub const SB_RSV_BEGIN: usize = 140;
+/// Книга истории (0.6; у тома без [`INCOMPAT_HISTORY`] — нули).
+pub const SB_OFF_LEDGER: usize = 140;
+pub const SB_RSV_BEGIN: usize = SB_OFF_LEDGER + Ledger::LEN;
 
 #[derive(Debug, Clone)]
 pub struct Superblock {
@@ -52,6 +55,8 @@ pub struct Superblock {
     pub log_tail: u64,
     pub log_txn: u64,
     pub log_prev: u32,
+    /// Какой она была на последнем checkpoint.
+    pub ledger: Ledger,
 }
 
 impl Default for Superblock {
@@ -77,6 +82,7 @@ impl Default for Superblock {
             log_tail: 0,
             log_txn: 0,
             log_prev: 0,
+            ledger: Ledger::default(),
         }
     }
 }
@@ -108,6 +114,7 @@ impl Superblock {
         put_u64(buf, SB_OFF_LOG_TAIL, self.log_tail);
         put_u64(buf, SB_OFF_LOG_TXN, self.log_txn);
         put_u32(buf, SB_OFF_LOG_PREV, self.log_prev);
+        buf[SB_OFF_LEDGER..SB_RSV_BEGIN].copy_from_slice(&self.ledger.pack());
         seal_crc(buf);
     }
 
@@ -155,6 +162,7 @@ impl Superblock {
             log_tail: get_u64(buf, SB_OFF_LOG_TAIL),
             log_txn: get_u64(buf, SB_OFF_LOG_TXN),
             log_prev: get_u32(buf, SB_OFF_LOG_PREV),
+            ledger: Ledger::parse(&buf[SB_OFF_LEDGER..SB_RSV_BEGIN]),
         };
         sb.validate()?;
         Ok(sb)
@@ -205,6 +213,9 @@ impl Superblock {
         let log_ok = self.log_txn != 0
             && self.log_tail > self.journal_off
             && self.log_tail < self.journal_off + self.journal_len;
+        if self.incompat & INCOMPAT_HISTORY == 0 && self.ledger != Ledger::default() {
+            return Err(HlfsError::Corrupt("superblock: history".into()));
+        }
         if self.incompat & INCOMPAT_LOG != 0 && !log_ok {
             return Err(HlfsError::Corrupt("superblock: log tail".into()));
         }

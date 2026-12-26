@@ -82,6 +82,8 @@ pub(crate) struct Owed {
     kept: usize,
     copied: usize,
     held: usize,
+    /// Страниц, на которые вырастут живые данные: остальные заменят прежние.
+    net: usize,
 }
 
 impl Owed {
@@ -94,6 +96,7 @@ impl Owed {
         self.kept += o.kept;
         self.copied += o.copied;
         self.held += o.held;
+        self.net += o.net;
     }
 
     fn sub(&mut self, o: &Owed) {
@@ -105,12 +108,18 @@ impl Owed {
         self.kept -= o.kept;
         self.copied -= o.copied;
         self.held -= o.held;
+        self.net -= o.net;
     }
 
     /// Прогонов под данные: у почти полного тома они по странице, а
     /// заголовок — на каждые 16 страниц.
     pub(crate) fn takes(&self) -> usize {
         self.pages + self.heads()
+    }
+
+    /// На столько блоков вырастут живые данные.
+    pub(crate) fn growth(&self) -> u64 {
+        self.net as u64
     }
 
     /// Заголовков групп.
@@ -374,6 +383,7 @@ impl<D: BlockDevice> Volume<D> {
         if data.is_empty() {
             return Ok(());
         }
+        self.changeable(oid)?;
         self.keep_if_due(oid)?;
         if !self.accept(oid, off, data)? {
             self.settle(oid)?;
@@ -453,6 +463,10 @@ impl<D: BlockDevice> Volume<D> {
         let grows = end > hr.size();
         if !missing.is_empty() || grows && self.pending.get(&oid).is_some_and(|p| !p.grows) {
             let more = self.more(oid, &hr, &missing, grows)?;
+            // Верхняя граница: сколько надо на самом деле, решит запись сразу.
+            if matches!(source, Source::Write) && !self.may_grow(more.owed.net as u64) {
+                return Ok(Verdict::Direct);
+            }
             // Байтам из кольца место обещали до обрыва.
             if !self.charge(oid, size, more, matches!(source, Source::Ring { .. })) {
                 return Ok(Verdict::NoRoom);
@@ -489,6 +503,8 @@ impl<D: BlockDevice> Volume<D> {
         for &(a, b) in ranges {
             self.look_at(map, (ends(a), ends(b)), &mut more)?;
         }
+        let lost: u64 = if hr.pinned() { 0 } else { more.hits.iter().map(|hit| hit.2).sum() };
+        more.owed.net = more.owed.pages - lost as usize;
         let hits = more.hits.len();
         if grows && known != Some(true) && map.pages > 0 {
             let [unit, _] = self.join_units();
@@ -571,7 +587,7 @@ impl<D: BlockDevice> Volume<D> {
     /// заголовков набирается 4% его размера. Пока места много, пусть; чем
     /// его меньше, тем раньше последние страницы группы переезжают.
     fn few_left(&self) -> u64 {
-        let (free, total) = (self.alloc.data_blocks() + self.alloc.held_blocks(), self.alloc.total_blocks());
+        let (free, total) = (self.alloc.data_blocks() + self.alloc.held_blocks() + self.yielding(), self.alloc.total_blocks());
         match free * 100 / total.max(1) {
             0 => 64,
             1 => 32,
@@ -742,7 +758,7 @@ impl<D: BlockDevice> Volume<D> {
     /// закрытым: мелкие файлы с `fsync` лягут на места вместе, а временный
     /// или заменённый до того — никогда.
     pub fn release(&mut self, oid: u64) {
-        self.sessions.remove(&oid);
+        self.closed(oid);
         if !self.pending.contains_key(&oid) {
             return;
         }
@@ -752,6 +768,12 @@ impl<D: BlockDevice> Volume<D> {
         }
         let all: Vec<u64> = if safe { self.logged.iter().copied().collect() } else { alloc::vec![oid] };
         let _ = all.into_iter().try_for_each(|oid| self.flush_noted(oid)).and_then(|()| self.settle_log());
+    }
+
+    /// Файл закрыли, а носитель занят: следующая правка — уже другой сеанс
+    /// ([`Volume::keep_if_due`]), остальное заберёт фиксация.
+    pub fn closed(&mut self, oid: u64) {
+        self.sessions.remove(&oid);
     }
 
     /// Пропало ли принятое у файла (`None` — у любого): ошибка — один раз,

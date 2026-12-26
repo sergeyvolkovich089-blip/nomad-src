@@ -201,7 +201,7 @@ impl TermIndex {
             let mut tf = BTreeMap::new();
             tokenize(data, CONTENT_MIN_LEN, &mut tf);
             self.set_content(oid, 1, tf);
-        } else {
+        } else if parent != OID_DEFECTS {
             self.content_dirty.insert(oid);
         }
         self.mirror_dirty = true;
@@ -217,7 +217,9 @@ impl TermIndex {
             if let Some(old) = doc.content.take() {
                 self.term_total -= old.len();
             }
-            self.content_dirty.insert(oid);
+            if doc.parent != OID_DEFECTS {
+                self.content_dirty.insert(oid);
+            }
             self.mirror_dirty = true;
         }
     }
@@ -235,9 +237,20 @@ impl TermIndex {
 
     /// Перенос записи: `(родитель, имя)` меняются, содержимое и OID —
     /// нет (потомки каталога не трогаются: их пути собираются через
-    /// OID переносимого).
+    /// OID переносимого). Объекту без имени (родитель — [`OID_DEFECTS`])
+    /// термы не нужны: они занимали бы место тех, что ищутся.
     pub fn note_rename(&mut self, oid: u64, parent: u64, name: &[u8]) {
         if let Some(doc) = self.docs.get_mut(&oid) {
+            match (doc.parent == OID_DEFECTS, parent == OID_DEFECTS) {
+                (false, true) => {
+                    self.term_total -= doc.content.take().map_or(0, |tf| tf.len());
+                    self.content_dirty.remove(&oid);
+                }
+                (true, false) => {
+                    self.content_dirty.insert(oid);
+                }
+                _ => {}
+            }
             doc.parent = parent;
             doc.name.clear();
             doc.name.extend_from_slice(name);
@@ -280,6 +293,12 @@ impl TermIndex {
             }
             self.degraded = true;
         }
+    }
+
+    /// Имени у объекта нет, а содержимое хранит история ([`crate::history`]).
+    /// Из поиска такой документ выпадает сам: пути к нему нет.
+    pub fn is_gone(&self, oid: u64) -> bool {
+        self.docs.get(&oid).is_some_and(|doc| doc.parent == OID_DEFECTS)
     }
 
     /// Снимок состояния.
@@ -479,7 +498,7 @@ impl TermIndex {
                 idx.bound_terms(&mut tf);
                 idx.term_total += tf.len();
                 doc.content = Some(tf);
-            } else {
+            } else if parent != OID_DEFECTS {
                 // Ноль термов в зеркале — содержимое не токенизировано
                 // (сеялись только имена) или пусто: помечаем грязным,
                 // первый же запрос по содержимому пересоберёт и решит.
@@ -593,6 +612,10 @@ impl<D: BlockDevice> Volume<D> {
                     idx.note_create(ch.oid, oid, &ch.name, ch.kind, &[]);
                 }
             }
+        }
+        // Испорченная история поиску не помеха.
+        for (oid, kind, name) in self.nameless().unwrap_or_default() {
+            idx.note_create(oid, OID_DEFECTS, &name, kind, &[]);
         }
         idx
     }

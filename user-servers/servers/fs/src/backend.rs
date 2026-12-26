@@ -324,6 +324,10 @@ pub trait FsBackend {
     /// close and a no-op.
     fn release(&mut self, _node: NodeId) {}
 
+    /// The same close when the disk is busy: only what needs memory alone.
+    /// The rest waits for the next fence.
+    fn closed(&mut self, _node: NodeId) {}
+
     /// The node's generation word, when the node is alive — the
     /// stale-Fid guard's other half. A backing that recycles slots
     /// bumps the generation on every free, so a Fid that captured
@@ -426,6 +430,26 @@ pub trait FsBackend {
 
     /// How many times that has happened: for the log.
     fn losses(&self) -> u64 {
+        0
+    }
+
+    /// The backing keeps earlier states of its files, and some of them grow
+    /// old: in how many milliseconds [`Self::tidy`] should have its turn.
+    /// `None`: there is nothing to thin out. `now_ms`: the wall clock, if
+    /// there is one; while nobody asks for anything, this is how the backing
+    /// learns that time goes on.
+    fn tidy_due(&mut self, _now_ms: Option<u64>) -> Option<u64> {
+        None
+    }
+
+    /// A bounded piece of that work, for a moment when the volume is quiet.
+    fn tidy(&mut self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Changes whose earlier state should have been kept and was not (the
+    /// history is damaged): for the log.
+    fn unkept(&self) -> u64 {
         0
     }
 

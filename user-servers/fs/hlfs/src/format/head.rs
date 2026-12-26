@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 
 /// Список `dead` в голове.
 const HEAD_DEAD: core::ops::Range<usize> = 176..176 + DEAD_INLINE * EXT_LEN;
+const HEAD_VER_BLOCKS: usize = 248;
 
 #[derive(Debug, Clone)]
 pub struct Head {
@@ -35,6 +36,11 @@ pub struct Head {
     pub ext_tree: u64,
     /// У корневого каталога — корень дерева истории тома (0.6, §4.6).
     pub vlog_root: u64,
+    /// Линия документа — OID первого из его файлов; 0 — этот и есть первый
+    /// (0.6). Её записи — прежние файлы документа.
+    pub line: u64,
+    /// Сколько состояний было у документа до этого файла.
+    pub ver_base: u32,
     /// Новейшая из версий, которые есть; 0 — ни одной (0.6).
     pub ver_last: u32,
     /// `gen`, при котором её создали: с тех пор не менялся — новой не надо.
@@ -43,6 +49,9 @@ pub struct Head {
     /// последние — здесь, остальные — в цепочке ([`crate::format::dead`]).
     pub dead: Vec<Dead>,
     pub dead_root: u64,
+    /// Блоков держат версии: их головы и всё, что в списках (0.6). Верно у
+    /// нынешнего состояния, а в головах самих версий — прежнее.
+    pub ver_blocks: u64,
     pub ident: [u8; 32],
     pub extents: Vec<Extent>,
     /// Экстенты кода до 14.12.2026 с коротким кластером в середине файла:
@@ -68,10 +77,13 @@ impl Head {
             type_id: 0,
             ext_tree: 0,
             vlog_root: 0,
+            line: 0,
+            ver_base: 0,
             ver_last: 0,
             ver_gen: 0,
             dead: Vec::new(),
             dead_root: 0,
+            ver_blocks: 0,
             ident: [0u8; 32],
             extents: Vec::new(),
             crooked: Vec::new(),
@@ -92,6 +104,16 @@ impl Head {
         h.resident[0] = 0;
         h.resident[1] = 0;
         h
+    }
+
+    /// У файла есть закреплённая версия.
+    pub fn pinned(&self) -> bool {
+        self.flags & HEAD_PINNED != 0
+    }
+
+    /// Документ хранит закреплённое: в этом файле или в одном из прежних.
+    pub fn holds(&self) -> bool {
+        self.flags & (HEAD_PINNED | HEAD_LINE_PINNED) != 0
     }
 
     pub fn is_dir(&self) -> bool {
@@ -118,12 +140,15 @@ impl Head {
         put_u32(buf, 68, (self.extents.len() + self.crooked.len()) as u32);
         put_u64(buf, 72, self.ext_tree);
         put_u64(buf, 80, self.vlog_root);
+        put_u64(buf, 88, self.line);
+        put_u32(buf, 96, self.ver_base);
         put_u32(buf, 100, self.ver_last);
         buf[104..136].copy_from_slice(&self.ident);
         put_u64(buf, 136, self.dead_root);
         put_u32(buf, 148, self.ver_gen);
         put_u16(buf, 152, self.dead.len() as u16);
         self.dead.iter().zip(buf[HEAD_DEAD].chunks_exact_mut(EXT_LEN)).for_each(|(d, rec)| d.pack(rec));
+        put_u64(buf, HEAD_VER_BLOCKS, self.ver_blocks);
         buf[256..256 + RESIDENT_MAX].copy_from_slice(&self.resident);
         if self.flags & HEAD_RESIDENT == 0 {
             let area = &mut buf[HEAD_AREA..];
@@ -168,10 +193,8 @@ impl Head {
                 "head @{at_lba}: oid {oid} != expected {expect_oid}"
             )));
         }
-        // 88 `line`, 96 `ver_base`, 144 `history`, 146 `history_limit`,
-        // 160 автор — этап В (§4.6): пока нули.
-        check_zero(&buf[88..100], "head rsv (line)")?;
-        check_zero(&buf[144..148], "head rsv (history)")?;
+        // 160 — автор, этап Г (§4.6): пока нули.
+        check_zero(&buf[144..148], "head rsv")?;
         check_zero(&buf[154..HEAD_DEAD.start], "head rsv (author)")?;
         let (ver_cur, ver_last, dead_root) = (get_u32(buf, 44), get_u32(buf, 100), get_u64(buf, 136));
         let dead_n = usize::from(get_u16(buf, 152));
@@ -179,12 +202,12 @@ impl Head {
             return Err(HlfsError::Corrupt(alloc::format!("head @{at_lba}: versions")));
         }
         let dead = buf[HEAD_DEAD].chunks_exact(EXT_LEN).take(dead_n).map(Dead::parse).collect::<HlfsResult<Vec<_>>>()?;
-        check_zero(&buf[HEAD_DEAD.start + dead_n * EXT_LEN..HEAD_AREA], "head reserve")?;
+        check_zero(&buf[HEAD_DEAD.start + dead_n * EXT_LEN..HEAD_VER_BLOCKS], "head reserve")?;
 
         let flags = get_u32(buf, 20);
         let unknown = flags
-            & !(HEAD_RESIDENT | HEAD_FRAGMENTED | HEAD_VERSIONED | HEAD_AUTOCOMMIT_CLOSE
-                | HEAD_HOT | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN);
+            & !(HEAD_RESIDENT | HEAD_FRAGMENTED | HEAD_AUTOCOMMIT_CLOSE | HEAD_HOT
+                | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN | HEAD_PINNED | HEAD_LINE_PINNED);
         if unknown != 0 {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "head: unknown flags {unknown:#x}"
@@ -265,10 +288,13 @@ impl Head {
             type_id: get_u32(buf, 64),
             ext_tree,
             vlog_root: get_u64(buf, 80),
+            line: get_u64(buf, 88),
+            ver_base: get_u32(buf, 96),
             ver_last,
             ver_gen: get_u32(buf, 148),
             dead,
             dead_root,
+            ver_blocks: get_u64(buf, HEAD_VER_BLOCKS),
             ident,
             extents,
             crooked,

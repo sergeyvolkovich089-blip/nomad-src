@@ -13,6 +13,10 @@
 //! `data/v05-checkpoint.bin` holds the blocks that differ in the same volume
 //! cut inside a checkpoint, before its superblock. Extents there are by
 //! clusters, 159 in `/full`; the first write converts what it touches.
+//!
+//! `data/v06-dirty.bin` is by the 0.6 code before it knew of rules, the trash
+//! and lines (2560 blocks, a log of 128): 293 extents in `/full`, small synced
+//! changes whose bytes are in the log, a file renamed over another.
 
 mod common;
 
@@ -276,4 +280,85 @@ fn cut_first_writes(cut_in_checkpoint: bool) {
         }
     }
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
+
+// ---- 0.6 before the history rules ----
+
+fn v06() -> (Media, Vec<(String, Vec<u8>)>) {
+    let mut media = Media { blocks: Default::default(), len: 2560 };
+    lay(&mut media, include_bytes!("data/v06-dirty.bin"));
+    let mut full = sparse(1_200_000, 7);
+    for i in 0..146 {
+        full[2 * i * 4096 + 5000..][..40].fill(i as u8 + 1);
+    }
+    let mut log = Vec::new();
+    for i in 0..6u8 {
+        log.extend([i + 1; 100]);
+        full[300_000 + usize::from(i) * 50_000..][..50].fill(200 + i);
+    }
+    let mut files = vec![
+        ("/seed.txt".into(), b"from mkfs".to_vec()),
+        ("/log".into(), log),
+        ("/full".into(), full),
+        ("/short".into(), sparse(9000, 3)),
+    ];
+    files.extend((0..40).filter(|i| i % 3 != 0).map(|i| (format!("/dir/{}{i:02}", "n".repeat(200)), format!("file {i}").into_bytes())));
+    (media, files)
+}
+
+/// It stays as it is until its history is turned on, and the code that made
+/// it reads it till then; whatever request that is cut at, nothing is lost.
+#[test]
+fn a_volume_of_0_6_without_history_is_read_and_gets_one() {
+    let (media, before) = v06();
+    assert_eq!(copies(&media), [INCOMPAT_LOG | INCOMPAT_PAGED; 3]);
+    let vol = same(&media, &before, "as it was");
+    assert!(vol.dev.events.is_empty(), "nothing is written before the first write");
+    for seed in 1..=4u64 {
+        let mut vol = Volume::mount(Recorder::new(media.clone())).unwrap();
+        let mut files = before.clone();
+        rework(&mut vol, &mut files, &mut Rng(seed));
+        vol.commit().unwrap();
+        assert_eq!(copies(&vol.dev.media), [INCOMPAT_LOG | INCOMPAT_PAGED; 3], "no history yet");
+        same(&vol.dev.media, &files, &format!("seed {seed}"));
+
+        let from = vol.dev.media.clone();
+        let mut vol = Volume::mount(Recorder::new(from.clone())).unwrap();
+        vol.set_history(OID_ROOT, Some(true)).unwrap();
+        vol.sync().unwrap();
+        let on = vol.dev.events.len();
+        assert_eq!(copies(&vol.dev.media), [INCOMPAT_LOG | INCOMPAT_PAGED | INCOMPAT_HISTORY; 3], "no copy is left for the older code");
+        let kept = files.clone();
+        let mut oids = Vec::new();
+        for (path, bytes) in &mut files {
+            let oid = vol.resolve_path(path).unwrap().oid;
+            vol.write(oid, bytes.len() as u64, b"more").unwrap();
+            vol.release(oid);
+            bytes.extend(b"more");
+            oids.push(oid);
+        }
+        vol.commit().unwrap();
+        let mut vol = same(&vol.dev.media, &files, &format!("seed {seed}, with history"));
+        for ((path, was), oid) in kept.iter().zip(oids) {
+            let first = vol.versions(oid).unwrap().swap_remove(0);
+            let mut bytes = vec![0; first.size as usize];
+            vol.read_version(oid, first.no, 0, &mut bytes).unwrap();
+            assert!(bytes == *was, "seed {seed}: {path}");
+        }
+        for at in 0..=on {
+            let when = format!("seed {seed}, turning it on, cut at {at}");
+            let mut again = Volume::mount(Recorder::new(cut(&from, &vol_events(&from), at, &mut Rng(seed * 100 + at as u64)))).unwrap_or_else(|e| panic!("{when}: {e}"));
+            again.set_history(OID_ROOT, Some(true)).unwrap_or_else(|e| panic!("{when}: {e}"));
+            again.commit().unwrap();
+            same(&again.dev.media, &kept, &when);
+        }
+    }
+}
+
+/// The requests that turn the history on.
+fn vol_events(from: &Media) -> Vec<common::Event> {
+    let mut vol = Volume::mount(Recorder::new(from.clone())).unwrap();
+    vol.set_history(OID_ROOT, Some(true)).unwrap();
+    vol.sync().unwrap();
+    vol.dev.events
 }

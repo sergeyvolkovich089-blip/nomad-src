@@ -26,14 +26,12 @@
 //! ## The clock
 //!
 //! `now_ms` is injected (nvfs's discipline): the host tests pass
-//! synthetic times; the run loop's clock is the **timer connect**
-//! (план #6, 2026-11-15): the loader's `tsrv` grant, discovered by
-//! brand in main.rs, and one `TIME_NOW` CALL per served invocation —
-//! monotone milliseconds since boot, real time at last (mtimes stop
-//! being call counters). Absent connect or a refused dialogue — the
-//! synthetic tick (the old contract, a documented degradation):
-//! the seam still takes time as a parameter, so the swap was one
-//! field plus the wiring.
+//! synthetic times. A stamp is the wall clock, which srv-timer publishes
+//! before srv-fs is up; a machine without one stamps its uptime. Limits
+//! and the flusher's pace count uptime only: the wall clock may step
+//! back. Uptime is the kernel's, else the **timer connect**'s (план #6,
+//! 2026-11-15: the loader's `tsrv` grant, discovered by brand in
+//! main.rs), else a synthetic tick per invocation.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -414,7 +412,15 @@ impl<K: KernelSeam> FsServer<K> {
         self.media_connect = Some(alloc::boxed::Box::new(connect));
     }
 
-    /// The mutation plane's clock. The ladder (the audit's own order):
+    /// The time a mutation is stamped with, in Unix ms.
+    fn stamp_ms(&mut self) -> u64 {
+        match self.kernel.kernel_unix_now() {
+            Some(ns) => ns / 1_000_000,
+            None => self.uptime_ms(),
+        }
+    }
+
+    /// Time that never steps back. The ladder (the audit's own order):
     /// the kernel's `SYS_TIME_NOW` first (one syscall — the hot path's
     /// fast lane; the kernel's clock is the same word srv-auth's
     /// window check reads), the timer connect second (the old world's
@@ -422,7 +428,7 @@ impl<K: KernelSeam> FsServer<K> {
     /// synthetic tick last (the host tests' own clock). A refused step
     /// falls to the next for THIS invocation — a degraded clock beats
     /// no clock, and the refusal is not the mutation's failure.
-    fn now_ms(&mut self) -> u64 {
+    fn uptime_ms(&mut self) -> u64 {
         if let Some(ns) = self.kernel.kernel_time_now() {
             return ns / 1_000_000;
         }
@@ -534,7 +540,7 @@ impl<K: KernelSeam> FsServer<K> {
     pub fn handle(&mut self, invocation: &Invocation) -> ([u64; 4], [u64; 4]) {
         // The clock is a system call (or a timer round trip): only the
         // ops that stamp anything pay it (2026-12-09).
-        let now = if reads_no_clock(invocation.request().opcode) { 0 } else { self.now_ms() };
+        let now = if reads_no_clock(invocation.request().opcode) { 0 } else { self.stamp_ms() };
         let reply = self.serve(invocation, now);
         if now != 0 {
             self.note_unsynced();
@@ -621,11 +627,11 @@ impl<K: KernelSeam> FsServer<K> {
             || req.opcode == fs::FS_OP_OFD_END
             || req.opcode == fs::FS_OP_LOCK_MOVE_COMMIT;
         if !quota_exempt {
-            let (start, ops) = self.brand_ops.get(&brand).copied().unwrap_or((now_ms, 0));
+            let (start, ops) = self.brand_ops.get(&brand).copied().unwrap_or_default();
             let window = if ops < FS_BRAND_OPS_PER_WINDOW {
                 (start, ops + 1)
             } else {
-                let now = if now_ms != 0 { now_ms } else { self.now_ms() };
+                let now = self.uptime_ms();
                 if now.saturating_sub(start) < FS_BRAND_WINDOW_MS {
                     return Reply::err(req.tag, FS_E_BUSY);
                 }
@@ -3058,6 +3064,32 @@ mod tests {
         assert_eq!(ask(&mut srv), fs::FS_E_BUSY, "the limit holds inside the window");
         srv.kernel.clock_ns = Some(6_000_000_000);
         assert_ne!(ask(&mut srv), fs::FS_E_BUSY, "the next window is open");
+    }
+
+    /// A file is stamped with the date; what is limited in time counts
+    /// uptime, and the wall clock may step back meanwhile.
+    #[test]
+    fn stamps_are_dates_and_limits_count_uptime() {
+        let mut srv = world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        srv.kernel.clock_ns = Some(5_000_000_000);
+        let stamp = |srv: &mut FsServer<FakeKernel>, name: &[u8]| {
+            let frame = srv.kernel.frame(name);
+            let made = call(srv, 7, [FS_OP_CREATE, 5, root, FS_KIND_FILE as u64], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+            assert_eq!(made.status, fs::FS_OK);
+            srv.vfs.stat(7, made.result0).unwrap().stat.mtime_ms
+        };
+        assert_eq!(stamp(&mut srv, b"early\0"), 5000, "no date yet: uptime");
+        const DATE_MS: u64 = 1_798_200_000_000;
+        srv.kernel.unix_ns = Some(DATE_MS * 1_000_000 + 999);
+        assert_eq!(stamp(&mut srv, b"dated\0"), DATE_MS);
+        let ask = |srv: &mut FsServer<FakeKernel>| call(srv, 7, [FS_OP_TRUNCATE, 1, root, 0], [VOID_CAP; 4]).status;
+        // The first limit only opens the window (above).
+        let limit = (0..=2 * FS_BRAND_OPS_PER_WINDOW).find(|_| ask(&mut srv) == fs::FS_E_BUSY);
+        assert!(limit.is_some());
+        srv.kernel.unix_ns = Some(1);
+        srv.kernel.clock_ns = Some(6_000_000_000);
+        assert_ne!(ask(&mut srv), fs::FS_E_BUSY, "the window ends whatever the date says");
     }
 
     #[test]
