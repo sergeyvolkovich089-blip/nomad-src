@@ -72,6 +72,15 @@ pub const SHARE_MAX_BLOCKS: u64 = (64 << 30) / BLK as u64;
 pub const VER_PINNED: u32 = 1 << 0;
 /// Версию удалили, а место ещё освобождается.
 pub const VER_DYING: u32 = 1 << 1;
+/// Метка версии, байт UTF-8.
+pub const MAX_LABEL: usize = 64;
+
+/// Флаги записи корзины: среди прежних состояний есть закреплённое.
+pub const GONE_HELD: u8 = 1 << 0;
+/// Дерево удалили целиком, и его блоки ещё не посчитаны.
+pub const GONE_UNCOUNTED: u8 = 1 << 1;
+/// У самого места истории не было: каталог сохранён ради того, что в нём.
+pub const GONE_LOOSE: u8 = 1 << 2;
 
 pub const HEAD_RESIDENT: u32 = 1 << 0;
 pub const HEAD_FRAGMENTED: u32 = 1 << 1;
@@ -218,6 +227,9 @@ pub const MAX_FILE_BYTES: u64 = 1 << 46; // 64 ТиБ
 pub const MAX_VOLUME_BYTES: u64 = 1 << 46;
 pub const MAX_OBJECTS: u64 = 64_000_000;
 pub const MAX_NAME: usize = 255;
+/// Каталог, в котором srv-fs держит форки соседних с ним файлов: у файла
+/// `имя` они — файлы каталога `.forks/имя` ([`crate::tree`]).
+pub const FORKS: &[u8] = b".forks";
 /// Максимальный размер resident-данных в полной голове (байт).
 pub const RESIDENT_MAX: usize = 4092 - 256; // 3836
 /// Записей в кеше разобранных голов (план №12 от 2026-11-15), LRU.

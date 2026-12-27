@@ -2,9 +2,10 @@
  * change the schema and run `cargo run -p nidl`. */
 /*
  * SRV.FS, the file server. This schema covers the statuses, the media
- * plane (opcodes 180 and up) and its frame records. The file plane's
- * opcodes 1 to 178 are still declared by hand in `abi/fs` and move
- * here next; SERVER-IPC.md describes them meanwhile.
+ * plane (opcodes 180 to 198), the history plane (212 to 219) and their
+ * frame records. The file plane's opcodes 1 to 178 are still declared by
+ * hand in `abi/fs` and move here next; SERVER-IPC.md describes them
+ * meanwhile.
  *
  * Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
  * 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
@@ -17,7 +18,7 @@
  * `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195),
  * v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
  * `abi/fs`; statuses 21-22), v13 the scoped clones (SCOPE_READ 210,
- * SCOPE_FULL 211, by hand there too).
+ * SCOPE_FULL 211, by hand there too), v14 the history plane at 212+.
  * An older server answers a newer opcode with E_BAD_OPCODE; there is
  * no other negotiation.
  */
@@ -30,7 +31,7 @@
 extern "C" {
 #endif
 
-#define NM_FS_VERSION UINT64_C(13)
+#define NM_FS_VERSION UINT64_C(14)
 /*
  * The badge of the storage supervisor's FS sender: only it may use
  * the whole media plane.
@@ -79,6 +80,32 @@ extern "C" {
  * Partitions one PARTITION request may lay out.
  */
 #define NM_FS_PART_MAX UINT64_C(0x10)
+/*
+ * VersionRow.flags bits. VERSION_KEPT: it stays until somebody lets it
+ * go. VERSION_PRESENT: what the file holds now, the last row.
+ */
+#define NM_FS_VERSION_KEPT UINT64_C(0x1)
+#define NM_FS_VERSION_PRESENT UINT64_C(0x2)
+/*
+ * TrashRow.flags bits. TRASH_KEPT: a kept state is inside, so it does
+ * not give way when the volume runs short.
+ */
+#define NM_FS_TRASH_KEPT UINT64_C(0x1)
+/*
+ * TrashRow.bytes of a tree whose size is not known yet.
+ */
+#define NM_FS_TRASH_UNCOUNTED UINT64_C(0xffffffffffffffff)
+/*
+ * DROP's `what`: let the state go, but do not destroy it.
+ */
+#define NM_FS_DROP_UNKEEP UINT64_C(0x100000000)
+/*
+ * HISTORY's `rule`, and what it answers as the node's own.
+ */
+#define NM_FS_HISTORY_ASK UINT64_C(0x0)
+#define NM_FS_HISTORY_ON UINT64_C(0x1)
+#define NM_FS_HISTORY_OFF UINT64_C(0x2)
+#define NM_FS_HISTORY_INHERIT UINT64_C(0x3)
 
 /* Reply statuses: stable, append only. */
 /*
@@ -229,6 +256,50 @@ extern "C" {
  * one of FSCK_*, `partition` as in MediaRow.
  */
 #define NM_FS_OP_FSCK UINT64_C(198)
+/*
+ * The states of a file, the oldest first, as many rows as the frame
+ * holds. History right.
+ */
+#define NM_FS_OP_VERSIONS UINT64_C(212)
+/*
+ * Keep what the file holds now as a state that does not grow old, with a
+ * label or without. E_EXISTS when another state has the label. History and
+ * write rights.
+ */
+#define NM_FS_OP_KEEP UINT64_C(213)
+/*
+ * Destroy one state of a file, or with 0 all the old ones that are not
+ * kept, a part per request: ask again until nothing is left. E_BUSY: older states of the same former file go first. Purge right.
+ */
+#define NM_FS_OP_DROP UINT64_C(214)
+/*
+ * What was removed from an open directory, as many rows as the frame
+ * holds. Entries the session could not have seen are left out. History
+ * right.
+ */
+#define NM_FS_OP_TRASH UINT64_C(215)
+/*
+ * Bring something back with all its states, to where it was or to
+ * another place of the same file system (E_XDEV). A taken name is never
+ * replaced: E_EXISTS. History and create rights.
+ */
+#define NM_FS_OP_RESTORE UINT64_C(216)
+/*
+ * Destroy something that was removed, with all its states. Purge right.
+ */
+#define NM_FS_OP_PURGE UINT64_C(217)
+/*
+ * Whether the history of a file, or of everything under a directory, is
+ * kept. Asking takes the read right, switching on the history and write
+ * rights, switching off and back to the directory above the purge right.
+ */
+#define NM_FS_OP_HISTORY UINT64_C(218)
+/*
+ * Remove a directory with everything in it, all at once. The handle closes
+ * as with REMOVE. E_DIR_NOT_EMPTY when something inside is not the
+ * session's to see. Remove right.
+ */
+#define NM_FS_OP_REMOVE_TREE UINT64_C(219)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_fs_known_opcode(uint64_t opcode) {
@@ -241,6 +312,14 @@ static inline bool nm_fs_known_opcode(uint64_t opcode) {
     case NM_FS_OP_PARTITION:
     case NM_FS_OP_MEDIA_LIST:
     case NM_FS_OP_FSCK:
+    case NM_FS_OP_VERSIONS:
+    case NM_FS_OP_KEEP:
+    case NM_FS_OP_DROP:
+    case NM_FS_OP_TRASH:
+    case NM_FS_OP_RESTORE:
+    case NM_FS_OP_PURGE:
+    case NM_FS_OP_HISTORY:
+    case NM_FS_OP_REMOVE_TREE:
         return true;
     default:
         return false;
@@ -535,6 +614,246 @@ static inline bool nm_fs_fsck_frame_decode(struct nm_fs_fsck_frame *v, const uin
     v->unaccounted_blocks = (uint64_t)nm_get_le(in + 32, 8);
     if (len < 4096) return false;
     nm_copy(v->text, in + 64, 4032);
+    return true;
+}
+
+/*
+ * The history plane (HLFS 0.6; every other backing answers
+ * E_UNSUPPORTED). Reading the past, and restoring it, takes the history
+ * right of the session; destroying it takes the purge right (HLFS-spec
+ * section 9). A session without the right is refused E_PERM. An old state
+ * is read like a file: `name;12`, `name;-1` and `name;label` open it
+ * read-only (OPEN, OPENAT and WALK, last component only).
+ *
+ * One state of a file.
+ * Wire layout, little-endian, 96 bytes at most; bytes no field covers are zero:
+ * [0..4] no
+ * [4..8] flags
+ * [8..16] size
+ * [16..24] mtime_ms
+ * [24..32] until_ms
+ * [32..96] label
+ */
+#define NM_FS_VERSION_ROW_LEN 96u
+struct nm_fs_version_row {
+    /*
+     * Its number in the document; never given twice.
+     */
+    uint32_t no;
+    /*
+     * VERSION_*.
+     */
+    uint32_t flags;
+    /*
+     * Bytes.
+     */
+    uint64_t size;
+    /*
+     * When this content was written, unix milliseconds.
+     */
+    uint64_t mtime_ms;
+    /*
+     * When the next state took its place; 0 for the present one.
+     */
+    uint64_t until_ms;
+    /*
+     * UTF-8, NUL-padded: a label of 64 bytes has no NUL. Empty: none.
+     */
+    uint8_t label[64];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_version_row_encoded_len(const struct nm_fs_version_row *v) {
+    (void)v;
+    return NM_FS_VERSION_ROW_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_version_row_encode(const struct nm_fs_version_row *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_version_row_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->no, 4);
+    nm_put_le(out + 4, (uint64_t)v->flags, 4);
+    nm_put_le(out + 8, (uint64_t)v->size, 8);
+    nm_put_le(out + 16, (uint64_t)v->mtime_ms, 8);
+    nm_put_le(out + 24, (uint64_t)v->until_ms, 8);
+    nm_copy(out + 32, v->label, 64);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_version_row_decode(struct nm_fs_version_row *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 4) return false;
+    v->no = (uint32_t)nm_get_le(in + 0, 4);
+    if (len < 8) return false;
+    v->flags = (uint32_t)nm_get_le(in + 4, 4);
+    if (len < 16) return false;
+    v->size = (uint64_t)nm_get_le(in + 8, 8);
+    if (len < 24) return false;
+    v->mtime_ms = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 32) return false;
+    v->until_ms = (uint64_t)nm_get_le(in + 24, 8);
+    if (len < 96) return false;
+    nm_copy(v->label, in + 32, 64);
+    return true;
+}
+
+/*
+ * Something removed from a directory.
+ * Wire layout, little-endian, 288 bytes at most; bytes no field covers are zero:
+ * [0..8] id
+ * [8..16] time_ms
+ * [16..24] bytes
+ * [24..28] kind
+ * [28..32] flags
+ * [32..288] name
+ */
+#define NM_FS_TRASH_ROW_LEN 288u
+struct nm_fs_trash_row {
+    /*
+     * Names it in RESTORE and PURGE.
+     */
+    uint64_t id;
+    /*
+     * When it was removed, unix milliseconds.
+     */
+    uint64_t time_ms;
+    /*
+     * The room it takes with everything inside; TRASH_UNCOUNTED.
+     */
+    uint64_t bytes;
+    /*
+     * KIND_FILE or KIND_DIR.
+     */
+    uint32_t kind;
+    /*
+     * TRASH_*.
+     */
+    uint32_t flags;
+    /*
+     * UTF-8, NUL-padded.
+     */
+    uint8_t name[256];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_trash_row_encoded_len(const struct nm_fs_trash_row *v) {
+    (void)v;
+    return NM_FS_TRASH_ROW_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_trash_row_encode(const struct nm_fs_trash_row *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_trash_row_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->id, 8);
+    nm_put_le(out + 8, (uint64_t)v->time_ms, 8);
+    nm_put_le(out + 16, (uint64_t)v->bytes, 8);
+    nm_put_le(out + 24, (uint64_t)v->kind, 4);
+    nm_put_le(out + 28, (uint64_t)v->flags, 4);
+    nm_copy(out + 32, v->name, 256);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_trash_row_decode(struct nm_fs_trash_row *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 8) return false;
+    v->id = (uint64_t)nm_get_le(in + 0, 8);
+    if (len < 16) return false;
+    v->time_ms = (uint64_t)nm_get_le(in + 8, 8);
+    if (len < 24) return false;
+    v->bytes = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 28) return false;
+    v->kind = (uint32_t)nm_get_le(in + 24, 4);
+    if (len < 32) return false;
+    v->flags = (uint32_t)nm_get_le(in + 28, 4);
+    if (len < 288) return false;
+    nm_copy(v->name, in + 32, 256);
+    return true;
+}
+
+/*
+ * KEEP's label.
+ * Wire layout, little-endian, 64 bytes at most; bytes no field covers are zero:
+ * [0..64] label
+ */
+#define NM_FS_LABEL_FRAME_LEN 64u
+struct nm_fs_label_frame {
+    /*
+     * UTF-8, NUL-padded. 1 to 64 bytes, not beginning with a digit, `-`,
+     * `+` or `.`, without `;`, `/`, `*`, spaces and control characters.
+     */
+    uint8_t label[64];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_label_frame_encoded_len(const struct nm_fs_label_frame *v) {
+    (void)v;
+    return NM_FS_LABEL_FRAME_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_label_frame_encode(const struct nm_fs_label_frame *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_label_frame_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_copy(out + 0, v->label, 64);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_label_frame_decode(struct nm_fs_label_frame *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 64) return false;
+    nm_copy(v->label, in + 0, 64);
+    return true;
+}
+
+/*
+ * RESTORE's other place.
+ * Wire layout, little-endian, 264 bytes at most; bytes no field covers are zero:
+ * [0..8] dir
+ * [8..264] name
+ */
+#define NM_FS_PLACE_FRAME_LEN 264u
+struct nm_fs_place_frame {
+    /*
+     * An open directory of the session, on the same volume.
+     */
+    uint64_t dir;
+    /*
+     * The name there, UTF-8, NUL-padded.
+     */
+    uint8_t name[256];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_place_frame_encoded_len(const struct nm_fs_place_frame *v) {
+    (void)v;
+    return NM_FS_PLACE_FRAME_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_place_frame_encode(const struct nm_fs_place_frame *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_place_frame_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->dir, 8);
+    nm_copy(out + 8, v->name, 256);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_place_frame_decode(struct nm_fs_place_frame *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 8) return false;
+    v->dir = (uint64_t)nm_get_le(in + 0, 8);
+    if (len < 264) return false;
+    nm_copy(v->name, in + 8, 256);
     return true;
 }
 
@@ -1006,6 +1325,486 @@ static inline void nm_fs_fsck_reply_decode(struct nm_fs_fsck_reply *m, const uin
     m->tag = data[0];
     m->status = data[1];
     m->media_id = data[2];
+    (void)caps;
+}
+
+/*
+ * The states of a file, the oldest first, as many rows as the frame
+ * holds. History right.
+ */
+struct nm_fs_versions_request {
+    uint64_t tag;
+    uint64_t handle;
+    /*
+     * The first number wanted; 0 begins at the oldest.
+     */
+    uint64_t from;
+    /*
+     * A frame capability carrying VersionRow.
+     */
+    uint64_t out;
+};
+
+static inline void nm_fs_versions_request_encode(const struct nm_fs_versions_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_VERSIONS;
+    data[1] = m->tag;
+    data[2] = m->handle;
+    data[3] = m->from;
+    caps[0] = m->out;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_versions_request_decode(struct nm_fs_versions_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_VERSIONS) return false;
+    m->tag = data[1];
+    m->handle = data[2];
+    m->from = data[3];
+    m->out = caps[0];
+    return true;
+}
+
+struct nm_fs_versions_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t rows;
+    /*
+     * `from` of the next page; 0 when this was the last.
+     */
+    uint64_t next;
+};
+
+static inline void nm_fs_versions_reply_encode(const struct nm_fs_versions_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->rows;
+    data[3] = m->next;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_versions_reply_decode(struct nm_fs_versions_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->rows = data[2];
+    m->next = data[3];
+    (void)caps;
+}
+
+/*
+ * Keep what the file holds now as a state that does not grow old, with a
+ * label or without. E_EXISTS when another state has the label. History and
+ * write rights.
+ */
+struct nm_fs_keep_request {
+    uint64_t tag;
+    uint64_t handle;
+    /*
+     * No capability: no label.
+     * A frame capability carrying LabelFrame.
+     */
+    uint64_t label;
+};
+
+static inline void nm_fs_keep_request_encode(const struct nm_fs_keep_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_KEEP;
+    data[1] = m->tag;
+    data[2] = m->handle;
+    data[3] = 0;
+    caps[0] = m->label;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_keep_request_decode(struct nm_fs_keep_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_KEEP) return false;
+    m->tag = data[1];
+    m->handle = data[2];
+    m->label = caps[0];
+    return true;
+}
+
+struct nm_fs_keep_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t no;
+};
+
+static inline void nm_fs_keep_reply_encode(const struct nm_fs_keep_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->no;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_keep_reply_decode(struct nm_fs_keep_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->no = data[2];
+    (void)caps;
+}
+
+/*
+ * Destroy one state of a file, or with 0 all the old ones that are not
+ * kept, a part per request: ask again until nothing is left. E_BUSY: older states of the same former file go first. Purge right.
+ */
+struct nm_fs_drop_request {
+    uint64_t tag;
+    uint64_t handle;
+    /*
+     * The number, or 0; DROP_UNKEEP on top.
+     */
+    uint64_t what;
+};
+
+static inline void nm_fs_drop_request_encode(const struct nm_fs_drop_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_DROP;
+    data[1] = m->tag;
+    data[2] = m->handle;
+    data[3] = m->what;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_drop_request_decode(struct nm_fs_drop_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_DROP) return false;
+    m->tag = data[1];
+    m->handle = data[2];
+    m->what = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_fs_drop_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * States still to destroy.
+     */
+    uint64_t left;
+};
+
+static inline void nm_fs_drop_reply_encode(const struct nm_fs_drop_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->left;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_drop_reply_decode(struct nm_fs_drop_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->left = data[2];
+    (void)caps;
+}
+
+/*
+ * What was removed from an open directory, as many rows as the frame
+ * holds. Entries the session could not have seen are left out. History
+ * right.
+ */
+struct nm_fs_trash_request {
+    uint64_t tag;
+    uint64_t dir;
+    /*
+     * The id of the last row of the page before; 0 begins.
+     */
+    uint64_t after;
+    /*
+     * A frame capability carrying TrashRow.
+     */
+    uint64_t out;
+};
+
+static inline void nm_fs_trash_request_encode(const struct nm_fs_trash_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_TRASH;
+    data[1] = m->tag;
+    data[2] = m->dir;
+    data[3] = m->after;
+    caps[0] = m->out;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_trash_request_decode(struct nm_fs_trash_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_TRASH) return false;
+    m->tag = data[1];
+    m->dir = data[2];
+    m->after = data[3];
+    m->out = caps[0];
+    return true;
+}
+
+struct nm_fs_trash_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t rows;
+    /*
+     * `after` of the next page; 0 when this was the last.
+     */
+    uint64_t next;
+};
+
+static inline void nm_fs_trash_reply_encode(const struct nm_fs_trash_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->rows;
+    data[3] = m->next;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_trash_reply_decode(struct nm_fs_trash_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->rows = data[2];
+    m->next = data[3];
+    (void)caps;
+}
+
+/*
+ * Bring something back with all its states, to where it was or to
+ * another place of the same file system (E_XDEV). A taken name is never
+ * replaced: E_EXISTS. History and create rights.
+ */
+struct nm_fs_restore_request {
+    uint64_t tag;
+    /*
+     * The directory it was removed from.
+     */
+    uint64_t dir;
+    uint64_t id;
+    /*
+     * No capability: under its own name, where it was.
+     * A frame capability carrying PlaceFrame.
+     */
+    uint64_t to;
+};
+
+static inline void nm_fs_restore_request_encode(const struct nm_fs_restore_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_RESTORE;
+    data[1] = m->tag;
+    data[2] = m->dir;
+    data[3] = m->id;
+    caps[0] = m->to;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_restore_request_decode(struct nm_fs_restore_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_RESTORE) return false;
+    m->tag = data[1];
+    m->dir = data[2];
+    m->id = data[3];
+    m->to = caps[0];
+    return true;
+}
+
+struct nm_fs_restore_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_fs_restore_reply_encode(const struct nm_fs_restore_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_restore_reply_decode(struct nm_fs_restore_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Destroy something that was removed, with all its states. Purge right.
+ */
+struct nm_fs_purge_request {
+    uint64_t tag;
+    uint64_t dir;
+    uint64_t id;
+};
+
+static inline void nm_fs_purge_request_encode(const struct nm_fs_purge_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_PURGE;
+    data[1] = m->tag;
+    data[2] = m->dir;
+    data[3] = m->id;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_purge_request_decode(struct nm_fs_purge_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_PURGE) return false;
+    m->tag = data[1];
+    m->dir = data[2];
+    m->id = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_fs_purge_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_fs_purge_reply_encode(const struct nm_fs_purge_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_purge_reply_decode(struct nm_fs_purge_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Whether the history of a file, or of everything under a directory, is
+ * kept. Asking takes the read right, switching on the history and write
+ * rights, switching off and back to the directory above the purge right.
+ */
+struct nm_fs_history_request {
+    uint64_t tag;
+    uint64_t handle;
+    /*
+     * HISTORY_*.
+     */
+    uint64_t rule;
+};
+
+static inline void nm_fs_history_request_encode(const struct nm_fs_history_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_HISTORY;
+    data[1] = m->tag;
+    data[2] = m->handle;
+    data[3] = m->rule;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_history_request_decode(struct nm_fs_history_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_HISTORY) return false;
+    m->tag = data[1];
+    m->handle = data[2];
+    m->rule = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_fs_history_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * The node's own rule: HISTORY_ON, HISTORY_OFF or HISTORY_INHERIT.
+     */
+    uint64_t own;
+    /*
+     * 1 when history is kept here.
+     */
+    uint64_t kept;
+};
+
+static inline void nm_fs_history_reply_encode(const struct nm_fs_history_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->own;
+    data[3] = m->kept;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_history_reply_decode(struct nm_fs_history_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->own = data[2];
+    m->kept = data[3];
+    (void)caps;
+}
+
+/*
+ * Remove a directory with everything in it, all at once. The handle closes
+ * as with REMOVE. E_DIR_NOT_EMPTY when something inside is not the
+ * session's to see. Remove right.
+ */
+struct nm_fs_remove_tree_request {
+    uint64_t tag;
+    uint64_t handle;
+};
+
+static inline void nm_fs_remove_tree_request_encode(const struct nm_fs_remove_tree_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_REMOVE_TREE;
+    data[1] = m->tag;
+    data[2] = m->handle;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_remove_tree_request_decode(struct nm_fs_remove_tree_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_REMOVE_TREE) return false;
+    m->tag = data[1];
+    m->handle = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_fs_remove_tree_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_fs_remove_tree_reply_encode(const struct nm_fs_remove_tree_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_remove_tree_reply_decode(struct nm_fs_remove_tree_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
     (void)caps;
 }
 

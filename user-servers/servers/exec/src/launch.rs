@@ -267,9 +267,10 @@ pub trait LaunchSeam {
     /// the app its own session cap; `Ok(None)` falls back to granting
     /// `fs_cap` directly (used by unit-test seams without FS cloning).
     /// `handles`: the app's handle quota from its manifest (`0` = the
-    /// launcher's own; srv-fs never gives more than that).
-    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
-        let _ = (fs_cap, handles, posix_root);
+    /// launcher's own; srv-fs never gives more than that). `flags`:
+    /// `FS_CLONE_*`.
+    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, flags: u64) -> Result<Option<(u64, u64)>, u64> {
+        let _ = (fs_cap, handles, flags);
         Ok(None)
     }
     /// v12: hands the session cloned under `target` (its brand) copies
@@ -841,7 +842,7 @@ fn launch_with<S: LaunchSeam>(
         // `fs`: each app gets its own cloned FS session (`FS_OP_CLONE_SESSION`)
         // instead of sharing the launcher's session; closed on death/respawn.
         let (grant_cap, brand) = if word == permabi::SERVICE_FS {
-            match seam.fs_clone_session(*conveyed, manifest.fs_handles, manifest.posix_root) {
+            match seam.fs_clone_session(*conveyed, manifest.fs_handles, manifest.fs_flags()) {
                 Ok(Some((cloned_cap, cloned_brand))) => {
                     app_fs_session = cloned_cap;
                     // v12: the files the parent's descriptors name.

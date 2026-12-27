@@ -1322,8 +1322,8 @@ impl LaunchSeam for RealSeam {
         }
     }
 
-    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, posix_root: bool) -> Result<Option<(u64, u64)>, u64> {
-        self.clone_fs(fs_cap, handles, if posix_root { fs::FS_CLONE_POSIX } else { 0 }).map(Some)
+    fn fs_clone_session(&mut self, fs_cap: u64, handles: u32, flags: u64) -> Result<Option<(u64, u64)>, u64> {
+        self.clone_fs(fs_cap, handles, flags).map(Some)
     }
 
     fn fs_lock_move(&mut self, source: u64, target: u64, commit: bool) -> Result<(), u64> {

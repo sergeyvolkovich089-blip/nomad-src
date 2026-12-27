@@ -244,7 +244,7 @@ parts = [{ flavor = "login", sources = [
 # ceiling of everything it starts; the console narrows them to the
 # account's rights at launch.
 [program.nsh]
-grants = ["fs", "auth", "devices", "media", "net"]
+grants = ["fs history=purge", "auth", "devices", "media", "net"]
 parts = [{ flavor = "utility", sources = [
     "native/nsh/src/nsh.c",
     "native/nsh/src/main.c",
@@ -298,7 +298,7 @@ parts = [
 flavor = "utility"
 main = "native/utils/main.c"
 sources = [
-    "native/utils/files.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
+    "native/utils/files.c", "native/utils/history.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
     "native/utils/proc.c", "native/utils/usr.c", "native/utils/disk.c", "native/utils/dev.c",
     "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libpad/src/pad.c",
     "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
@@ -306,27 +306,36 @@ sources = [
 # Entry points whose name libc already takes.
 entry = { date = "nomad_date", free = "nomad_free", stat = "nomad_stat" }
 
-# command = the services its manifest grants
+# command = the services its manifest grants. After the service's name its
+# attributes: `history=read` lets a program open `name;12`, `history=purge`
+# destroy history as well (HLFS-spec §9).
 [utility.commands]
 ld = ["fs"]
-catf = ["fs"]
-cpf = ["fs"]
+catf = ["fs history=read"]
+cpf = ["fs history=read"]
 crd = ["fs"]
 dlf = ["fs"]
+dlt = ["fs history=read"]
+vers = ["fs history=read"]
+keepv = ["fs history=read"]
+trash = ["fs history=read"]
+undel = ["fs history=read"]
+purge = ["fs history=purge"]
+hist = ["fs history=purge"]
 mvf = ["fs"]
 chn = ["fs"]
 lvolfs = ["fs"]
-head = ["fs"]
-tail = ["fs"]
-grep = ["fs"]
-wc = ["fs"]
-hexdump = ["fs"]
+head = ["fs history=read"]
+tail = ["fs history=read"]
+grep = ["fs history=read"]
+wc = ["fs history=read"]
+hexdump = ["fs history=read"]
 find = ["fs"]
 du = ["fs"]
 df = ["fs"]
-stat = ["fs"]
+stat = ["fs history=read"]
 logread = ["fs"]
-sha256sum = ["fs"]
+sha256sum = ["fs history=read"]
 date = []
 load = []
 tasks = []

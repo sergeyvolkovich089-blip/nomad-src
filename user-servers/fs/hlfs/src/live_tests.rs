@@ -466,7 +466,8 @@ fn a_large_directory_costs_a_leaf_not_the_chain() {
         assert!(v.remove_in(dir, b"nothing").is_err());
     });
     budget(&mut vol, 8, "создание", &mut |v| assert!(v.create_in(dir, b"new", KIND_FILE, &[]).is_ok()));
-    budget(&mut vol, 8, "переименование", &mut |v| assert!(v.rename_in(dir, b"file9", dir, b"renamed").is_ok()));
+    // Здесь и ниже — ещё и лист, где стоял бы каталог форков.
+    budget(&mut vol, 9, "переименование", &mut |v| assert!(v.rename_in(dir, b"file9", dir, b"renamed").is_ok()));
     budget(&mut vol, 8, "удаление", &mut |v| assert!(v.remove_in(dir, b"file11").is_ok()));
 }
 

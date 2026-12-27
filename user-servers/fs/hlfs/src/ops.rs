@@ -24,6 +24,7 @@ use crate::format::objects::ObjEntry;
 use crate::history::LINE_NAME;
 use crate::index::IndexUndo;
 use crate::sip::siphash13;
+use crate::tree::{Home, Settled};
 use crate::volume::{HeadRef, Order, Volume};
 use alloc::boxed::Box;
 use alloc::format;
@@ -87,6 +88,8 @@ fn insert_sorted(entries: &mut Vec<DirEntryRec>, new: DirEntryRec) {
 /// Экстентов, которые удаление по частям освобождает за одну транзакцию
 /// для начала: не поместились — вдвое меньше.
 const FREE_STEP: usize = 1024;
+/// Объектов за один [`Volume::bury`].
+const BURY_MOST: usize = 4096;
 /// То же для усечения: больше не бывает и в первой попытке, чтобы список
 /// освобождаемого не рос вместе с файлом.
 const CUT_STEP: usize = 1 << 16;
@@ -100,6 +103,16 @@ pub(crate) enum Unlinked {
     Freed,
     /// Блоки освободит [`Volume::bury`].
     Dying,
+}
+
+/// Что сделал перенос.
+struct Renamed<'a> {
+    oid: u64,
+    /// Замещённый, если цель существовала, и имя, под которым его помнит
+    /// история.
+    replaced: Option<(u64, Option<&'a [u8]>)>,
+    /// Куда встал дом форков переносимого.
+    settled: Option<Settled>,
 }
 
 impl<D: BlockDevice> Volume<D> {
@@ -166,7 +179,7 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Объекта больше нет: блоки свободны, записи таблицы нет.
-    fn drop_object(&mut self, oe: &ObjEntry) -> HlfsResult<()> {
+    pub(crate) fn drop_object(&mut self, oe: &ObjEntry) -> HlfsResult<()> {
         match &*self.load_head(oe)? {
             HeadRef::Full(h) if h.kind == KIND_DIR => {
                 if h.flags & HEAD_RESIDENT == 0 {
@@ -234,20 +247,20 @@ impl<D: BlockDevice> Volume<D> {
     pub(crate) fn unlink_object(&mut self, oe: &ObjEntry, how: Unlinked, line: bool) -> HlfsResult<()> {
         // Чья голова не читается, о линии не скажет: её файлы состарятся сами.
         let line = line && self.load_head(oe).is_ok_and(|hr| hr.line() != 0);
-        let at_once = oe.kind == KIND_DIR as u8
-            || !line
-                && match how {
-                    Unlinked::Freed => {
-                        let hr = self.load_head(oe)?;
-                        hr.ver_last() == 0 && !self.map_is_long(&hr.map())?
-                    }
-                    // Ошибка чтения дерева истории откатила бы всю группу:
-                    // правило снимется потом.
-                    _ => {
-                        let plain = self.grouped && !self.rules.contains_key(&oe.oid);
-                        plain && self.load_head(oe).is_ok_and(|hr| hr.ver_last() == 0 && hr.map().root == 0)
-                    }
-                };
+        let at_once = match how {
+            _ if oe.kind == KIND_DIR as u8 => self.dir_entry_count(oe.oid).is_ok_and(|n| n == 0),
+            _ if line => false,
+            Unlinked::Freed => {
+                let hr = self.load_head(oe)?;
+                hr.ver_last() == 0 && !self.map_is_long(&hr.map())?
+            }
+            // Ошибка чтения дерева истории откатила бы всю группу: правило
+            // снимется потом.
+            _ => {
+                let plain = self.grouped && !self.rules.contains_key(&oe.oid);
+                plain && self.load_head(oe).is_ok_and(|hr| hr.ver_last() == 0 && hr.map().root == 0)
+            }
+        };
         if at_once {
             return self.drop_object(oe);
         }
@@ -256,25 +269,33 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
-    /// Освободить блоки файлов без имени и удалённых версий, по частям. Их
+    /// Освободить блоки объектов без имени и удалённых версий, по частям. Их
     /// уже не видно, и отказ здесь — не отказ операции, которая их удалила:
     /// чему не хватило кольца, дождётся следующей правки, а нечитаемая
-    /// карта — `fsck`.
+    /// карта — `fsck`. За раз — не больше [`BURY_MOST`] объектов: большое
+    /// дерево доделают следующие правки и [`Volume::tidy`].
     pub(crate) fn bury(&mut self) {
-        if self.grouped || self.poisoned {
+        if self.grouped || self.poisoned || self.dying.is_empty() {
             return;
         }
-        // Вложенные правки зовут `bury` снова: отложенных они видеть не
-        // должны, иначе каждая пробовала бы их заново.
+        // Вложенные правки зовут `bury` снова: ни отложенных, ни отпущенных
+        // деревом они видеть не должны, иначе каждая пробовала бы их заново,
+        // а глубокое дерево заняло бы весь стек.
+        let mut queue = core::mem::take(&mut self.dying);
         let mut later = Vec::new();
         let busy = core::mem::replace(&mut self.aging.busy, true);
-        for oid in core::mem::take(&mut self.dying) {
+        let mut at = 0;
+        while at < queue.len().min(BURY_MOST) {
+            let oid = queue[at];
+            at += 1;
             let mut step = FREE_STEP;
             loop {
-                match self.mutate(|v| v.bury_part(oid, step)) {
+                let r = self.mutate(|v| v.bury_part(oid, step));
+                queue.append(&mut self.dying);
+                match r {
                     Ok(true) => {
                         if self.obj_index(oid).is_none() {
-                            self.index.note_remove(oid);
+                            self.forget_object(oid);
                         }
                         break;
                     }
@@ -288,6 +309,8 @@ impl<D: BlockDevice> Volume<D> {
                 }
             }
         }
+        self.aging.unburied = at < queue.len();
+        self.dying = queue.split_off(at);
         self.dying.append(&mut later);
         self.aging.busy = busy;
     }
@@ -306,10 +329,17 @@ impl<D: BlockDevice> Volume<D> {
         Ok(self.forget_part(&oe, step)? && self.free_part(&oe, step)?)
     }
 
-    /// Последние `step` экстентов файла без имени — свободны; `true` — не
-    /// осталось ни их, ни объекта.
+    /// Последние `step` экстентов файла без имени — свободны, а каталог
+    /// отпустил столько же записей; `true` — не осталось ни их, ни объекта.
     fn free_part(&mut self, oe: &ObjEntry, step: usize) -> HlfsResult<bool> {
         let hr = self.load_head(oe)?;
+        if hr.kind() == KIND_DIR {
+            let empty = self.empty_part(oe, step)?;
+            if empty {
+                self.drop_object(oe)?;
+            }
+            return Ok(empty);
+        }
         if let HeadRef::Full(h) = &*hr {
             let map = h.map();
             let cut = match h.crooked.is_empty() {
@@ -537,16 +567,20 @@ impl<D: BlockDevice> Volume<D> {
     /// `data` пуст.
     pub fn create_in(&mut self, dir_oid: u64, name: &[u8], kind: u16, data: &[u8]) -> HlfsResult<u64> {
         let oid = self.mutate(|v| v.create_inner(dir_oid, name, kind, data))?;
-        // Индекс (§13): документ родился; начальный поток — в термы
-        // сразу (без повторного чтения с носителя).
-        if self.grouped {
-            self.index_undo.push(IndexUndo::Remove { oid });
-        }
-        self.index.note_create(oid, dir_oid, name, kind as u8, data);
+        self.index_born(oid, dir_oid, name, kind, data);
         Ok(oid)
     }
 
-    fn create_inner(&mut self, dir_oid: u64, name: &[u8], kind: u16, data: &[u8]) -> HlfsResult<u64> {
+    /// Индекс (§13): документ родился; начальный поток — в термы сразу (без
+    /// повторного чтения с носителя).
+    pub(crate) fn index_born(&mut self, oid: u64, dir: u64, name: &[u8], kind: u16, data: &[u8]) {
+        if self.grouped {
+            self.index_undo.push(IndexUndo::Remove { oid });
+        }
+        self.index.note_create(oid, dir, name, kind as u8, data);
+    }
+
+    pub(crate) fn create_inner(&mut self, dir_oid: u64, name: &[u8], kind: u16, data: &[u8]) -> HlfsResult<u64> {
         if kind != KIND_FILE && kind != KIND_DIR {
             return Err(HlfsError::Inval("kind".into()));
         }
@@ -563,12 +597,7 @@ impl<D: BlockDevice> Volume<D> {
         DirEntryRec::validate_name(name)?;
         match self.lookup(dir_oid, name) {
             Err(HlfsError::Noent) => {}
-            Ok(_) => {
-                return Err(HlfsError::Inval(format!(
-                    "имя уже существует: {}",
-                    String::from_utf8_lossy(name)
-                )))
-            }
+            Ok(_) => return Err(HlfsError::Exists),
             // Каталог не читается: есть ли там имя, неизвестно.
             Err(e) => return Err(e),
         }
@@ -952,12 +981,34 @@ impl<D: BlockDevice> Volume<D> {
     /// каталог (I4, I7); возвращает OID отвязанного. Где ведётся история,
     /// он остаётся в корзине.
     pub fn remove_in(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<u64> {
+        self.remove_entry(dir_oid, name, false)
+    }
+
+    /// Удалить каталог вместе со всем, что в нём, одним действием: видно либо
+    /// всё дерево, либо ничего. Не в группе: дерево освобождается по частям.
+    pub fn remove_tree_in(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<u64> {
+        if self.grouped {
+            return Err(HlfsError::Inval("дерево не удаляют внутри группы".into()));
+        }
+        self.remove_entry(dir_oid, name, true)
+    }
+
+    fn remove_entry(&mut self, dir_oid: u64, name: &[u8], tree: bool) -> HlfsResult<u64> {
+        self.changeable(dir_oid)?;
+        let forks = self.forks_of(dir_oid)?;
+        let home = self.home_in(forks.as_ref(), name)?;
         let keep = match self.lookup(dir_oid, name) {
-            Ok(oe) if self.guard_unlink(&oe).is_ok() => self.stays(&oe, None)?,
+            Ok(oe) if self.guard_unlink(&oe, tree).is_ok() => self.stays(&oe, None, home.as_ref())?,
             _ => false,
         };
-        let (removed, kept) = self.unlinking(keep, |v, how| v.remove_inner(dir_oid, name, how))?;
+        let (removed, kept) = self.unlinking(keep, |v, how| v.remove_inner(dir_oid, name, how, home.as_ref(), tree))?;
         self.lost_name(removed, kept.then_some(name));
+        if let Some(home) = &home {
+            self.index_homeless(home, kept);
+        }
+        if kept {
+            self.count_later(dir_oid, removed);
+        }
         self.bury();
         Ok(removed)
     }
@@ -981,27 +1032,45 @@ impl<D: BlockDevice> Volume<D> {
         self.index.note_remove(removed);
     }
 
-    fn remove_inner(&mut self, dir_oid: u64, name: &[u8], how: Unlinked) -> HlfsResult<(u64, bool)> {
+    fn remove_inner(&mut self, dir_oid: u64, name: &[u8], how: Unlinked, home: Option<&Home>, tree: bool) -> HlfsResult<(u64, bool)> {
         if self.entry_of(dir_oid)?.kind != KIND_DIR as u8 {
             return Err(HlfsError::NotDir);
         }
         let target = self.lookup(dir_oid, name)?;
-        self.guard_unlink(&target)?;
+        self.guard_unlink(&target, tree)?;
         self.edit_dir(dir_oid, &[(target.oid, name)], None)?;
-        match how {
-            Unlinked::Kept => self.to_trash(&target, dir_oid, name)?,
-            _ => self.unlink_object(&target, how, true)?,
+        if let Some(home) = home {
+            self.leave_home(dir_oid, name, home)?;
         }
+        self.unnamed(&target, home, (dir_oid, name), how)?;
         Ok((target.oid, how == Unlinked::Kept))
     }
 
-    /// Объект можно отвязать: не служебный и не каталог с записями.
-    fn guard_unlink(&mut self, oe: &ObjEntry) -> HlfsResult<()> {
+    /// Имени у объекта больше нет, как и у его форков: он в корзине под
+    /// прежним местом `was` или никому не нужен.
+    fn unnamed(&mut self, oe: &ObjEntry, home: Option<&Home>, was: (u64, &[u8]), how: Unlinked) -> HlfsResult<()> {
+        if how == Unlinked::Kept {
+            return self.to_trash(oe, was, home.map_or(0, |home| home.oid));
+        }
+        self.unlink_object(oe, how, true)?;
+        match home {
+            Some(home) => {
+                let home = self.entry_of(home.oid)?;
+                self.unlink_object(&home, how, true)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Объект можно отвязать: не служебный и — если не всё дерево — не
+    /// каталог с записями. Одни `.forks` — не запись: это форки, чьих файлов
+    /// уже нет (их оставляли прежние сборки), и видеть их некому.
+    fn guard_unlink(&mut self, oe: &ObjEntry, tree: bool) -> HlfsResult<()> {
         if oe.oid <= OID_INDEX {
             return Err(HlfsError::Inval("зарезервированный OID".into()));
         }
-        if oe.kind == KIND_DIR as u8 && self.dir_entry_count(oe.oid)? != 0 {
-            return Err(HlfsError::Inval("каталог не пуст".into()));
+        if !tree && oe.kind == KIND_DIR as u8 && self.dir_entry_count_excluding(oe.oid, FORKS)? != 0 {
+            return Err(HlfsError::NotEmpty);
         }
         Ok(())
     }
@@ -1019,14 +1088,39 @@ impl<D: BlockDevice> Volume<D> {
     /// у переносимого уйдёт в ту же транзакцию или раньше (НФТ-3), и после
     /// обрыва виден либо старый файл, либо новый целиком. Где ведётся
     /// история, старый — прежнее состояние нового или лежит в корзине.
+    ///
+    /// Уходя туда, где истории нет, объект уносит её с собой: он получает
+    /// собственное правило. Иначе перенос был бы способом уничтожить её без
+    /// права на это. Не записать правило — не перенести.
     pub fn rename_in(&mut self, old_dir: u64, old_name: &[u8], new_dir: u64, new_name: &[u8]) -> HlfsResult<u64> {
+        let (from, to) = ((old_dir, old_name), (new_dir, new_name));
+        let homes = match from == to {
+            true => [None, None],
+            false => {
+                let old = self.forks_of(old_dir)?;
+                let new = if old_dir == new_dir { old.clone() } else { self.forks_of(new_dir)? };
+                [self.home_in(old.as_ref(), old_name)?, self.home_in(new.as_ref(), new_name)?]
+            }
+        };
         let keep = match (self.lookup(old_dir, old_name), self.lookup(new_dir, new_name)) {
-            (Ok(new), Ok(old)) if new.oid != old.oid && self.guard_unlink(&old).is_ok() => self.stays(&old, Some(&new))?,
+            (Ok(new), Ok(old)) if new.oid != old.oid && self.guard_unlink(&old, false).is_ok() => {
+                self.stays(&old, Some(&new), homes[1].as_ref())?
+            }
             _ => false,
         };
-        let (oid, replaced) = self.unlinking(keep, |v, how| v.rename_inner((old_dir, old_name), (new_dir, new_name), how))?;
+        let Renamed { oid, replaced, settled } = self.unlinking(keep, |v, how| v.rename_inner(from, to, homes.each_ref().map(Option::as_ref), how))?;
         if let Some((replaced, kept)) = replaced {
             self.lost_name(replaced, kept);
+            self.count_later(new_dir, replaced);
+        }
+        if let Some(home) = &homes[1] {
+            self.index_homeless(home, replaced.is_some_and(|(_, kept)| kept.is_some_and(|name| name != LINE_NAME)));
+        }
+        if let (Some(home), Some(settled)) = (&homes[0], &settled) {
+            if home.last && home.all != settled.all {
+                self.forget_object(home.all);
+            }
+            self.index_home(new_dir, new_name, home.oid, settled);
         }
         // Время головы — и у того, что ещё ждёт.
         if let Some(p) = self.pending.get_mut(&oid) {
@@ -1039,15 +1133,14 @@ impl<D: BlockDevice> Volume<D> {
         Ok(oid)
     }
 
-    /// OID переносимого и замещённого (если цель существовала) вместе с
-    /// именем, под которым его помнит история.
-    #[allow(clippy::type_complexity)]
+    /// `homes` — дома форков переносимого и замещаемого.
     fn rename_inner<'a>(
         &mut self,
         (old_dir, old_name): (u64, &[u8]),
         (new_dir, new_name): (u64, &'a [u8]),
+        homes: [Option<&Home>; 2],
         how: Unlinked,
-    ) -> HlfsResult<(u64, Option<(u64, Option<&'a [u8]>)>)> {
+    ) -> HlfsResult<Renamed<'a>> {
         for dir in [old_dir, new_dir] {
             if self.entry_of(dir)?.kind != KIND_DIR as u8 {
                 return Err(HlfsError::NotDir);
@@ -1062,15 +1155,16 @@ impl<D: BlockDevice> Volume<D> {
         }
         // POSIX no-op: ровно тот же (каталог, имя).
         if old_dir == new_dir && old_name == new_name {
-            return Ok((target.oid, None));
+            return Ok(Renamed { oid: target.oid, replaced: None, settled: None });
         }
+        let leaves = self.has_history(target.oid) && !self.rule_of(target.oid).unwrap_or_else(|| self.has_history(new_dir));
         let replaced = match self.lookup(new_dir, new_name) {
             // Одного имени на OID не бывает (§12 №6).
             Ok(rp) if rp.oid == target.oid => {
                 return Err(HlfsError::Corrupt(format!("obj {} уже связан в цели", rp.oid)));
             }
             Ok(rp) => {
-                self.guard_unlink(&rp)?;
+                self.guard_unlink(&rp, false)?;
                 Some(rp)
             }
             Err(HlfsError::Noent) => None,
@@ -1086,19 +1180,46 @@ impl<D: BlockDevice> Volume<D> {
             let replaced = gone.map(|oid| (oid, new_name));
             self.edit_dir(new_dir, replaced.as_slice(), Some(entry))?;
         }
+        // Дом замещаемого уходит первым: в тот же `.forks` может встать новый.
+        if let Some(home) = homes[1] {
+            self.leave_home(new_dir, new_name, home)?;
+        }
+        let settled = match homes[0] {
+            Some(home) if old_dir == new_dir => {
+                let entry = DirEntryRec::new(home.oid, self.entry_of(home.oid)?.kind, new_name, &self.sb.uuid)?;
+                self.edit_dir(home.all, &[(home.oid, old_name)], Some(entry))?;
+                Some(Settled { all: home.all, made: false, orphan: None })
+            }
+            Some(home) => {
+                self.leave_home(old_dir, old_name, home)?;
+                Some(self.enter_home(new_dir, new_name, home.oid)?)
+            }
+            None => None,
+        };
+        if leaves {
+            self.put_rule(target.oid, Some(true))?;
+        }
         let (mut kept, mut joined) = (None, None);
         if let Some(rp) = &replaced {
             if how == Unlinked::Kept {
                 joined = self.succeed(rp, &target)?;
             }
             kept = match joined {
-                Some(_) => Some(LINE_NAME),
+                Some(_) => {
+                    // Форки — у нынешнего состояния документа, не у прежних.
+                    if let Some(home) = homes[1] {
+                        let home = self.entry_of(home.oid)?;
+                        self.unlink_object(&home, Unlinked::Dying, true)?;
+                    }
+                    Some(LINE_NAME)
+                }
                 None if how == Unlinked::Kept && self.has_history(rp.oid) => {
-                    self.to_trash(rp, new_dir, new_name)?;
+                    self.unnamed(rp, homes[1], (new_dir, new_name), how)?;
                     Some(new_name)
                 }
                 None => {
-                    self.unlink_object(rp, how, true)?;
+                    let how = if how == Unlinked::Kept { Unlinked::Dying } else { how };
+                    self.unnamed(rp, homes[1], (new_dir, new_name), how)?;
                     None
                 }
             };
@@ -1111,7 +1232,7 @@ impl<D: BlockDevice> Volume<D> {
             head.flags |= if holds { HEAD_LINE_PINNED } else { 0 };
         }
         self.put_head(&mut head)?;
-        Ok((target.oid, gone.map(|oid| (oid, kept))))
+        Ok(Renamed { oid: target.oid, replaced: gone.map(|oid| (oid, kept)), settled })
     }
 
     /// Ремонт объекта-зеркала (§13): непригодная запись/голова —
