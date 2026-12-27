@@ -20,6 +20,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Maps the ring (64 KiB) at ring_va. 0, or -1: no session, or OPEN
  * refused. */
 int pad_console_open(struct pad *p, uint64_t ring_va);
@@ -64,5 +68,9 @@ uint64_t pad_console_wake(const struct pad *p);
 
 /* After pad_close: tells the console the output is complete. */
 void pad_console_close(struct pad *p);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* NOMAD_PADCONSOLE_H */

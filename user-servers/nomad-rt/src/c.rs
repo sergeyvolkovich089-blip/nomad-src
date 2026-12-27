@@ -272,3 +272,123 @@ pub unsafe extern "C" fn __nomad_native_stdio_write(slot: i32, buf: *const u8, l
 pub extern "C" fn __nomad_native_stdio_close(slot: i32) {
     if (0..=2).contains(&slot) { crate::stdio::close(slot as usize); }
 }
+
+/// Where a standard stream goes. 0: the launcher said nothing (the
+/// console), 1: nowhere, 2: a pipe.
+#[unsafe(no_mangle)]
+pub extern "C" fn __nomad_native_stdio_kind(slot: i32) -> i32 {
+    if !(0..=2).contains(&slot) { return 1; }
+    match crate::stdio::get(slot as usize) {
+        crate::stdio::Stream::Default => 0,
+        crate::stdio::Stream::Null => 1,
+        crate::stdio::Stream::Pipe(_) => 2,
+    }
+}
+
+// The children of a C or C++ program. Errors are errno values.
+fn launch_errno(e: crate::exec::Error) -> i32 {
+    use crate::exec::Error::*;
+    match e {
+        Fs(w::FS_E_NOT_FOUND) => 2,         // ENOENT
+        Pm(permabi::PM_E_SIGNATURE) => 13,  // EACCES
+        Fs(_) => 5,                         // EIO
+        Bounds => 7,                        // E2BIG
+        Invalid => 22,                      // EINVAL
+        Busy => 11,                         // EAGAIN
+        Resources { .. } => 12,             // ENOMEM
+        Unsupported => 95,                  // ENOTSUP
+        Pm(_) => 8,                         // ENOEXEC
+        Transport => 5,
+    }
+}
+
+unsafe fn rows<'a>(mut list: *const *const c_char) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    while !list.is_null() && !unsafe { *list }.is_null() {
+        out.push(unsafe { CStr::from_ptr(*list) }.to_bytes());
+        list = unsafe { list.add(1) };
+    }
+    out
+}
+
+/// Starts `image` in this program's directory. Its standard output and
+/// errors go where this program's go; with `output` they go to a pipe
+/// instead, whose reading end is stored there (`__nomad_rt_output_read`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_rt_spawn(
+    image: *const c_char, argv: *const *const c_char, envp: *const *const c_char,
+    output: *mut usize, pid: *mut u32,
+) -> i32 {
+    use crate::stdio::Stream;
+    let Ok(name) = (unsafe { CStr::from_ptr(image) }).to_str() else { return 22 };
+    let mut path = [0u8; PAGE];
+    let Ok(len) = crate::process::absolute(name, &mut path) else { return 22 };
+    // The manifest is the file's fork, or lies beside it.
+    if len + 3 > PAGE { return 36; } // ENAMETOOLONG
+    let mut beside = path;
+    beside[len..len + 3].copy_from_slice(b".mf");
+    let mut dir = [0u8; PAGE];
+    let Ok(dir_len) = crate::process::cwd(&mut dir) else { return 22 };
+    let (Ok(path), Ok(beside), Ok(dir)) = (
+        core::str::from_utf8(&path[..len]), core::str::from_utf8(&beside[..len + 3]),
+        core::str::from_utf8(&dir[..dir_len]),
+    ) else { return 22 };
+    let (args, env) = unsafe { (rows(argv), rows(envp)) };
+    let mut reader = None;
+    let (out, err) = if output.is_null() {
+        (crate::stdio::get(1), crate::stdio::get(2))
+    } else {
+        let Ok((r, w)) = crate::pipe::pipe() else { return 12 };
+        reader = Some(r);
+        (Stream::Pipe(w.clone()), Stream::Pipe(w))
+    };
+    let streams = [crate::exec::Stdio::Null, out.spec(), err.spec()];
+    match crate::exec::spawn_with_stdio(path, Some(beside), &args, &env, dir, streams) {
+        Ok(child) => {
+            unsafe { pid.write(child) };
+            if let Some(r) = reader { unsafe { output.write(Box::into_raw(Box::new(r)) as usize) }; }
+            0
+        }
+        Err(e) => launch_errno(e),
+    }
+}
+
+/// The next bytes a child wrote; 0: it, and all it started, has ended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_rt_output_read(output: usize, buf: *mut u8, len: usize) -> isize {
+    let pipe = unsafe { &*(output as *const crate::pipe::Pipe) };
+    stdio_result(pipe.read(unsafe { core::slice::from_raw_parts_mut(buf, len) }), core::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_rt_output_close(output: usize) {
+    drop(unsafe { Box::from_raw(output as *mut crate::pipe::Pipe) });
+}
+
+/// Waits for a child, or with `now` only looks: `*done` says whether it
+/// has ended, `*code` how: its exit code, -1 (killed) or -2 (a fault).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_rt_wait(pid: u32, now: bool, done: *mut bool, code: *mut i32) -> i32 {
+    let ended = if now { crate::exec::try_wait(pid) } else { crate::exec::wait(pid).map(Some) };
+    match ended {
+        Ok(word) => {
+            let how = match word {
+                None => 0,
+                Some(w) if w & !permabi::PM_DEATH_MASK == permabi::PM_DEATH_EXIT => (w & 0xff) as i32,
+                Some(w) if w & permabi::PM_DEATH_KILL != 0 => -1,
+                Some(_) => -2,
+            };
+            unsafe { done.write(word.is_some()); code.write(how) };
+            0
+        }
+        Err(e) => launch_errno(e),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __nomad_rt_kill(pid: u32) -> i32 {
+    crate::exec::kill(pid).map_or_else(launch_errno, |()| 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn __nomad_rt_pid() -> u32 { crate::exec::id() }

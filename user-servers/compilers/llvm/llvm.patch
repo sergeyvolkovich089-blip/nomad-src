@@ -1,0 +1,288 @@
+--- a/llvm/cmake/modules/HandleLLVMOptions.cmake
++++ b/llvm/cmake/modules/HandleLLVMOptions.cmake
+@@ -245,7 +245,7 @@
+ if(WIN32)
+   set(LLVM_HAVE_LINK_VERSION_SCRIPT 0)
+   set(LLVM_ON_UNIX 0)
+-elseif(FUCHSIA OR UNIX OR CYGWIN)
++elseif(FUCHSIA OR UNIX OR CYGWIN OR NOMAD)
+   set(LLVM_ON_UNIX 1)
+   if(APPLE OR CYGWIN OR "${CMAKE_SYSTEM_NAME}" MATCHES "AIX")
+     set(LLVM_HAVE_LINK_VERSION_SCRIPT 0)
+--- a/llvm/lib/Support/CrashRecoveryContext.cpp
++++ b/llvm/lib/Support/CrashRecoveryContext.cpp
+@@ -335,6 +335,14 @@
+   }
+ }
+ 
++#elif defined(__nomad__)
++
++#include <signal.h>
++
++// A fault ends the program: there is no handler to come back from.
++static void installExceptionOrSignalHandlers(bool) {}
++static void uninstallExceptionOrSignalHandlers() {}
++
+ #else // !_WIN32
+ 
+ // Generic POSIX implementation.
+--- a/llvm/lib/Support/Jobserver.cpp
++++ b/llvm/lib/Support/Jobserver.cpp
+@@ -155,7 +155,7 @@
+   bool isValid() const { return IsInitialized; }
+ 
+ private:
+-#if defined(LLVM_ON_UNIX)
++#if defined(LLVM_ON_UNIX) && !defined(__nomad__)
+   int ReadFD = -1;
+   int WriteFD = -1;
+   std::string FifoPath;
+@@ -166,7 +166,7 @@
+ } // namespace llvm
+ 
+ // Include the platform-specific parts of the class.
+-#if defined(LLVM_ON_UNIX)
++#if defined(LLVM_ON_UNIX) && !defined(__nomad__)
+ #include "Unix/Jobserver.inc"
+ #elif defined(_WIN32)
+ #include "Windows/Jobserver.inc"
+@@ -222,7 +222,7 @@
+     }
+ 
+     if (Config.TheMode == JobserverConfig::PosixPipe) {
+-#if defined(LLVM_ON_UNIX)
++#if defined(LLVM_ON_UNIX) && !defined(__nomad__)
+       if (!areFdsValid(Config.PipeFDs.Read, Config.PipeFDs.Write)) {
+         errs() << "Warning: failed to create jobserver client due to invalid "
+                   "Pipe FDs in MAKEFLAGS environment variable\n";
+--- a/llvm/lib/Support/LockFileManager.cpp
++++ b/llvm/lib/Support/LockFileManager.cpp
+@@ -113,7 +113,7 @@
+ }
+ 
+ bool LockFileManager::processStillExecuting(StringRef HostID, int PID) {
+-#if LLVM_ON_UNIX && !defined(__ANDROID__)
++#if LLVM_ON_UNIX && !defined(__ANDROID__) && !defined(__nomad__)
+   SmallString<256> StoredHostID;
+   if (getHostID(StoredHostID))
+     return true; // Conservatively assume it's executing on error.
+--- a/llvm/lib/Support/Memory.cpp
++++ b/llvm/lib/Support/Memory.cpp
+@@ -20,8 +20,12 @@
+ 
+ // Include the platform-specific parts of this class.
+ #ifdef LLVM_ON_UNIX
++#ifdef __nomad__
++#include "Nomad/Memory.inc"
++#else
+ #include "Unix/Memory.inc"
+ #endif
++#endif
+ #ifdef _WIN32
+ #include "Windows/Memory.inc"
+ #endif
+--- a/llvm/lib/Support/Program.cpp
++++ b/llvm/lib/Support/Program.cpp
+@@ -98,8 +98,12 @@
+ 
+ // Include the platform-specific parts of this class.
+ #ifdef LLVM_ON_UNIX
++#ifdef __nomad__
++#include "Nomad/Program.inc"
++#else
+ #include "Unix/Program.inc"
+ #endif
++#endif
+ #ifdef _WIN32
+ #include "Windows/Program.inc"
+ #endif
+--- a/llvm/lib/Support/ProgramStack.cpp
++++ b/llvm/lib/Support/ProgramStack.cpp
+@@ -10,7 +10,7 @@
+ #include "llvm/Config/config.h"
+ #include "llvm/Support/Compiler.h"
+ 
+-#ifdef LLVM_ON_UNIX
++#if defined(LLVM_ON_UNIX) && !defined(__nomad__)
+ # include <sys/resource.h> // for getrlimit
+ #endif
+ 
+@@ -42,7 +42,7 @@
+ }
+ 
+ unsigned llvm::getDefaultStackSize() {
+-#ifdef LLVM_ON_UNIX
++#if defined(LLVM_ON_UNIX) && !defined(__nomad__)
+   rlimit RL;
+   getrlimit(RLIMIT_STACK, &RL);
+   return RL.rlim_cur;
+--- a/llvm/lib/Support/RandomNumberGenerator.cpp
++++ b/llvm/lib/Support/RandomNumberGenerator.cpp
+@@ -25,6 +25,9 @@
+ #include "llvm/Support/Windows/WindowsSupport.h"
+ #else
+ #include "Unix/Unix.h"
++#ifdef __nomad__
++#include <nomad.h>
++#endif
+ #endif
+ 
+ using namespace llvm;
+@@ -77,6 +80,14 @@
+       return std::error_code();
+   }
+   return std::error_code(GetLastError(), std::system_category());
++#elif defined(__nomad__)
++  for (size_t Done = 0; Done < Size;) {
++    size_t Part = std::min<size_t>(Size - Done, 256);
++    if (nomad_random(static_cast<char *>(Buffer) + Done, Part) < 0)
++      return std::error_code(EIO, std::system_category());
++    Done += Part;
++  }
++  return std::error_code();
+ #else
+   int Fd = open("/dev/urandom", O_RDONLY);
+   if (Fd != -1) {
+--- a/llvm/lib/Support/raw_socket_stream.cpp
++++ b/llvm/lib/Support/raw_socket_stream.cpp
+@@ -17,6 +17,7 @@
+ #include "llvm/Support/FileSystem.h"
+ 
+ #include <atomic>
++#ifndef __nomad__ // no local sockets
+ #include <fcntl.h>
+ #include <functional>
+ 
+@@ -382,3 +383,4 @@
+   }
+   return raw_fd_stream::read(Ptr, Size);
+ }
++#endif // !__nomad__
+--- a/llvm/lib/Support/Signals.cpp
++++ b/llvm/lib/Support/Signals.cpp
+@@ -358,8 +358,12 @@
+ 
+ // Include the platform-specific parts of this class.
+ #ifdef LLVM_ON_UNIX
++#ifdef __nomad__
++#include "Nomad/Signals.inc"
++#else
+ #include "Unix/Signals.inc"
+ #endif
++#endif
+ #ifdef _WIN32
+ #include "Windows/Signals.inc"
+ #endif
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -130,7 +130,7 @@
+     defined(__CYGWIN__) || defined(__DragonFly__) || defined(_AIX) ||          \
+     defined(__GNU__) ||                                                        \
+     (defined(__sun__) && defined(__svr4__) || defined(__HAIKU__)) ||           \
+-    defined(__managarm__)
++    defined(__managarm__) || defined(__nomad__)
+ static int test_dir(char ret[PATH_MAX], const char *dir, const char *bin) {
+   struct stat sb;
+   char fullpath[PATH_MAX];
+@@ -287,7 +287,7 @@
+   // Fall back to the classical detection.
+   if (getprogpath(exe_path, argv0))
+     return exe_path;
+-#elif defined(__OpenBSD__) || defined(__HAIKU__)
++#elif defined(__OpenBSD__) || defined(__HAIKU__) || defined(__nomad__)
+   char exe_path[PATH_MAX];
+   // argv[0] only
+   if (getprogpath(exe_path, argv0) != NULL)
+@@ -1031,7 +1031,7 @@
+ // FreeBSD optionally provides /proc/self/fd, but it is incompatible with
+ // Linux. The thing to use is realpath.
+ //
+-#if !defined(__FreeBSD__) && !defined(__OpenBSD__)
++#if !defined(__FreeBSD__) && !defined(__OpenBSD__) && !defined(__nomad__)
+ #define TRY_PROC_SELF_FD
+ #endif
+ 
+--- a/llvm/lib/Support/Unix/Process.inc
++++ b/llvm/lib/Support/Unix/Process.inc
+@@ -22,6 +22,9 @@
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <signal.h>
++#ifdef __nomad__
++#include <nomad.h>
++#endif
+ #if defined(HAVE_MALLINFO) || defined(HAVE_MALLINFO2)
+ #include <malloc.h>
+ #endif
+@@ -136,6 +139,7 @@
+ // their operation. To prevent the disk from filling up, this function does
+ // what's necessary to prevent their generation.
+ void Process::PreventCoreFiles() {
++#ifndef __nomad__
+   struct rlimit rlim;
+   getrlimit(RLIMIT_CORE, &rlim);
+ #ifdef __linux__
+@@ -158,6 +162,7 @@
+   rlim.rlim_cur = 0;
+ #endif
+   setrlimit(RLIMIT_CORE, &rlim);
++#endif
+ 
+ #if defined(HAVE_MACH_MACH_H) && !defined(__GNU__)
+   // Disable crash reporting on Mac OS X 10.0-10.4
+@@ -252,6 +257,9 @@
+ }
+ 
+ std::error_code Process::SafelyCloseFileDescriptor(int FD) {
++#ifdef __nomad__
++  return ::close(FD) < 0 ? errnoAsErrorCode() : std::error_code();
++#else
+   // Create a signal set filled with *all* signals.
+   sigset_t FullSet, SavedSet;
+   if (sigfillset(&FullSet) < 0 || sigfillset(&SavedSet) < 0)
+@@ -284,6 +292,7 @@
+   if (ErrnoFromClose)
+     return std::error_code(ErrnoFromClose, std::generic_category());
+   return std::error_code(EC, std::generic_category());
++#endif
+ }
+ 
+ bool Process::StandardInIsUserInput() {
+@@ -400,6 +409,11 @@
+ 
+ #if !HAVE_DECL_ARC4RANDOM
+ static unsigned GetRandomNumberSeed() {
++#ifdef __nomad__
++  unsigned Seed;
++  if (nomad_random(&Seed, sizeof(Seed)) >= 0)
++    return Seed;
++#endif
+   // Attempt to get the initial seed from /dev/urandom, if possible.
+   int urandomFD = open("/dev/urandom", O_RDONLY);
+ 
+@@ -433,4 +447,9 @@
+ #endif
+ }
+ 
+-[[noreturn]] void Process::ExitNoCleanup(int RetCode) { _Exit(RetCode); }
++[[noreturn]] void Process::ExitNoCleanup(int RetCode) {
++#ifdef __nomad__
++  nomad_sys_flush(); // the last, unfinished line
++#endif
++  _Exit(RetCode);
++}
+--- a/llvm/lib/Support/Watchdog.cpp
++++ b/llvm/lib/Support/Watchdog.cpp
+@@ -15,8 +15,12 @@
+ 
+ // Include the platform-specific parts of this class.
+ #ifdef LLVM_ON_UNIX
++#ifdef __nomad__
++#include "Nomad/Watchdog.inc"
++#else
+ #include "Unix/Watchdog.inc"
+ #endif
++#endif
+ #ifdef _WIN32
+ #include "Windows/Watchdog.inc"
+ #endif
