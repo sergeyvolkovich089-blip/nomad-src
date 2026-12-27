@@ -1,0 +1,4 @@
+# The release of the system this tree builds: /releases/<number> on the root
+# volume, `fs.release` in the boot pack. A larger number is a newer system;
+# raise it with every release that is given out, whichever profile it is.
+number = 1

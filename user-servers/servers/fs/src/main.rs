@@ -348,7 +348,10 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         Box::new(srv_fs::ramfs::RamFs::new()),
     ]);
     match load_root_volume(&mut kernel, br.config) {
-        Ok(Some(guid)) => vfs.set_root_volume(guid),
+        Ok(Some((guid, release))) => {
+            vfs.set_root_volume(guid);
+            vfs.set_release(release);
+        }
         Ok(None) => {}
         Err(err) => boot_fail(&err, 4),
     }
@@ -739,21 +742,23 @@ fn disk_error(error: hlfs::err::HlfsError) -> DiskError {
 }
 
 /// `fs.root.guid`: the unique GUID of the partition that becomes `//`
-/// (absent: the boot ConstFs stays the root).
-fn load_root_volume(kernel: &mut RealKernel, config: Option<(u64, u64)>) -> Result<Option<[u8; 16]>, String> {
+/// (absent: the boot ConstFs stays the root), and `fs.release`: the release
+/// in it that belongs to this boot pack.
+fn load_root_volume(kernel: &mut RealKernel, config: Option<(u64, u64)>) -> Result<Option<([u8; 16], u64)>, String> {
     use boot_protocol::{VarError, var_id, vars::VarWindow};
 
     let Some((cap, _)) = config else { return Ok(None) };
     let view = kernel.map_frame(cap, false).map_err(|_| String::from("cannot map config"))?;
     let result = (|| {
         let window = VarWindow::open(view.bytes()).map_err(|_| String::from("invalid config"))?;
-        match window.str_var(var_id("fs.root.guid")) {
-            Ok(text) => srv_fs::media::parse_guid(text)
-                .map(Some)
-                .ok_or_else(|| String::from("invalid fs.root.guid")),
-            Err(VarError::NotFound) => Ok(None),
-            Err(_) => Err(String::from("invalid fs.root.guid")),
-        }
+        let guid = match window.str_var(var_id("fs.root.guid")) {
+            Ok(text) => srv_fs::media::parse_guid(text),
+            Err(VarError::NotFound) => return Ok(None),
+            Err(_) => None,
+        };
+        let guid = guid.ok_or_else(|| String::from("invalid fs.root.guid"))?;
+        let release = window.u64_var(var_id("fs.release")).map_err(|_| String::from("invalid fs.release"))?;
+        Ok(Some((guid, release)))
     })();
     kernel.unmap(&view).map_err(|_| String::from("cannot unmap config"))?;
     result

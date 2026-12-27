@@ -70,6 +70,7 @@ use fs::{
 
 use fs::FS_E_NOATTR;
 use crate::backend::{FsBackend, FsError, Gone, Kind, NodeId, NodeStat, State, WindowFacts, VIEW_NODE};
+use crate::guards::{self, Guards};
 use crate::mounts;
 use crate::namespace::{normalize, Binding, Namespace};
 
@@ -226,7 +227,7 @@ struct Place {
 }
 
 /// Whether `path` is `dir` or lies under it (both normalized).
-fn within(path: &str, dir: &str) -> bool {
+pub(crate) fn within(path: &str, dir: &str) -> bool {
     dir == "/" || path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
@@ -281,19 +282,25 @@ pub struct Session {
 }
 
 impl Session {
-    /// The session's rights to what lies at `local` in a backing.
-    fn rights_at(&self, backend: usize, local: &str) -> u32 {
-        let Some(places) = &self.scope else { return self.rights };
+    /// The session's rights to what lies at `local` in a backing; `brand` is
+    /// its own.
+    fn rights_at(&self, guards: &Guards, brand: u64, backend: usize, local: &str) -> u32 {
+        let most = self.rights & guards.limit(brand, backend, local);
+        let Some(places) = &self.scope else { return most };
         let inside = places.iter().filter(|p| p.backend == backend && within(local, &p.root));
-        self.rights & inside.fold(0, |all, p| all | p.rights)
+        most & inside.fold(0, |all, p| all | p.rights)
     }
 
     /// What the session may do at a path: `None` hides it, no rights at
     /// all mark a directory on the way to a place (it can be walked and
     /// listed, and shows only that way).
-    fn reach(&self, global: &str, backend: usize, local: &str) -> Option<u32> {
-        let Some(places) = &self.scope else { return Some(self.rights) };
-        let rights = self.rights_at(backend, local);
+    fn reach(&self, guards: &Guards, brand: u64, global: &str, backend: usize, local: &str) -> Option<u32> {
+        // Before the ways: a protected place is not even on one.
+        if guards.limit(brand, backend, local) == 0 {
+            return None;
+        }
+        let rights = self.rights_at(guards, brand, backend, local);
+        let Some(places) = &self.scope else { return Some(rights) };
         let leads = |b: usize, root: &str| {
             places.iter().any(|p| p.backend == b && (within(&p.root, root) || within(root, &p.root)))
         };
@@ -491,6 +498,10 @@ pub struct Vfs {
     /// The backend serving `//` after the pivot (`None`: the boot
     /// ConstFs still does).
     pivot: Option<usize>,
+    /// The release this composition boots (`fs.release`).
+    release: Option<u64>,
+    /// The protected places of the volume behind `//`.
+    guards: Guards,
     /// The last merged directory listing READDIR built, for the pages
     /// after the first (see `readdir`). One entry: listings are walked
     /// page after page by one client at a time in practice.
@@ -652,6 +663,8 @@ impl Vfs {
             group: None,
             root_volume: None,
             pivot: None,
+            release: None,
+            guards: Guards::default(),
             listing: core::cell::RefCell::new(None),
             locks: crate::locks::LockTable::new(),
         }
@@ -660,6 +673,12 @@ impl Vfs {
     /// Names the root volume (the boot facts' `fs.root.guid`).
     pub fn set_root_volume(&mut self, guid: [u8; 16]) {
         self.root_volume = Some(guid);
+    }
+
+    /// Names the release `/system` stands for (the boot facts'
+    /// `fs.release`): kernel, servers and commands change together.
+    pub fn set_release(&mut self, release: u64) {
+        self.release = Some(release);
     }
 
     /// Whether a volume with this unique GUID is the root volume and
@@ -681,6 +700,15 @@ impl Vfs {
         let backend = self.mount_media(name, backing);
         self.ns.bind(BOOT_PREFIX, "/", 0);
         self.ns.bind("/", "/", backend);
+        if let Some(release) = self.release {
+            let dir = guards::release_dir(release);
+            if self.walk_backend(backend, &split_comps(&dir)).is_err() {
+                nomad::log::log(format!("fs: the root volume has no {dir}, no /system").as_bytes());
+            }
+            // Bound all the same: no other folder may pass for it.
+            self.ns.bind(guards::SYSTEM, &dir, backend);
+        }
+        self.guards = Guards::of(backend, self.release);
         self.pivot = Some(backend);
         backend
     }
@@ -902,7 +930,7 @@ impl Vfs {
         let scoped = self.session(brand)?.namespace.is_some();
         let (binding, rest) = self.namespace(brand)?.resolve(&target).ok_or(FS_E_NOT_FOUND)?;
         let (t_backend, t_root) = (binding.backend, binding.root.clone());
-        self.session(brand)?.reach(&target, t_backend, &join_rest(&t_root, &rest)).ok_or(FS_E_NOT_FOUND)?;
+        self.session(brand)?.reach(&self.guards, brand, &target, t_backend, &join_rest(&t_root, &rest)).ok_or(FS_E_NOT_FOUND)?;
         let at = self.walk_visible(brand, t_backend, &t_root, &rest, scoped)?;
         if !self.backends[t_backend].stat_brief(at).is_some_and(|s| s.kind == Kind::Dir) {
             return Err(fs::FS_E_NOT_DIR);
@@ -1020,6 +1048,7 @@ impl Vfs {
             // the configuration — until the volume returns).
             self.ns.unbind(BOOT_PREFIX);
             self.ns.bind("/", "/", 0);
+            self.guards = Guards::default();
             self.pivot = None;
         }
         for (&brand, session) in &mut self.sessions {
@@ -1118,7 +1147,7 @@ impl Vfs {
             if !self.backends[fid.backend].stat_brief(fid.node).is_some_and(|s| s.kind == Kind::Dir) {
                 return Err(fs::FS_E_NOT_DIR);
             }
-            let held = self.session(source)?.rights_at(fid.backend, fid.local());
+            let held = self.session(source)?.rights_at(&self.guards, source, fid.backend, fid.local());
             Place {
                 backend: fid.backend,
                 root: normalize(fid.local()),
@@ -1153,7 +1182,7 @@ impl Vfs {
         for fid in fids.values_mut() {
             let dir = self.backends.get(fid.backend).and_then(|b| b.stat_brief(fid.node)).is_none_or(|s| s.kind == Kind::Dir);
             if dir {
-                fid.rights = session.rights_at(fid.backend, fid.local());
+                fid.rights = session.rights_at(&self.guards, brand, fid.backend, fid.local());
             }
         }
         session.fids = fids;
@@ -1242,16 +1271,22 @@ impl Vfs {
     fn posix_namespace(&self, source: u64) -> Result<Namespace, u64> {
         let inherited = self.namespace(source)?;
         let mut namespace = Namespace::new();
-        for (path, target) in [("/system/posix", "/"), ("/home", "/home")] {
+        // The runtime's own folder is the same for everybody, so `/tmp` is
+        // the system's.
+        for (path, target) in [(fs::FS_POSIX_ROOT, "/"), ("/home", "/home"), ("/tmp", "/tmp")] {
             let (binding, rest) = inherited.resolve(path).ok_or(FS_E_NOT_FOUND)?;
-            let node = self.walk_visible(source, binding.backend, &binding.root, &rest, true)?;
+            let node = match self.walk_visible(source, binding.backend, &binding.root, &rest, true) {
+                Err(FS_E_NOT_FOUND) if target == "/tmp" => continue,
+                node => node?,
+            };
             Self::require_directory(self.backends[binding.backend].as_ref(), node, true)?;
             namespace.bind(target, &join_rest(&binding.root, &rest), binding.backend);
             // Match the component boundary so e.g. /home-old stays outside.
             let prefix = format!("{path}/");
             for mount in inherited.bindings() {
                 if let Some(relative) = mount.prefix.strip_prefix(&prefix) {
-                    if target == "/" && (relative == "home" || relative.starts_with("home/")) {
+                    let first = relative.split('/').next();
+                    if target == "/" && matches!(first, Some("home" | "tmp")) {
                         continue;
                     }
                     namespace.bind(&join_path(target, relative), &mount.root, mount.backend);
@@ -1463,7 +1498,7 @@ impl Vfs {
             let generation = self.generation_of(backend, node)?;
             (backend, local, node, generation)
         };
-        let rights = self.session(brand)?.reach("/", backend, &local).unwrap_or(0);
+        let rights = self.session(brand)?.reach(&self.guards, brand, "/", backend, &local).unwrap_or(0);
         let fid = Fid::new("/", &local, backend, node, generation, rights);
         let cost = fid.cost();
         let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
@@ -1817,7 +1852,7 @@ impl Vfs {
             return Err(FS_E_NOT_FOUND);
         }
         let global = normalize(path);
-        let rights = self.session(brand)?.reach(&global, backend, &local).ok_or(FS_E_NOT_FOUND)?;
+        let rights = self.session(brand)?.reach(&self.guards, brand, &global, backend, &local).ok_or(FS_E_NOT_FOUND)?;
         let node = self.walk_visible(brand, backend, &root, &rest, self.session(brand)?.namespace.is_some())?;
         let st = self.backends.get(backend).and_then(|b| b.stat_brief(node)).ok_or(FS_E_NOT_FOUND)?;
         let qid = fs::pack_qid(st.kind.as_byte(), st.version).ok_or(FS_E_IO)?;
@@ -1870,7 +1905,7 @@ impl Vfs {
             .map(|(b_old, _)| b_old.prefix == b_new.prefix)
             .unwrap_or(false);
         let step = if same { (backend, join_path(&local, name)) } else { (b_new.backend, join_rest(&b_new.root, &rest)) };
-        let rights = self.session(brand)?.reach(&candidate, step.0, &step.1).ok_or(FS_E_NOT_FOUND)?;
+        let rights = self.session(brand)?.reach(&self.guards, brand, &candidate, step.0, &step.1).ok_or(FS_E_NOT_FOUND)?;
         let (backend, node, local) = if same {
             // A plain step inside the current backing.
             let child = match self.backends.get(backend) {
@@ -2000,8 +2035,9 @@ impl Vfs {
         // no labeled entry — one lookup for the common case.
         let may_hide = backend.native_forks() || backend.lookup(fid.node, FORK_DIR).is_ok();
         let session = self.session(brand)?;
+        let sifted = session.scope.is_some() || self.guards.fixed(fid.backend, fid.local());
         let seen = |name: &str, backend: usize, local: &str| {
-            session.reach(&join_path(fid.global(), name), backend, local).is_some()
+            session.reach(&self.guards, brand, &join_path(fid.global(), name), backend, local).is_some()
         };
         let mut entries: Vec<Entry> = backend
             .readdir(fid.node)
@@ -2009,7 +2045,7 @@ impl Vfs {
             .into_iter()
             .filter(|(name, _)| fid.global() != "/" || !name.contains(':'))
             .filter(|(name, _)| name != FORK_DIR)
-            .filter(|(name, _)| session.scope.is_none() || seen(name, fid.backend, &join_path(fid.local(), name)))
+            .filter(|(name, _)| !sifted || seen(name, fid.backend, &join_path(fid.local(), name)))
             .filter(|(name, _)| {
                 !may_hide
                     || backend
@@ -2028,7 +2064,7 @@ impl Vfs {
         for b in self.namespace(brand)?.bindings() {
             if let Some(name) = component_below(&b.prefix, fid.global()) {
                 let root = normalize(&b.root);
-                if session.scope.is_some() && !seen(&name, b.backend, &root) {
+                if sifted && !seen(&name, b.backend, &root) {
                     continue;
                 }
                 let comps = split_comps(&root);
@@ -2223,7 +2259,7 @@ impl Vfs {
             return Err(FS_E_PERM);
         }
         let fid = self.directory_fid(brand, dir_handle)?;
-        if self.session(brand)?.rights_at(fid.backend, fid.local()) & R_READ == 0 {
+        if self.session(brand)?.rights_at(&self.guards, brand, fid.backend, fid.local()) & R_READ == 0 {
             return Err(FS_E_PERM);
         }
         let backend = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
@@ -2261,7 +2297,12 @@ impl Vfs {
         let bindings = self.namespace(brand)?.bindings();
         let mut dir = fid.node;
         let mut global = String::from(fid.global());
+        let mut local = String::from(fid.local());
         for name in split_comps(rel) {
+            local = join_path(&local, name);
+            if self.guards.limit(brand, fid.backend, &local) == 0 {
+                return Ok(false);
+            }
             if name == FORK_DIR || (global == "/" && name.contains(':')) {
                 return Ok(false);
             }
@@ -2309,7 +2350,7 @@ impl Vfs {
                 return Err(FS_E_PERM);
             }
             let fid = self.directory_fid(brand, dir_handle)?;
-            let rights = session.rights_at(fid.backend, fid.local());
+            let rights = session.rights_at(&self.guards, brand, fid.backend, fid.local());
             if rights & R_CREATE == 0 {
                 return Err(FS_E_PERM);
             }
@@ -2324,6 +2365,9 @@ impl Vfs {
                 rights,
             )
         };
+        if self.guards.fixed(backend, &local) {
+            return Err(FS_E_PERM);
+        }
         // A hidden entry of the same name is no business of this
         // session's: it cannot be replaced or probed past "exists".
         self.check_name(brand, backend, dir_node, name, fs::FS_E_EXISTS)?;
@@ -2474,10 +2518,13 @@ impl Vfs {
                 return Err(FS_E_BAD_PATH);
             }
         }
+        if self.guards.fixed(backend, &local) {
+            return Err(FS_E_PERM);
+        }
         // The parent by local path (nvfs re-walked from the root too). It
         // loses the entry: a scoped session's own place stays.
         let (parent_local, _) = split_parent(&local).ok_or(FS_E_BAD_PATH)?;
-        if self.session(brand)?.rights_at(backend, &parent_local) & R_REMOVE == 0 {
+        if self.session(brand)?.rights_at(&self.guards, brand, backend, &parent_local) & R_REMOVE == 0 {
             return Err(FS_E_PERM);
         }
         let scoped = self.session(brand)?.namespace.is_some();
@@ -2546,7 +2593,10 @@ impl Vfs {
         }
         let (d_backend, d_node, d_generation, rights) = {
             let f = self.directory_fid(brand, dir)?;
-            (f.backend, f.node, f.generation, self.session(brand)?.rights_at(f.backend, f.local()))
+            if self.guards.fixed(f.backend, &join_path(f.local(), name)) {
+                return Err(FS_E_PERM);
+            }
+            (f.backend, f.node, f.generation, self.session(brand)?.rights_at(&self.guards, brand, f.backend, f.local()))
         };
         if rights & R_CREATE == 0 {
             return Err(FS_E_PERM);
@@ -2636,7 +2686,7 @@ impl Vfs {
                 .map(|(b_old, _)| b_old.prefix == b_new.prefix)
                 .unwrap_or(false);
             let step = if same { (backend, join_path(&local, c)) } else { (b_new.backend, join_rest(&b_new.root, &rest)) };
-            rights = self.session(brand)?.reach(&candidate, step.0, &step.1).ok_or(FS_E_NOT_FOUND)?;
+            rights = self.session(brand)?.reach(&self.guards, brand, &candidate, step.0, &step.1).ok_or(FS_E_NOT_FOUND)?;
             if same {
                 let child = b.lookup(node, c).map_err(|e| e.status())?;
                 if self.hidden(brand, backend, node, c, child) {
@@ -2711,8 +2761,8 @@ impl Vfs {
             }
             let of = self.directory_fid(brand, old_dir_handle)?;
             let nf = self.directory_fid(brand, new_dir_handle)?;
-            if session.rights_at(of.backend, of.local()) & R_REMOVE == 0
-                || session.rights_at(nf.backend, nf.local()) & R_CREATE == 0
+            if session.rights_at(&self.guards, brand, of.backend, of.local()) & R_REMOVE == 0
+                || session.rights_at(&self.guards, brand, nf.backend, nf.local()) & R_CREATE == 0
             {
                 return Err(FS_E_PERM);
             }
@@ -2733,6 +2783,11 @@ impl Vfs {
         };
         if old_backend != new_backend {
             return Err(FS_E_UNSUPPORTED);
+        }
+        if self.guards.fixed(old_backend, &join_path(&old_fid_local, old_name))
+            || self.guards.fixed(new_backend, &join_path(&new_fid_local, new_name))
+        {
+            return Err(FS_E_PERM);
         }
         // Labels: a hidden source does not exist; a hidden target
         // cannot be replaced (it would vanish under a foreign name).
@@ -3503,7 +3558,7 @@ impl Vfs {
 
     /// A scoped session's rights to the entries of a directory.
     fn may_at(&self, brand: u64, dir: &Fid, need: u32) -> Result<(), u64> {
-        let rights = self.session(brand)?.rights_at(dir.backend, dir.local());
+        let rights = self.session(brand)?.rights_at(&self.guards, brand, dir.backend, dir.local());
         if rights & need == need { Ok(()) } else { Err(FS_E_PERM) }
     }
 
@@ -3558,6 +3613,9 @@ impl Vfs {
         }
         let place = self.directory_fid(brand, place)?;
         self.may_at(brand, place, R_CREATE)?;
+        if self.guards.fixed(place.backend, &join_path(place.local(), name)) {
+            return Err(FS_E_PERM);
+        }
         let (at, node, generation, global) = (place.backend, place.node, place.generation, join_path(place.global(), name));
         if at != backend {
             return Err(fs::FS_E_XDEV);

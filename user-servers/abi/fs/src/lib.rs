@@ -268,7 +268,10 @@ pub const FS_OP_CLONE_READ_SESSION: u64 = 15;
 /// lives until FS_OP_END_SESSION. caps[0] of the reply = the sender,
 /// result0 = its brand.
 pub const FS_OP_CLONE_SESSION: u64 = 17;
-/// Offset flag for both clone operations. View `/system/posix` as `/`
+/// The folder of the POSIX runtime: `/` of the programs that ask for it.
+pub const FS_POSIX_ROOT: &str = "/system/posix";
+
+/// Offset flag for both clone operations. View [`FS_POSIX_ROOT`] as `/`
 /// and bind the source session's `/home` at `/home` in the clone.
 pub const FS_CLONE_POSIX: u64 = 1;
 /// Clone live file handles with their existing numbers for a forked process.
@@ -804,7 +807,10 @@ pub fn valid_media_name(name: &str) -> bool {
         && name.len() <= 64
         && !name.contains(':')
         && !name.chars().any(char::is_control)
-        && !matches!(name, "dev" | "proc" | "system" | "drv" | "lib" | "tmp" | "home" | "etc")
+        && !matches!(
+            name,
+            "dev" | "proc" | "system" | "releases" | "state" | "apps" | "drv" | "lib" | "tmp" | "home" | "etc"
+        )
 }
 
 /// The node was written (a file subscription's own body).

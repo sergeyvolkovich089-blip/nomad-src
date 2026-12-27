@@ -104,6 +104,7 @@ class Build:
         if SETTINGS.is_file():
             self.settings |= json.loads(SETTINGS.read_text())
         self.parts = tomllib.loads((BUILD / "components.toml").read_text())
+        self.release = tomllib.loads((BUILD / "release.toml").read_text())["number"]
         self.zig = toolchain.zig(download=False)
         self.lib_dir = toolchain.zig_lib_dir(self.zig)
         # Files whose change means another graph.
@@ -626,14 +627,19 @@ class Build:
             inputs += [file for _, _, file in served]
             if guid:
                 words += ["--str", f"fs.root.guid={guid}"]
-                inputs.append(guid)
+                texts = [*texts, self.written(out / "release.txt", f"u64 fs.release {self.release}\n")]
+                inputs += [guid, texts[-1]]
         return self.make(target, "facts", [target, *words, *texts], inputs)
 
     def root(self, name, profile):
-        """The root volume's tree: (its stamp, the files it holds)."""
+        """The root volume's tree: (its stamp, the files it holds). What the
+        profile puts under `system` is one release, `/releases/<n>`: srv-fs
+        shows it as `/system`, and no program can write there."""
         about, out = profile["root"], OUT / name
         files, dirs = dict(about.get("files", {})), [*about.get("dirs", ())]
-        dirs += ["system/binaries", "system/drv"]
+        # `state`: what the system's servers keep between releases. They
+        # cannot make their folders in it, srv-fs guards the names.
+        dirs += ["system/binaries", "system/drv", "state/auth"]
         # Whole folders that are made outside the graph (build/compilers.py).
         for place, folder in about.get("trees", {}).items():
             if not (ROOT / folder).is_dir():
@@ -666,6 +672,11 @@ class Build:
             files |= self.port_data(port)
             for place, file, manifest in self.port_apps(port):
                 app(place, file, manifest)
+        def placed(path):
+            top, _, rest = path.partition("/")
+            return f"releases/{self.release}/{rest}" if top == "system" else path
+
+        dirs, files = [placed(d) for d in dirs], {placed(place): file for place, file in files.items()}
         plan = self.written(out / "root.json", json.dumps({"dirs": sorted(dirs), "files": files}, indent=1, sort_keys=True))
         held = [files[k] for k in sorted(files)]
         stamp = self.step(out / "root.stamp", "root-tree",

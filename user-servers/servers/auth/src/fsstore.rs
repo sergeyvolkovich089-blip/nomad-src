@@ -3,10 +3,10 @@
 //! holds the `auth` label; the store's directory carries that label,
 //! so no other session sees it.
 //!
-//! The layout: `/system/configs/auth/users.db`. Every `load` walks it
-//! again (creating the two directories and the file when they are
-//! missing, labeling `auth`); before the root volume is mounted `/` is
-//! the read-only boot image and the walk fails: no store yet.
+//! The layout: `/state/auth/users.db`. The volume brings the folder,
+//! srv-fs shows it to this session alone; every `load` opens it again
+//! (labeling it `auth`, creating a missing file). Before the root volume
+//! is mounted there is no `/state`: no store yet.
 
 extern crate alloc;
 
@@ -34,8 +34,8 @@ pub const FS_WINDOW_VA: u64 = 0x0000_0002_5001_0000;
 const PAGE: usize = 4096;
 const VOID: u64 = u64::MAX;
 
-/// The store's directory under `/system`, and its file.
-const DIRS: [&str; 2] = ["configs", "auth"];
+/// The store's directory and its file.
+const DIR: &[u8] = b"/state/auth\0";
 const FILE: &str = "users.db";
 /// The account log beside it.
 const LOG_FILE: &str = "accounts.log";
@@ -214,16 +214,10 @@ impl FsStore {
         self.ok(FS_OP_XSET, handle, fs::xattr_offset(0, label.len()), true).map(|_| ())
     }
 
-    /// The labeled directory, open: `/system/configs/auth`.
+    /// The labeled directory, open.
     fn store_dir(&mut self) -> Result<u64, u64> {
-        let path = b"/system\0";
-        self.scratch()[..path.len()].copy_from_slice(path);
-        let mut dir = self.ok(FS_OP_OPEN_BUF, 0, 0, true)?;
-        for name in DIRS {
-            let next = self.walk_or_create_dir(dir, name);
-            self.close(dir);
-            dir = next?;
-        }
+        self.scratch()[..DIR.len()].copy_from_slice(DIR);
+        let dir = self.ok(FS_OP_OPEN_BUF, 0, 0, true)?;
         // Every open re-labels (an older store, a label lost to a copy).
         if let Err(e) = self.label(dir, fs::FS_AUTH_LABEL.as_bytes()) {
             self.close(dir);
