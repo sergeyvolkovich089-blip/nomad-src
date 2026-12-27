@@ -25,7 +25,7 @@ commands = [
     "dlt", "vers", "keepv", "trash", "undel", "purge", "hist",
 ]
 
-# user-servers/ports/<name>/recipe.toml
+# ports/<name>/recipe.toml
 ports = ["nethack", "lynx", "jove", "gnu-hello"]
 
 [facts]

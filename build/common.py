@@ -11,7 +11,7 @@ PROFILES = ROOT / "profiles"
 KERNEL = ROOT / "kernel"
 BOOTLOADER = KERNEL / "bootloader"
 USER = ROOT / "user-servers"
-PORTS = USER / "ports"
+PORTS = ROOT / "ports"
 OUT = ROOT / "out"
 # Shared by all profiles: compiler output does not depend on the profile.
 COMMON = OUT / "common"

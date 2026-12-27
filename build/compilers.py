@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""clang and lld that run on Nomad (user-servers/compilers/README.md).
+"""clang and lld that run on Nomad (ports/compilers/README.md).
 
 LLVM is thousands of files: it has a build folder of its own, out/llvm,
 which stays between runs, and is no part of the images' graph. The source
@@ -16,9 +16,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch
 import toolchain
-from common import COMMON, OUT, USER, BuildError, clean_env, sha256, write_if_changed
+from common import COMMON, OUT, PORTS, BuildError, clean_env, sha256, write_if_changed
 
-HERE = USER / "compilers"
+HERE = PORTS / "compilers"
 PLACE = OUT / "llvm"
 SOURCE = PLACE / "src"
 SDK = COMMON / "sdk"

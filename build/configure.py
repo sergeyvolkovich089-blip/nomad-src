@@ -2,7 +2,7 @@
 """Writes out/build.ninja: one graph for every profile.
 
 The inputs are data: profiles/*.toml (what an image holds),
-build/components.toml (what the parts are made of), user-servers/ports/
+build/components.toml (what the parts are made of), ports/
 */recipe.toml, build/versions.toml, and out/settings.json (the switches
 of scripts/build.py). cargo and zig keep their own dependency graphs: the
 graph runs them every time and goes on only from outputs that changed.

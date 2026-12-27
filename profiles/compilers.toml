@@ -5,7 +5,7 @@ commands = ["big-smoke", "free", "head", "tail", "logread", "stat"]
 
 [root]
 size_mib = 768
-# Made apart: python3 build/compilers.py (user-servers/compilers/README.md).
+# Made apart: python3 build/compilers.py (ports/compilers/README.md).
 trees = { "home/sergey/sdk" = "out/llvm/stage" }
 
 # One of the system's own programs, to be built by the system itself.

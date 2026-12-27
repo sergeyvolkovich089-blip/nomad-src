@@ -1,4 +1,4 @@
-"""Port recipes: user-servers/ports/<name>/recipe.toml (format: ports/README.md)."""
+"""Port recipes: ports/<name>/recipe.toml (format: ports/README.md)."""
 
 import filecmp
 import os

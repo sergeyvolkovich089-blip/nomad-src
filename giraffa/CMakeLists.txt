@@ -18,7 +18,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(GiraffaHelpers)
 
 # Где лежат исходники чужих библиотек, которых нет в этом дереве. В Nomad их
-# скачивает сборка: версии закреплены в user-servers/ports/giraffa/recipe.toml.
+# скачивает сборка: версии закреплены в ports/giraffa/recipe.toml.
 set(GIRAFFA_EXTERN_DIR "${CMAKE_SOURCE_DIR}/extern" CACHE PATH "Sources of the third-party libraries")
 if(NOT EXISTS "${GIRAFFA_EXTERN_DIR}/harfbuzz/CMakeLists.txt")
     message(FATAL_ERROR "No third-party sources in GIRAFFA_EXTERN_DIR (${GIRAFFA_EXTERN_DIR}): see tools/ci.sh")

@@ -6,7 +6,7 @@
 
 ## Сборка
 
-Рабочий стол — порт `giraffa` ([recipe.toml](../user-servers/ports/giraffa/recipe.toml)). Он попадает в профиль `desktop`, отдельно его собирает эта команда:
+Рабочий стол — порт `giraffa` ([recipe.toml](../ports/giraffa/recipe.toml)). Он попадает в профиль `desktop`, отдельно его собирает эта команда:
 
 ```sh
 python3 scripts/build.py port giraffa

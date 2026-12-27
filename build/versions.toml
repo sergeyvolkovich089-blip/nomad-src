@@ -1,5 +1,5 @@
 # Everything the build takes from outside the tree, pinned.
-# Ports pin their own sources in user-servers/ports/<name>/recipe.toml;
+# Ports pin their own sources in ports/<name>/recipe.toml;
 # crates are pinned by the Cargo.lock files (cargo runs with --locked).
 
 [rust]

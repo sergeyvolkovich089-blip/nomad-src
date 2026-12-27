@@ -37,7 +37,7 @@ python3 scripts/build.py clean                   # удалить out/
 | `profiles/*.toml` | состав образов |
 | `build/components.toml` | из чего сделаны программы, драйверы и команды |
 | `build/versions.toml`, `rust-toolchain.toml` | закреплённые версии и контрольные суммы |
-| `user-servers/ports/*/recipe.toml` | [рецепты портов](../user-servers/ports/README.md) |
+| `ports/*/recipe.toml` | [рецепты портов](../ports/README.md) |
 | `build/*.py` | составление графа и его шаги |
 | `out/<профиль>/` | образы профиля, `boot.plan`, дерево корневого тома `root/`, журналы QEMU |
 | `out/sdk/` | SDK целиком |
@@ -138,7 +138,7 @@ sudo python3 scripts/install.py write --profile installed --boot-only    # ра�
 `python3 scripts/debug.py run --profile full --usb-kbd --usb-disk out/full/usb.img`.
 Дополнительный файл-образ для VirtIO Block передаётся через `--virtio-disk`.
 
-В USB-образы профилей `console` и `full` входит текстовый редактор [Jove](../user-servers/ports/jove/README.md). Для сборки порта нужен `nroff` из пакета groff. После входа в Nomad запустите `jove имя-файла`.
+В USB-образы профилей `console` и `full` входит текстовый редактор [Jove](../ports/jove/README.md). Для сборки порта нужен `nroff` из пакета groff. После входа в Nomad запустите `jove имя-файла`.
 
 Команда `part list [VOLUME]` показывает тома носителя через srv-fs.
 `mount SOURCE TARGET` и `umount TARGET` в nsh работают с привязками каталогов
