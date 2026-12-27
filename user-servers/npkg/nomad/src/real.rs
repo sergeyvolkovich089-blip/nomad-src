@@ -224,6 +224,8 @@ pub fn now_1601_ns() -> Option<u64> {
 /// The effects of `srv-pkg`'s front on what its clients convey.
 pub struct NomadServerIo {
     pub own: Own,
+    /// Our own sender to `srv-fs`.
+    pub fs: u64,
 }
 
 impl NomadServerIo {
@@ -275,6 +277,12 @@ impl ServerIo for NomadServerIo {
             CapKind::Owned => cap::cap_destroy_owned(handle_of(cap)),
             CapKind::Ref => cap::cap_destroy(handle_of(cap)),
         };
+    }
+
+    fn is_fs(&mut self, cap: u64) -> bool {
+        // The same channel, whatever the badges.
+        let same = cap::cap_same(handle_of(cap), kind_of(cap), handle_of(self.fs), kind_of(self.fs));
+        matches!(same, SysResult::Ok(1))
     }
 
     fn send_word(&mut self, cap: u64, word: u64) -> Sent {

@@ -68,5 +68,5 @@ pub fn unsupported_err() -> io::Error {
 }
 
 pub fn abort_internal() -> ! {
-    nomad_rt::exit_process(134)
+    nomad_rt::abort()
 }

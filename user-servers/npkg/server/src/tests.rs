@@ -81,6 +81,9 @@ impl ServerIo for Io {
     fn drop_cap(&mut self, cap: u64) {
         self.dropped.push(cap);
     }
+    fn is_fs(&mut self, cap: u64) -> bool {
+        cap == FS
+    }
     fn send_word(&mut self, _: u64, word: u64) -> Sent {
         self.words.push(word);
         Sent::Yes
@@ -418,6 +421,27 @@ fn what_reads_waits_for_what_changes_and_nobody_fills_the_queue() {
 }
 
 #[test]
+fn a_client_cannot_make_the_list_grow() {
+    let mut b = Bench::new();
+    let running = b.install(&[theme("dark")]);
+    for _ in 0..100 {
+        let [status, job, _] = b.ask(VIEWER, PKG_OP_AUDIT, 0, 0);
+        assert_eq!(status, PKG_OK);
+        assert_eq!(b.ask(VIEWER, PKG_OP_JOB_CANCEL, job, 0)[0], PKG_OK);
+    }
+    assert_eq!(b.front.jobs.iter().count(), 1 + 8);
+    for pid in 100..200 {
+        let badge = app_badge(pid, false);
+        let job = b.ask(badge, PKG_OP_AUDIT, 0, 0)[1];
+        assert_eq!(b.ask(badge, PKG_OP_JOB_CANCEL, job, 0)[0], PKG_OK);
+    }
+    assert_eq!(b.front.jobs.iter().count(), 1 + 32);
+    // The oldest number, and yet the last to end.
+    b.work();
+    assert_eq!(b.state(running), PKG_STATE_DONE);
+}
+
+#[test]
 fn a_long_list_goes_over_pages() {
     let mut b = Bench::new();
     for part in 0..2 {
@@ -450,6 +474,10 @@ fn a_long_list_goes_over_pages() {
 fn a_client_that_leaves_takes_along_only_what_was_its_own() {
     let mut b = Bench::new();
     assert_eq!(b.ask(ADMIN, PKG_OP_INSPECT, 100, 0)[0], PKG_E_NO_FS);
+    // A channel where nobody answers would hold the worker for ever.
+    assert_eq!(b.ask_to(VIEWER, PKG_OP_ATTACH_FS, [0, 0], NOTIFY, None).unwrap()[0], PKG_E_BAD_FRAME);
+    assert_eq!(b.ask(VIEWER, PKG_OP_INSPECT, 100, 0)[0], PKG_E_NO_FS);
+    assert_eq!(core::mem::take(&mut b.front.io.dropped), [NOTIFY]);
     let job = b.install(&[theme("dark")]);
     let audit = b.ask(ADMIN, PKG_OP_AUDIT, 0, 0)[1];
     let [_, txn, _] = b.ask(ADMIN, PKG_OP_TXN_BEGIN, 0, 0);

@@ -2,6 +2,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use pkgabi::*;
 
@@ -13,6 +14,7 @@ const OPEN_READING_MAX: usize = 16;
 const OPEN_PER_CLIENT: usize = 4;
 /// Jobs that are over and still known.
 const HISTORY: usize = 32;
+const HISTORY_PER_CLIENT: usize = 8;
 
 /// The owner of the jobs the server gives itself.
 pub(crate) const NOBODY: u64 = 0;
@@ -64,7 +66,10 @@ impl Job {
 }
 
 pub(crate) struct Jobs {
+    /// By number.
     list: VecDeque<Job>,
+    /// Those that are over, `(id, owner)`, in the order they ended.
+    past: Vec<(u64, u64)>,
     next: u64,
 }
 
@@ -72,7 +77,7 @@ impl Jobs {
     /// `epoch` differs between two lives of the server: a number from an
     /// earlier one names nothing.
     pub fn new(epoch: u32) -> Self {
-        Self { list: VecDeque::new(), next: u64::from(epoch) << 32 | 1 }
+        Self { list: VecDeque::new(), past: Vec::new(), next: u64::from(epoch) << 32 | 1 }
     }
 
     /// Whether `owner` may add a job.
@@ -144,11 +149,19 @@ impl Jobs {
         self.list.iter().any(|j| j.fs == fs)
     }
 
-    pub fn forget_old(&mut self) {
-        while self.list.iter().filter(|j| j.over()).count() > HISTORY {
-            if let Some(at) = self.list.iter().position(Job::over) {
-                self.list.remove(at);
-            }
+    /// The job `id` has just ended. Too many that ended before it: forgets the
+    /// first of its own client, or of all.
+    pub fn ended(&mut self, id: u64) {
+        let Some(owner) = self.get(id).map(|j| j.owner) else { return };
+        self.past.push((id, owner));
+        let first = if self.past.iter().filter(|(_, other)| *other == owner).count() > HISTORY_PER_CLIENT {
+            self.past.iter().position(|(_, other)| *other == owner)
+        } else {
+            (self.past.len() > HISTORY).then_some(0)
+        };
+        if let Some(at) = first {
+            let (old, _) = self.past.remove(at);
+            self.list.retain(|j| j.id != old);
         }
     }
 }

@@ -1,7 +1,7 @@
 //! `npkg`: the command.
 //!
 //! A client of `srv-pkg` like any store: it opens the archives with its own
-//! rights, and what it asks for goes on without it once it is a job.
+//! rights. Once the server has read them, the job goes on without it.
 
 #![feature(nomad_ext, rustc_private)]
 
@@ -133,7 +133,9 @@ fn bind_libraries(dir: &str) -> Result<(), u64> {
 }
 
 fn run(pkg: &mut NomadPkg, program: &str, args: &[&str]) -> Result<u8, String> {
-    // An installation may be putting another version in its place.
+    // An installation may be putting another version in its place: before the
+    // answer (BUSY), or between the answer and the start (not found, once).
+    let mut missed = false;
     for _ in 0..200 {
         match pkg.prepare_run(program) {
             Err(PkgError::Status(PKG_E_BUSY)) => {}
@@ -146,7 +148,7 @@ fn run(pkg: &mut NomadPkg, program: &str, args: &[&str]) -> Result<u8, String> {
                     Err(status) => return Err(format!("{program}: its libraries: srv-fs: status {status}")),
                 };
                 match status {
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound && !missed => missed = true,
                     Err(e) => return Err(format!("{program}: {e}")),
                     Ok(status) => return Ok(status.code().map_or(1, |code| code as u8)),
                 }

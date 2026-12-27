@@ -383,6 +383,9 @@ impl ServerIo for Io {
         Ok(())
     }
     fn drop_cap(&mut self, _cap: u64) {}
+    fn is_fs(&mut self, cap: u64) -> bool {
+        cap == CLIENT_BRAND
+    }
     fn send_word(&mut self, cap: u64, word: u64) -> Sent {
         self.sent.push((cap, word));
         Sent::Yes

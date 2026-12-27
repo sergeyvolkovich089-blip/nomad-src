@@ -92,12 +92,27 @@ pub fn exit_process(status: i32) -> ! {
     stdio::finish();
     if thread::is_spawned() {
         exec::exit(status);
-        // A program of the boot plan has no manager to ask, and TASK_EXIT
-        // would end this thread alone. A fault ends the program.
-        // SAFETY: `ud2` only faults.
-        unsafe { core::arch::asm!("ud2", options(noreturn, nomem, nostack)) }
+        // Nobody to ask, and TASK_EXIT would end this thread alone.
+        fault()
     }
     exit(status)
+}
+
+/// Ends the program as one that failed. Without a manager it is one of the
+/// boot plan: srv-init starts it again after a fault, and takes an exit for
+/// the program's own wish.
+pub fn abort() -> ! {
+    if exec::managed() {
+        exit_process(134)
+    }
+    stdio::finish();
+    fault()
+}
+
+/// Ends the program with all its threads.
+fn fault() -> ! {
+    // SAFETY: `ud2` only faults.
+    unsafe { core::arch::asm!("ud2", options(noreturn, nomem, nostack)) }
 }
 
 pub fn birth() -> Option<nomad::birth::Birth<'static>> {

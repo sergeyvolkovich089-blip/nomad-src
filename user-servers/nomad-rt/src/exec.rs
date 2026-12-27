@@ -170,6 +170,11 @@ fn with<T>(f: impl FnOnce(&mut Manager) -> Result<T, Error>) -> Result<T, Error>
     })
 }
 
+/// Whether this program has a manager to ask.
+pub(crate) fn managed() -> bool {
+    crate::tranche().is_some_and(|t| t.all(ROLE_SERVICE).any(|e| e.badge == PM_SERVICE_BRAND))
+}
+
 /// Asks the manager to end this program. Returns only if there is none
 /// to ask: a program of the boot plan.
 pub(crate) fn exit(status: i32) {

@@ -180,7 +180,7 @@ fn main() {
         SysResult::Err(_) => 0,
     };
     let lane = Channels { orders, outcomes };
-    let mut handler = PkgHandler { server: PkgServer::new(store, NomadServerIo { own }, lane, progress, epoch) };
+    let mut handler = PkgHandler { server: PkgServer::new(store, NomadServerIo { own, fs }, lane, progress, epoch) };
     let mut server = match ServerLoop::bind_conveyed(handle_of(door.handle), own.aspace) {
         Ok(server) => server,
         Err(e) => fail(&format!("loop: {e:?}"), 5),

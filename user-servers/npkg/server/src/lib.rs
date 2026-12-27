@@ -49,6 +49,9 @@ pub trait ServerIo {
     fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<usize, ()>;
     fn write_frame(&mut self, cap: u64, data: &[u8]) -> Result<(), ()>;
     fn drop_cap(&mut self, cap: u64);
+    /// Whether `cap` leads to the system's `srv-fs`. The worker waits for the
+    /// answer of whoever is behind it.
+    fn is_fs(&mut self, cap: u64) -> bool;
     fn send_word(&mut self, cap: u64, word: u64) -> Sent;
     fn now_ns(&self) -> Option<u64>;
 }
@@ -292,7 +295,7 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
         events.push(event_word(PKG_EVENT_JOB, outcome.job));
         events.into_iter().for_each(|event| self.tell(event));
         self.wake();
-        self.jobs.forget_old();
+        self.jobs.ended(outcome.job);
     }
 
     fn cancel(&mut self, id: u64) {
@@ -301,6 +304,8 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
             PKG_STATE_QUEUED => {
                 job.end(PKG_STATE_CANCELLED, PKG_E_CANCELLED);
                 self.tell(event_word(PKG_EVENT_JOB, id));
+                self.wake();
+                self.jobs.ended(id);
             }
             PKG_STATE_RUNNING => self.progress.cancel(id),
             _ => {}
@@ -347,7 +352,7 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
     // -- what a client brings --------------------------------------------------
 
     fn attach_fs(&mut self, badge: u64, cap: u64) -> Reply {
-        if cap == VOID_CAP {
+        if cap == VOID_CAP || !self.io.is_fs(cap) {
             return Err(PKG_E_BAD_FRAME);
         }
         self.doors.iter_mut().filter(|d| d.badge == badge).for_each(|d| d.left = true);
