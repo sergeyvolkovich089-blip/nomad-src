@@ -177,7 +177,7 @@
 /// v17: `LAUNCH_DESKTOP`; the `wayland` grant is the door of the desktop
 /// the app runs in. v18 (2026-12-26): the launch attributes `SCOPE_READ`
 /// and `SCOPE_FULL`, a child that sees only the directories named.
-pub const PM_VERSION: u64 = 18;
+pub const PM_VERSION: u64 = 19;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -417,6 +417,12 @@ pub const PM_OP_ARGV_RESET: u64 = 39;
 /// grant of every program that descends from it is a sender of that door.
 /// It takes half of the purse, for itself and for all it starts.
 pub const PM_OP_LAUNCH_DESKTOP: u64 = 40;
+/// `EXIT` (v19): the calling app ends with the code `arg` (its low
+/// byte), all its threads with it. For a thread that is not the main
+/// one: the kernel's `TASK_EXIT` ends that thread alone, and the
+/// manager hears only of the main one. Its caller is gone before the
+/// reply.
+pub const PM_OP_EXIT: u64 = 41;
 /// Objects the manager keeps at most.
 pub const PM_MEMFDS_MAX: usize = 1024;
 /// Objects one app holds at most.
@@ -681,10 +687,9 @@ pub const PM_BRAND_DEATH: u64 = u32::from_le_bytes(*b"pmex") as u64;
 // The process words' constants (the v2 round)
 // ---------------------------------------------------------------------------
 
-/// The birth blob's budget (the argv/envp/fd-map conveyor's page —
-/// one frame bakes whole; argv+envp+fd rows of a real spawn fit with
-/// room to spare, the budget's own word).
-pub const PM_ARGV_MAX: usize = 2048;
+/// The birth blob's budget: argv, the environment and the fd-map
+/// together. cargo hands rustc some KiB of both.
+pub const PM_ARGV_MAX: usize = 64 * 1024;
 
 /// The first pid the manager hands out (v5). Pids are the manager's
 /// own counter — the **identity lives in the manager, not in a
@@ -1111,6 +1116,7 @@ impl Request {
                 | PM_OP_MEMFD_PASS
                 | PM_OP_ARGV_RESET
                 | PM_OP_LAUNCH_DESKTOP
+                | PM_OP_EXIT
         )
     }
 }
@@ -1272,11 +1278,12 @@ mod tests {
         assert_eq!(PM_E_NO_TASK, 9);
         assert_eq!(PM_E_ARGS, 11);
         assert_eq!(PM_E_BAD_FRAME, 12, "the AUTHORIZE frame’s refusal");
-        assert_eq!(PM_ARGV_MAX, 2048);
+        assert_eq!(PM_ARGV_MAX, 64 * 1024);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 18, "a child scoped to directories");
+        assert_eq!(PM_VERSION, 19, "a program ended by any of its threads");
         assert_eq!(PM_OP_LAUNCH_DESKTOP, 40);
+        assert_eq!(PM_OP_EXIT, 41);
         let (a, b) = memfd_map_words(0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000);
         assert_eq!(memfd_map_unpack(a, b), (0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000));
         assert_eq!(PM_OP_SOCK_PASS, 32, "31 is kept for the plugin gate");

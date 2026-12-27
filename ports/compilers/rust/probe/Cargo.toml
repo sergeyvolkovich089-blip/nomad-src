@@ -1,0 +1,12 @@
+[package]
+name = "rust-cxx-smoke"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+nomad-c = { path = "../nomad-c" }
+
+[profile.release]
+panic = "abort"
+
+[workspace]

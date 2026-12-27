@@ -495,7 +495,8 @@ pub struct Vfs {
     /// after the first (see `readdir`). One entry: listings are walked
     /// page after page by one client at a time in practice.
     listing: core::cell::RefCell<Option<(ListingKey, Vec<Entry>)>>,
-    /// The advisory locks (v12), keyed by node, owned by session brand.
+    /// The advisory locks (v12), keyed by node, owned by a session or, since
+    /// v15, by one handle.
     locks: crate::locks::LockTable,
 }
 
@@ -1505,9 +1506,8 @@ impl Vfs {
         self.watches.retain(|&(b, _), _| b != brand);
         if let Some(source) = session.pending_lock_move.filter(|source| self.sessions.contains_key(source)) {
             self.locks.move_owner(brand, source, |_| true);
-        } else {
-            self.locks.drop_owner(brand);
         }
+        self.locks.drop_session(brand);
         true
     }
 
@@ -1524,9 +1524,8 @@ impl Vfs {
         self.watches.retain(|&(owner, _), _| owner != brand);
         if let Some(source) = source.filter(|source| self.sessions.contains_key(source)) {
             self.locks.move_owner(brand, source, |_| true);
-        } else {
-            self.locks.drop_owner(brand);
         }
+        self.locks.drop_session(brand);
         let _ = self.mint_root(brand);
     }
 
@@ -1675,6 +1674,7 @@ impl Vfs {
             session.charge -= cost;
             (fid, cost)
         };
+        self.locks.drop_handle(brand, handle);
         self.handle_spent = self.handle_spent.saturating_sub(cost);
         self.unref_node(fid.backend, fid.node);
         Ok(())
@@ -2932,14 +2932,20 @@ impl Vfs {
     /// already holds. The number taken in `target` refuses `BUSY`.
     /// `LOCK` (v12): the advisory lock word on the handle's node. A
     /// shared lock needs the session's read right, an exclusive one its
-    /// write right. GET answers the first other owner's lock in the way
+    /// write right. The owner is the session or, since v15, the handle.
+    /// GET answers the first other owner's lock in the way
     /// (`kind` = [`fs::FS_LOCK_UNLOCK`]: none).
     pub fn lock(&mut self, brand: u64, handle: u64, rec: &fs::LockRec) -> Result<fs::LockRec, u64> {
-        use crate::locks::LockRefusal;
+        use crate::locks::{LockRefusal, Owner};
         let fid = self.fid(brand, handle)?;
         let key = (fid.backend, fid.node);
         let rights = self.session(brand)?.rights & fid.rights;
-        if rec.owner_kind != fs::FS_LOCK_OWNER_SESSION || rec.start > rec.end {
+        let owner = match rec.owner_kind {
+            fs::FS_LOCK_OWNER_SESSION => Owner::from(brand),
+            fs::FS_LOCK_OWNER_HANDLE => Owner { brand, handle: Some(handle) },
+            _ => return Err(FS_E_BAD_PATH),
+        };
+        if rec.start > rec.end {
             return Err(FS_E_BAD_PATH);
         }
         let kind = match rec.kind {
@@ -2967,11 +2973,11 @@ impl Vfs {
                 if let Some(session) = self.sessions.get_mut(&brand) {
                     session.pending_lock_move = None;
                 }
-                self.locks.set(key, brand, rec.pid, rec.start, rec.end, kind).map_err(refusal)?;
+                self.locks.set(key, owner, rec.pid, rec.start, rec.end, kind).map_err(refusal)?;
             }
             fs::FS_LOCK_GET => {
                 let Some(exclusive) = kind else { return Err(FS_E_BAD_PATH) };
-                match self.locks.conflict(key, brand, rec.start, rec.end, exclusive) {
+                match self.locks.conflict(key, owner, rec.start, rec.end, exclusive) {
                     Some(l) => {
                         out.kind = if l.exclusive { fs::FS_LOCK_EXCLUSIVE } else { fs::FS_LOCK_SHARED };
                         out.start = l.start;
@@ -2985,7 +2991,7 @@ impl Vfs {
                 if let Some(session) = self.sessions.get_mut(&brand) {
                     session.pending_lock_move = None;
                 }
-                self.locks.unlock_all(key, brand);
+                self.locks.unlock_all(key, owner);
                 out.pid = self.locks.held_by(brand) as u64;
             }
             _ => return Err(FS_E_BAD_PATH),

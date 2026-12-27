@@ -40,6 +40,19 @@ fn files() -> std::io::Result<()> {
     assert_eq!(f.metadata()?.len(), 5000);
     drop(duplicate);
     drop(f);
+    // A lock is the open file's: it keeps out another one here too.
+    let (one, two) = (File::open(&path)?, File::open(&path)?);
+    one.lock()?;
+    assert!(matches!(two.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(one);
+    });
+    two.lock()?;
+    two.unlock()?;
+    holder.join().unwrap();
+    File::open(&path)?.try_lock_shared()?;
+    drop(two);
     OpenOptions::new()
         .append(true)
         .open(&path)?
@@ -53,6 +66,8 @@ fn files() -> std::io::Result<()> {
         Some(moved.as_str())
     );
     assert_eq!(fs::read_dir(root)?.count(), 2);
+    assert!(std::path::Path::new(&moved).is_absolute());
+    assert!(std::path::Path::new("sub/file").is_relative());
     let cwd = std::env::current_dir()?;
     std::env::set_current_dir(format!("{root}/sub"))?;
     assert_eq!(std::env::current_dir()?, std::path::PathBuf::from(format!("{root}/sub")));

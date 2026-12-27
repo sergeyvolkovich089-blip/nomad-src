@@ -80,10 +80,11 @@ def prepare(library, destination):
                  '    target_os = "motor" => {')
     replace_once(sys / "exit.rs", '        target_os = "motor" => moto_rt::process::exit(code),',
                  '        target_os = "motor" => moto_rt::process::exit(code),\n'
-                 '        target_os = "nomad" => nomad_rt::exit(code),')
+                 '        target_os = "nomad" => nomad_rt::exit_process(code),')
     replace_once(sys / "thread_local/mod.rs", '        target_os = "solid_asp3" => {\n            mod solid;',
                  '        target_os = "nomad" => {\n            pub(crate) fn enable() {}\n        }\n'
                  '        target_os = "solid_asp3" => {\n            mod solid;')
+    replace_once(sys / "path/unix.rs", 'target_os = "motor"', 'target_os = "motor", target_os = "nomad"')
     # Reuse the pinned std command builder, including its env bookkeeping.
     # Only the platform-dependent process methods are replaced.
     proc = sys / "process/nomad.rs"
@@ -185,7 +186,19 @@ def staged(library, parent):
     return source
 
 
-def build(args, core_only=False, sysroot=None):
+# The compiled std comes in three kinds.
+KINDS = {
+    "sdk": [],  # for programs built by nomad-cargo
+    # For a program with C++ in it (ports/compilers/rust): crt1.o starts it, and
+    # libc.a has what std then leaves out, mem* too.
+    "crt": ["--cfg", "nomad_crt"],
+    # For the rustc that runs on Nomad: a library remembers the name of its
+    # target, and there it is a built-in one, not a file.
+    "native": ["-Zunstable-options"],
+}
+
+
+def build(args, core_only=False, sysroot=None, kind="sdk"):
     parent = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "out/common/cargo/user"))
     parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -213,9 +226,14 @@ def build(args, core_only=False, sysroot=None):
     remap = [f"--remap-path-prefix={old}={new}" for old, new in (
         (REPOSITORY, "/nomad"), (source, "/rust"), (os.environ.get("CARGO_HOME", Path.home() / ".cargo"), "/cargo"))]
     # Bitcode lets a program with `lto` take std in.
-    env["RUSTFLAGS"] = " ".join(["-Cembed-bitcode=yes", *remap])
+    env["RUSTFLAGS"] = " ".join(["-Cembed-bitcode=yes", *remap, *KINDS[kind]])
+    if kind == "crt":
+        command.remove("-Zbuild-std-features=compiler-builtins-mem")
+    elif kind == "native":
+        command[command.index("--target") + 1] = "x86_64-unknown-nomad"
+        env["RUST_TARGET_PATH"] = str(HERE.parent)
     # Other flags, other libraries: beside those of the programs.
-    env["CARGO_TARGET_DIR"] = str(parent / "sdk-std")
+    env["CARGO_TARGET_DIR"] = str(parent / f"{kind}-std")
     command.append("--message-format=json-render-diagnostics")
     done = subprocess.run(command, env=env, stdout=subprocess.PIPE, text=True)
     if done.returncode:
@@ -243,8 +261,9 @@ def build(args, core_only=False, sysroot=None):
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[:1] == ["--sysroot"]:
-        # The compiled std by itself, for the SDK.
+        # The compiled std by itself: --sysroot DIR [KIND].
         smoke = str(HERE / "smoke/Cargo.toml")
-        sys.exit(build(["--manifest-path", smoke, "--bin", "rust-std-smoke", "--release"], sysroot=Path(args[1])))
+        sys.exit(build(["--manifest-path", smoke, "--bin", "rust-std-smoke", "--release"], sysroot=Path(args[1]),
+                       kind=args[2] if len(args) > 2 else "sdk"))
     core_only = args[:1] == ["--core"]
     sys.exit(build(args[1:] if core_only else args, core_only))

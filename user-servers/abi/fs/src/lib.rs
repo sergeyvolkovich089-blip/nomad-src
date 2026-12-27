@@ -322,7 +322,8 @@ pub const FS_OP_GIVE: u64 = 205;
 /// request frame holds one [`LockRec`]; `GET` writes the answer back
 /// into it. Locks belong to the session (POSIX `fcntl` record locks:
 /// the process); they never ride a CLOSE, only `UNLOCK_ALL`, the
-/// session's end, or the node's last open reference.
+/// session's end, or the node's last open reference. Or they belong to
+/// the handle (v15) and end with it.
 pub const FS_OP_LOCK: u64 = 206;
 /// `LOCK_MOVE` (v12): the caller's locks become the session's whose
 /// brand is `offset` (one cloned from the caller): an `execve` keeps
@@ -359,8 +360,12 @@ pub const FS_LOCK_EXCLUSIVE: u32 = 1;
 /// [`LockRec::kind`]: none (POSIX `F_UNLCK`).
 pub const FS_LOCK_UNLOCK: u32 = 2;
 /// [`LockRec::owner_kind`]: the session (POSIX `fcntl` record locks).
-/// Other kinds (`flock`'s open description) are refused for now.
 pub const FS_LOCK_OWNER_SESSION: u32 = 0;
+/// [`LockRec::owner_kind`]: the handle the word came on (v15; Rust's
+/// `File::lock`). Two handles exclude each other within one program too.
+/// `LOCK_MOVE` leaves such a lock where it is. Not yet `flock`, whose
+/// owner is shared with a `fork` child.
+pub const FS_LOCK_OWNER_HANDLE: u32 = 1;
 /// A [`LockRec`]'s bytes.
 pub const FS_LOCK_REC_FIXED: usize = 40;
 
@@ -2198,8 +2203,8 @@ mod tests {
         // v12 adds the advisory locks (LOCK 206, LOCK_MOVE 207,
         // statuses 21-22).
         // v13 adds the scoped clones (SCOPE_READ 210, SCOPE_FULL 211), v14
-        // the history plane.
-        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (14, 195));
+        // the history plane, v15 the locks of one handle.
+        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (15, 195));
         assert_eq!((FS_OP_SCOPE_READ, FS_OP_SCOPE_FULL), (210, 211));
         assert_eq!((FS_OP_LOCK, FS_OP_LOCK_MOVE, FS_E_LOCKED, FS_E_NOLCK), (206, 207, 21, 22));
         let rec = LockRec { cmd: 1, kind: 1, owner_kind: 0, start: 5, end: u64::MAX, pid: 9 };

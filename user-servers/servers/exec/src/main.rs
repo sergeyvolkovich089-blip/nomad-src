@@ -89,9 +89,8 @@ const IMAGE_SPAN_BASE: u64 = 0x0000_6200_0000_0000;
 const LOAD_COPY_WINDOW: u64 = 0x0000_6300_0000_0000;
 /// The tranche bake's copy window: one page (map, write, unmap).
 const TRANCHE_COPY_WINDOW: u64 = 0x0000_6400_0000_0000;
-/// The birth blob's copy window (the argv bake's own page — the same
-/// one-page discipline, a distinct span so a bake and a tranche bake
-/// never share a window mid-launch).
+/// The birth blob's copy window (a span of its own, so that a bake and a
+/// tranche bake never share a window mid-launch).
 const ARGV_COPY_WINDOW: u64 = 0x0000_6600_0000_0000;
 /// Manifest library pins page copy window (one page, mapped RO into the child).
 const LIB_PINS_COPY_WINDOW: u64 = 0x0000_6900_0000_0000;
@@ -497,7 +496,7 @@ impl RealSeam {
         tranche::encode(&mut page, entries).ok_or(gap::TRANCHE)?;
         self.bake_into_child(
             nomad::caps::handle_of(proc), TRANCHE_COPY_WINDOW,
-            layout::TRANCHE_VA, Rights::READ, &|dst| dst.copy_from_slice(&page),
+            layout::TRANCHE_VA, 4096, Rights::READ, &|dst| dst.copy_from_slice(&page),
         )
     }
 
@@ -531,6 +530,7 @@ impl RealSeam {
         child: CapHandle,
         window: u64,
         child_va: u64,
+        len: usize,
         rights: Rights,
         write: &dyn Fn(&mut [u8]),
     ) -> Result<(), u64> {
@@ -540,7 +540,7 @@ impl RealSeam {
             (child, CapKind::Owned),
             window as usize,
             child_va as usize,
-            4096,
+            len,
             rights,
             &mut |dst| write(dst),
         )
@@ -1102,7 +1102,7 @@ impl LaunchSeam for RealSeam {
     }
 
     fn argv_bake(&mut self, receiver: u64, blob: &[u8]) -> Result<(), u64> {
-        // W2's bake: one frame from the manager's own pool (the
+        // W2's bake: pages from the manager's own pool (the
         // conveyor is the manager's word, not the caller's purse),
         // the bytes through the copy window, the frame into the
         // child at the loader's ARGV_VA read-only, and the tranche
@@ -1111,13 +1111,14 @@ impl LaunchSeam for RealSeam {
         // bytes are OPAQUE to the manager: argv\0\0envp\0\0fd-map
         // rows, the fork marker inside envp — the child's birth
         // parses and strips it (libposix's environ module's word).
-        if blob.is_empty() || blob.len() > 4096 {
+        if blob.is_empty() || blob.len() > nomad::birth::MAX_BLOB {
             return Err(gap::ARGV);
         }
         let child = nomad::caps::handle_of(receiver as u64);
         let bytes = blob;
-        self.bake_into_child(child, ARGV_COPY_WINDOW, layout::ARGV_VA, Rights::READ, &move |dst: &mut [u8]| {
-            // The page is fresh and zeroed: only the live bytes move.
+        let len = blob.len().next_multiple_of(4096);
+        self.bake_into_child(child, ARGV_COPY_WINDOW, layout::ARGV_VA, len, Rights::READ, &move |dst: &mut [u8]| {
+            // The pages are fresh and zeroed: only the live bytes move.
             dst[..bytes.len()].copy_from_slice(bytes);
         })?;
         grant_log::push(grant_log::Entry {
@@ -1675,6 +1676,7 @@ impl LaunchSeam for RealSeam {
                     child,
                     LIB_PINS_COPY_WINDOW,
                     layout::LIB_PINS_VA,
+                    4096,
                     Rights::READ,
                     &|dst: &mut [u8]| dst[..pin_len].copy_from_slice(&pin_page[..pin_len]),
                 )

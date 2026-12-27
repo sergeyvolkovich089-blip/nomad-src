@@ -1,5 +1,6 @@
 //! Native process client: a supervised child is identified by its
 //! manager-issued PID within the parent session. No POSIX fd or fork ABI.
+extern crate alloc as heap;
 pub use permabi as wire;
 pub use nomad::birth::Stdio;
 use crate::{fs, lock::Lock, SysResult};
@@ -169,6 +170,16 @@ fn with<T>(f: impl FnOnce(&mut Manager) -> Result<T, Error>) -> Result<T, Error>
     })
 }
 
+/// Asks the manager to end this program. Returns only if there is none
+/// to ask: a program of the boot plan.
+pub(crate) fn exit(status: i32) {
+    if with(|m| m.call(PM_OP_EXIT, status as u8 as u64, 0, VOID)).is_ok() {
+        loop {
+            crate::thread::sleep(core::time::Duration::from_secs(1));
+        }
+    }
+}
+
 struct Handle(u64);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -190,7 +201,8 @@ pub fn spawn(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], 
     spawn_with_stdio(image, sidecar, args, env, cwd, [Stdio::Default; 3])
 }
 pub fn spawn_with_stdio(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], cwd: &str, streams: [Stdio; 3]) -> Result<u32, Error> {
-    let mut blob = [0; BIRTH_MAX];
+    // Too large for the stack of a small thread.
+    let mut blob = heap::vec![0; BIRTH_MAX];
     let n = nomad::birth::encode_with_stdio(args, env, cwd, streams, &mut blob).map_err(|e| match e {
         nomad::birth::Error::Bounds => Error::Bounds,
         nomad::birth::Error::Invalid => Error::Invalid,

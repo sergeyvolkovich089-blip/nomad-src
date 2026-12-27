@@ -16,7 +16,7 @@ impl Stdout {
 }
 impl Write for Stdout {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        nomad_rt::stdio::get(1).write(bytes).map_err(error)
+        nomad_rt::stdio::print(1, bytes).map_err(error)
     }
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
@@ -25,7 +25,7 @@ impl Stderr {
 }
 impl Write for Stderr {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        nomad_rt::stdio::get(2).write(bytes).map_err(error)
+        nomad_rt::stdio::print(2, bytes).map_err(error)
     }
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }

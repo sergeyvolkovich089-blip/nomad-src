@@ -255,6 +255,11 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         usize::try_from(oe.oid).map_err(|_| FsError::Io)
     }
 
+    /// The past is read only, wherever it lies.
+    fn writable(&self, node: NodeId) -> bool {
+        !self.read_only && node & VIEW_NODE == 0
+    }
+
     fn stat(&self, node: NodeId) -> Option<NodeStat> {
         let mut vol = self.vol.borrow_mut();
         if node & VIEW_NODE == 0 {
@@ -1793,6 +1798,8 @@ mod tests {
         b.remove(root, "tiny", 3).unwrap();
         let (view, twin) = (b.view(doc, "-1").unwrap(), b.view(doc, "-1").unwrap());
         assert!(view != twin && view & VIEW_NODE != 0);
+        let mode = |b: &HlfsBackend<_>, node| b.attr_row(node).unwrap().mode & 0o777;
+        assert_eq!([mode(&b, doc), mode(&b, root), mode(&b, view)], [0o644, 0o755, 0o444]);
         let mut out = [0; 4];
         assert_eq!(b.read(view, 0, &mut out), Ok(3));
         assert_eq!(&out[..3], b"one");
@@ -1806,6 +1813,7 @@ mod tests {
         assert!(b.view(doc, "-1").unwrap() > twin);
 
         b.read_only = true;
+        assert_eq!([mode(&b, doc), mode(&b, root)], [0o444, 0o555]);
         let gone = b.trash(root).unwrap()[0].id;
         assert_eq!(b.states(doc).unwrap().len(), 2);
         let ro = FsError::ReadOnly;

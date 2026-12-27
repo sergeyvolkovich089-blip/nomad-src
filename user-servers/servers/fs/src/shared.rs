@@ -274,6 +274,9 @@ impl FsBackend for SharedBackend {
     fn group_abort(&mut self) {
         self.0.lock().group_abort()
     }
+    fn writable(&self, node: NodeId) -> bool {
+        self.0.lock().writable(node)
+    }
     fn attr_row(&self, node: NodeId) -> Option<AttrRow> {
         self.0.lock().attr_row(node)
     }

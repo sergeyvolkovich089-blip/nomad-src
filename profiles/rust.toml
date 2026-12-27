@@ -1,0 +1,16 @@
+description = "консоль с компиляторами C, C++ и Rust, которые работают в самой системе"
+inherits = "compilers"
+
+[root]
+size_mib = 1024
+# Made apart: python3 build/rust.py (ports/compilers/README.md).
+trees = { "home/sergey/sdk" = "out/rustc/stage", "home/sergey/hello" = "ports/compilers/rust/example" }
+
+[root.files]
+"home/sergey/rust-cxx-smoke" = "out/rustc/probe/rust-cxx-smoke"
+"home/sergey/rust-cxx-smoke.mf" = "out/rustc/probe/rust-cxx-smoke.mf"
+# One of the system's own programs, to be built by the system itself.
+"home/sergey/rust-std-smoke.rs" = "user-servers/tools/toolchain/rust-std/smoke/main.rs"
+"home/sergey/rust-std-smoke.mf" = "out/common/files/rust-std-smoke.mf"
+# What cargo makes of ~/hello needs a manifest to be started.
+"home/sergey/hello/target/debug/hello.mf" = "out/common/files/rust-std-smoke.mf"

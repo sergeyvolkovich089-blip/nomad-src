@@ -8,7 +8,7 @@
 #include <ctime>
 
 extern "C" {
-uintptr_t __nomad_c_thread_spawn(void (*)(uintptr_t), uintptr_t);
+uintptr_t __nomad_c_thread_spawn_sized(void (*)(uintptr_t), uintptr_t, size_t);
 uintptr_t __nomad_c_thread_id(uintptr_t);
 int __nomad_c_thread_join(uintptr_t);
 void __nomad_c_thread_detach(uintptr_t);
@@ -60,6 +60,15 @@ extern "C" int __cxa_thread_atexit(void (*fn)(void*), void* value, void*) noexce
   auto* d=static_cast<Destructor*>(malloc(sizeof(Destructor)));
   if (!d) return -1;
   register_main(); *d={fn,value,dtors}; dtors=d; return 0;
+}
+// A thread that ends as one of std::thread's does: its thread_local objects
+// are destroyed. 0: no memory or no place for it.
+extern "C" uintptr_t __nomad_cxx_thread_spawn(void* (*fn)(void*), void* arg, size_t stack) {
+  auto* s=static_cast<Start*>(malloc(sizeof(Start))); if (!s) return 0;
+  *s={fn,arg};
+  auto t=__nomad_c_thread_spawn_sized(launch,reinterpret_cast<uintptr_t>(s),stack);
+  if (!t) free(s);
+  return t;
 }
 extern "C" int __nomad_cxx_unwind_lock(uint32_t* p) { lock(p); return 0; }
 extern "C" int __nomad_cxx_unwind_unlock(uint32_t* p) { unlock(p); return 0; }
@@ -129,9 +138,7 @@ int __libcpp_execute_once(__libcpp_exec_once_flag* p, void (*fn)()) {
   }
 }
 int __libcpp_thread_create(__libcpp_thread_t* t, void* (*fn)(void*), void* arg) {
-  auto* s=static_cast<Start*>(malloc(sizeof(Start))); if (!s) return ENOMEM;
-  *s={fn,arg}; *t=__nomad_c_thread_spawn(launch,reinterpret_cast<uintptr_t>(s));
-  if (!*t) { free(s); return EAGAIN; } return 0;
+  *t=__nomad_cxx_thread_spawn(fn,arg,2<<20); return *t ? 0 : EAGAIN;
 }
 __libcpp_thread_id __libcpp_thread_get_current_id() { return current(); }
 __libcpp_thread_id __libcpp_thread_get_id(const __libcpp_thread_t* t) { return *t ? __nomad_c_thread_id(*t) : 0; }

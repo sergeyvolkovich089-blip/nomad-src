@@ -214,9 +214,7 @@ pub struct ArgvStore {
     /// `LAUNCH_ATTR` (v10): the next launch's group words.
     attrs: LaunchAttrs,
     /// The blob bytes.
-    blob: [u8; PM_ARGV_MAX],
-    /// The blob's live length.
-    len: usize,
+    blob: alloc::vec::Vec<u8>,
 }
 
 impl ArgvStore {
@@ -226,8 +224,7 @@ impl ArgvStore {
             displace: None,
             withhold: 0,
             attrs: LaunchAttrs::NONE,
-            blob: [0; PM_ARGV_MAX],
-            len: 0,
+            blob: alloc::vec::Vec::new(),
         }
     }
 
@@ -238,15 +235,14 @@ impl ArgvStore {
     /// detail = the budget).
     pub fn append(&mut self, brand: u64, w0: u64, w1: u64) -> Result<usize, usize> {
         if !self.claim(brand) {
-            return Err(self.len as usize);
+            return Err(self.len());
         }
-        if self.len + 16 > PM_ARGV_MAX {
+        if self.len() + 16 > PM_ARGV_MAX || self.blob.try_reserve(16).is_err() {
             return Err(PM_ARGV_MAX);
         }
-        self.blob[self.len..self.len + 8].copy_from_slice(&w0.to_le_bytes());
-        self.blob[self.len + 8..self.len + 16].copy_from_slice(&w1.to_le_bytes());
-        self.len += 16;
-        Ok(self.len)
+        self.blob.extend_from_slice(&w0.to_le_bytes());
+        self.blob.extend_from_slice(&w1.to_le_bytes());
+        Ok(self.len())
     }
 
     /// Arms the respawn word: the NEXT launch of this brand displaces
@@ -360,41 +356,32 @@ impl ArgvStore {
 
     /// The store is `brand`'s: empty, or already its own.
     fn claim(&mut self, brand: u64) -> bool {
-        if self.len == 0 && self.displace.is_none() && self.withhold == 0 && self.attrs == LaunchAttrs::NONE {
+        if self.blob.is_empty() && self.displace.is_none() && self.withhold == 0 && self.attrs == LaunchAttrs::NONE {
             self.brand = brand;
         }
         self.brand == brand
     }
 
-    /// Takes the whole pending word — the blob (copied to the
-    /// caller's stack; the budget is one page), its length, and the
-    /// armed respawn. The store resets: a launch attempt, success or
-    /// refusal, consumes everything.
-    pub fn consume(&mut self, brand: u64) -> ([u8; PM_ARGV_MAX], usize, Option<u64>, u64) {
-        let (blob, len, displace, withhold, _) = self.consume_all(brand);
-        (blob, len, displace, withhold)
-    }
-
-    /// [`Self::consume`] with the v10 launch attributes.
-    pub fn consume_all(&mut self, brand: u64) -> ([u8; PM_ARGV_MAX], usize, Option<u64>, u64, LaunchAttrs) {
-        let mine = self.brand == brand;
-        let blob = self.blob;
-        let (len, displace, withhold, attrs) = (self.len, self.displace, self.withhold, self.attrs);
-        if !mine {
-            // Another brand's pending words are not this launch's: a
-            // launch never takes a stranger's argv, respawn or narrowing.
-            return ([0; PM_ARGV_MAX], 0, None, 0, LaunchAttrs::NONE);
+    /// Takes the whole pending word: the blob, the armed respawn, the
+    /// withheld rights and the attributes. The store resets: a launch
+    /// attempt, success or refusal, consumes everything. Another brand's
+    /// pending words stay: a launch never takes a stranger's argv,
+    /// respawn or narrowing.
+    pub fn consume(&mut self, brand: u64) -> (alloc::vec::Vec<u8>, Option<u64>, u64, LaunchAttrs) {
+        if self.brand != brand {
+            return (alloc::vec::Vec::new(), None, 0, LaunchAttrs::NONE);
         }
-        self.len = 0;
-        self.displace = None;
-        self.withhold = 0;
-        self.attrs = LaunchAttrs::NONE;
-        (blob, len, displace, withhold, attrs)
+        (
+            core::mem::take(&mut self.blob),
+            self.displace.take(),
+            core::mem::take(&mut self.withhold),
+            core::mem::replace(&mut self.attrs, LaunchAttrs::NONE),
+        )
     }
 
     /// The pending length (the progress word an `ARGV` reply answers).
     pub fn len(&self) -> usize {
-        self.len
+        self.blob.len()
     }
 }
 
@@ -559,7 +546,7 @@ fn descends(registry: &Apps, t: &App, ancestor: u64) -> bool {
     false
 }
 
-/// Ends a living row as killed (v10): the task and its levers go, the
+/// Ends a living row (v10; killed, or by its own word, v19): the task and its levers go, the
 /// row stays a zombie with `word` for its WAIT, the watchers and the
 /// parked waiters hear it.
 fn end_row<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, app: App, word: u64) -> Result<(), u64> {
@@ -855,7 +842,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 }
                 return Reply::err(req.tag, permabi::PM_E_BAD_FLAGS);
             }
-            let _ = state.pending.consume_all(brand);
+            let _ = state.pending.consume(brand);
             Reply::words(req.tag, 0, 0)
         }
 
@@ -893,8 +880,8 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
         }
 
         permabi::PM_OP_FORK => {
-            let (blob, len, displace, withhold, attrs) = state.pending.consume_all(brand);
-            if len != 16 || displace.is_some() || withhold != 0 || attrs != LaunchAttrs::NONE
+            let (blob, displace, withhold, attrs) = state.pending.consume(brand);
+            if blob.len() != 16 || displace.is_some() || withhold != 0 || attrs != LaunchAttrs::NONE
                 || req.caps.iter().any(|cap| *cap != VOID_CAP)
             {
                 return Reply::err(req.tag, PM_E_ARGS);
@@ -948,7 +935,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
         op if permabi::launch_opcode(op) => {
             // The conveyor consumes whole: the blob and the armed
             // respawn word, success or refusal (a retry re-sends).
-            let (blob, blob_len, displace, withhold, attrs) = state.pending.consume_all(brand);
+            let (blob, displace, withhold, attrs) = state.pending.consume(brand);
             // A program launching a program (B.3): the caller is a
             // registered app (its PM badge IS its pid). A void `fs` and
             // purse take its own FS session and pool, so the child runs
@@ -1058,7 +1045,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 &state.authority,
                 &req,
                 brand,
-                &blob[..blob_len],
+                &blob,
                 pid,
                 state.gate,
                 limits,
@@ -1200,6 +1187,17 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
             // where the child exits just before a parent's kill.
             Some(_) => Reply::killed(req.tag),
             None => Reply::err_detail(req.tag, PM_E_NO_TASK, req.arg),
+        },
+
+        permabi::PM_OP_EXIT => match caller_row(state.registry, brand) {
+            Some(app) if app.exit.is_none() => {
+                match end_row(state, seam, app, permabi::PM_DEATH_EXIT | req.arg & 0xFF) {
+                    Ok(()) => Reply::killed(req.tag),
+                    Err(detail) => Reply::err_detail(req.tag, PM_E_NO_TASK, detail),
+                }
+            }
+            Some(_) => Reply::killed(req.tag),
+            None => Reply::err(req.tag, permabi::PM_E_NO_AUTHORITY),
         },
 
         PM_OP_SIGNAL if req.arg2 & permabi::PM_SIGNAL_GROUP != 0 => {
@@ -3310,6 +3308,31 @@ mod tests {
         assert_eq!(call(&mut perm, &mut seam, 102, PM_OP_STOPPED, 19, 0).status, PM_OK);
         assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_SIGNAL, 102, 9).status, PM_OK);
         assert_eq!(call(&mut perm, &mut seam, 100, PM_OP_WAIT, 102, PM_WAIT_FLAG_STOPPED), Reply::waited(1, 1, KILL_WORD));
+    }
+
+    /// v19: a thread ends its whole program, with the program's own code.
+    /// The kernel's word for the killed task comes later and changes nothing.
+    #[test]
+    fn a_program_ends_itself_with_a_code() {
+        use permabi::{PM_DEATH_EXIT, PM_OP_EXIT};
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        let row = |brand, pid| App { brand, pid, service: 0x1000 + pid, task_id: pid, proc_cap: 0x2000 + pid, ..Default::default() };
+        perm.registry.add(row(0xC0, 100)).unwrap();
+        perm.registry.add(row(100, 101)).unwrap();
+        let mut call = |brand, opcode, arg, arg2| {
+            serve(&mut perm, &mut seam, Request { opcode, tag: 1, arg, arg2, caps: [permabi::VOID_CAP; 4] }, brand)
+        };
+        // Only a program can end itself: the console is none.
+        assert_eq!(call(0xC0, PM_OP_EXIT, 1, 0).status, permabi::PM_E_NO_AUTHORITY);
+        assert_eq!(call(101, PM_OP_EXIT, 0x1_07, 0).status, PM_OK);
+        assert_eq!(call(101, PM_OP_EXIT, 9, 0).status, PM_OK);
+        assert_eq!(call(100, PM_OP_WAIT, 101, 0), Reply::waited(1, 1, PM_DEATH_EXIT | 7));
+        assert_eq!(call(100, PM_OP_STATUS, 100, 0).status, call(0xC0, PM_OP_STATUS, 101, 0).status);
+        assert_eq!(seam.log.iter().filter(|l| l.contains("destroy")).count(), 1);
     }
 
     /// v10: an orphaned group — its terminal stops are marked, and the

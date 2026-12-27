@@ -276,7 +276,8 @@ static SESSION: crate::lock::Lock<SessionSlot> = crate::lock::Lock::new(SessionS
     base: RING_VA, session: None,
 });
 
-pub(crate) fn set_base(base: usize) {
+#[doc(hidden)]
+pub fn set_base(base: usize) {
     SESSION.with(|s| {
         if s.session.is_none() { s.base = base; }
     });

@@ -1,8 +1,8 @@
-//! Native process launch data in ROLE_ARGV (one page). Legacy argv/envp
+//! Native process launch data in ROLE_ARGV. Legacy argv/envp
 //! sections remain readable; a native context is an optional, distinct
 //! third section. POSIX fd-map/signal sections are not native context.
 
-pub const MAX_BLOB: usize = 4096;
+pub const MAX_BLOB: usize = 64 * 1024;
 pub const CONTEXT: &[u8] = b"nomad-context-v1";
 const CWD: &[u8] = b"cwd=";
 /// A native standard stream; meaning of Default is determined by its
@@ -68,7 +68,7 @@ pub fn valid_env(row: &[u8]) -> bool {
 }
 
 pub fn valid_cwd(path: &str) -> bool {
-    path.starts_with('/') && path.len() < MAX_BLOB && !path.as_bytes().contains(&0)
+    path.starts_with('/') && path.len() < 4096 && !path.as_bytes().contains(&0)
         && (path == "/" || path[1..].split('/').all(|p| !p.is_empty() && p != "." && p != ".."))
 }
 

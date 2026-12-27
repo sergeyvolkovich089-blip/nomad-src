@@ -3,6 +3,7 @@ extern crate alloc as heap;
 
 use self::heap::{boxed::Box, vec::Vec};
 use crate::thread::NativeThread;
+use crate::exec::wire as pm;
 use core::{
     cell::UnsafeCell,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
@@ -64,6 +65,12 @@ extern "C" fn start(data: usize) -> ! {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __nomad_c_thread_spawn(f: extern "C" fn(usize), arg: usize) -> usize {
+    unsafe { __nomad_c_thread_spawn_sized(f, arg, 2 * 1024 * 1024) }
+}
+
+/// A thread with a stack of `stack` bytes, 32 MiB at most.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __nomad_c_thread_spawn_sized(f: extern "C" fn(usize), arg: usize, stack: usize) -> usize {
     // crt1 has already armed the native allocator. Adopt its tranche without
     // initializing it a second time.
     crate::TRANCHE_ADDRESS.store(unsafe { __nomad_tranche }, Ordering::Release);
@@ -71,7 +78,7 @@ pub unsafe extern "C" fn __nomad_c_thread_spawn(f: extern "C" fn(usize), arg: us
     let data = Box::into_raw(Box::new(Start { f, arg }));
     match unsafe {
         NativeThread::spawn(
-            2 * 1024 * 1024,
+            stack,
             nomad_c_thread_entry as *const () as usize,
             data as usize,
         )
@@ -236,6 +243,12 @@ pub unsafe extern "C" fn __nomad_native_chdir(path: *const c_char) -> u64 {
     status(fs::chdir(path), |_| {})
 }
 
+/// `exit()` of libc, on any thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn __nomad_exit_process(status: i32) -> ! {
+    crate::exit_process(status)
+}
+
 // These slots are birth-context streams, not descriptors. The POSIX
 // compatibility layer retains its own independent stdio hooks.
 fn stdio_result(result: Result<usize, crate::pipe::Error>, err: *mut i32) -> isize {
@@ -290,7 +303,7 @@ fn launch_errno(e: crate::exec::Error) -> i32 {
     use crate::exec::Error::*;
     match e {
         Fs(w::FS_E_NOT_FOUND) => 2,         // ENOENT
-        Pm(permabi::PM_E_SIGNATURE) => 13,  // EACCES
+        Pm(pm::PM_E_SIGNATURE) => 13,  // EACCES
         Fs(_) => 5,                         // EIO
         Bounds => 7,                        // E2BIG
         Invalid => 22,                      // EINVAL
@@ -374,8 +387,8 @@ pub unsafe extern "C" fn __nomad_rt_wait(pid: u32, now: bool, done: *mut bool, c
         Ok(word) => {
             let how = match word {
                 None => 0,
-                Some(w) if w & !permabi::PM_DEATH_MASK == permabi::PM_DEATH_EXIT => (w & 0xff) as i32,
-                Some(w) if w & permabi::PM_DEATH_KILL != 0 => -1,
+                Some(w) if w & !pm::PM_DEATH_MASK == pm::PM_DEATH_EXIT => (w & 0xff) as i32,
+                Some(w) if w & pm::PM_DEATH_KILL != 0 => -1,
                 Some(_) => -2,
             };
             unsafe { done.write(word.is_some()); code.write(how) };

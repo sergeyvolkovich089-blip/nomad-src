@@ -6,6 +6,9 @@ use nomad::cap::{CapHandle, CapKind};
 use nomad::tranche::{ROLE_ARGV, ROLE_POOL, ROLE_SELF_AS, Tranche};
 
 pub use libmalloc::global::System;
+/// The process heap by its C verbs, for C code in a Rust program.
+#[doc(hidden)]
+pub use libmalloc::global as heap;
 /// The system interface itself, for programs that need more than std.
 pub use nomad;
 pub use nomad::{SysResult, log, task, time};
@@ -23,7 +26,8 @@ pub mod thread;
 #[cfg(feature = "c-abi")]
 pub mod c;
 
-static TRANCHE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+#[doc(hidden)]
+pub static TRANCHE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 
 /// The capabilities this program was started with.
 pub fn tranche() -> Option<Tranche<'static>> {
@@ -70,15 +74,26 @@ pub unsafe fn initialize(tranche_address: usize) {
 }
 
 // The C CRT has already initialized the allocator when it calls this.
-pub(crate) fn adopt(tranche_address: usize) {
+#[doc(hidden)]
+pub fn adopt(tranche_address: usize) {
     TRANCHE_ADDRESS.store(tranche_address, Ordering::Release);
     let Some(birth) = birth() else { exit(127) };
     process::adopt(birth.cwd());
     if stdio::adopt(birth.stdio()).is_err() { exit(127); }
 }
 
+/// Ends the calling thread. The main one takes the program with it.
 pub fn exit(status: i32) -> ! {
     task::task_exit(status as u8 as usize)
+}
+
+/// Ends the program, whichever of its threads says so.
+pub fn exit_process(status: i32) -> ! {
+    stdio::finish();
+    if thread::is_spawned() {
+        exec::exit(status);
+    }
+    exit(status)
 }
 
 pub fn birth() -> Option<nomad::birth::Birth<'static>> {
@@ -103,7 +118,7 @@ fn birth_blob() -> &'static [u8] {
     let Some(entry) = Tranche::parse(page).and_then(|tranche| tranche.first(ROLE_ARGV)) else {
         return &[];
     };
-    if entry.aux == 0 || entry.badge > 4096 {
+    if entry.aux == 0 || entry.badge > nomad::birth::MAX_BLOB as u64 {
         return &[];
     }
     // SAFETY: ROLE_ARGV is the loader's immutable birth-blob mapping.

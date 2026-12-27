@@ -89,7 +89,7 @@
 //!
 //! The wire between the relaying parent and the child's birth: the
 //! argv/envp/fd rows the spawner bakes into the child's `ROLE_ARGV`
-//! window (one page at the loader's `ARGV_VA`, OPAQUE bytes to the
+//! window (at the loader's `ARGV_VA`, OPAQUE bytes to the
 //! server). Three sections, each NUL-separated rows closed by an empty
 //! row:
 //!

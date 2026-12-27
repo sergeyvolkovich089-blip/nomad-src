@@ -3366,7 +3366,7 @@ mod tests {
         let h = open_inline(&mut srv, 7, "/boot/note.txt").result0;
         assert_eq!(srv.vfs.lock(7, h, &rec(set, 9, 0, 0, 10)), Err(fs::FS_E_BAD_PATH));
         assert_eq!(srv.vfs.lock(7, h, &rec(set, wr, 5, 4, 10)), Err(fs::FS_E_BAD_PATH));
-        assert_eq!(srv.vfs.lock(7, h, &fs::LockRec { owner_kind: 1, ..rec(set, wr, 0, 0, 10) }), Err(fs::FS_E_BAD_PATH));
+        assert_eq!(srv.vfs.lock(7, h, &fs::LockRec { owner_kind: 2, ..rec(set, wr, 0, 0, 10) }), Err(fs::FS_E_BAD_PATH));
         // A read-only session takes shared locks and asks GET of any
         // kind; an exclusive lock needs the write right.
         let ro = call(&mut srv, 7, [fs::FS_OP_CLONE_READ_SESSION, 7, 0, 0], caps);
@@ -3376,6 +3376,34 @@ mod tests {
         assert_eq!(srv.vfs.lock(ro, rh, &rec(set, wr, 0, 0, 30)), Err(fs::FS_E_PERM));
         assert_eq!(srv.vfs.lock(ro, rh, &rec(get, wr, 0, 0, 30)).map(|r| r.kind), Ok(un));
         srv.vfs.lock(ro, rh, &rec(set, rd, 0, 0, 30)).unwrap();
+    }
+
+    /// v15: a lock of one handle keeps out the others of the same session,
+    /// and ends when that handle closes.
+    #[test]
+    fn a_handles_lock_ends_with_the_handle() {
+        let mut srv = world();
+        let rec = |kind| fs::LockRec {
+            cmd: fs::FS_LOCK_SET,
+            kind,
+            owner_kind: fs::FS_LOCK_OWNER_HANDLE,
+            start: 0,
+            end: u64::MAX,
+            pid: 0,
+        };
+        let (rd, wr) = (rec(fs::FS_LOCK_SHARED), rec(fs::FS_LOCK_EXCLUSIVE));
+        let [a, b, c] = [(); 3].map(|_| open_inline(&mut srv, 7, "/boot/note.txt").result0);
+        srv.vfs.lock(7, a, &wr).unwrap();
+        assert_eq!(srv.vfs.lock(7, b, &rd), Err(fs::FS_E_LOCKED));
+        // Another handle's close, and the session's own unlock, leave it.
+        srv.vfs.close(7, c).unwrap();
+        srv.vfs.lock(7, a, &fs::LockRec { cmd: fs::FS_LOCK_UNLOCK_ALL, owner_kind: 0, ..wr }).unwrap();
+        assert_eq!(srv.vfs.lock(7, b, &rd), Err(fs::FS_E_LOCKED));
+        srv.vfs.close(7, a).unwrap();
+        srv.vfs.lock(7, b, &rd).unwrap();
+        srv.vfs.lock(7, b, &wr).unwrap();
+        srv.vfs.lock(7, b, &rec(fs::FS_LOCK_UNLOCK)).unwrap();
+        assert!(srv.vfs.locks().is_empty());
     }
 
     #[test]

@@ -52,6 +52,14 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
+def accelerator(args):
+    """The host's own processor runs the guest where it may (KVM)."""
+    if args.tcg or args.gdb or not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return "q35,accel=tcg"
+    # Interrupt remapping (the IOMMU's) needs the IOAPIC in QEMU.
+    return "q35,accel=kvm,kernel-irqchip=split"
+
+
 def run_qemu(args, build_dir, machine):
     """`machine`: the profile's [qemu] table."""
     image = require_file(build_dir / "esp.img")
@@ -67,7 +75,7 @@ def run_qemu(args, build_dir, machine):
     shutil.copyfile(variables, vars_copy)
     command = [
         qemu,
-        "-machine", "q35,accel=tcg", "-cpu", "max", "-m", str(args.memory),
+        "-machine", accelerator(args), "-cpu", "max", "-m", str(args.memory),
         "-smp", args.smp or str(args.cpus), "-display", "gtk" if args.window else "none",
         "-monitor", f"unix:{args.monitor},server,nowait" if args.monitor else "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
@@ -184,6 +192,7 @@ def main():
     launch.add_argument("--usb-bridge", action="store_true",
                         help="xHCI за корневым портом PCIe (шина 1), как на настоящих платах")
     launch.add_argument("--cpus", type=positive_int, default=4)
+    launch.add_argument("--tcg", action="store_true", help="не использовать KVM, даже если он есть")
     launch.add_argument("--smp", metavar="SPEC",
                         help="значение -smp целиком вместо --cpus: 6,sockets=2,cores=3 — APIC ID с дырами")
     launch.add_argument("--memory", type=positive_int, default=2048, help="память гостя в МиБ")

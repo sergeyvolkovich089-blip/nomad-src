@@ -543,11 +543,17 @@ pub trait FsBackend {
     // empty list). RamFs implements the whole plane; the disk era
     // journals it.
 
+    /// Whether the backing takes writes to this node at all; whose they
+    /// may be is the session's matter. Programs look at the mode before
+    /// they write (rustc does).
+    fn writable(&self, _node: NodeId) -> bool {
+        false
+    }
+
     /// The node's fixed attribute row — mode/uid/gid/nlink/three
     /// times/size/ino, the GETATTR answer. Default: the backing's own
-    /// `stat` onto the read-only era's words (dirs 0555, files 0444,
-    /// symlinks 0777 — a world you cannot write is a world you cannot
-    /// execute either).
+    /// `stat`, and the mode by [`Self::writable`]: dirs 0555, files
+    /// 0444, symlinks 0777 — and `w` for the owner where one can write.
     fn attr_row(&self, node: NodeId) -> Option<AttrRow> {
         let st = self.stat(node)?;
         // The kind's `S_IF*` bits (the wire's kind byte does not map
@@ -562,7 +568,7 @@ pub trait FsBackend {
             Kind::Dir => 0o555,
             Kind::Symlink => 0o777,
             Kind::File => 0o444,
-        };
+        } | if self.writable(node) { 0o200 } else { 0 };
         let (sec, ms) = (st.mtime_ms / 1000, st.mtime_ms % 1000);
         Some(AttrRow {
             mode: kind_bits | perms,

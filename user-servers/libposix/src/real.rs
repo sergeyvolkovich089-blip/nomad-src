@@ -4736,8 +4736,8 @@ pub mod c {
             set_errno(0);
             return 0;
         };
-        let len = (entry.badge as usize).min(4096);
-        // SAFETY: the blob's window — the mapped page the manager
+        let len = (entry.badge as usize).min(nomad::birth::MAX_BLOB);
+        // SAFETY: the blob's window — the mapped pages the manager
         // baked (the entry's aux word).
         let blob = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, len) };
         match answer(st.adopt_birth_blob(blob)) {

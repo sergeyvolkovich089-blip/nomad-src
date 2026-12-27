@@ -81,10 +81,10 @@ pub mod layout {
     /// The boot tranche page's VA.
     pub const TRANCHE_VA: u64 = 0x0000_0002_0000_2000;
     /// The **birth blob's** VA — the argv/envp/fd-map conveyor's
-    /// window (the process round's word: one page past the tranche,
-    /// the same fixed-address discipline — a respawn's replacement
-    /// reads the same slot).
-    pub const ARGV_VA: u64 = 0x0000_0002_0000_3000;
+    /// window, as many pages as the blob fills (`birth::MAX_BLOB` at
+    /// most). A program finds it by its tranche entry.
+    pub const ARGV_VA: u64 = 0x0000_0002_0020_0000;
+    const _: () = assert!(ARGV_VA >= crate::tls::MAIN_REGION_VA + crate::tls::MAIN_REGION_SPAN);
     /// Manifest library pins page VA (pure read-only data for libshared).
     pub const LIB_PINS_VA: u64 = 0x0000_0002_0000_4000;
     /// Where the child's own window frontier starts (the composition

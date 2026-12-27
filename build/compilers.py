@@ -50,8 +50,8 @@ TARGET_OPTIONS = {
     "LLVM_APPEND_VC_REV": "OFF",
     "CLANG_DEFAULT_LINKER": "lld",
     "CLANG_DEFAULT_CXX_STDLIB": "libc++",
-    # One thread, no plugins, no backtraces: what the system has no use for yet.
-    **dict.fromkeys(("LLVM_ENABLE_THREADS", "LLVM_ENABLE_PLUGINS", "LLVM_ENABLE_BACKTRACES",
+    # No plugins, no backtraces: what the system has no use for yet.
+    **dict.fromkeys(("LLVM_ENABLE_PLUGINS", "LLVM_ENABLE_BACKTRACES",
                      "LLVM_ENABLE_CRASH_OVERRIDES", "LLVM_ENABLE_UNWIND_TABLES", "LLVM_ENABLE_PIC",
                      "LLVM_ENABLE_LIBEDIT", "LLVM_ENABLE_LIBPFM", "LLVM_ENABLE_OCAMLDOC", "LLVM_INCLUDE_UTILS",
                      "LLVM_BUILD_TOOLS", "LLVM_BUILD_UTILS", "CLANG_ENABLE_ARCMT", "CLANG_PLUGIN_SUPPORT",
@@ -59,8 +59,8 @@ TARGET_OPTIONS = {
 }
 
 
-def run(*command, **extra):
-    done = subprocess.run([str(c) for c in command], env=clean_env(**extra))
+def run(*command, cwd=None, **extra):
+    done = subprocess.run([str(c) for c in command], cwd=cwd, env=clean_env(**extra))
     if done.returncode:
         raise BuildError(f"{Path(str(command[0])).name} завершился с кодом {done.returncode}")
 
@@ -107,6 +107,13 @@ def system(zig):
     run("ar", "rcsD", part, out / "system.o")
     write_if_changed(out / "libsystem.a", part.read_bytes())
     part.unlink()
+
+
+def outdated(*programs, objects=()):
+    """The programs older than the libraries they are linked with. Those
+    are words of the linker's command line: no build system looks at them."""
+    newest = max(p.stat().st_mtime for p in (PLACE / "system/libsystem.a", *objects, *(SDK / "lib").glob("*.[ao]")))
+    return [p for p in programs if p.is_file() and p.stat().st_mtime < newest]
 
 
 # What the SDK's programs are made of; the rest of its lib/ is for a port.
@@ -183,6 +190,8 @@ def main():
     system(zig)
     configure("nomad", {**TARGET_OPTIONS, "NOMAD_SDK": SDK, "NOMAD_ZIG": zig, "NOMAD_SYSTEM": PLACE / "system"})
     if not args.configure:
+        for program in outdated(*(PLACE / "nomad/bin").glob("*")):
+            program.unlink()
         run("ninja", "-C", PLACE / "nomad", f"-j{args.jobs}", *args.targets)
         stage(zig)
 

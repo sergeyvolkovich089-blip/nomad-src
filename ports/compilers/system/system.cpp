@@ -4,6 +4,7 @@
 // The table between the two is here, private to the program.
 #include "include/dirent.h"
 #include "include/fcntl.h"
+#include "include/pthread.h"
 #include <string.h>
 #include "include/sys/resource.h"
 #include "include/sys/stat.h"
@@ -18,6 +19,8 @@
 #include <nomad/pad.h>
 #include <nomad/padconsole.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -25,9 +28,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" void __nomad_c_sleep_ns(uint64_t);
+extern "C" uintptr_t __nomad_cxx_thread_spawn(void* (*)(void*), void*, size_t stack);
+extern "C" uintptr_t __nomad_c_thread_id(uintptr_t);
+extern "C" int __nomad_c_thread_join(uintptr_t);
+extern "C" void __nomad_c_thread_detach(uintptr_t);
 extern "C" char*** __nomad_environ_slot(); // libc's getenv reads it
 
 namespace {
@@ -153,6 +161,10 @@ public:
     return *one;
   }
 };
+
+// The Rust half of rustc writes into the same window.
+extern "C" void __nomad_sys_show(const char* text, size_t n) { Console::console().write(2, text, n); }
+extern "C" void __nomad_sys_show_end() { Console::console().end(); }
 
 ssize_t write_standard(int slot, const void* data, size_t n) {
   if (slot == 0)
@@ -551,3 +563,72 @@ char* strtok_r(char* text, const char* breaks, char** next) {
   return p;
 }
 }
+
+// --- threads -----------------------------------------------------------------
+
+// A joinable thread owns its block until the join; a detached one has
+// given it to the thread itself.
+struct nm_thread {
+  void* (*start)(void*);
+  void* argument;
+  void* result = nullptr;
+  uintptr_t native = 0;
+  std::atomic<bool> shared = true; // by the thread and its handle
+  void drop() {
+    if (!shared.exchange(false))
+      delete this;
+  }
+};
+
+namespace {
+constexpr size_t default_stack = 8 << 20, most_stack = 16 << 20;
+
+void* enter(void* block) {
+  auto* self = static_cast<nm_thread*>(block);
+  self->result = self->start(self->argument);
+  self->drop();
+  return nullptr;
+}
+} // namespace
+
+int pthread_attr_init(pthread_attr_t* a) {
+  a->stack = default_stack;
+  return 0;
+}
+int pthread_attr_destroy(pthread_attr_t*) { return 0; }
+int pthread_attr_setstacksize(pthread_attr_t* a, size_t size) {
+  a->stack = std::min(size, most_stack);
+  return 0;
+}
+
+int pthread_create(pthread_t* out, const pthread_attr_t* a, void* (*start)(void*), void* argument) {
+  auto* made = new nm_thread{start, argument};
+  made->native = __nomad_cxx_thread_spawn(enter, made, a ? a->stack : default_stack);
+  if (!made->native) {
+    delete made;
+    return EAGAIN;
+  }
+  *out = made;
+  return 0;
+}
+
+int pthread_join(pthread_t t, void** result) {
+  if (int error = __nomad_c_thread_join(t->native))
+    return error;
+  if (result)
+    *result = t->result;
+  delete t;
+  return 0;
+}
+
+int pthread_detach(pthread_t t) {
+  __nomad_c_thread_detach(t->native);
+  t->drop();
+  return 0;
+}
+
+int pthread_getunique_np(pthread_t* t, pthread_id_np_t* id) {
+  *id = __nomad_c_thread_id((*t)->native);
+  return 0;
+}
+pthread_id_np_t pthread_getthreadid_np() { return std::__libcpp_thread_get_current_id(); }

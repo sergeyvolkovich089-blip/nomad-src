@@ -1,6 +1,9 @@
 use crate::io;
 
-#[cfg(not(test))]
+// `--cfg nomad_crt`: the program starts through crt1.o, which has all that
+// is marked so here from libc (ports/compilers/rust/nomad-c).
+
+#[cfg(not(any(test, nomad_crt)))]
 core::arch::global_asm!(
     ".section .text._start,\"ax\",@progbits",
     ".p2align 4",
@@ -17,18 +20,18 @@ core::arch::global_asm!(
 
 /// The canary of C code linked into a Rust program (nomad-clang compiles
 /// with the stack protector). A C program has these from its libc.
-#[cfg(not(test))]
+#[cfg(not(any(test, nomad_crt)))]
 #[unsafe(no_mangle)]
 static mut __stack_chk_guard: usize = 0;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, nomad_crt)))]
 #[unsafe(no_mangle)]
 extern "C" fn __stack_chk_fail() -> ! {
     nomad_rt::console_write(b"stack smashing detected");
     abort_internal()
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, nomad_crt)))]
 unsafe extern "C" fn start(tranche: usize) -> ! {
     unsafe extern "C" {
         fn main(argc: isize, argv: *const *const u8) -> i32;
@@ -49,7 +52,7 @@ unsafe extern "C" fn start(tranche: usize) -> ! {
     // SAFETY: main and runtime cleanup have returned. No Rust code resumes.
     unsafe { crate::sys::thread_local::destructors::run() };
     crate::rt::thread_cleanup();
-    nomad_rt::exit(status)
+    nomad_rt::exit_process(status)
 }
 
 pub unsafe fn init(_: isize, _: *const *const u8, _: u8) {}
@@ -65,5 +68,5 @@ pub fn unsupported_err() -> io::Error {
 }
 
 pub fn abort_internal() -> ! {
-    nomad_rt::exit(134)
+    nomad_rt::exit_process(134)
 }
