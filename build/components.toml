@@ -187,6 +187,13 @@ rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--b
 grants = ["fs", "net"]
 rust-std = ["--manifest-path", "native/agent/Cargo.toml", "--bin", "agent"]
 
+# The package manager (npkg/): the only writer of /apps, and its command.
+[program.srv-pkg]
+rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "srv-pkg"]
+
+[program.npkg]
+rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "npkg"]
+
 [program.srv-acpi]
 parts = [
     { flavor = "acpi", sources = [

@@ -1,6 +1,6 @@
 //! `PkgServer` as a [`nomad::server::Handler`].
 
-use nomad::server::{Handler, Reply, ReplyToken};
+use crate::nomad::server::{Handler, Reply, ReplyToken};
 use npkg_server::{Answer, Lane, PkgServer, ServerIo};
 use npkg_store::PkgFs;
 use npkg_trust::TrustOracle;

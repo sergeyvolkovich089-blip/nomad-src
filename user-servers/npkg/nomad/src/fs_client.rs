@@ -7,10 +7,8 @@
 //! No symlinks and no hard links are created; `/apps/<app>/lib` is put at `/lib`
 //! with [`FsClient::mount`] in the child's own namespace.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-use core::cell::RefCell;
+use std::format;
+use std::cell::RefCell;
 
 use fsabi as fs;
 use npkg_store::{FsError, PkgFs};

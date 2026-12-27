@@ -59,14 +59,26 @@ asset:res/style.css = "style.css"
 
 `npkg/store/tests/crash.rs` обрывает установку, обновление, удаление, `rollback` и `gc` на каждом шаге записи и проверяет, что `/apps` совпадает либо с прежним состоянием, либо с новым.
 
-## IPC-протокол `srv-pkg` (`proto/pkg.nidl` / `abi/pkgabi`)
+## IPC-протокол `srv-pkg` (`proto/pkg.nidl` / `abi/pkgabi`), версия 2
 
-Сервис: `PKG_SERVICE_BRAND = tag("pkgs")`. Права задаются битами `badge` двери:
+Сервис: `PKG_SERVICE_BRAND = tag("pkgs")`. Клиент — команда `npkg`, магазин или любая другая программа; готовый клиент — `npkg/nomad/src/pkg_client.rs`. Полное описание каждого слова — в `proto/pkg.nidl`.
 
-- **Любая дверь (чтение)**: `LIST`, `INFO`, `FILES`, `OWNER`, `PROVIDES`, `REQUIRES`, `WHATREQUIRES`, `RECEIPT`, `VERIFY`, `AUDIT`, `GENERATIONS`, `INSPECT_HANDLE`, `WATCH`.
-- **`PKG_BADGE_LAUNCH` / `PKG_BADGE_ADMIN`**: `PREPARE_RUN` с запросом `<app>` или `<app>/<exe>` (проверяет живой отзыв в `srv-keys` и возвращает пути `/apps/<app>/bin/...` и `/apps/<app>/lib` для `FS_OP_MOUNT`).
-- **`PKG_BADGE_ADMIN`**: `TXN_BEGIN` (вкл. `TXN_FLAG_TEST` dry-run), `TXN_ADD_HANDLE` (zero-trust передача `(fs_cap, file_handle)`), `TXN_REMOVE`, `TXN_COMMIT`, `TXN_ABORT`, `ROLLBACK`, `GC`.
-- **События `WATCH`**: `INSTALLED`, `REMOVED`, `ROLLED_BACK`, `GC`, `REVOKED` (при отзыве ключа в `srv-keys` через `on_keys_event()`).
+- **Любой клиент**: `LIST`, `INFO`, `FILES`, `OWNER`, `PROVIDES`, `REQUIRES`, `WHATREQUIRES`, `RECEIPT`, `GENERATIONS`, `PREPARE_RUN`, `WATCH`; операции `VERIFY`, `AUDIT`, `INSPECT` и пробная транзакция (`TXN_FLAG_TEST`).
+- **Администратор** (метка двери `PKG_ADMIN_TAG`): `TXN_*`, `ROLLBACK`, `GC`.
+- **Архивы**: клиент один раз отдаёт отправитель своей сессии `srv-fs` (`ATTACH_FS`), дальше называет открытые им файлы номерами. Сервер читает их с правами клиента. Закрывать файлы можно, когда операция прошла фазу `READ`.
+- **Длинные ответы** идут страницами. Если состояние между страницами сменилось, сервер отвечает `PKG_E_STALE` и клиент начинает заново.
+
+### Операции
+
+Всё, что меняет `/apps` или долго читает, — операция с номером:
+
+- стоит в очереди, меняющие идут раньше проверок;
+- говорит фазу и сделанную долю (`JOB_STATUS`), о новом можно ждать без опроса (`JOB_WAIT`);
+- останавливается (`JOB_CANCEL`) до того, как программы начали меняться местами;
+- доводится до конца, даже если клиент ушёл; проверки ушедшего клиента отменяются;
+- видна всем (`JOB_LIST`), её текст — только хозяину и администратору.
+
+В `srv-pkg` два потока. Первый отвечает по своей копии состояния и никогда не ждёт, второй выполняет операции. Пока программы меняются местами, `PREPARE_RUN` отвечает `PKG_E_BUSY`, и клиент спрашивает снова.
 
 ## Состав
 
@@ -78,9 +90,9 @@ asset:res/style.css = "style.css"
 | `npkg/format` | `no_std + alloc`: архив `.npk` (`NPK1`), XML-манифесты, `desktop.rs` (`file.mf`), `elf.rs` (`DT_SONAME`/`DT_NEEDED`), квитанции `NRCP1` |
 | `npkg/trust` | `no_std + alloc`: сертификаты в формате `libtrust`, `TrustOracle`, `LocalTrustOracle` (`NTRST1`) |
 | `npkg/store` | `no_std + alloc`: `PkgFs`, `MemFs`, `StoreEngine` (пакетные транзакции, RPM-запросы, `Widget`/`Datatype`/`Theme`, `rollback`, `gc`, `audit`) |
-| `npkg/server` | `no_std + alloc`: ядро сервера `PkgServer` с правами в `badge`, `TXN_*`, `WATCH` и чтением `.npk` через сеанс клиента |
+| `npkg/server` | `no_std + alloc`: ядро сервера. `PkgServer` — вопросы, транзакции, очередь; `Worker` — сами операции |
 | `npkg/cli` | `npkg` для машины сборки (вкл. `npkg build <spec>`, `install --test`, `files`/`owner`/`provides`/`requires`/`whatrequires`) |
-| `npkg/nomad` | программы для Nomad: `npkg` и `srv-pkg`. Клиенты `srv-fs`, `srv-keys` и `srv-exec`; на Linux проверяются против настоящих ядер этих серверов |
+| `npkg/nomad` | программы для Nomad на Rust `std`: `npkg` и `srv-pkg`. Клиенты `srv-fs`, `srv-keys` и `srv-pkg`; на Linux проверяются против настоящих ядер этих серверов |
 
 ## Сборка и проверка
 
@@ -88,19 +100,19 @@ asset:res/style.css = "style.css"
 # из user-servers/
 cargo test -p mimoza-pkgabi -p npkg-format -p npkg-trust -p npkg-store -p npkg-server -p npkg-cli -p npkg-nomad
 cargo build -p npkg-cli                       # npkg для машины сборки
-cargo build --release --target x86_64-unknown-none -p npkg-nomad --features boot   # npkg и srv-pkg для Nomad
+python3 -B tools/toolchain/rust-std/prepare.py -p npkg-nomad --features boot --bins --release   # npkg и srv-pkg для Nomad
 cargo run -p nidl                             # после правки proto/pkg.nidl
 ```
 
 ## Запуск
 
 - **Linux**: `npkg --root <каталог> run <app>[/<exe>] [аргументы]` проверяет подпись и отзыв, сверяет хеши программы и закреплённых библиотек, ставит `LD_LIBRARY_PATH` и становится программой (тот же PID). GiraffaDesktop запускает пакеты этой командой.
-- **Nomad**: `npkg run` монтирует `/apps/<app>/lib` в `/lib` своей сессии `srv-fs` и передаёт образ `srv-exec`; сам файл проверяет гейт загрузчика.
+- **Nomad**: `npkg run` ставит `/apps/<app>/lib` на место `/lib` в своей сессии `srv-fs` и запускает программу через `std::process::Command`; сам файл проверяет гейт загрузчика.
 - Гейт загрузчика знает только корневые ключи `srv-keys`, цепочку сертификатов он не видит. Программа, подписанная ключом разработчика с сертификатом, установится, но `srv-exec` при включённой проверке подписей её не запустит.
 
 ### Чего ещё нет в системе
 
-`srv-pkg` и `npkg` собираются под Nomad, но в образ пока не включены: в `srv-init` нет роли `pkg`, в `permabi` — сервисов `keys` и `pkg`. Без них `npkg`, запущенный как обычное приложение, завершается с кодом 4.
+`srv-pkg` и `npkg` собираются под Nomad, но в образ пока не включены и ни разу не загружались: в `srv-init` нет роли `pkg`, в `permabi` — сервисов `keys` и `pkg`. Без них `npkg`, запущенный как обычное приложение, завершается с кодом 4.
 
 ## Примеры RPM-подобных команд `npkg`
 

@@ -1,51 +1,31 @@
-//! `npkg`: the command, as a native application (`#![no_std] #![no_main]`).
+//! `npkg`: the command.
 //!
 //! A client of `srv-pkg` like any store: it opens the archives with its own
 //! rights, and what it asks for goes on without it once it is a job.
 
-#![no_std]
-#![no_main]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![feature(nomad_ext, rustc_private)]
 
-extern crate alloc;
+use std::io::{self, ErrorKind};
+use std::os::nomad::rt;
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
 
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-
-use nomad::birth::Birth;
-use nomad::tranche::{ROLE_ARGV, Tranche};
-use npkg_nomad::fs_client::FsClient;
-use npkg_nomad::launcher::NomadLauncher;
-use npkg_nomad::pkg_client::{Launch, PkgClient, PkgError};
-use npkg_nomad::real::{LANE_FS, LANE_PKG, NomadPkg, Own, PageConn, nap, service};
-use npkg_store::{FsError, LaunchSpec, PkgLauncher, StoreError};
+use fsabi as wire;
+use npkg_nomad::pkg_client::{PkgClient, PkgError};
+use npkg_nomad::real::{LANE_PKG, NomadPkg, Own, PageConn, service};
 use pkgabi::*;
-
-#[global_allocator]
-static HEAP: libmalloc::global::System = libmalloc::global::System;
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
-    nomad::log::log(b"npkg: panic");
-    nomad::task::task_exit(101);
-}
 
 const USAGE: &str = "usage: npkg list | info <package> | files <package> | owner <path> | \
 install <file.npk>... | remove <package>... | run <program>[/<executable>] [args...] | \
 verify [package] | audit | generations | rollback <generation> | gc [keep] | jobs | cancel <job>";
 
-fn say(msg: &str) {
-    msg.lines().for_each(|line| nomad::log::log(line.as_bytes()));
-}
-
-fn fail(msg: &str, code: usize) -> ! {
-    say(msg);
-    nomad::task::task_exit(code);
-}
-
 fn number(arg: &str) -> Result<u64, String> {
     arg.parse().map_err(|_| format!("not a number: {arg}"))
+}
+
+fn words(e: PkgError) -> String {
+    e.to_string()
 }
 
 /// The number of a job for people: the low half of its id.
@@ -53,143 +33,128 @@ fn short(job: u64) -> u64 {
     job & 0xFFFF_FFFF
 }
 
-/// What the program was started with.
-struct Npkg {
-    pkg: NomadPkg,
-    own: Own,
-    fs_door: Option<u64>,
-    exec_door: Option<u64>,
-    cwd: String,
+/// The columns of the lines that people read, the first ones.
+fn show(text: &str, columns: usize) {
+    for line in text.lines() {
+        println!("{}", line.split('\t').take(columns).collect::<Vec<_>>().join(" "));
+    }
 }
 
-impl Npkg {
-    fn command(&mut self, args: &[&str]) -> Result<i32, String> {
-        let words = |e: PkgError| e.to_string();
-        let pkg = &mut self.pkg;
-        let job = match *args {
-            [] | ["list"] => {
-                for line in pkg.list(false).map_err(words)?.lines() {
-                    let mut fields = line.split('\t');
-                    say(&format!("{} {}", fields.next().unwrap_or(""), fields.next().unwrap_or("")));
-                }
-                return Ok(0);
+fn command(pkg: &mut NomadPkg, args: &[&str]) -> Result<u8, String> {
+    let job = match *args {
+        [] | ["list"] => return pkg.list(false).map(|text| show(&text, 2)).map(|()| 0).map_err(words),
+        ["info", name] => return ask(pkg, PKG_OP_INFO, name, 1),
+        ["files", name] => return ask(pkg, PKG_OP_FILES, name, 1),
+        ["owner", path] => return ask(pkg, PKG_OP_OWNER, path, 2),
+        ["generations"] => return ask(pkg, PKG_OP_GENERATIONS, "", 5),
+        ["jobs"] => {
+            for job in pkg.jobs().map_err(words)? {
+                println!("{} {} {}", short(job.id), kind_name(job.kind), state_text(&job));
             }
-            ["info", name] => return pkg.ask(PKG_OP_INFO, name).map(|text| say(&text)).map(|()| 0).map_err(words),
-            ["files", name] => {
-                for line in pkg.ask(PKG_OP_FILES, name).map_err(words)?.lines() {
-                    say(line.split('\t').next().unwrap_or(""));
-                }
-                return Ok(0);
-            }
-            ["owner", path] => {
-                let text = pkg.ask(PKG_OP_OWNER, path).map_err(words)?;
-                say(&text.split('\t').take(2).collect::<Vec<_>>().join(" "));
-                return Ok(0);
-            }
-            ["generations"] => {
-                return pkg.ask(PKG_OP_GENERATIONS, "").map(|text| say(&text)).map(|()| 0).map_err(words);
-            }
-            ["jobs"] => {
-                for job in pkg.jobs().map_err(words)? {
-                    say(&format!("{} {} {}", short(job.id), kind_name(job.kind), state_text(&job)));
-                }
-                return Ok(0);
-            }
-            ["cancel", id] => {
-                let id = number(id)?;
-                let jobs = pkg.jobs().map_err(words)?;
-                let job = jobs.iter().find(|job| short(job.id) == id).ok_or("no such job")?;
-                return pkg.cancel(job.id).map(|()| 0).map_err(words);
-            }
-            ["run", program, ..] => return self.run(program, &args[1..]),
-            ["install", ref files @ ..] if !files.is_empty() => self.install(files)?,
-            ["remove", ref names @ ..] if !names.is_empty() => pkg.change(0, &[], names).map_err(words)?,
-            ["verify"] => pkg.verify(None).map_err(words)?,
-            ["verify", name] => pkg.verify(Some(name)).map_err(words)?,
-            ["audit"] => pkg.audit().map_err(words)?,
-            ["rollback", generation] => pkg.rollback(number(generation)?).map_err(words)?,
-            ["gc"] => pkg.gc(5).map_err(words)?,
-            ["gc", keep] => pkg.gc(number(keep)?).map_err(words)?,
-            _ => return Err(USAGE.into()),
-        };
-        self.follow(job)
-    }
+            return Ok(0);
+        }
+        ["cancel", id] => {
+            let id = number(id)?;
+            let jobs = pkg.jobs().map_err(words)?;
+            let job = jobs.iter().find(|job| short(job.id) == id).ok_or("no such job")?;
+            return pkg.cancel(job.id).map(|()| 0).map_err(words);
+        }
+        ["run", program, ..] => return run(pkg, program, &args[2..]),
+        ["install", ref files @ ..] if !files.is_empty() => install(pkg, files)?,
+        ["remove", ref names @ ..] if !names.is_empty() => pkg.change(0, &[], names).map_err(words)?,
+        ["verify"] => pkg.verify(None).map_err(words)?,
+        ["verify", name] => pkg.verify(Some(name)).map_err(words)?,
+        ["audit"] => pkg.audit().map_err(words)?,
+        ["rollback", generation] => pkg.rollback(number(generation)?).map_err(words)?,
+        ["gc"] => pkg.gc(5).map_err(words)?,
+        ["gc", keep] => pkg.gc(number(keep)?).map_err(words)?,
+        _ => return Err(USAGE.into()),
+    };
+    follow(pkg, job)
+}
 
-    /// Shows how the job goes until it is over.
-    fn follow(&mut self, job: u64) -> Result<i32, String> {
-        let words = |e: PkgError| e.to_string();
-        let mut info = self.pkg.job(job).map_err(words)?;
-        let mut shown = String::new();
-        while info.state < PKG_STATE_DONE {
-            let text = state_text(&info);
-            if text != shown {
-                say(&format!("{} {text}", kind_name(info.kind)));
-                shown = text;
-            }
-            info = self.pkg.wait(job, info.seq).map_err(words)?;
-        }
-        let text = self.pkg.job_text(job).map_err(words)?;
-        match info.state {
-            PKG_STATE_DONE => {
-                say(&text);
-                let faults = matches!(info.kind, PKG_KIND_VERIFY | PKG_KIND_AUDIT) && info.value != 0;
-                Ok(i32::from(faults))
-            }
-            PKG_STATE_CANCELLED => Err(PkgError::Status(PKG_E_CANCELLED).to_string()),
-            _ => Err(text),
-        }
-    }
+fn ask(pkg: &mut NomadPkg, op: u64, query: &str, columns: usize) -> Result<u8, String> {
+    pkg.ask(op, query).map(|text| show(&text, columns)).map(|()| 0).map_err(words)
+}
 
-    fn install(&mut self, files: &[&str]) -> Result<u64, String> {
-        let door = self.fs_door.take().ok_or("no fs service")?;
-        // This session goes on after its sender is given away.
-        let fs = PageConn::open(door, self.own, LANE_FS).map(FsClient::new).ok_or("srv-fs refused")?;
-        let mut handles = Vec::new();
-        for file in files {
-            let path = if file.starts_with('/') { String::from(*file) } else { format!("{}/{file}", self.cwd) };
-            handles.push(fs.open(&path).map_err(|e| format!("{file}: {e}"))?);
+/// Shows how the job goes until it is over.
+fn follow(pkg: &mut NomadPkg, job: u64) -> Result<u8, String> {
+    let mut info = pkg.job(job).map_err(words)?;
+    let mut shown = String::new();
+    while info.state < PKG_STATE_DONE {
+        let text = state_text(&info);
+        if text != shown {
+            println!("{} {text}", kind_name(info.kind));
+            shown = text;
         }
-        self.pkg.attach_fs(door).map_err(|e| e.to_string())?;
-        // The server reads the files later: the handles live as long as the
-        // session, and the session as long as this program.
-        core::mem::forget(fs);
-        self.pkg.change(0, &handles, &[]).map_err(|e| e.to_string())
+        info = pkg.wait(job, info.seq).map_err(words)?;
     }
+    let text = pkg.job_text(job).map_err(words)?;
+    match info.state {
+        PKG_STATE_DONE => {
+            show(&text, 3);
+            Ok(u8::from(matches!(info.kind, PKG_KIND_VERIFY | PKG_KIND_AUDIT) && info.value != 0))
+        }
+        PKG_STATE_CANCELLED => Err(words(PkgError::Status(PKG_E_CANCELLED))),
+        _ => Err(text.trim_end().into()),
+    }
+}
 
-    fn run(&mut self, program: &str, argv: &[&str]) -> Result<i32, String> {
-        let door = self.fs_door.ok_or("no fs service")?;
-        let exec = self.exec_door.ok_or("no srv-exec service")?;
-        let fs = PageConn::open(door, self.own, LANE_FS).map(FsClient::new).ok_or("srv-fs refused")?;
-        let mut launcher = NomadLauncher::connect(&fs, exec, self.own).ok_or("srv-exec refused")?;
-        // An installation may be putting another version in its place.
-        for _ in 0..200 {
-            let found = match self.pkg.prepare_run(program) {
-                Err(PkgError::Status(PKG_E_BUSY)) => {
-                    nap(10);
-                    continue;
+/// Opens a file in std's own session. The handle, a bare number, is good for
+/// everybody who holds the sender of that session.
+fn open(path: &str) -> Result<u64, u64> {
+    let mut whole = [0; rt::fs::PAGE];
+    let len = rt::process::absolute(path, &mut whole)?;
+    let whole = std::str::from_utf8(&whole[..len]).map_err(|_| wire::FS_E_BAD_PATH)?;
+    rt::fs::resolve(whole, true, &mut [0; rt::fs::PAGE], &mut false).map(|node| node.handle)
+}
+
+fn install(pkg: &mut NomadPkg, files: &[&str]) -> Result<u64, String> {
+    // std's session opens here at the latest: afterwards its sender is gone.
+    // The server reads the files later, so nobody closes the handles.
+    let mut handles = Vec::new();
+    for file in files {
+        handles.push(open(file).map_err(|status| format!("{file}: cannot be opened (srv-fs: status {status})"))?);
+    }
+    let door = rt::tranche().and_then(|t| service(&t, wire::FS_SERVICE_BRAND)).ok_or("no fs service")?;
+    pkg.attach_fs(door).map_err(words)?;
+    pkg.change(0, &handles, &[]).map_err(words)
+}
+
+/// Puts the directory `dir` in the place of `/lib`, for this program and those
+/// it starts from now on: a launch passes the view of the files on.
+fn bind_libraries(dir: &str) -> Result<(), u64> {
+    let handle = open(dir)?;
+    rt::fs::with(|fs| {
+        let bound = fs.strings("/lib", None).and_then(|()| fs.call(wire::FS_OP_MOUNT, handle, 0, true));
+        let _ = fs.call(wire::FS_OP_CLOSE, handle, 0, false);
+        bound.map(|_| ())
+    })
+}
+
+fn run(pkg: &mut NomadPkg, program: &str, args: &[&str]) -> Result<u8, String> {
+    // An installation may be putting another version in its place.
+    for _ in 0..200 {
+        match pkg.prepare_run(program) {
+            Err(PkgError::Status(PKG_E_BUSY)) => {}
+            Err(e) => return Err(format!("{program}: {e}")),
+            Ok(found) => {
+                let bound = if found.lib_dir.is_empty() { Ok(()) } else { bind_libraries(&found.lib_dir) };
+                let status = match bound {
+                    Ok(()) => Command::new(&found.bin_path).args(args).status(),
+                    Err(wire::FS_E_NOT_FOUND) => Err(io::Error::from(ErrorKind::NotFound)),
+                    Err(status) => return Err(format!("{program}: its libraries: srv-fs: status {status}")),
+                };
+                match status {
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("{program}: {e}")),
+                    Ok(status) => return Ok(status.code().map_or(1, |code| code as u8)),
                 }
-                other => other.map_err(|e| format!("{program}: {e}"))?,
-            };
-            match launcher.launch(&self.spec(program, argv, found)) {
-                Err(StoreError::Fs(FsError::NotFound)) => nap(10),
-                other => return other.map_err(|e| e.to_string()),
             }
         }
-        Err(format!("{program}: {}", PkgError::Status(PKG_E_BUSY)))
+        thread::sleep(Duration::from_millis(10));
     }
-
-    fn spec(&self, program: &str, argv: &[&str], found: Launch) -> LaunchSpec {
-        LaunchSpec {
-            app_name: program.split('/').next().unwrap_or(program).into(),
-            has_pinned_libs: !found.lib_dir.is_empty(),
-            store_id: found.store_id,
-            bin_path: found.bin_path,
-            lib_dir: found.lib_dir,
-            args: argv.iter().map(|arg| String::from(*arg)).collect(),
-            env: Vec::new(),
-            cwd: self.cwd.clone(),
-        }
-    }
+    Err(format!("{program}: {}", PkgError::Status(PKG_E_BUSY)))
 }
 
 fn kind_name(kind: u64) -> &'static str {
@@ -229,42 +194,22 @@ fn state_text(job: &JobInfo) -> String {
     }
 }
 
-/// Entered by `srv-exec`; the argument is the tranche's address.
-#[unsafe(no_mangle)]
-extern "C" fn _start(tranche_va: usize) -> ! {
-    // SAFETY: the loader maps the tranche page for the process's life.
-    if !unsafe { libmalloc::global::init_from_tranche(tranche_va) } {
-        fail("npkg: no heap", 2);
-    }
-    // SAFETY: as above.
-    let page = unsafe { core::slice::from_raw_parts(tranche_va as *const u8, 4096) };
-    let Some(t) = Tranche::parse(page) else { fail("npkg: bad tranche", 2) };
-    let Some(own) = Own::from_tranche(&t) else { fail("npkg: tranche incomplete", 2) };
-
-    let birth = t.first(ROLE_ARGV).filter(|e| e.aux != 0 && e.badge > 0).and_then(|e| {
-        // SAFETY: srv-exec maps the birth record at `aux`, `badge` bytes long.
-        let blob = unsafe { core::slice::from_raw_parts(e.aux as *const u8, e.badge as usize) };
-        Birth::parse(blob).ok()
-    });
-    let args: Vec<&str> = birth
-        .iter()
-        .flat_map(|b| b.args())
-        .skip(1)
-        .filter_map(|a| core::str::from_utf8(a).ok())
-        .collect();
-    let cwd = birth.as_ref().map_or("/", |b| b.cwd());
-
-    let Some(pkg) = service(&t, PKG_SERVICE_BRAND) else { fail("npkg: no pkg service", 3) };
-    let Some(pkg) = PageConn::open(pkg, own, LANE_PKG) else { fail("npkg: srv-pkg refused", 4) };
-    let mut npkg = Npkg {
-        pkg: PkgClient::new(pkg),
-        own,
-        fs_door: service(&t, fsabi::FS_SERVICE_BRAND),
-        exec_door: service(&t, permabi::PM_SERVICE_BRAND),
-        cwd: cwd.into(),
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let connect = || {
+        let t = rt::tranche()?;
+        PageConn::open(service(&t, PKG_SERVICE_BRAND)?, Own::from_tranche(&t)?, LANE_PKG).map(PkgClient::new)
     };
-    match npkg.command(&args) {
-        Ok(code) => nomad::task::task_exit(code as usize),
-        Err(msg) => fail(&format!("npkg: {msg}"), 1),
+    let Some(mut pkg) = connect() else {
+        eprintln!("npkg: srv-pkg cannot be reached");
+        return ExitCode::from(4);
+    };
+    match command(&mut pkg, &args) {
+        Ok(code) => ExitCode::from(code),
+        Err(msg) => {
+            eprintln!("npkg: {msg}");
+            ExitCode::FAILURE
+        }
     }
 }

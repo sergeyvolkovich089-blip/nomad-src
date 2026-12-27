@@ -92,6 +92,10 @@ pub fn exit_process(status: i32) -> ! {
     stdio::finish();
     if thread::is_spawned() {
         exec::exit(status);
+        // A program of the boot plan has no manager to ask, and TASK_EXIT
+        // would end this thread alone. A fault ends the program.
+        // SAFETY: `ud2` only faults.
+        unsafe { core::arch::asm!("ud2", options(noreturn, nomem, nostack)) }
     }
     exit(status)
 }

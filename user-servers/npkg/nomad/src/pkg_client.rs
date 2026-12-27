@@ -3,8 +3,6 @@
 //!
 //! The protocol half only, behind [`PkgWire`] (see `fs_client`).
 
-use alloc::string::String;
-use alloc::vec::Vec;
 
 use pkgabi::*;
 
@@ -27,8 +25,8 @@ pub enum PkgError {
     Broken,
 }
 
-impl core::fmt::Display for PkgError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl std::fmt::Display for PkgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             Self::Lost => "no answer from srv-pkg",
             Self::Broken => "srv-pkg answered nonsense",

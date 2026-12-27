@@ -1,21 +1,21 @@
 //! The kernel side of the seams: one connected session with one page.
 
-use alloc::vec::Vec;
 
 use fsabi as fs;
-use nomad::SysResult;
-use nomad::cap::{self, CapHandle, CapKind, Rights};
-use nomad::caps::{handle_of, kind_of};
-use nomad::mem;
-use nomad::session::ClientSession;
-use nomad::tranche::{ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE, Tranche};
-use nomad::wire::MsgRegs;
-use pkgabi::{PKG_FRAME_SIZE, VOID_CAP};
 use npkg_server::{Sent, ServerIo, WorkerIo};
 use npkg_store::FsError;
+use pkgabi::{PKG_FRAME_SIZE, VOID_CAP};
 
 use crate::fs_client::{FsClient, FsWire, PAGE};
 use crate::keys_client::{KeysClient, KeysWire};
+use crate::nomad::SysResult;
+use crate::nomad::abi::code;
+use crate::nomad::cap::{self, CapHandle, CapKind, Rights};
+use crate::nomad::caps::{handle_of, kind_of};
+use crate::nomad::session::ClientSession;
+use crate::nomad::tranche::{ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE, Tranche};
+use crate::nomad::wire::MsgRegs;
+use crate::nomad::{self, ipc, mem};
 use crate::pkg_client::{PkgClient, PkgWire};
 
 const VOID: CapHandle = CapHandle(VOID_CAP as usize);
@@ -35,13 +35,12 @@ const fn lane(n: usize) -> Lane {
 
 pub const LANE_FS: Lane = lane(0);
 pub const LANE_KEYS: Lane = lane(1);
-pub const LANE_EXEC: Lane = lane(2);
-pub const LANE_PKG: Lane = lane(3);
+pub const LANE_PKG: Lane = lane(2);
 /// The second pair of `srv-pkg`: its worker's own.
-pub const LANE_WORKER_FS: Lane = lane(4);
-pub const LANE_WORKER_KEYS: Lane = lane(5);
+pub const LANE_WORKER_FS: Lane = lane(3);
+pub const LANE_WORKER_KEYS: Lane = lane(4);
 /// A client's own FS session, for the length of one read by the worker.
-const LANE_CLIENT_FS: Lane = lane(6);
+const LANE_CLIENT_FS: Lane = lane(5);
 /// Where the front maps a client's frame for one read or write.
 const FRAME_WINDOW: usize = 0x0000_6100_0000_0000;
 
@@ -212,22 +211,8 @@ impl PkgWire for PageConn {
     }
 }
 
-/// Sleeps for `ms`, or less if there is nothing to sleep on.
-pub fn nap(ms: usize) {
-    let (SysResult::Ok(now), SysResult::Ok(freq)) = (nomad::time::time_now(), nomad::time::time_freq()) else {
-        let _ = nomad::task::task_yield();
-        return;
-    };
-    let SysResult::Ok(bed) = nomad::sleep::sleep_handle_create() else {
-        let _ = nomad::task::task_yield();
-        return;
-    };
-    let _ = nomad::sleep::sleep_wait_until(CapHandle(bed), CapKind::Owned, now + freq / 1000 * ms);
-    let _ = cap::cap_destroy_owned(CapHandle(bed));
-}
-
 /// UTC in the certificates' epoch (nanoseconds since 1601); `None` until
-/// `srv-timer` has read the RTC.
+/// `srv-timer` has read the RTC. std's clock would panic where there is none.
 pub fn now_1601_ns() -> Option<u64> {
     const UNIX_TO_1601_NS: u64 = 11_644_473_600 * 1_000_000_000;
     match nomad::time::time_realtime() {
@@ -293,9 +278,9 @@ impl ServerIo for NomadServerIo {
     }
 
     fn send_word(&mut self, cap: u64, word: u64) -> Sent {
-        match nomad::ipc::ipc_try_send(handle_of(cap), kind_of(cap), word as usize) {
+        match ipc::ipc_try_send(handle_of(cap), kind_of(cap), word as usize) {
             SysResult::Ok(_) => Sent::Yes,
-            SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Sent::Full,
+            SysResult::Err(code::IPC_WOULD_BLOCK) => Sent::Full,
             SysResult::Err(_) => Sent::Dead,
         }
     }

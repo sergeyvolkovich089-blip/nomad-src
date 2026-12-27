@@ -323,7 +323,7 @@ const SWEEP_EVERY: u32 = 16;
 /// (init's `ROLE_DOOR_MINT` — unbadged authority over the process's
 /// own service door), if any. Every loader maps the tranche at
 /// `layout::TRANCHE_VA` for the task's lifetime.
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "nomad"))]
 fn conveyed_door_mint() -> Option<(CapHandle, CapKind)> {
     // SAFETY: the loaders (init's, srv-exec's, srv-dev's) map the
     // tranche page read-only at TRANCHE_VA before the first
@@ -336,7 +336,7 @@ fn conveyed_door_mint() -> Option<(CapHandle, CapKind)> {
     Some((CapHandle(entry.handle as usize), CapKind::Ref))
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(not(any(target_os = "none", target_os = "nomad")))]
 fn conveyed_door_mint() -> Option<(CapHandle, CapKind)> {
     None
 }

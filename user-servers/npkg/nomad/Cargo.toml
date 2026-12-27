@@ -6,8 +6,8 @@ license = "MIT"
 description = "The Nomad half of the package manager: srv-fs and srv-keys clients, the npkg command and the srv-pkg server."
 
 [features]
-# The bare-metal binaries: x86_64-unknown-none only (kept out of host tests).
-boot = ["dep:libmalloc"]
+# The programs: for Nomad only, kept out of the host's builds and tests.
+boot = []
 
 [lib]
 name = "npkg_nomad"
@@ -29,11 +29,12 @@ npkg-trust = { path = "../trust" }
 npkg-store = { path = "../store" }
 npkg-server = { path = "../server" }
 
-nomad = { package = "libnomad", path = "../../libnomad", features = ["alloc"] }
 fsabi = { package = "mimoza-fs", path = "../../abi/fs" }
-permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
 keysabi = { package = "mimoza-keysabi", path = "../../abi/keysabi" }
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc", default-features = false, optional = true }
+
+# On Nomad it comes with std: a program has one runtime (src/lib.rs).
+[target.'cfg(not(target_os = "nomad"))'.dependencies]
+nomad = { package = "libnomad", path = "../../libnomad" }
 
 # The servers' own cores: the host tests run the clients against them.
 [dev-dependencies]
@@ -41,4 +42,8 @@ npkg-format = { path = "../format", features = ["sign", "test-helpers"] }
 npkg-trust = { path = "../trust", features = ["sign"] }
 srv-fs = { path = "../../servers/fs" }
 srv-keys = { path = "../../servers/keys" }
+permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
 libtrust = { package = "mimoza-libtrust", path = "../../libtrust" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

@@ -3,8 +3,7 @@
 //! The protocol half only, behind [`KeysWire`] (see `fs_client`). Fails closed:
 //! no reply, or any status but OK, is an error, never an unsigned pass.
 
-use alloc::vec::Vec;
-use core::cell::RefCell;
+use std::cell::RefCell;
 
 use keysabi::{
     KEYS_E_BAD_ALG, KEYS_E_BAD_CERT, KEYS_E_BAD_FRAME, KEYS_E_BAD_SIG, KEYS_E_DENIED, KEYS_E_EXPIRED,

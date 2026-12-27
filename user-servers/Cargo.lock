@@ -1239,7 +1239,6 @@ dependencies = [
  "libnomad",
  "mimoza-fs",
  "mimoza-keysabi",
- "mimoza-libmalloc",
  "mimoza-libtrust",
  "mimoza-permabi",
  "mimoza-pkgabi",
