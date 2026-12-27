@@ -1,7 +1,8 @@
 //! The Nomad half of the package manager.
 //!
-//! `fs_client` and `keys_client` speak the `srv-fs` and `srv-keys` protocols
-//! over a one-call seam; `handler` puts `PkgServer` on the server loop. These
+//! `fs_client`, `keys_client` and `pkg_client` speak the protocols of `srv-fs`,
+//! `srv-keys` and `srv-pkg` itself over a one-call seam; `handler` puts
+//! `PkgServer` on the server loop. These
 //! run on the host too, against the servers' own cores (`host_tests`). `real`
 //! and `launcher` are the thin part that touches the kernel.
 
@@ -14,6 +15,7 @@ pub mod fs_client;
 pub mod handler;
 pub mod keys_client;
 pub mod launcher;
+pub mod pkg_client;
 pub mod real;
 
 #[cfg(test)]

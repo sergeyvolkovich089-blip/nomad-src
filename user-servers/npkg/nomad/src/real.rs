@@ -11,11 +11,12 @@ use nomad::session::ClientSession;
 use nomad::tranche::{ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE, Tranche};
 use nomad::wire::MsgRegs;
 use pkgabi::{PKG_FRAME_SIZE, VOID_CAP};
-use npkg_server::{Sent, ServerIo};
+use npkg_server::{Sent, ServerIo, WorkerIo};
 use npkg_store::FsError;
 
 use crate::fs_client::{FsClient, FsWire, PAGE};
 use crate::keys_client::{KeysClient, KeysWire};
+use crate::pkg_client::{PkgClient, PkgWire};
 
 const VOID: CapHandle = CapHandle(VOID_CAP as usize);
 
@@ -35,13 +36,14 @@ const fn lane(n: usize) -> Lane {
 pub const LANE_FS: Lane = lane(0);
 pub const LANE_KEYS: Lane = lane(1);
 pub const LANE_EXEC: Lane = lane(2);
-/// A client's own FS session, for the length of one read.
-const LANE_CLIENT_FS: Lane = lane(3);
-/// Where a client's frame maps for one read or write.
-const FRAME_WINDOW: usize = 0x0000_6004_0000_0000;
-
-/// The largest archive `srv-pkg` reads for a client: the bytes land in its heap.
-const CLIENT_ARCHIVE_MAX: usize = 256 << 20;
+pub const LANE_PKG: Lane = lane(3);
+/// The second pair of `srv-pkg`: its worker's own.
+pub const LANE_WORKER_FS: Lane = lane(4);
+pub const LANE_WORKER_KEYS: Lane = lane(5);
+/// A client's own FS session, for the length of one read by the worker.
+const LANE_CLIENT_FS: Lane = lane(6);
+/// Where the front maps a client's frame for one read or write.
+const FRAME_WINDOW: usize = 0x0000_6100_0000_0000;
 
 /// The process's own pool and address space, conveyed in the tranche.
 #[derive(Clone, Copy)]
@@ -74,6 +76,7 @@ pub struct PageConn {
 
 pub type NomadFs = FsClient<PageConn>;
 pub type NomadKeys = KeysClient<PageConn>;
+pub type NomadPkg = PkgClient<PageConn>;
 
 impl PageConn {
     /// Connects to the server behind the sender `service` (a cap word). Two
@@ -190,6 +193,39 @@ impl KeysWire for PageConn {
     }
 }
 
+impl PkgWire for PageConn {
+    fn call(&mut self, op: u64, a: u64, b: u64, with_page: bool) -> Option<[u64; 3]> {
+        KeysWire::call(self, op, a, b, with_page)
+    }
+
+    fn give(&mut self, op: u64, cap: u64) -> Option<[u64; 3]> {
+        let [_, status, r0, r1] = self.exchange([op, 0, 0], Some(handle_of(cap)))?;
+        Some([status, r0, r1])
+    }
+
+    fn page(&self) -> &[u8] {
+        self.bytes()
+    }
+
+    fn page_mut(&mut self) -> &mut [u8] {
+        self.bytes_mut()
+    }
+}
+
+/// Sleeps for `ms`, or less if there is nothing to sleep on.
+pub fn nap(ms: usize) {
+    let (SysResult::Ok(now), SysResult::Ok(freq)) = (nomad::time::time_now(), nomad::time::time_freq()) else {
+        let _ = nomad::task::task_yield();
+        return;
+    };
+    let SysResult::Ok(bed) = nomad::sleep::sleep_handle_create() else {
+        let _ = nomad::task::task_yield();
+        return;
+    };
+    let _ = nomad::sleep::sleep_wait_until(CapHandle(bed), CapKind::Owned, now + freq / 1000 * ms);
+    let _ = cap::cap_destroy_owned(CapHandle(bed));
+}
+
 /// UTC in the certificates' epoch (nanoseconds since 1601); `None` until
 /// `srv-timer` has read the RTC.
 pub fn now_1601_ns() -> Option<u64> {
@@ -200,7 +236,7 @@ pub fn now_1601_ns() -> Option<u64> {
     }
 }
 
-/// `srv-pkg`'s effects on what its clients convey.
+/// The effects of `srv-pkg`'s front on what its clients convey.
 pub struct NomadServerIo {
     pub own: Own,
 }
@@ -249,13 +285,6 @@ impl ServerIo for NomadServerIo {
         })
     }
 
-    /// Reads through the client's own session: `handle` is the client's, and
-    /// only its rights apply.
-    fn read_client_file(&mut self, fs_cap: u64, handle: u64) -> Result<Vec<u8>, ()> {
-        let conn = PageConn::open(fs_cap, self.own, LANE_CLIENT_FS).ok_or(())?;
-        FsClient::new(conn).read_handle(handle, CLIENT_ARCHIVE_MAX).map_err(|_| ())
-    }
-
     fn drop_cap(&mut self, cap: u64) {
         let _ = match kind_of(cap) {
             CapKind::Owned => cap::cap_destroy_owned(handle_of(cap)),
@@ -269,6 +298,40 @@ impl ServerIo for NomadServerIo {
             SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Sent::Full,
             SysResult::Err(_) => Sent::Dead,
         }
+    }
+
+    fn now_ns(&self) -> Option<u64> {
+        now_1601_ns()
+    }
+}
+
+/// The worker's access to the clients' files: a connection of its own to
+/// `srv-fs`, under the client's badge. The handle is the client's, and only the
+/// client's rights apply.
+pub struct NomadWorkerIo {
+    pub own: Own,
+}
+
+impl NomadWorkerIo {
+    fn session(&self, fs: u64) -> Result<NomadFs, FsError> {
+        let conn = PageConn::open(fs, self.own, LANE_CLIENT_FS);
+        conn.map(FsClient::new).ok_or_else(|| FsError::Io("the client's files cannot be reached".into()))
+    }
+}
+
+impl WorkerIo for NomadWorkerIo {
+    fn client_file_size(&mut self, fs: u64, handle: u64) -> Result<u64, FsError> {
+        self.session(fs)?.handle_size(handle)
+    }
+
+    fn read_client_file(
+        &mut self,
+        fs: u64,
+        handle: u64,
+        max: u64,
+        step: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Vec<u8>, FsError> {
+        self.session(fs)?.read_handle(handle, max as usize, step)
     }
 
     fn now_ns(&self) -> Option<u64> {

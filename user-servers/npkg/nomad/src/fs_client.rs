@@ -139,6 +139,17 @@ impl<W: FsWire> Conn<W> {
     }
 
     fn read_all(&mut self, handle: u64, max: usize) -> Result<Vec<u8>, FsError> {
+        self.read_steps(handle, max, &mut |_| true)
+    }
+
+    /// Reads a file; `step` hears after every page how much is there, and
+    /// answers whether to go on.
+    fn read_steps(
+        &mut self,
+        handle: u64,
+        max: usize,
+        step: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Vec<u8>, FsError> {
         let (is_dir, size) = self.stat(handle)?;
         if is_dir {
             return Err(FsError::NotFile);
@@ -160,6 +171,9 @@ impl<W: FsWire> Conn<W> {
             }
             out.try_reserve(n).map_err(|_| io("out of memory"))?;
             out.extend_from_slice(&self.wire.page()[..n]);
+            if !step(out.len() as u64) {
+                return Err(io("stopped"));
+            }
         }
     }
 
@@ -242,8 +256,17 @@ impl<W: FsWire> FsClient<W> {
     }
 
     /// Reads a file through a handle this session already holds.
-    pub fn read_handle(&self, handle: u64, max: usize) -> Result<Vec<u8>, FsError> {
-        self.conn.borrow_mut().read_all(handle, max)
+    pub fn read_handle(
+        &self,
+        handle: u64,
+        max: usize,
+        step: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Vec<u8>, FsError> {
+        self.conn.borrow_mut().read_steps(handle, max, step)
+    }
+
+    pub fn handle_size(&self, handle: u64) -> Result<u64, FsError> {
+        self.conn.borrow_mut().stat(handle).map(|(_, size)| size)
     }
 
     /// Binds the directory `dir` over the existing directory `at`, in this

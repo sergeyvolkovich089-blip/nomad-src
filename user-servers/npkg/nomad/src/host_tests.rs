@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use fsabi as fs;
 use nomad::server::{Handler, Reply};
@@ -13,15 +14,16 @@ use npkg_format::archive::{ArchiveFile, FileKind, PackageArchive, PackageKind, P
 use npkg_format::elf::build_test_elf;
 use npkg_format::manifest::{LibPin, Manifest, RIGHT_FS, sign_sidecar, split_sidecar};
 use npkg_format::{ALG_ED25519, FORK_PAGE, MANIFEST_FORK, sha256};
-use npkg_server::{PkgServer, Sent, ServerIo};
-use npkg_store::{AuditState, FsError, MemFs, PkgFs, StoreEngine, StoreError};
+use npkg_server::{Lane, Order, Outcome, PkgServer, Progress, Sent, ServerIo, Worker, WorkerIo};
+use npkg_store::{FsError, MemFs, PkgFs, StoreEngine, StoreError, StoreReader};
 use npkg_trust::{Cert, KeyId, TrustError, TrustOracle, pubkey_of_seed, purpose};
 use srv_fs::server::{R_ALL, Vfs};
 use srv_keys::core::{Clock, Frames, Keys, Snapshot};
 
 use crate::fs_client::{FsClient, FsWire, PAGE};
-use crate::handler::{KEYS_LINE, PkgHandler};
+use crate::handler::{KEYS_LINE, PkgHandler, WORKER_LINE};
 use crate::keys_client::{KeysClient, KeysWire};
+use crate::pkg_client::{PkgClient, PkgError, PkgWire};
 
 const NOW: u64 = 14_000_000_000_000_000_000;
 const DAY: u64 = 86_400 * 1_000_000_000;
@@ -362,9 +364,9 @@ fn app(seed: &[u8; 32], certs: Vec<[u8; 512]>) -> Vec<u8> {
 
 // -- srv-pkg -----------------------------------------------------------------
 
-/// The server's effects: frames by cap; an FS cap is the client's brand.
+/// The front's effects: frames by cap, and the words sent to watchers.
+#[derive(Default)]
 struct Io {
-    vfs: SharedVfs,
     frames: BTreeMap<u64, Vec<u8>>,
     sent: Vec<(u64, u64)>,
 }
@@ -380,10 +382,6 @@ impl ServerIo for Io {
         self.frames.insert(cap, data.to_vec());
         Ok(())
     }
-    fn read_client_file(&mut self, fs_cap: u64, handle: u64) -> Result<Vec<u8>, ()> {
-        let wire = VfsWire { vfs: self.vfs.clone(), brand: fs_cap, page: Box::new([0; PAGE]) };
-        FsClient::new(wire).read_handle(handle, 1 << 20).map_err(|_| ())
-    }
     fn drop_cap(&mut self, _cap: u64) {}
     fn send_word(&mut self, cap: u64, word: u64) -> Sent {
         self.sent.push((cap, word));
@@ -394,48 +392,168 @@ impl ServerIo for Io {
     }
 }
 
-type Srv = PkgHandler<FsClient<VfsWire>, KeysClient<CoreWire>, Io>;
+/// The worker's effects: the sender of a client's FS session is its brand.
+struct ClientFiles(SharedVfs);
 
-const SRV_BRAND: u64 = 100;
-const CLIENT_BRAND: u64 = 200;
-const ADMIN: u64 = PKG_BADGE_ADMIN | 1;
-const LAUNCHER: u64 = PKG_BADGE_LAUNCH | 2;
-
-fn server(vfs: &SharedVfs, keys: &SharedKeys) -> Srv {
-    let mut engine = StoreEngine::new(session(vfs, SRV_BRAND), oracle(keys));
-    engine.init().unwrap();
-    PkgHandler { server: PkgServer::new(engine, Io { vfs: vfs.clone(), frames: BTreeMap::new(), sent: Vec::new() }) }
-}
-
-fn ask(srv: &mut Srv, badge: u64, op: u64, [a, b]: [u64; 2], cap: u64) -> [u64; 3] {
-    let Reply::Sync { r0: 0, data: [77, status, r0, r1], .. } = srv.request(badge, [op, 77, a, b], [cap, VOID_CAP, VOID_CAP, VOID_CAP]) else {
-        panic!("no answer")
-    };
-    [status, r0, r1]
-}
-
-fn query(srv: &mut Srv, badge: u64, op: u64, text: &str) -> (u64, String) {
-    let mut page = vec![0; PKG_FRAME_SIZE];
-    encode_query_frame(text.as_bytes(), &mut page).unwrap();
-    srv.server.io.frames.insert(50, page);
-    let [status, ..] = ask(srv, badge, op, [0, 0], 50);
-    (status, String::from_utf8(decode_query_frame(&srv.server.io.frames[&50]).unwrap().to_vec()).unwrap())
-}
-
-/// A client opens its archives in its own session and conveys the handles.
-fn install(srv: &mut Srv, client: &mut FsClient<VfsWire>, archives: &[Vec<u8>]) -> [u64; 3] {
-    let [status, txn, _] = ask(srv, ADMIN, PKG_OP_TXN_BEGIN, [0, 0], VOID_CAP);
-    assert_eq!(status, PKG_OK);
-    client.mkdir_p("/home/me").unwrap();
-    for (i, bytes) in archives.iter().enumerate() {
-        let path = format!("/home/me/{i}.npk");
-        client.write_file(&path, bytes).unwrap();
-        let handle = client.open(&path).unwrap();
-        let added = ask(srv, ADMIN, PKG_OP_TXN_ADD_HANDLE, [txn, handle], CLIENT_BRAND);
-        assert_eq!(added, [PKG_OK, i as u64 + 1, 0]);
-        client.close(handle);
+impl ClientFiles {
+    fn session(&self, brand: u64) -> FsClient<VfsWire> {
+        FsClient::new(VfsWire { vfs: self.0.clone(), brand, page: Box::new([0; PAGE]) })
     }
-    ask(srv, ADMIN, PKG_OP_TXN_COMMIT, [txn, 0], VOID_CAP)
+}
+
+impl WorkerIo for ClientFiles {
+    fn client_file_size(&mut self, fs: u64, handle: u64) -> Result<u64, FsError> {
+        self.session(fs).handle_size(handle)
+    }
+    fn read_client_file(
+        &mut self,
+        fs: u64,
+        handle: u64,
+        max: u64,
+        step: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Vec<u8>, FsError> {
+        self.session(fs).read_handle(handle, max as usize, step)
+    }
+    fn now_ns(&self) -> Option<u64> {
+        Some(NOW)
+    }
+}
+
+/// An order lies here until a client waits for its job.
+#[derive(Clone, Default)]
+struct Slots(Rc<RefCell<(Option<Order>, Option<Outcome>)>>);
+
+impl Lane for Slots {
+    fn start(&mut self, order: Order) {
+        self.0.borrow_mut().0 = Some(order);
+    }
+    fn finished(&mut self) -> Option<Outcome> {
+        self.0.borrow_mut().1.take()
+    }
+}
+
+type Fs = FsClient<VfsWire>;
+type Oracle = KeysClient<CoreWire>;
+
+struct Srv {
+    front: PkgHandler<Fs, Oracle, Io, Slots>,
+    worker: Worker<Fs, Oracle, ClientFiles>,
+    slots: Slots,
+}
+
+impl Srv {
+    /// The worker's thread gets its turn.
+    fn work(&mut self) {
+        let order = self.slots.0.borrow_mut().0.take();
+        if let Some(order) = order {
+            let outcome = self.worker.run(order);
+            self.slots.0.borrow_mut().1 = Some(outcome);
+            self.front.irq(WORKER_LINE);
+        }
+    }
+}
+
+type SharedSrv = Rc<RefCell<Srv>>;
+
+const FRONT_BRAND: u64 = 100;
+const WORKER_BRAND: u64 = 101;
+const CLIENT_BRAND: u64 = 200;
+const WATCH: u64 = 60;
+
+fn server(vfs: &SharedVfs, keys: &SharedKeys) -> SharedSrv {
+    let mut engine = StoreEngine::new(session(vfs, WORKER_BRAND), oracle(keys));
+    engine.recover().unwrap();
+    let store = StoreReader::new(session(vfs, FRONT_BRAND), oracle(keys), engine.state().clone());
+    let (progress, slots) = (Arc::new(Progress::default()), Slots::default());
+    let worker = Worker::new(engine, ClientFiles(vfs.clone()), progress.clone(), || {});
+    let front = PkgHandler { server: PkgServer::new(store, Io::default(), slots.clone(), progress, 1) };
+    Rc::new(RefCell::new(Srv { front, worker, slots }))
+}
+
+/// One program's connection to `srv-pkg`.
+struct SrvWire {
+    srv: SharedSrv,
+    badge: u64,
+    page: Vec<u8>,
+}
+
+impl SrvWire {
+    fn exchange(&mut self, data: [u64; 3], cap: u64) -> Option<[u64; 3]> {
+        let mut srv = self.srv.borrow_mut();
+        if data[0] == PKG_OP_JOB_WAIT {
+            srv.work();
+        }
+        let caps = [cap, VOID_CAP, VOID_CAP, VOID_CAP];
+        let reply = srv.front.request(self.badge, [data[0], 77, data[1], data[2]], caps);
+        let Reply::Sync { r0: 0, data: [77, status, r0, r1], .. } = reply else { panic!("no answer") };
+        Some([status, r0, r1])
+    }
+}
+
+impl PkgWire for SrvWire {
+    fn call(&mut self, op: u64, a: u64, b: u64, with_page: bool) -> Option<[u64; 3]> {
+        if !with_page {
+            return self.exchange([op, a, b], VOID_CAP);
+        }
+        self.srv.borrow_mut().front.server.io.frames.insert(PAGE_CAP, self.page.clone());
+        let reply = self.exchange([op, a, b], PAGE_CAP);
+        let written = self.srv.borrow_mut().front.server.io.frames.remove(&PAGE_CAP).unwrap();
+        self.page[..written.len()].copy_from_slice(&written);
+        reply
+    }
+    fn give(&mut self, op: u64, cap: u64) -> Option<[u64; 3]> {
+        self.exchange([op, 0, 0], cap)
+    }
+    fn page(&self) -> &[u8] {
+        &self.page
+    }
+    fn page_mut(&mut self) -> &mut [u8] {
+        &mut self.page
+    }
+}
+
+type Client = PkgClient<SrvWire>;
+
+fn program(srv: &SharedSrv, pid: u64, admin: bool) -> Client {
+    PkgClient::new(SrvWire { srv: srv.clone(), badge: app_badge(pid, admin), page: vec![0; PAGE] })
+}
+
+/// Waits until the job is over: its record and its text.
+fn follow(client: &mut Client, job: u64) -> (JobInfo, String) {
+    let mut info = client.job(job).unwrap();
+    while info.state < PKG_STATE_DONE {
+        info = client.wait(job, info.seq).unwrap();
+    }
+    (info, client.job_text(job).unwrap())
+}
+
+/// Opens the archives in the program's own session, as `npkg` does.
+fn open(files: &mut Fs, archives: &[Vec<u8>]) -> Vec<u64> {
+    files.mkdir_p("/home/me").unwrap();
+    let one = |(i, bytes): (usize, &Vec<u8>)| {
+        let path = format!("/home/me/{i}.npk");
+        files.write_file(&path, bytes).unwrap();
+        files.open(&path).unwrap()
+    };
+    archives.iter().enumerate().map(one).collect()
+}
+
+fn install(client: &mut Client, files: &mut Fs, archives: &[Vec<u8>]) -> (JobInfo, String) {
+    let handles = open(files, archives);
+    client.attach_fs(CLIENT_BRAND).unwrap();
+    let job = client.change(0, &handles, &[]).unwrap();
+    let end = follow(client, job);
+    handles.into_iter().for_each(|h| files.close(h));
+    end
+}
+
+fn sent(srv: &SharedSrv) -> Vec<u64> {
+    let words = core::mem::take(&mut srv.borrow_mut().front.server.io.sent);
+    let ours = |(cap, word)| {
+        assert_eq!(cap, WATCH);
+        word
+    };
+    words.into_iter().map(ours).filter(|word| word >> 32 != PKG_EVENT_JOB).collect()
 }
 
 #[test]
@@ -443,51 +561,86 @@ fn a_signed_package_installs_launches_and_stops_at_a_revocation() {
     // Signed by a certified developer, and by the system key itself (no chain).
     for (seed, certs) in [(LEAF, leaf_cert()), (ROOT, Vec::new())] {
         let (v, k) = (vfs(), keys());
-        let mut client = session(&v, CLIENT_BRAND);
-        let mut srv = server(&v, &k);
-        assert_eq!(ask(&mut srv, 9, PKG_OP_WATCH, [0, 0], 60)[0], PKG_OK);
+        let mut files = session(&v, CLIENT_BRAND);
+        let srv = server(&v, &k);
+        let (mut npkg, mut store) = (program(&srv, 1, true), program(&srv, 2, false));
+        store.watch(WATCH).unwrap();
+        // Two archives through the one session that was given away.
         let archives = [app(&seed, certs.clone()), library(&seed, certs)];
-        assert_eq!(install(&mut srv, &mut client, &archives), [PKG_OK, 1, 2]);
-        assert_eq!(srv.server.io.sent, [(60, event_word(PKG_EVENT_INSTALLED, 1))]);
+        let (info, text) = install(&mut npkg, &mut files, &archives);
+        assert_eq!((info.state, info.value), (PKG_STATE_DONE, 1), "{text}");
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(sent(&srv), [event_word(PKG_EVENT_INSTALLED, 1)]);
 
         // What srv-exec reads: the image's own manifest fork, its tail signed.
-        let sidecar = client.xget("/apps/zip/bin/zip", MANIFEST_FORK).unwrap();
+        let sidecar = files.xget("/apps/zip/bin/zip", MANIFEST_FORK).unwrap();
         assert!(split_sidecar(&sidecar).is_ok());
-        assert_eq!(client.xget("/apps/zip/bin/zip", "file.mf").unwrap(), b"[app]\nid = zip\n");
-        assert_eq!(client.list_dir("/apps/zip/lib").unwrap(), ["libz.so"]);
+        assert_eq!(files.xget("/apps/zip/bin/zip", "file.mf").unwrap(), b"[app]\nid = zip\n");
+        assert_eq!(files.list_dir("/apps/zip/lib").unwrap(), ["libz.so"]);
 
         // A restarted server finds the same store.
-        drop(srv);
-        let mut srv = server(&v, &k);
-        let (status, text) = query(&mut srv, LAUNCHER, PKG_OP_PREPARE_RUN, "zip/zip");
-        assert_eq!(status, PKG_OK);
-        assert!(text.ends_with("-zip-1.0.0\n/apps/zip/bin/zip\n/apps/zip/lib"), "{text}");
-        assert_eq!(srv.server.engine.verify(None).unwrap().failures, Vec::<String>::new());
+        drop((npkg, store, srv));
+        let srv = server(&v, &k);
+        let mut store = program(&srv, 2, false);
+        let launch = store.prepare_run("zip/zip").unwrap();
+        assert!(launch.store_id.ends_with("-zip-1.0.0"));
+        assert_eq!((&launch.bin_path[..], &launch.lib_dir[..]), ("/apps/zip/bin/zip", "/apps/zip/lib"));
+        assert_eq!(store.list(false).unwrap().lines().count(), 1);
+        assert_eq!(store.list(true).unwrap().lines().count(), 2);
+        assert_eq!(store.prepare_run("ghost"), Err(PkgError::Status(PKG_E_NOT_FOUND)));
+        let job = store.verify(None).unwrap();
+        assert_eq!(follow(&mut store, job).0.value, 0);
 
         // The revocation: every launch refuses, and the keys' ring reaches the watchers.
-        assert_eq!(ask(&mut srv, 9, PKG_OP_WATCH, [0, 0], 60)[0], PKG_OK);
+        store.watch(WATCH).unwrap();
         revoke_root(&k);
-        assert_ne!(query(&mut srv, LAUNCHER, PKG_OP_PREPARE_RUN, "zip").0, PKG_OK);
-        srv.irq(KEYS_LINE);
-        let states: Vec<_> = srv.server.engine.audit(Some(NOW)).unwrap().entries.iter().map(|e| e.state).collect();
-        assert_eq!(states, [AuditState::Revoked; 2]);
-        assert_eq!(srv.server.io.sent, [(60, event_word(PKG_EVENT_REVOKED, 2))]);
+        assert!(store.prepare_run("zip").is_err());
+        srv.borrow_mut().front.irq(KEYS_LINE);
+        srv.borrow_mut().work();
+        assert_eq!(sent(&srv), [event_word(PKG_EVENT_REVOKED, 2)]);
+        let job = store.audit().unwrap();
+        let (info, text) = follow(&mut store, job);
+        assert_eq!((info.value, text.lines().count()), (2, 2), "{text}");
+        let all = store.jobs().unwrap();
+        assert_eq!(all.iter().map(|j| j.kind).collect::<Vec<_>>(), [PKG_KIND_VERIFY, PKG_KIND_AUDIT, PKG_KIND_AUDIT]);
     }
+}
+
+#[test]
+fn what_a_client_asks_wrongly_is_refused() {
+    let (v, k) = (vfs(), keys());
+    let mut files = session(&v, CLIENT_BRAND);
+    let srv = server(&v, &k);
+    let (mut npkg, mut store) = (program(&srv, 1, true), program(&srv, 2, false));
+    let handles = open(&mut files, &[library(&ROOT, Vec::new())]);
+    // Without a session to read from, and a transaction that fails is not left open.
+    assert_eq!(npkg.change(0, &handles, &[]), Err(PkgError::Status(PKG_E_NO_FS)));
+    npkg.attach_fs(CLIENT_BRAND).unwrap();
+    store.attach_fs(CLIENT_BRAND).unwrap();
+    assert_eq!(store.change(0, &handles, &[]), Err(PkgError::Status(PKG_E_DENIED)));
+    let test = store.change(PKG_TXN_FLAG_TEST, &handles, &[]).unwrap();
+    assert_eq!(follow(&mut store, test).0.state, PKG_STATE_DONE);
+    // A handle closed too early.
+    files.close(handles[0]);
+    let job = npkg.change(0, &handles, &[]).unwrap();
+    let (info, text) = follow(&mut npkg, job);
+    assert_eq!((info.state, info.status), (PKG_STATE_FAILED, PKG_E_IO), "{text}");
+    assert_eq!(npkg.list(true).unwrap(), "");
 }
 
 #[test]
 fn srv_keys_refuses_what_it_should() {
     let (v, k) = (vfs(), keys());
-    let mut client = session(&v, CLIENT_BRAND);
-    let mut srv = server(&v, &k);
+    let mut files = session(&v, CLIENT_BRAND);
+    let srv = server(&v, &k);
+    let mut npkg = program(&srv, 1, true);
     // Nobody certified this key.
-    assert_eq!(install(&mut srv, &mut client, &[library(&LEAF, Vec::new())])[0], PKG_E_BAD_SIG);
+    assert_eq!(install(&mut npkg, &mut files, &[library(&LEAF, Vec::new())]).0.status, PKG_E_BAD_SIG);
     // The right chain over another package's digest.
     let mut other = PackageArchive::decode(&library(&LEAF, leaf_cert())).unwrap();
     other.meta.version = "2.0.0".into();
-    let mut client = session(&v, CLIENT_BRAND);
-    assert_eq!(install(&mut srv, &mut client, &[other.encode().unwrap()])[0], PKG_E_BAD_SIG);
-    assert!(srv.server.engine.list_store().is_empty());
+    assert_eq!(install(&mut npkg, &mut files, &[other.encode().unwrap()]).0.status, PKG_E_BAD_SIG);
+    assert_eq!(npkg.list(true).unwrap(), "");
     // VERIFY takes 64 bytes: another length is never signed as something else.
     let short = oracle(&k).verify_message(purpose::APP_SIGN, &[0; 45], &[0; 64], root_id(), &[], None);
     assert_eq!(short.map(|_| ()), Err(TrustError::BadFormat));

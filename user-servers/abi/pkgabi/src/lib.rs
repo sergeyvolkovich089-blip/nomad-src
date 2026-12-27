@@ -1,7 +1,7 @@
 //! PKG_ABI — the protocol of `srv-pkg`, the package server.
 //!
-//! The words are generated from `proto/pkg.nidl`. By hand: the query frame
-//! (a length and that many bytes, both ways) and the word of an event.
+//! The words are generated from `proto/pkg.nidl`. By hand: badges, the query
+//! frame (a length and that many bytes, both ways) and the word of an event.
 
 #![no_std]
 
@@ -14,6 +14,17 @@ pub use proto::*;
 pub const PKG_FRAME_SIZE: usize = 4096;
 pub const PKG_FRAME_HEAD: usize = 4;
 pub const PKG_FRAME_MAX_PAYLOAD: usize = PKG_FRAME_SIZE - PKG_FRAME_HEAD;
+
+/// The badge of the program `pid`; `admin`: one that may change what is
+/// installed. Minted by the process manager.
+pub const fn app_badge(pid: u64, admin: bool) -> u64 {
+    let tag = if admin { PKG_ADMIN_TAG } else { PKG_APP_TAG };
+    tag << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+pub const fn is_admin(badge: u64) -> bool {
+    badge >> 48 == PKG_ADMIN_TAG
+}
 
 /// Packs a watch event word: `event << 32 | (detail & 0xFFFF_FFFF)`.
 pub const fn event_word(event: u64, detail: u64) -> u64 {

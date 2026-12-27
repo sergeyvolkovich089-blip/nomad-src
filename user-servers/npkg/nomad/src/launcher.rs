@@ -15,7 +15,7 @@ use permabi::{
     PM_OK, PM_OP_ARGV, PM_OP_ARGV_RESET, PM_OP_LAUNCH, PM_OP_WAIT, PM_PID_FIRST, PM_PID_MAX, PM_WAIT_FLAG_NOHANG,
 };
 
-use crate::real::{LANE_EXEC, NomadFs, Own, PageConn};
+use crate::real::{LANE_EXEC, NomadFs, Own, PageConn, nap};
 
 pub struct NomadLauncher<'a> {
     fs: &'a NomadFs,
@@ -85,7 +85,7 @@ impl PkgLauncher for NomadLauncher<'_> {
             if reaped != 0 {
                 return Ok((word & 0xff) as i32);
             }
-            nomad::task::task_yield();
+            nap(5);
         }
     }
 }

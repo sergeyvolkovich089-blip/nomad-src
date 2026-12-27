@@ -1,27 +1,40 @@
-//! `srv-pkg` — IPC server core managing `/apps` under a single authority.
+//! `srv-pkg`: the one authority over `/apps`, without the system around it.
 //!
-//! Follows the exact same transport-free seam discipline as Nomad OS `servers/keys/src/core.rs`:
-//! - Badge rights: `PKG_BADGE_ADMIN` for mutating ops, `PKG_BADGE_LAUNCH | PKG_BADGE_ADMIN`
-//!   for `PREPARE_RUN`, any door for queries & `WATCH`.
-//! - Zero-trust archive transfer: clients convey `(fs_cap, file_handle)` and the server
-//!   reads the `.npk` through `ServerIo::read_client_file` without widening its own FS authority.
-//! - Multi-package transactions (`TXN_BEGIN` -> `TXN_ADD_HANDLE` / `TXN_REMOVE` -> `TXN_COMMIT`).
-//! - `WATCH` event delivery on install/remove/rollback/GC/revocation (`on_keys_event`).
+//! [`PkgServer`] is the front: it answers questions from its own copy of the
+//! state, keeps the transactions and the queue of jobs, and never waits.
+//! [`Worker`] does the jobs on a second thread. Between them are [`Lane`] (one
+//! order out, one outcome back) and [`Progress`].
+//!
+//! Who may do what is in `proto/pkg.nidl`.
 
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+mod jobs;
+mod worker;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use pkgabi::*;
 use npkg_format::hex_encode;
-use npkg_store::{PkgFs, StoreEngine, StoreError, TxnAction, TxnOptions};
+use npkg_store::{InstallOptions, PkgFs, StoreError, StoreReader, StoreRecord, TxnOptions};
 use npkg_trust::{TrustError, TrustOracle};
+use pkgabi::*;
+
+use jobs::{Jobs, NOBODY};
+use worker::{changes, lines, plain};
+pub use worker::{ARCHIVES_MAX, Done, Order, Outcome, Progress, Step, Work, Worker, WorkerIo};
 
 pub const MAX_WATCHERS: usize = 32;
+/// Packages in one transaction.
+const MAX_STEPS: usize = 64;
+/// Transactions opened by clients without rights, together.
+const MAX_TEST_TXNS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sent {
@@ -30,15 +43,20 @@ pub enum Sent {
     Dead,
 }
 
-/// Server I/O seam (implemented by Nomad OS IPC loop on target, `MockServerIo` in tests).
+/// The front's effects on what the clients convey.
 #[allow(clippy::result_unit_err)]
 pub trait ServerIo {
     fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<usize, ()>;
     fn write_frame(&mut self, cap: u64, data: &[u8]) -> Result<(), ()>;
-    fn read_client_file(&mut self, fs_cap: u64, handle: u64) -> Result<Vec<u8>, ()>;
     fn drop_cap(&mut self, cap: u64);
     fn send_word(&mut self, cap: u64, word: u64) -> Sent;
     fn now_ns(&self) -> Option<u64>;
+}
+
+/// The way to the worker. The next order goes out after the outcome of the last.
+pub trait Lane {
+    fn start(&mut self, order: Order);
+    fn finished(&mut self) -> Option<Outcome>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,20 +64,23 @@ pub struct Answer {
     pub data: [u64; 4],
 }
 
-impl Answer {
-    const fn ok(tag: u64, r0: u64, r1: u64) -> Self {
-        Self { data: [tag, PKG_OK, r0, r1] }
-    }
-    const fn err(tag: u64, status: u64) -> Self {
-        Self { data: [tag, status, 0, 0] }
+/// `r0`, `r1` or a status.
+type Reply = Result<(u64, u64), u64>;
+
+fn answer(tag: u64, reply: Reply) -> Answer {
+    Answer {
+        data: match reply {
+            Ok((r0, r1)) => [tag, PKG_OK, r0, r1],
+            Err(status) => [tag, status, 0, 0],
+        },
     }
 }
 
-struct ActiveTxn {
+struct Txn {
     id: u64,
-    owner_badge: u64,
+    owner: u64,
     flags: u64,
-    actions: Vec<TxnAction>,
+    steps: Vec<Step>,
 }
 
 struct Watcher {
@@ -68,807 +89,525 @@ struct Watcher {
     custom_word: u64,
 }
 
-pub struct PkgServer<F: PkgFs, T: TrustOracle, IO: ServerIo> {
-    pub engine: StoreEngine<F, T>,
-    pub io: IO,
-    next_txn_id: u64,
-    active_txn: Option<ActiveTxn>,
-    watchers: Vec<Watcher>,
-    events: Vec<u64>,
+/// The sender of a client's FS session (ATTACH_FS).
+struct FsDoor {
+    badge: u64,
+    cap: u64,
+    /// The client is gone or has sent another one: goes when no job needs it.
+    left: bool,
 }
 
-impl<F: PkgFs, T: TrustOracle, IO: ServerIo> PkgServer<F, T, IO> {
-    pub fn new(engine: StoreEngine<F, T>, io: IO) -> Self {
+/// A client parked in JOB_WAIT. `W` is where its answer goes.
+struct Waiter<W> {
+    to: W,
+    badge: u64,
+    tag: u64,
+    job: u64,
+    seen: u64,
+}
+
+pub struct PkgServer<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> {
+    pub store: StoreReader<F, T>,
+    pub io: IO,
+    pub lane: L,
+    progress: Arc<Progress>,
+    /// Counts the states: a text that goes over pages is of one state.
+    revision: u32,
+    jobs: Jobs,
+    txns: Vec<Txn>,
+    next_txn: u64,
+    doors: Vec<FsDoor>,
+    watchers: Vec<Watcher>,
+    waiters: Vec<Waiter<W>>,
+    ready: Vec<(W, Answer)>,
+}
+
+impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, W> {
+    /// `epoch`: any number that no earlier life of the server had.
+    pub fn new(store: StoreReader<F, T>, io: IO, lane: L, progress: Arc<Progress>, epoch: u32) -> Self {
         Self {
-            engine,
+            store,
             io,
-            next_txn_id: 1,
-            active_txn: None,
+            lane,
+            progress,
+            revision: 1,
+            jobs: Jobs::new(epoch),
+            txns: Vec::new(),
+            next_txn: 1,
+            doors: Vec::new(),
             watchers: Vec::new(),
-            events: Vec::new(),
+            waiters: Vec::new(),
+            ready: Vec::new(),
         }
     }
 
-    /// Dispatches one IPC request `[op, tag, a, b]` with `caps[0..4]`.
-    pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
+    /// One request `[op, tag, a, b]`. `None`: the answer comes later, through
+    /// [`Self::take_ready`], to `to`; without a `to` nobody waits.
+    pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4], to: Option<W>) -> Option<Answer> {
         let [op, tag, a, b] = data;
-        let mut keep = VOID_CAP;
-        let answer = if !known_opcode(op) {
-            Answer::err(tag, PKG_E_BAD_OPCODE)
-        } else {
-            match op {
-                PKG_OP_LIST => self.op_list(tag, a != 0, caps[0]),
-                PKG_OP_INFO => self.op_info(tag, caps[0]),
-                PKG_OP_FILES => self.op_files(tag, caps[0]),
-                PKG_OP_OWNER => self.op_owner(tag, caps[0]),
-                PKG_OP_PROVIDES => self.op_provides(tag, caps[0]),
-                PKG_OP_REQUIRES => self.op_requires(tag, caps[0]),
-                PKG_OP_WHATREQUIRES => self.op_whatrequires(tag, caps[0]),
-                PKG_OP_RECEIPT => self.op_receipt(tag, caps[0]),
-                PKG_OP_VERIFY => self.op_verify(tag, caps[0]),
-                PKG_OP_AUDIT => self.op_audit(tag, caps[0]),
-                PKG_OP_GENERATIONS => self.op_generations(tag, caps[0]),
-                PKG_OP_INSPECT_HANDLE => self.op_inspect_handle(tag, a, caps[0], caps[1]),
-                PKG_OP_WATCH => {
-                    let ans = self.op_watch(badge, tag, a, caps[0]);
-                    if ans.data[1] == PKG_OK {
-                        keep = caps[0];
+        let kept = matches!(op, PKG_OP_WATCH | PKG_OP_ATTACH_FS);
+        let reply = match op {
+            PKG_OP_JOB_WAIT => {
+                let now = self.wait_reply(a, b);
+                match (now, to) {
+                    (Some(reply), _) => reply,
+                    (None, Some(to)) => {
+                        self.waiters.push(Waiter { to, badge, tag, job: a, seen: b });
+                        self.drop_caps(&caps);
+                        return None;
                     }
-                    ans
+                    (None, None) => Ok((0, 0)),
                 }
-                PKG_OP_PREPARE_RUN => {
-                    if !can_launch(badge) {
-                        Answer::err(tag, PKG_E_DENIED)
-                    } else {
-                        self.op_prepare_run(tag, caps[0])
-                    }
-                }
-                PKG_OP_TXN_BEGIN => self.require_admin(badge, tag, |s| s.op_txn_begin(badge, tag, a)),
-                PKG_OP_TXN_ADD_HANDLE => {
-                    self.require_admin(badge, tag, |s| s.op_txn_add_handle(badge, tag, a, b, caps[0]))
-                }
-                PKG_OP_TXN_REMOVE => {
-                    self.require_admin(badge, tag, |s| s.op_txn_remove(badge, tag, a, caps[0]))
-                }
-                PKG_OP_TXN_COMMIT => {
-                    self.require_admin(badge, tag, |s| s.op_txn_commit(badge, tag, a, caps[0]))
-                }
-                PKG_OP_TXN_ABORT => {
-                    self.require_admin(badge, tag, |s| s.op_txn_abort(badge, tag, a))
-                }
-                PKG_OP_ROLLBACK => self.require_admin(badge, tag, |s| s.op_rollback(tag, a)),
-                PKG_OP_GC => self.require_admin(badge, tag, |s| s.op_gc(tag, a as usize)),
-                _ => Answer::err(tag, PKG_E_BAD_OPCODE),
             }
+            PKG_OP_WATCH => self.watch(badge, a, caps[0]),
+            PKG_OP_ATTACH_FS => self.attach_fs(badge, caps[0]),
+            PKG_OP_VERIFY => self.verify(badge, caps[0]),
+            PKG_OP_AUDIT => self.add_job(badge, Work::Audit, VOID_CAP),
+            PKG_OP_INSPECT => {
+                self.fs_of(badge).and_then(|fs| self.add_job(badge, Work::Inspect(a), fs))
+            }
+            PKG_OP_TXN_BEGIN => self.txn_begin(badge, a),
+            PKG_OP_TXN_ADD => self.fs_of(badge).and_then(|_| self.txn_step(badge, a, Step::Install(b))),
+            PKG_OP_TXN_REMOVE => {
+                self.read_query(caps[0]).and_then(|name| self.txn_step(badge, a, Step::Remove(name)))
+            }
+            PKG_OP_TXN_COMMIT => self.txn_commit(badge, a),
+            PKG_OP_TXN_ABORT => self.take_txn(badge, a).map(|_| (0, 0)),
+            PKG_OP_ROLLBACK | PKG_OP_GC if !is_admin(badge) => Err(PKG_E_DENIED),
+            PKG_OP_ROLLBACK => self.add_job(badge, Work::Rollback(a), VOID_CAP),
+            PKG_OP_GC => self.add_job(badge, Work::Gc(a as usize), VOID_CAP),
+            PKG_OP_JOB_STATUS => self.job_status(badge, a, caps[0]),
+            PKG_OP_JOB_TEXT => match self.jobs.get(a) {
+                None => Err(PKG_E_NOT_FOUND),
+                Some(job) if job.owner != badge && !is_admin(badge) => Err(PKG_E_DENIED),
+                Some(job) => write_page(&mut self.io, caps[0], &job.text, 1, b),
+            },
+            PKG_OP_JOB_CANCEL => match self.jobs.get(a) {
+                None => Err(PKG_E_NOT_FOUND),
+                Some(job) if job.owner != badge && !is_admin(badge) => Err(PKG_E_DENIED),
+                Some(_) => {
+                    self.cancel(a);
+                    Ok((0, 0))
+                }
+            },
+            PKG_OP_JOB_LIST => self.job_list(badge, a, caps[0]),
+            _ => self
+                .question(op, a, caps[0])
+                .and_then(|text| write_page(&mut self.io, caps[0], &text, self.revision, b)),
         };
-
-        for cap in caps {
-            if cap != VOID_CAP && cap != keep {
-                self.io.drop_cap(cap);
-            }
-        }
-        self.flush_events();
-        answer
+        // What was taken over stays, the rest was for this request only.
+        self.drop_caps(if kept && reply.is_ok() { &caps[1..] } else { &caps });
+        self.turn();
+        Some(answer(tag, reply))
     }
 
-    /// Invoked when `srv-keys` emits a revocation / devmode watch event.
-    /// Re-audits installed receipts and broadcasts `PKG_EVENT_REVOKED` to watchers.
-    pub fn on_keys_event(&mut self) -> usize {
-        let now = self.io.now_ns();
-        let Ok(report) = self.engine.audit(now) else {
-            return 0;
-        };
-        let revoked_count = report
-            .entries
-            .iter()
-            .filter(|e| matches!(e.state, npkg_store::AuditState::Revoked))
-            .count();
-        if revoked_count > 0 {
-            self.events
-                .push(event_word(PKG_EVENT_REVOKED, revoked_count as u64));
-            self.flush_events();
-        }
-        revoked_count
+    /// An answer that is due now.
+    pub fn take_ready(&mut self) -> Option<(W, Answer)> {
+        self.ready.pop()
     }
 
-    /// A client's last session is gone: its transaction and its subscription end
-    /// with it (a dead client must not leave the server answering `E_TXN_BUSY`).
+    /// The worker rang: the job is over, or further than it was.
+    pub fn on_worker(&mut self) {
+        let before = self.jobs.running().map(|job| job.id);
+        self.turn();
+        if let Some(job) = self.jobs.running().filter(|job| Some(job.id) == before) {
+            job.seq += 1;
+            self.wake();
+        }
+    }
+
+    /// `srv-keys` says that the trust changed: looks at all signatures anew.
+    pub fn on_keys_event(&mut self) {
+        let waits = |j: &jobs::Job| j.owner == NOBODY && j.state == PKG_STATE_QUEUED;
+        if !self.jobs.iter().any(waits) {
+            let _ = self.jobs.add(NOBODY, Work::Audit, VOID_CAP);
+        }
+        self.turn();
+    }
+
+    /// A client's last session is gone, and with it what was only for it: the
+    /// open transaction, the subscription, the jobs that change nothing.
     pub fn disconnected(&mut self, badge: u64) {
-        if self.active_txn.as_ref().is_some_and(|t| t.owner_badge == badge) {
-            self.active_txn = None;
+        self.txns.retain(|t| t.owner != badge);
+        self.waiters.retain(|w| w.badge != badge);
+        self.doors.iter_mut().filter(|d| d.badge == badge).for_each(|d| d.left = true);
+        if let Some(at) = self.watchers.iter().position(|w| w.badge == badge) {
+            let watcher = self.watchers.remove(at);
+            self.io.drop_cap(watcher.cap);
         }
-        while let Some(at) = self.watchers.iter().position(|w| w.badge == badge) {
-            let w = self.watchers.remove(at);
-            self.io.drop_cap(w.cap);
-        }
+        let idle: Vec<u64> =
+            self.jobs.iter().filter(|j| j.owner == badge && !changes(j.kind) && !j.over()).map(|j| j.id).collect();
+        idle.into_iter().for_each(|job| self.cancel(job));
+        self.turn();
     }
 
-    fn require_admin(
-        &mut self,
-        badge: u64,
-        tag: u64,
-        f: impl FnOnce(&mut Self) -> Answer,
-    ) -> Answer {
-        if badge & PKG_BADGE_ADMIN == 0 {
-            return Answer::err(tag, PKG_E_DENIED);
-        }
-        f(self)
+    // -- jobs ----------------------------------------------------------------
+
+    fn add_job(&mut self, badge: u64, work: Work, fs: u64) -> Reply {
+        self.jobs.add(badge, work, fs).map(|job| (job, 0))
     }
 
-    fn flush_events(&mut self) {
-        let queued = core::mem::take(&mut self.events);
-        for ev in queued {
-            let mut alive = Vec::with_capacity(self.watchers.len());
-            for w in self.watchers.drain(..) {
-                let word = if w.custom_word != 0 { w.custom_word } else { ev };
-                match self.io.send_word(w.cap, word) {
-                    Sent::Yes | Sent::Full => alive.push(w),
-                    Sent::Dead => self.io.drop_cap(w.cap),
-                }
+    /// Takes what the worker has finished and gives it the next order.
+    fn turn(&mut self) {
+        while let Some(outcome) = self.lane.finished() {
+            self.finish(outcome);
+        }
+        while let Some(order) = self.jobs.next_order() {
+            let job = order.job;
+            self.progress.begin(job);
+            self.lane.start(order);
+            self.tell(event_word(PKG_EVENT_JOB, job));
+            // A lane without a thread has done it already.
+            while let Some(outcome) = self.lane.finished() {
+                self.finish(outcome);
             }
-            self.watchers = alive;
+        }
+        self.wake();
+        let jobs = &self.jobs;
+        for door in self.doors.extract_if(.., |d| d.left && !jobs.need_fs(d.cap)) {
+            self.io.drop_cap(door.cap);
         }
     }
 
-    fn read_query_str(&mut self, cap: u64) -> Result<String, u64> {
+    fn finish(&mut self, outcome: Outcome) {
+        if let Some(state) = outcome.state {
+            self.store.adopt(state);
+            self.revision = self.revision.wrapping_add(1).max(1);
+        }
+        let Some(job) = self.jobs.get_mut(outcome.job) else { return };
+        let mut events = Vec::new();
+        match outcome.result {
+            Ok(done) => {
+                job.end(PKG_STATE_DONE, PKG_OK);
+                job.value = done.value;
+                job.text = done.text;
+                events = done.events;
+            }
+            Err(StoreError::Cancelled) => job.end(PKG_STATE_CANCELLED, PKG_E_CANCELLED),
+            Err(e) => {
+                job.end(PKG_STATE_FAILED, store_status(&e));
+                job.text = format!("{e}\n");
+            }
+        }
+        events.push(event_word(PKG_EVENT_JOB, outcome.job));
+        events.into_iter().for_each(|event| self.tell(event));
+        self.wake();
+        self.jobs.forget_old();
+    }
+
+    fn cancel(&mut self, id: u64) {
+        let Some(job) = self.jobs.get_mut(id) else { return };
+        match job.state {
+            PKG_STATE_QUEUED => {
+                job.end(PKG_STATE_CANCELLED, PKG_E_CANCELLED);
+                self.tell(event_word(PKG_EVENT_JOB, id));
+            }
+            PKG_STATE_RUNNING => self.progress.cancel(id),
+            _ => {}
+        }
+    }
+
+    fn job_status(&mut self, badge: u64, id: u64, out: u64) -> Reply {
+        let job = self.jobs.get(id).ok_or(PKG_E_NOT_FOUND)?;
+        let mut page = [0; JobInfo::LEN];
+        job.info(badge, &self.progress).encode_into(&mut page).ok_or(PKG_E_BAD_FRAME)?;
+        self.io.write_frame(out, &page).map_err(|()| PKG_E_BAD_FRAME)?;
+        Ok((0, 0))
+    }
+
+    fn job_list(&mut self, badge: u64, after: u64, out: u64) -> Reply {
+        let mut page = Vec::new();
+        for job in self.jobs.iter().filter(|j| j.id > after).take(PKG_JOBS_PER_PAGE) {
+            let mut record = [0; JobInfo::LEN];
+            job.info(badge, &self.progress).encode_into(&mut record).ok_or(PKG_E_BAD_FRAME)?;
+            page.extend_from_slice(&record);
+        }
+        self.io.write_frame(out, &page).map_err(|()| PKG_E_BAD_FRAME)?;
+        Ok(((page.len() / JobInfo::LEN) as u64, 0))
+    }
+
+    /// What JOB_WAIT answers, unless there is nothing new yet.
+    fn wait_reply(&self, job: u64, seen: u64) -> Option<Reply> {
+        match self.jobs.get(job) {
+            None => Some(Err(PKG_E_NOT_FOUND)),
+            Some(job) if job.over() || job.seq != seen => Some(Ok((job.seq, job.state))),
+            Some(_) => None,
+        }
+    }
+
+    fn wake(&mut self) {
+        for waiter in core::mem::take(&mut self.waiters) {
+            match self.wait_reply(waiter.job, waiter.seen) {
+                Some(reply) => self.ready.push((waiter.to, answer(waiter.tag, reply))),
+                None => self.waiters.push(waiter),
+            }
+        }
+    }
+
+    // -- what a client brings --------------------------------------------------
+
+    fn attach_fs(&mut self, badge: u64, cap: u64) -> Reply {
         if cap == VOID_CAP {
             return Err(PKG_E_BAD_FRAME);
         }
-        let mut buf = [0u8; PKG_FRAME_SIZE];
-        let n = self.io.read_frame(cap, &mut buf).map_err(|_| PKG_E_BAD_FRAME)?;
-        let payload = decode_query_frame(&buf[..n]).ok_or(PKG_E_BAD_FRAME)?;
-        core::str::from_utf8(payload)
-            .map(String::from)
-            .map_err(|_| PKG_E_BAD_FRAME)
+        self.doors.iter_mut().filter(|d| d.badge == badge).for_each(|d| d.left = true);
+        self.doors.push(FsDoor { badge, cap, left: false });
+        Ok((0, 0))
     }
 
-    fn write_reply_bytes(&mut self, cap: u64, bytes: &[u8]) -> Result<usize, u64> {
+    fn fs_of(&self, badge: u64) -> Result<u64, u64> {
+        self.doors.iter().find(|d| d.badge == badge && !d.left).map(|d| d.cap).ok_or(PKG_E_NO_FS)
+    }
+
+    fn watch(&mut self, badge: u64, custom_word: u64, cap: u64) -> Reply {
         if cap == VOID_CAP {
             return Err(PKG_E_BAD_FRAME);
         }
-        let take = bytes.len().min(PKG_FRAME_MAX_PAYLOAD);
-        let mut buf = [0u8; PKG_FRAME_SIZE];
-        let total = encode_query_frame(&bytes[..take], &mut buf).ok_or(PKG_E_BAD_FRAME)?;
-        self.io
-            .write_frame(cap, &buf[..total])
-            .map_err(|_| PKG_E_BAD_FRAME)?;
-        Ok(take)
-    }
-
-    fn op_list(&mut self, tag: u64, store: bool, cap: u64) -> Answer {
-        let mut lines = String::new();
-        let count = if store {
-            let list = self.engine.list_store();
-            for r in &list {
-                lines.push_str(&format!("{}\t{}\t{}\t{}\n", r.store_id, r.kind.as_str(), r.name, r.version));
-            }
-            list.len()
-        } else {
-            let list = self.engine.list_apps();
-            for a in &list {
-                lines.push_str(&format!("{}\t{}\t{}\tgen={}\n", a.app_name, a.version, a.store_id, a.generation));
-            }
-            list.len()
-        };
-        match self.write_reply_bytes(cap, lines.as_bytes()) {
-            Ok(n) => Answer::ok(tag, n as u64, count as u64),
-            Err(e) => Answer::err(tag, e),
-        }
-    }
-
-    fn op_info(&mut self, tag: u64, cap: u64) -> Answer {
-        let q = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let Some(rec) = self.engine.info(&q) else {
-            return Answer::ok(tag, 0, 0);
-        };
-        let text = format!(
-            "store_id={}\nname={}\nversion={}\nkind={}\ndigest={}\n",
-            rec.store_id,
-            rec.name,
-            rec.version,
-            rec.kind.as_str(),
-            hex_encode(&rec.package_digest)
-        );
-        match self.write_reply_bytes(cap, text.as_bytes()) {
-            Ok(n) => Answer::ok(tag, n as u64, 1),
-            Err(e) => Answer::err(tag, e),
-        }
-    }
-
-    fn op_files(&mut self, tag: u64, cap: u64) -> Answer {
-        let q = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let files = match self.engine.query_files(&q) {
-            Ok(f) => f,
-            Err(e) => return Answer::err(tag, map_store_error(&e)),
-        };
-        let mut out = String::new();
-        for f in &files {
-            out.push_str(&format!(
-                "{}\t{}\t{}\n",
-                f.rel_path,
-                hex_encode(&f.sha256[..8]),
-                f.forks.join(",")
-            ));
-        }
-        match self.write_reply_bytes(cap, out.as_bytes()) {
-            Ok(n) => Answer::ok(tag, n as u64, files.len() as u64),
-            Err(e) => Answer::err(tag, e),
-        }
-    }
-
-    fn op_owner(&mut self, tag: u64, cap: u64) -> Answer {
-        let path = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        match self.engine.query_owner(&path) {
-            Ok(Some(info)) => {
-                let text = format!("{}\t{}\t{}\t{}", info.store_id, info.kind.as_str(), info.name, info.version);
-                match self.write_reply_bytes(cap, text.as_bytes()) {
-                    Ok(n) => Answer::ok(tag, n as u64, 1),
-                    Err(e) => Answer::err(tag, e),
-                }
-            }
-            Ok(None) => Answer::ok(tag, 0, 0),
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
-    }
-
-    fn op_provides(&mut self, tag: u64, cap: u64) -> Answer {
-        let q = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let hits = self.engine.query_provides(&q);
-        let mut out = String::new();
-        for h in &hits {
-            out.push_str(&format!("{}\t{}\t{}\tactive={}\n", h.store_id, h.name, h.capability, h.active));
-        }
-        match self.write_reply_bytes(cap, out.as_bytes()) {
-            Ok(n) => Answer::ok(tag, n as u64, hits.len() as u64),
-            Err(e) => Answer::err(tag, e),
-        }
-    }
-
-    fn op_requires(&mut self, tag: u64, cap: u64) -> Answer {
-        let q = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let reqs = match self.engine.query_requires(&q) {
-            Ok(r) => r,
-            Err(e) => return Answer::err(tag, map_store_error(&e)),
-        };
-        let mut out = String::new();
-        for r in &reqs {
-            out.push_str(&format!("{}\t{}\n", r.soname_or_dep, r.resolved_store_id));
-        }
-        match self.write_reply_bytes(cap, out.as_bytes()) {
-            Ok(n) => Answer::ok(tag, n as u64, reqs.len() as u64),
-            Err(e) => Answer::err(tag, e),
-        }
-    }
-
-    fn op_whatrequires(&mut self, tag: u64, cap: u64) -> Answer {
-        let q = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let apps = self.engine.query_whatrequires(&q);
-        let out = apps.join("\n");
-        match self.write_reply_bytes(cap, out.as_bytes()) {
-            Ok(n) => Answer::ok(tag, n as u64, apps.len() as u64),
-            Err(e) => Answer::err(tag, e),
-        }
-    }
-
-    fn op_receipt(&mut self, tag: u64, cap: u64) -> Answer {
-        let q = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let r = match self.engine.receipt(&q) {
-            Ok(r) => r,
-            Err(e) => return Answer::err(tag, map_store_error(&e)),
-        };
-        let text = format!(
-            "store_id={}\nverdict={}\nvia_dev={}\nepoch={}\ninstalled_by={}\nsigner={}\nchain_len={}\n",
-            r.store_id,
-            r.verdict.as_str(),
-            r.via_dev,
-            r.verified_epoch,
-            r.installed_by,
-            hex_encode(&r.signer_key_id),
-            r.cert_chain_ids.len()
-        );
-        match self.write_reply_bytes(cap, text.as_bytes()) {
-            Ok(_) => Answer::ok(tag, text.len().min(PKG_FRAME_MAX_PAYLOAD) as u64, r.verified_epoch),
-            Err(e) => Answer::err(tag, e),
-        }
-    }
-
-    fn op_verify(&mut self, tag: u64, cap: u64) -> Answer {
-        let filter = self.read_query_str(cap).ok().filter(|s| !s.is_empty());
-        match self.engine.verify(filter.as_deref()) {
-            Ok(rep) => {
-                if cap != VOID_CAP {
-                    let body = rep.failures.join("\n");
-                    let _ = self.write_reply_bytes(cap, body.as_bytes());
-                }
-                Answer::ok(tag, rep.checked_files as u64, rep.failures.len() as u64)
-            }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
-    }
-
-    fn op_audit(&mut self, tag: u64, cap: u64) -> Answer {
-        let now = self.io.now_ns();
-        match self.engine.audit(now) {
-            Ok(rep) => {
-                let mut body = String::new();
-                let mut critical = 0u64;
-                for e in &rep.entries {
-                    if matches!(
-                        e.state,
-                        npkg_store::AuditState::Revoked
-                            | npkg_store::AuditState::Tampered
-                            | npkg_store::AuditState::Expired
-                    ) {
-                        critical += 1;
-                    }
-                    body.push_str(&format!("{}\t{}\t{}\n", e.state.as_str(), e.store_id, e.detail));
-                }
-                if cap != VOID_CAP {
-                    let _ = self.write_reply_bytes(cap, body.as_bytes());
-                }
-                Answer::ok(tag, rep.live_epoch, critical)
-            }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
-    }
-
-    fn op_generations(&mut self, tag: u64, cap: u64) -> Answer {
-        match self.engine.generations() {
-            Ok(gens) => {
-                let mut body = String::new();
-                for g in &gens {
-                    body.push_str(&format!("gen-{}\tapps={}\t{}\n", g.generation, g.active_apps.len(), g.note));
-                }
-                match self.write_reply_bytes(cap, body.as_bytes()) {
-                    Ok(n) => Answer::ok(tag, n as u64, self.engine.state().current_generation),
-                    Err(e) => Answer::err(tag, e),
-                }
-            }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
-    }
-
-    fn op_inspect_handle(&mut self, tag: u64, file_handle: u64, fs_cap: u64, out_cap: u64) -> Answer {
-        if fs_cap == VOID_CAP {
-            return Answer::err(tag, PKG_E_DENIED);
-        }
-        let Ok(bytes) = self.io.read_client_file(fs_cap, file_handle) else {
-            return Answer::err(tag, PKG_E_IO);
-        };
-        let now = self.io.now_ns();
-        match self.engine.inspect(&bytes, now) {
-            Ok(rep) => {
-                let text = format!(
-                    "store_id={}\nname={}\nversion={}\nkind={}\nvia_dev={}\nepoch={}\nmissing_pins={}\n",
-                    rep.store_id,
-                    rep.name,
-                    rep.version,
-                    rep.kind.as_str(),
-                    rep.via_dev,
-                    rep.verified_epoch,
-                    rep.missing_pins.len()
-                );
-                match self.write_reply_bytes(out_cap, text.as_bytes()) {
-                    Ok(n) => Answer::ok(tag, n as u64, u64::from(rep.via_dev)),
-                    Err(e) => Answer::err(tag, e),
-                }
-            }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
-    }
-
-    fn op_watch(&mut self, badge: u64, tag: u64, custom_word: u64, notify: u64) -> Answer {
-        if notify == VOID_CAP {
-            return Answer::err(tag, PKG_E_BAD_FRAME);
-        }
-        if let Some(existing) = self.watchers.iter_mut().find(|w| w.badge == badge) {
-            let old = existing.cap;
-            existing.cap = notify;
-            existing.custom_word = custom_word;
-            self.io.drop_cap(old);
-            return Answer::ok(tag, 0, 0);
+        if let Some(at) = self.watchers.iter().position(|w| w.badge == badge) {
+            let old = self.watchers.remove(at);
+            self.io.drop_cap(old.cap);
         }
         if self.watchers.len() >= MAX_WATCHERS {
-            return Answer::err(tag, PKG_E_FULL);
+            return Err(PKG_E_FULL);
         }
-        self.watchers.push(Watcher {
-            badge,
-            cap: notify,
-            custom_word,
-        });
-        Answer::ok(tag, 0, 0)
+        self.watchers.push(Watcher { badge, cap, custom_word });
+        Ok((0, 0))
     }
 
-    /// The query is `<app>` (its first executable) or `<app>/<exe>`.
-    fn op_prepare_run(&mut self, tag: u64, cap: u64) -> Answer {
-        let query = match self.read_query_str(cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let (app, exe) = match query.split_once('/') {
-            Some((app, exe)) => (app, Some(exe)),
-            None => (query.as_str(), None),
-        };
-        let now = self.io.now_ns();
-        match self.engine.prepare_launch(app, exe, Vec::new(), Vec::new(), format!("/apps/{app}"), now) {
-            Ok(spec) => {
-                let text = format!("{}\n{}\n{}", spec.store_id, spec.bin_path, spec.lib_dir);
-                match self.write_reply_bytes(cap, text.as_bytes()) {
-                    Ok(n) => Answer::ok(tag, n as u64, u64::from(spec.has_pinned_libs)),
-                    Err(e) => Answer::err(tag, e),
-                }
+    fn tell(&mut self, event: u64) {
+        let io = &mut self.io;
+        self.watchers.retain(|w| {
+            let word = if w.custom_word != 0 { w.custom_word } else { event };
+            let alive = io.send_word(w.cap, word) != Sent::Dead;
+            if !alive {
+                io.drop_cap(w.cap);
             }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
-    }
-
-    fn op_txn_begin(&mut self, badge: u64, tag: u64, flags: u64) -> Answer {
-        if self.active_txn.is_some() {
-            return Answer::err(tag, PKG_E_TXN_BUSY);
-        }
-        let id = self.next_txn_id;
-        self.next_txn_id = self.next_txn_id.wrapping_add(1);
-        self.active_txn = Some(ActiveTxn {
-            id,
-            owner_badge: badge,
-            flags,
-            actions: Vec::new(),
+            alive
         });
-        Answer::ok(tag, id, 0)
     }
 
-    fn op_txn_add_handle(
-        &mut self,
-        badge: u64,
-        tag: u64,
-        txn_id: u64,
-        file_handle: u64,
-        fs_cap: u64,
-    ) -> Answer {
-        let Some(txn) = self.active_txn.as_ref() else {
-            return Answer::err(tag, PKG_E_NO_TXN);
-        };
-        if txn.id != txn_id || txn.owner_badge != badge {
-            return Answer::err(tag, PKG_E_DENIED);
+    fn drop_caps(&mut self, caps: &[u64]) {
+        for cap in caps.iter().filter(|cap| **cap != VOID_CAP) {
+            self.io.drop_cap(*cap);
         }
-        if fs_cap == VOID_CAP {
-            return Answer::err(tag, PKG_E_DENIED);
-        }
-        let Ok(bytes) = self.io.read_client_file(fs_cap, file_handle) else {
-            return Answer::err(tag, PKG_E_IO);
-        };
-        let txn = self.active_txn.as_mut().unwrap();
-        txn.actions.push(TxnAction::Install(bytes));
-        Answer::ok(tag, txn.actions.len() as u64, 0)
     }
 
-    fn op_txn_remove(&mut self, badge: u64, tag: u64, txn_id: u64, name_cap: u64) -> Answer {
-        let name = match self.read_query_str(name_cap) {
-            Ok(s) => s,
-            Err(e) => return Answer::err(tag, e),
-        };
-        let Some(txn) = self.active_txn.as_mut() else {
-            return Answer::err(tag, PKG_E_NO_TXN);
-        };
-        if txn.id != txn_id || txn.owner_badge != badge {
-            return Answer::err(tag, PKG_E_DENIED);
+    // -- transactions ----------------------------------------------------------
+
+    fn txn_begin(&mut self, badge: u64, flags: u64) -> Reply {
+        if !is_admin(badge) {
+            if flags & PKG_TXN_FLAG_TEST == 0 {
+                return Err(PKG_E_DENIED);
+            }
+            if self.txns.iter().filter(|t| !is_admin(t.owner)).count() >= MAX_TEST_TXNS {
+                return Err(PKG_E_FULL);
+            }
         }
-        txn.actions.push(TxnAction::Remove(name));
-        Answer::ok(tag, txn.actions.len() as u64, 0)
+        if self.txns.iter().any(|t| t.owner == badge) {
+            return Err(PKG_E_TXN_BUSY);
+        }
+        let id = self.next_txn;
+        self.next_txn += 1;
+        self.txns.push(Txn { id, owner: badge, flags, steps: Vec::new() });
+        Ok((id, 0))
     }
 
-    fn op_txn_commit(&mut self, badge: u64, tag: u64, txn_id: u64, out_cap: u64) -> Answer {
-        let Some(txn) = self.active_txn.take() else {
-            return Answer::err(tag, PKG_E_NO_TXN);
-        };
-        if txn.id != txn_id || txn.owner_badge != badge {
-            self.active_txn = Some(txn);
-            return Answer::err(tag, PKG_E_DENIED);
+    fn txn_at(&self, badge: u64, id: u64) -> Result<usize, u64> {
+        self.txns.iter().position(|t| t.owner == badge && t.id == id).ok_or(PKG_E_NO_TXN)
+    }
+
+    fn take_txn(&mut self, badge: u64, id: u64) -> Result<Txn, u64> {
+        self.txn_at(badge, id).map(|at| self.txns.remove(at))
+    }
+
+    fn txn_step(&mut self, badge: u64, id: u64, step: Step) -> Reply {
+        let at = self.txn_at(badge, id)?;
+        let steps = &mut self.txns[at].steps;
+        if steps.len() >= MAX_STEPS {
+            return Err(PKG_E_FULL);
         }
-        let opts = TxnOptions {
-            dry_run: txn.flags & PKG_TXN_FLAG_TEST != 0,
-            install: npkg_store::InstallOptions {
-                now_ns: self.io.now_ns(),
-                installed_by: format!("badge:{badge:#x}"),
+        steps.push(step);
+        Ok((steps.len() as u64, 0))
+    }
+
+    /// A transaction that finds no room in the queue is not lost.
+    fn txn_commit(&mut self, badge: u64, id: u64) -> Reply {
+        let at = self.txn_at(badge, id)?;
+        let txn = &self.txns[at];
+        let installs = txn.steps.iter().any(|s| matches!(s, Step::Install(_)));
+        let test = txn.flags & PKG_TXN_FLAG_TEST != 0;
+        let fs = if installs { self.fs_of(badge)? } else { VOID_CAP };
+        self.jobs.room(badge, !test)?;
+        let txn = self.txns.remove(at);
+        let options = TxnOptions {
+            dry_run: test,
+            install: InstallOptions {
+                installed_by: format!("pid:{}", badge & 0xFFFF_FFFF_FFFF),
                 write_compat_mf: txn.flags & PKG_TXN_FLAG_NO_COMPAT_MF == 0,
                 allow_dev_signed: txn.flags & PKG_TXN_FLAG_ALLOW_DEV != 0,
-                audit_sign_seed: None,
+                ..InstallOptions::default()
             },
         };
-        match self.engine.execute_txn(&txn.actions, &opts) {
-            Ok(rep) => {
-                if out_cap != VOID_CAP {
-                    let mut text = String::new();
-                    for (app, mask) in &rep.planned_capabilities {
-                        text.push_str(&format!("{app}\tgrants=0x{mask:x}\n"));
-                    }
-                    let _ = self.write_reply_bytes(out_cap, text.as_bytes());
-                }
-                if !rep.dry_run {
-                    let generation = rep.generation.unwrap_or(0);
-                    if !rep.installed.is_empty() {
-                        self.events.push(event_word(PKG_EVENT_INSTALLED, generation));
-                    }
-                    if !rep.removed.is_empty() {
-                        self.events.push(event_word(PKG_EVENT_REMOVED, generation));
-                    }
-                }
-                Answer::ok(tag, rep.generation.unwrap_or(0), rep.installed.len() as u64)
+        self.add_job(badge, Work::Txn { steps: txn.steps, options }, fs)
+    }
+
+    // -- questions -------------------------------------------------------------
+
+    fn read_query(&mut self, cap: u64) -> Result<String, u64> {
+        if cap == VOID_CAP {
+            return Err(PKG_E_BAD_FRAME);
+        }
+        let mut page = [0; PKG_FRAME_SIZE];
+        let n = self.io.read_frame(cap, &mut page).map_err(|()| PKG_E_BAD_FRAME)?;
+        let text = decode_query_frame(&page[..n]).ok_or(PKG_E_BAD_FRAME)?;
+        core::str::from_utf8(text).map(String::from).map_err(|_| PKG_E_BAD_FRAME)
+    }
+
+    fn verify(&mut self, badge: u64, cap: u64) -> Reply {
+        let name = if cap == VOID_CAP { None } else { Some(self.read_query(cap)?) };
+        if name.as_deref().is_some_and(|name| self.store.info(name).is_none()) {
+            return Err(PKG_E_NOT_FOUND);
+        }
+        self.add_job(badge, Work::Verify(name), VOID_CAP)
+    }
+
+    fn question(&mut self, op: u64, a: u64, cap: u64) -> Result<String, u64> {
+        match op {
+            PKG_OP_LIST if a == 0 => return Ok(lines(self.store.list_active().into_iter().map(list_line))),
+            PKG_OP_LIST => return Ok(lines(self.store.list_store().into_iter().map(list_line))),
+            PKG_OP_GENERATIONS => return self.generations(),
+            PKG_OP_INFO | PKG_OP_FILES | PKG_OP_OWNER | PKG_OP_PROVIDES | PKG_OP_REQUIRES | PKG_OP_WHATREQUIRES
+            | PKG_OP_RECEIPT | PKG_OP_PREPARE_RUN => {}
+            _ => return Err(PKG_E_BAD_OPCODE),
+        }
+        let query = self.read_query(cap)?;
+        let store = &self.store;
+        let status = |e: StoreError| store_status(&e);
+        Ok(match op {
+            PKG_OP_INFO => info_text(store.info(&query).ok_or(PKG_E_NOT_FOUND)?),
+            PKG_OP_FILES => lines(store.query_files(&query).map_err(status)?.iter().map(|f| {
+                format!("{}\t{}\t{}", f.rel_path, hex_encode(&f.sha256[..8]), f.forks.join(","))
+            })),
+            PKG_OP_OWNER => {
+                let owner = store.query_owner(&query).map_err(status)?.ok_or(PKG_E_NOT_FOUND)?;
+                store.info(&owner.store_id).map(list_line).ok_or(PKG_E_NOT_FOUND)? + "\n"
             }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
+            PKG_OP_PROVIDES => lines(store.query_provides(&query).iter().map(|p| {
+                let active = if p.active { "active" } else { "-" };
+                format!("{}\t{}\t{}\t{active}", p.store_id, p.name, p.capability)
+            })),
+            PKG_OP_REQUIRES => lines(
+                store
+                    .query_requires(&query)
+                    .map_err(status)?
+                    .iter()
+                    .map(|r| format!("{}\t{}", r.soname_or_dep, r.resolved_store_id)),
+            ),
+            PKG_OP_WHATREQUIRES => lines(store.query_whatrequires(&query).iter()),
+            PKG_OP_RECEIPT => {
+                let r = store.receipt(&query).map_err(status)?;
+                format!(
+                    "store_id={}\nverdict={}\nvia_dev={}\nepoch={}\ninstalled_at_ns={}\ninstalled_by={}\n\
+                     signer={}\nchain_len={}\n",
+                    r.store_id,
+                    r.verdict.as_str(),
+                    r.via_dev,
+                    r.verified_epoch,
+                    r.installed_at_ns,
+                    plain(&r.installed_by),
+                    hex_encode(&r.signer_key_id),
+                    r.cert_chain_ids.len(),
+                )
+            }
+            _ => self.prepare_run(&query)?,
+        })
     }
 
-    fn op_txn_abort(&mut self, badge: u64, tag: u64, txn_id: u64) -> Answer {
-        let Some(txn) = self.active_txn.as_ref() else {
-            return Answer::err(tag, PKG_E_NO_TXN);
-        };
-        if txn.id != txn_id || txn.owner_badge != badge {
-            return Answer::err(tag, PKG_E_DENIED);
-        }
-        self.active_txn = None;
-        Answer::ok(tag, 0, 0)
+    fn generations(&self) -> Result<String, u64> {
+        let current = self.store.state().current_generation;
+        let all = self.store.generations().map_err(|e| store_status(&e))?;
+        Ok(lines(all.iter().map(|g| {
+            let mark = if g.generation == current { "current" } else { "-" };
+            format!("{}\t{}\t{}\t{mark}\t{}", g.generation, g.created_at_ns, g.active_apps.len(), plain(&g.note))
+        })))
     }
 
-    fn op_rollback(&mut self, tag: u64, target_gen: u64) -> Answer {
+    fn prepare_run(&mut self, query: &str) -> Result<String, u64> {
+        // Asked again afterwards: the worker does not wait for this.
+        let moving = |s: &mut Self| s.jobs.running().is_some() && s.progress.now().0.moves_apps();
+        if moving(self) {
+            return Err(PKG_E_BUSY);
+        }
+        let (app, exe) = query.split_once('/').map_or((query, None), |(app, exe)| (app, Some(exe)));
         let now = self.io.now_ns();
-        match self.engine.rollback(target_gen, now) {
-            Ok(new_gen) => {
-                self.events.push(event_word(PKG_EVENT_ROLLED_BACK, new_gen));
-                Answer::ok(tag, new_gen, 0)
-            }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
+        let spec = self.store.prepare_launch(app, exe, Vec::new(), Vec::new(), String::new(), now);
+        if moving(self) {
+            return Err(PKG_E_BUSY);
         }
-    }
-
-    fn op_gc(&mut self, tag: u64, keep: usize) -> Answer {
-        match self.engine.gc(keep) {
-            Ok(rep) => {
-                self.events
-                    .push(event_word(PKG_EVENT_GC, rep.removed_store_ids.len() as u64));
-                Answer::ok(tag, rep.removed_store_ids.len() as u64, rep.kept_store_ids as u64)
-            }
-            Err(e) => Answer::err(tag, map_store_error(&e)),
-        }
+        let spec = spec.map_err(|e| store_status(&e))?;
+        let libs = if spec.has_pinned_libs { spec.lib_dir.as_str() } else { "" };
+        Ok(format!("{}\n{}\n{libs}", spec.store_id, spec.bin_path))
     }
 }
 
-const fn can_launch(badge: u64) -> bool {
-    badge & (PKG_BADGE_ADMIN | PKG_BADGE_LAUNCH) != 0
+/// One page of `text`, as the protocol has it: see "Texts" there.
+fn write_page(io: &mut impl ServerIo, cap: u64, text: &str, revision: u32, at: u64) -> Reply {
+    if at != 0 && (at >> 32) as u32 != revision {
+        return Err(PKG_E_STALE);
+    }
+    if cap == VOID_CAP {
+        return Err(PKG_E_BAD_FRAME);
+    }
+    let rest = text.as_bytes().get(at as u32 as usize..).ok_or(PKG_E_BAD_FRAME)?;
+    let bytes = rest.len().min(PKG_FRAME_MAX_PAYLOAD);
+    let mut page = [0; PKG_FRAME_SIZE];
+    let used = encode_query_frame(&rest[..bytes], &mut page).ok_or(PKG_E_BAD_FRAME)?;
+    io.write_frame(cap, &page[..used]).map_err(|()| PKG_E_BAD_FRAME)?;
+    Ok((bytes as u64, u64::from(revision) << 32 | text.len() as u64))
 }
 
-fn map_store_error(err: &StoreError) -> u64 {
+fn list_line(rec: &StoreRecord) -> String {
+    format!("{}\t{}\t{}\t{}", rec.name, rec.version, rec.kind.as_str(), rec.store_id)
+}
+
+fn info_text(rec: &StoreRecord) -> String {
+    let mut out = format!(
+        "store_id={}\nname={}\nversion={}\nkind={}\ndescription={}\ndigest={}\n",
+        rec.store_id,
+        rec.name,
+        rec.version,
+        rec.kind.as_str(),
+        plain(&rec.description),
+        hex_encode(&rec.package_digest),
+    );
+    if let Some(desktop) = &rec.desktop {
+        out.push_str(&format!(
+            "title={}\ncategory={}\n",
+            plain(&desktop.display_name),
+            plain(&desktop.category)
+        ));
+    }
+    out
+}
+
+fn store_status(err: &StoreError) -> u64 {
     match err {
         StoreError::NotFound(_) | StoreError::GenerationNotFound(_) => PKG_E_NOT_FOUND,
         StoreError::Format(_) => PKG_E_BAD_ARCHIVE,
         StoreError::Trust(TrustError::Revoked) | StoreError::Revoked(_) => PKG_E_REVOKED,
         StoreError::Trust(_) => PKG_E_BAD_SIG,
-        StoreError::MissingDependency(_) | StoreError::MissingLibraryPin { .. } | StoreError::UndeclaredNeeded { .. } => {
-            PKG_E_MISSING_DEP
-        }
+        StoreError::MissingDependency(_)
+        | StoreError::MissingLibraryPin { .. }
+        | StoreError::UndeclaredNeeded { .. } => PKG_E_MISSING_DEP,
         StoreError::ForbiddenPath(_) => PKG_E_FORBIDDEN_PATH,
         StoreError::DevModeRequired => PKG_E_DEV_REQUIRED,
-        StoreError::Conflict(_) | StoreError::Needed { .. } | StoreError::Cancelled => PKG_E_CONFLICT,
+        StoreError::Conflict(_) => PKG_E_CONFLICT,
         StoreError::PinMismatch { .. } | StoreError::CorruptState(_) => PKG_E_BAD_ARCHIVE,
         StoreError::Fs(_) | StoreError::LaunchFailed(_) => PKG_E_IO,
+        StoreError::Needed { .. } => PKG_E_NEEDED,
+        StoreError::Cancelled => PKG_E_CANCELLED,
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::collections::BTreeMap;
-    use npkg_format::archive::{ArchiveFile, FileKind, PackageArchive, PackageKind, PackageMeta, PackageSignature};
-    use npkg_format::elf::build_test_elf;
-    use npkg_format::manifest::{LibPin, Manifest, RIGHT_FS, sign_sidecar};
-    use npkg_format::{ALG_ED25519, sha256};
-    use npkg_store::MemFs;
-    use npkg_trust::{Anchor, Cert, LocalTrustOracle, purpose, pubkey_of_seed};
-
-    const NOW: u64 = 14_000_000_000_000_000_000;
-    const DAY: u64 = 86_400 * 1_000_000_000;
-
-    #[derive(Default)]
-    struct MockIo {
-        frames: BTreeMap<u64, Vec<u8>>,
-        client_files: BTreeMap<(u64, u64), Vec<u8>>,
-        events: BTreeMap<u64, Vec<u64>>,
-    }
-
-    impl ServerIo for MockIo {
-        fn read_frame(&mut self, cap: u64, out: &mut [u8]) -> Result<usize, ()> {
-            let b = self.frames.get(&cap).ok_or(())?;
-            let n = b.len().min(out.len());
-            out[..n].copy_from_slice(&b[..n]);
-            Ok(n)
-        }
-        fn write_frame(&mut self, cap: u64, data: &[u8]) -> Result<(), ()> {
-            self.frames.insert(cap, data.to_vec());
-            Ok(())
-        }
-        fn read_client_file(&mut self, fs_cap: u64, handle: u64) -> Result<Vec<u8>, ()> {
-            self.client_files.get(&(fs_cap, handle)).cloned().ok_or(())
-        }
-        fn drop_cap(&mut self, _cap: u64) {}
-        fn send_word(&mut self, cap: u64, word: u64) -> Sent {
-            self.events.entry(cap).or_default().push(word);
-            Sent::Yes
-        }
-        fn now_ns(&self) -> Option<u64> {
-            Some(NOW)
-        }
-    }
-
-    fn put_query(io: &mut MockIo, cap: u64, text: &str) {
-        let mut buf = [0u8; PKG_FRAME_SIZE];
-        let n = encode_query_frame(text.as_bytes(), &mut buf).unwrap();
-        io.frames.insert(cap, buf[..n].to_vec());
-    }
-
-    fn read_reply_str(io: &MockIo, cap: u64) -> String {
-        let raw = io.frames.get(&cap).unwrap();
-        String::from_utf8(decode_query_frame(raw).unwrap().to_vec()).unwrap()
-    }
-
-    #[test]
-    fn ipc_badge_rights_txn_queries_watch_and_revocation() {
-        let root_seed = [1u8; 32];
-        let leaf_seed = [2u8; 32];
-        let root = Anchor::new(pubkey_of_seed(&root_seed), purpose::APP_SIGN | purpose::CA, 0, 1);
-        let mut leaf_cert = Cert::unsigned(
-            root.key_id, pubkey_of_seed(&leaf_seed), purpose::APP_SIGN, NOW - DAY, NOW + DAY, 0,
-        );
-        leaf_cert.sign(&root_seed);
-        let cert_id = leaf_cert.subject_id;
-        let oracle = LocalTrustOracle::new(alloc::vec![root], false);
-        let mut engine = StoreEngine::new(MemFs::new(), oracle);
-        engine.init().unwrap();
-
-        let lib_bytes = build_test_elf(Some("libz.so"), &[], b"z-v1");
-        let lib_hash = sha256(&lib_bytes);
-        let mut lib_pkg = PackageArchive {
-            meta: PackageMeta {
-                name: String::from("libz"),
-                version: String::from("1.0.0"),
-                kind: PackageKind::Library,
-                description: String::new(),
-                deps: Vec::new(),
-            },
-            files: alloc::vec![ArchiveFile {
-                rel_path: String::from("lib/libz.so"),
-                kind: FileKind::SharedLib,
-                sha256: lib_hash,
-                data: lib_bytes,
-                manifest_sidecar: None,
-                extra_forks: Vec::new(),
-            }],
-            signature: PackageSignature {
-                alg: ALG_ED25519,
-                signer_key_id: [0; 32],
-                sig: [0; 64],
-                certs: Vec::new(),
-            },
-        };
-        lib_pkg.sign(&leaf_seed, alloc::vec![leaf_cert.to_bytes()]).unwrap();
-
-        let exe = build_test_elf(None, &["libz.so"], b"zip");
-        let mf = Manifest {
-            name: String::from("zip"),
-            rights: RIGHT_FS,
-            fs_handles: 64,
-            posix_root: false,
-            libs: alloc::vec![LibPin { name: String::from("libz.so"), pin: lib_hash }],
-            plugin_dirs: Vec::new(),
-        };
-        let sc = sign_sidecar(&exe, &mf.to_xml().unwrap(), &leaf_seed).unwrap();
-        let mut app_pkg = PackageArchive {
-            meta: PackageMeta {
-                name: String::from("zip"),
-                version: String::from("1.0.0"),
-                kind: PackageKind::App,
-                description: String::new(),
-                deps: Vec::new(),
-            },
-            files: alloc::vec![ArchiveFile {
-                rel_path: String::from("bin/zip"),
-                kind: FileKind::Executable,
-                sha256: sha256(&exe),
-                data: exe,
-                manifest_sidecar: Some(sc),
-                extra_forks: Vec::new(),
-            }],
-            signature: PackageSignature {
-                alg: ALG_ED25519,
-                signer_key_id: [0; 32],
-                sig: [0; 64],
-                certs: Vec::new(),
-            },
-        };
-        app_pkg.sign(&leaf_seed, alloc::vec![leaf_cert.to_bytes()]).unwrap();
-
-        let mut io = MockIo::default();
-        io.client_files.insert((10, 1), lib_pkg.encode().unwrap());
-        io.client_files.insert((10, 2), app_pkg.encode().unwrap());
-
-        let mut srv = PkgServer::new(engine, io);
-        let viewer = 42u64;
-        let admin = PKG_BADGE_ADMIN | 1;
-        let launcher = PKG_BADGE_LAUNCH | 2;
-
-        // Subscribe watcher.
-        assert_eq!(srv.serve(viewer, [PKG_OP_WATCH, 1, 0, 0], [99, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], PKG_OK);
-
-        // Non-admin refused on mutating ops.
-        assert_eq!(srv.serve(viewer, [PKG_OP_TXN_BEGIN, 2, 0, 0], [VOID_CAP; 4]).data[1], PKG_E_DENIED);
-        assert_eq!(srv.serve(viewer, [PKG_OP_ROLLBACK, 3, 1, 0], [VOID_CAP; 4]).data[1], PKG_E_DENIED);
-
-        // Admin zero-trust batch transaction (app + lib).
-        let txn_id = srv.serve(admin, [PKG_OP_TXN_BEGIN, 4, 0, 0], [VOID_CAP; 4]).data[2];
-        assert_eq!(srv.serve(admin, [PKG_OP_TXN_ADD_HANDLE, 5, txn_id, 2], [10, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], PKG_OK);
-        assert_eq!(srv.serve(admin, [PKG_OP_TXN_ADD_HANDLE, 6, txn_id, 1], [10, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], PKG_OK);
-        let commit = srv.serve(admin, [PKG_OP_TXN_COMMIT, 7, txn_id, 0], [50, VOID_CAP, VOID_CAP, VOID_CAP]);
-        assert_eq!((commit.data[1], commit.data[2], commit.data[3]), (PKG_OK, 1, 2));
-        assert!(srv.io.events.get(&99).unwrap().contains(&event_word(PKG_EVENT_INSTALLED, 1)));
-
-        // RPM queries over IPC.
-        put_query(&mut srv.io, 51, "/apps/zip/bin/zip");
-        assert_eq!(srv.serve(viewer, [PKG_OP_OWNER, 8, 0, 0], [51, VOID_CAP, VOID_CAP, VOID_CAP]).data[3], 1);
-        assert!(read_reply_str(&srv.io, 51).contains("zip"));
-
-        put_query(&mut srv.io, 52, "libz.so");
-        assert_eq!(srv.serve(viewer, [PKG_OP_WHATREQUIRES, 9, 0, 0], [52, VOID_CAP, VOID_CAP, VOID_CAP]).data[3], 1);
-        assert_eq!(read_reply_str(&srv.io, 52), "zip");
-
-        // A named executable: the right one runs, a wrong one is not replaced
-        // by the first.
-        put_query(&mut srv.io, 53, "zip/zip");
-        assert_eq!(srv.serve(launcher, [PKG_OP_PREPARE_RUN, 20, 0, 0], [53, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], PKG_OK);
-        assert!(read_reply_str(&srv.io, 53).contains("/apps/zip/bin/zip"));
-        put_query(&mut srv.io, 53, "zip/other");
-        assert_eq!(srv.serve(launcher, [PKG_OP_PREPARE_RUN, 21, 0, 0], [53, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], PKG_E_NOT_FOUND);
-
-        // A client that dies mid-transaction frees it; a stranger's exit does not.
-        let other = PKG_BADGE_ADMIN | 7;
-        assert_eq!(srv.serve(other, [PKG_OP_TXN_BEGIN, 22, 0, 0], [VOID_CAP; 4]).data[1], PKG_OK);
-        assert_eq!(srv.serve(admin, [PKG_OP_TXN_BEGIN, 23, 0, 0], [VOID_CAP; 4]).data[1], PKG_E_TXN_BUSY);
-        srv.disconnected(admin);
-        assert_eq!(srv.serve(admin, [PKG_OP_TXN_BEGIN, 24, 0, 0], [VOID_CAP; 4]).data[1], PKG_E_TXN_BUSY);
-        srv.disconnected(other);
-        let again = srv.serve(admin, [PKG_OP_TXN_BEGIN, 25, 0, 0], [VOID_CAP; 4]);
-        assert_eq!(again.data[1], PKG_OK);
-        assert_eq!(srv.serve(admin, [PKG_OP_TXN_ABORT, 26, again.data[2], 0], [VOID_CAP; 4]).data[1], PKG_OK);
-
-        // Launch allowed before revocation, denied after revocation.
-        put_query(&mut srv.io, 53, "zip");
-        assert_eq!(srv.serve(launcher, [PKG_OP_PREPARE_RUN, 10, 0, 0], [53, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], PKG_OK);
-        assert!(read_reply_str(&srv.io, 53).contains("/apps/zip/lib"));
-
-        srv.engine.trust.revoke(cert_id);
-        assert_eq!(srv.on_keys_event(), 2);
-        assert!(srv.io.events.get(&99).unwrap().contains(&event_word(PKG_EVENT_REVOKED, 2)));
-
-        put_query(&mut srv.io, 53, "zip");
-        assert_eq!(srv.serve(launcher, [PKG_OP_PREPARE_RUN, 11, 0, 0], [53, VOID_CAP, VOID_CAP, VOID_CAP]).data[1], PKG_E_REVOKED);
-    }
-}
+mod tests;

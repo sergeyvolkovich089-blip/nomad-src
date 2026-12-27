@@ -712,6 +712,19 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         self.state.active_apps.values().collect()
     }
 
+    /// Every package in use, of any kind, by name.
+    pub fn list_active(&self) -> Vec<&StoreRecord> {
+        let state = &self.state;
+        let ids = state.active_apps.values().map(|app| &app.store_id);
+        let mut out: Vec<_> = ids
+            .chain(state.active_datatypes.values())
+            .chain(state.active_themes.values())
+            .filter_map(|sid| state.store.get(sid))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
     pub fn list_store(&self) -> Vec<&StoreRecord> {
         self.state.store.values().collect()
     }
