@@ -494,6 +494,16 @@ extern "C" [[gnu::visibility("default")]] int __nomad_fs_open(const char *p, int
   uint64_t size;
   return fs_open(p, {create != 0, false, false, mode}, h, &size);
 }
+extern "C" [[gnu::visibility("default")]] int __nomad_fs_open_how(const char *p, unsigned how, uint64_t mode, uint64_t *h) {
+  uint64_t size;
+  return fs_open(p, {(how & NM_NATIVE_CREATE) != 0, (how & NM_NATIVE_NEW) != 0, (how & NM_NATIVE_EMPTY) != 0, mode}, h, &size);
+}
+extern "C" [[gnu::visibility("default")]] int __nomad_fs_read(uint64_t h, uint64_t offset, void *buf, size_t n, size_t *done) {
+  return fs_read(h, offset, buf, n, done);
+}
+extern "C" [[gnu::visibility("default")]] int __nomad_fs_write(uint64_t h, uint64_t offset, const void *buf, size_t n, size_t *done) {
+  return fs_write(h, offset, buf, n, done);
+}
 extern "C" [[gnu::visibility("default")]] int __nomad_fs_close(uint64_t h) { return fs_close(h); }
 extern "C" [[gnu::visibility("default")]] int __nomad_fs_attr(uint64_t h, nm_native_attr *a) {
   cpp::lock_guard guard(fs_lock);
@@ -544,7 +554,7 @@ extern "C" [[gnu::visibility("default")]] int __nomad_fs_create(const char *p, u
     err = dialogue(NM_FS_OP_CREATE, dir, kind, true, &r);
   close_handle(dir);
   if (!err) {
-    if (kind != NM_FS_KIND_SYMLINK)
+    if (kind != NM_FS_KIND_SYMLINK && mode != UINT64_MAX)
       err = set_mode(r.result0, mode);
     close_handle(r.result0);
   }

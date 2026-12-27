@@ -19,6 +19,15 @@ int __nomad_fs_child(uint64_t, const char *, uint64_t *);
 /* Consumes the handle even on failure. */
 int __nomad_fs_unlink(uint64_t, int directory);
 int __nomad_fs_open(const char *, int create, uint64_t mode, uint64_t *);
+/* The same with a choice of what must or must not be there already. */
+#define NM_NATIVE_CREATE 1 /* make the file if it is missing */
+#define NM_NATIVE_NEW    2 /* with CREATE: EEXIST if it is not */
+#define NM_NATIVE_EMPTY  4 /* cut an existing file to nothing */
+int __nomad_fs_open_how(const char *, unsigned how, uint64_t mode, uint64_t *);
+/* Bytes at an offset: a handle has no position. *done tells how many were
+ * moved, also on an error; a read that moved less met the end of the file. */
+int __nomad_fs_read(uint64_t, uint64_t offset, void *, size_t, size_t *done);
+int __nomad_fs_write(uint64_t, uint64_t offset, const void *, size_t, size_t *done);
 int __nomad_fs_close(uint64_t);
 int __nomad_fs_attr(uint64_t, struct nm_native_attr *);
 int __nomad_fs_mode(uint64_t, uint64_t);
