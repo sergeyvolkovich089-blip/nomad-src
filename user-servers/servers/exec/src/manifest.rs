@@ -19,7 +19,11 @@
 //! ```
 //!
 //! * `app` (root, exactly one): `name` — `[a-z0-9._-]{1,31}`,
-//!   required, unique keys refused (no duplicate attributes);
+//!   required, unique keys refused (no duplicate attributes). Then, in
+//!   this order, `fs-root="posix"` and `memory="N"`, both optional: N is
+//!   the most memory the app may be given, MiB, decimal
+//!   1..=[`MEMORY_MAX`]. Absent: 64. It gets half of what its launcher
+//!   has left at the very most ([`crate::image::share`]);
 //! * `grant` (0..=8): `service` — one word of the closed dictionary
 //!   (`fs`/`net`/`timer`, [`permabi`]'s `service_slot`/`service_right`
 //!   the spelling's meaning); duplicates refuse (a doubled grant is a
@@ -64,6 +68,8 @@ pub const NAME_MAX: usize = 31;
 /// The largest `handles` word a manifest may write (srv-fs's own
 /// per-session ceiling).
 pub const HANDLES_MAX: u32 = 65_536;
+/// The largest `memory` word: 1 TiB, in MiB.
+pub const MEMORY_MAX: u32 = 1 << 20;
 /// The content address's byte width (SHA-256).
 pub const PIN_BYTES: usize = 32;
 /// The content address's text width (lowercase hex).
@@ -120,6 +126,8 @@ pub struct Manifest {
     pub fs_handles: u32,
     /// Launch with the POSIX filesystem view.
     pub posix_root: bool,
+    /// The `memory` word, MiB (`0`: absent).
+    pub memory: u32,
     /// The directories the app may `dlopen` from without pins.
     pub plugin_dirs: alloc::vec::Vec<PluginDir>,
 }
@@ -239,6 +247,14 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     } else {
         (false, after)
     };
+    let spaced = skip_ws(after);
+    let (memory, after) = if spaced.len() < after.len() && spaced.starts_with(b"memory") {
+        let (value, tail) = attr(spaced, b"memory")?;
+        let word = count_word(value, MEMORY_MAX).ok_or(ParseError("app: memory is MiB, 1..=1048576"))?;
+        (word, tail)
+    } else {
+        (0, after)
+    };
     rest = close_tag(after)?;
 
     // The children: `<grant service="…"/>` and `<lib name pin/>`
@@ -272,7 +288,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
                 return Err(ParseError("grant: handles belongs to the fs grant"));
             }
             let (value, tail) = attr(spaced, b"handles")?;
-            fs_handles = handles_word(value)?;
+            fs_handles = count_word(value, HANDLES_MAX).ok_or(ParseError("grant: handles is a count 1..=65536"))?;
             after = tail;
         }
         rest = self_close(after)?;
@@ -292,7 +308,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     if !plugin_dirs.is_empty() && rights & permabi::RIGHT_FS == 0 {
         return Err(ParseError("plugin: requires the fs grant"));
     }
-    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles, posix_root, plugin_dirs })
+    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles, posix_root, memory, plugin_dirs })
 }
 
 /// Parses one `<plugin dir="…"/>`.
@@ -317,17 +333,13 @@ fn parse_plugin<'a>(
     self_close(after)
 }
 
-/// The `handles` word: decimal, no sign, no leading zero, 1..=HANDLES_MAX.
-fn handles_word(value: &[u8]) -> Result<u32, ParseError> {
-    const BAD: ParseError = ParseError("grant: handles is a count 1..=65536");
-    if value.is_empty() || value.len() > 5 || value[0] == b'0' || !value.iter().all(u8::is_ascii_digit) {
-        return Err(BAD);
+/// A count: decimal, no sign, no leading zero, 1..=`max`.
+fn count_word(value: &[u8], max: u32) -> Option<u32> {
+    if value.is_empty() || value.len() > 9 || value[0] == b'0' || !value.iter().all(u8::is_ascii_digit) {
+        return None;
     }
     let n = value.iter().fold(0u32, |n, &d| n * 10 + u32::from(d - b'0'));
-    if n > HANDLES_MAX {
-        return Err(BAD);
-    }
-    Ok(n)
+    (n <= max).then_some(n)
 }
 
 /// Whether `<lib` opens the lib element (the tag name must end at a
@@ -455,6 +467,22 @@ mod tests {
     }
 
     const PIN_A: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn the_memory_word_parses_and_refuses_its_bad_shapes() {
+        let memory = |attrs: &str| {
+            parse(format!("<app name=\"a\"{attrs}><grant service=\"fs\"/></app>").as_bytes()).map(|m| (m.memory, m.posix_root))
+        };
+        assert_eq!(memory(""), Ok((0, false)));
+        assert_eq!(memory(" memory=\"1024\""), Ok((1024, false)));
+        assert_eq!(memory(" fs-root=\"posix\" memory=\"1048576\""), Ok((MEMORY_MAX, true)));
+        for bad in [
+            " memory=\"0\"", " memory=\"01\"", " memory=\"\"", " memory=\"-1\"", " memory=\"1048577\"",
+            " memory=\"99999999999\"", " memory=\"8\" memory=\"8\"", " memory=\"8\" fs-root=\"posix\"", "memory=\"8\"",
+        ] {
+            assert!(memory(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn plugin_dirs_parse_and_refuse_their_bad_shapes() {

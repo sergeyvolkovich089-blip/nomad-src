@@ -117,6 +117,13 @@ parts = [
     { flavor = "client", sources = ["native/libnomad-c/src/nm.c"] },
 ]
 
+# An image and a heap the size of a compiler's.
+[program.big-smoke]
+link = ["--cxx"]
+grants = []
+memory = 1024
+parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/big-smoke.cpp"] }]
+
 [program.cxx-shared-smoke]
 link = ["--cxx", "--libc-shared"]
 libs = ["libcxx.so", "libc.so"]
@@ -245,6 +252,8 @@ parts = [{ flavor = "login", sources = [
 # account's rights at launch.
 [program.nsh]
 grants = ["fs", "auth", "devices", "media", "net"]
+# Its share is what the programs started from it have between them.
+memory = 2048
 parts = [{ flavor = "utility", sources = [
     "native/nsh/src/nsh.c",
     "native/nsh/src/main.c",

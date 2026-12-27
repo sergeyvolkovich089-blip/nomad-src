@@ -402,11 +402,13 @@ class Build:
         out = rel(COMMON / "files" / name)
         return self.make(out, "trim", [elf, out], [elf])
 
-    def app_manifest(self, name, grants, libs=(), posix_root=False, plugin_dirs=()):
+    def app_manifest(self, name, grants, libs=(), posix_root=False, plugin_dirs=(), memory=None):
         out = rel(COMMON / "files" / f"{name}.mf")
         words = [w for g in grants for w in ("--grant", g)] + [w for lib in libs for w in ("--lib", lib)]
         if posix_root:
             words += ["--fs-root", "posix"]
+        if memory:
+            words += ["--memory", str(memory)]
         words += [w for d in plugin_dirs for w in ("--plugin-dir", d)]
         return self.make(out, "manifest", [out, name, *words], [BUILD / "components.toml", *libs])
 
@@ -418,7 +420,7 @@ class Build:
         about = self.parts["program"].get(name, {})
         libs = [self.app(lib)[0] for lib in about.get("libs", ())]
         return self.trimmed(name, elf), None if grants is None else self.app_manifest(
-            name, grants, libs, about.get("posix_root", False), about.get("plugin_dirs", ()),
+            name, grants, libs, about.get("posix_root", False), about.get("plugin_dirs", ()), about.get("memory"),
         )
 
     def port_files(self, name):
@@ -632,6 +634,15 @@ class Build:
         about, out = profile["root"], OUT / name
         files, dirs = dict(about.get("files", {})), [*about.get("dirs", ())]
         dirs += ["system/binaries", "system/drv"]
+        # Whole folders that are made outside the graph (build/compilers.py).
+        for place, folder in about.get("trees", {}).items():
+            if not (ROOT / folder).is_dir():
+                files[place] = folder  # for ninja to name, if this profile is built
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.is_dir():
+                    self.sources.append(path)
+                else:
+                    files[f"{place}/{path.relative_to(ROOT / folder)}"] = rel(path)
 
         def app(place, file, manifest):
             files[f"{place}/{Path(file).name}"] = file

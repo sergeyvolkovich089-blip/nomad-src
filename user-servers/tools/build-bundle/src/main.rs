@@ -6,7 +6,7 @@
 //! ```text
 //! flatten  ELF OUT                      the loader's flat memory image
 //! trim     ELF OUT                      an ELF without its unloaded tail
-//! manifest OUT NAME [--grant S]... [--lib FILE]... [--fs-root posix] [--plugin-dir DIR]...
+//! manifest OUT NAME [--grant S]... [--lib FILE]... [--fs-root posix] [--memory MIB] [--plugin-dir DIR]...
 //!                                       an app's (unsigned) sidecar
 //! sign     KEY IMAGE TEXT OUT           a driver's signed manifest
 //! net-profile TEXT OUT                  netcfg's profile as a facts page
@@ -89,11 +89,15 @@ fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
     let mut grants = String::new();
     let mut libs = String::new();
     let mut root = "";
+    let mut memory = String::new();
     let mut plugins = String::new();
     for option in options.chunks(2) {
         match option {
             ["--grant", service] => grants += &format!("<grant service=\"{service}\"/>"),
             ["--fs-root", "posix"] if root.is_empty() => root = " fs-root=\"posix\"",
+            ["--memory", mib] if memory.is_empty() && mib.parse::<u32>().is_ok_and(|n| n > 0) => {
+                memory = format!(" memory=\"{mib}\"");
+            }
             ["--plugin-dir", dir] => plugins += &format!("<plugin dir=\"{dir}\"/>"),
             ["--lib", file] => {
                 let hex: String = Sha256::digest(read(file)?).iter().map(|b| format!("{b:02x}")).collect();
@@ -103,7 +107,7 @@ fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let mut manifest = format!("<app name=\"{name}\"{root}>{grants}{libs}{plugins}</app>").into_bytes();
+    let mut manifest = format!("<app name=\"{name}\"{root}{memory}>{grants}{libs}{plugins}</app>").into_bytes();
     manifest.extend([0; 64]);
     Ok(manifest)
 }
@@ -568,5 +572,8 @@ mod tests {
         let (xml, signature) = text.split_at(text.len() - 64);
         assert_eq!(xml, b"<app name=\"lynx\"><grant service=\"fs\"/><grant service=\"net\"/></app>");
         assert_eq!(signature, [0; 64]);
+        let text = app_manifest("cc", &["--memory", "1024", "--fs-root", "posix"]).unwrap();
+        assert!(text.starts_with(b"<app name=\"cc\" fs-root=\"posix\" memory=\"1024\"></app>"));
+        assert!(app_manifest("cc", &["--memory", "0"]).is_err());
     }
 }

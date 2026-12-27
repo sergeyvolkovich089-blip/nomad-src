@@ -325,11 +325,11 @@ pub trait LaunchSeam {
     fn fs_end_session(&mut self, fs_cap: u64) {
         let _ = fs_cap;
     }
-    /// Carves a bounded memory sub-pool for one app from `parent_pool`
-    /// (`POOL_SPLIT`); a `desktop`'s is the session's whole memory. `None`
-    /// falls back to direct delegation.
-    fn pool_split(&mut self, parent_pool: u64, desktop: bool) -> Option<u64> {
-        let _ = (parent_pool, desktop);
+    /// Carves a memory sub-pool of at most `most` pages for one app from
+    /// `parent_pool` (`POOL_SPLIT`, [`crate::image::share`]). `None` falls
+    /// back to direct delegation.
+    fn pool_split(&mut self, parent_pool: u64, most: usize) -> Option<u64> {
+        let _ = (parent_pool, most);
         None
     }
     /// Reserve the lazy portion of the stack against the child's runtime pool.
@@ -498,7 +498,7 @@ pub(crate) fn fork<S: LaunchSeam>(
     desk_door: u64,
 ) -> Result<App, (u64, u64)> {
     let resource = |detail| (permabi::PM_E_RESOURCES, detail);
-    let pool = seam.pool_split(parent.app_pool, false).filter(|pool| *pool != 0).ok_or(resource(0))?;
+    let pool = seam.pool_split(parent.app_pool, crate::image::SHARE_PAGES).filter(|pool| *pool != 0).ok_or(resource(0))?;
     let proc = match seam.fork_space(parent.proc_cap, pool, linked) {
         Ok(proc) => proc,
         Err(error) => {
@@ -787,7 +787,8 @@ fn launch_with<S: LaunchSeam>(
     //    slots). From here, every failure destroys the task and closes
     //    any cloned FS session, pool, and owned service channel.
     let mut app_fs_session: u64 = 0;
-    let app_pool = seam.pool_split(req.caps[1], desktop).unwrap_or(0);
+    let most = crate::image::most_pages(manifest.memory, desktop);
+    let app_pool = seam.pool_split(req.caps[1], most).unwrap_or(0);
     let pool_src = if app_pool != 0 { app_pool } else { req.caps[1] };
     if let Err(e) = seam.reserve_stack(app_proc, pool_src, stack_top) {
         rollback_launch(seam, app_proc, app_fs_session, app_pool, 0);

@@ -1721,7 +1721,7 @@ mod tests {
         consoles: Vec<(u64, u64)>,
         /// v17: the last split was a desktop's; the senders of a desktop's
         /// door (door, brand) and the login screen's doors granted.
-        split_for_desktop: bool,
+        split_most: usize,
         desk_senders: Vec<(u64, u64)>,
         desk_services: Vec<u64>,
     }
@@ -1763,7 +1763,7 @@ mod tests {
                 give_refusal: None,
                 split_from: Vec::new(),
                 consoles: Vec::new(),
-                split_for_desktop: false,
+                split_most: 0,
                 desk_senders: Vec::new(),
                 desk_services: Vec::new(),
             }
@@ -1803,9 +1803,9 @@ mod tests {
             self.desk_services.push(sender);
             Ok(())
         }
-        fn pool_split(&mut self, parent_pool: u64, desktop: bool) -> Option<u64> {
+        fn pool_split(&mut self, parent_pool: u64, most: usize) -> Option<u64> {
             self.split_from.push(parent_pool);
-            self.split_for_desktop = desktop;
+            self.split_most = most;
             self.app_pool
         }
         fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64> {
@@ -2191,7 +2191,7 @@ mod tests {
         let mut seam = seam_for(app);
         let d = serve(&mut perm, &mut seam, desk, screen);
         assert_eq!((d.status, d.word1), (PM_OK, permabi::RIGHT_FS | permabi::RIGHT_WAYLAND));
-        assert!(seam.split_for_desktop);
+        assert_eq!(seam.split_most, usize::MAX);
         assert_eq!(seam.desk_services, [0x62, 0x73]);
         assert!(seam.desk_senders.is_empty(), "no sender of its own door");
         assert!(caps.iter().all(|c| seam.drops.contains(c)), "the manager keeps no conveyed cap");
@@ -2206,7 +2206,7 @@ mod tests {
             let mut seam = seam_for(app);
             let c = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, by);
             assert_eq!(c.status, PM_OK);
-            assert!(!seam.split_for_desktop);
+            assert_eq!(seam.split_most, crate::image::SHARE_PAGES);
             assert_eq!(seam.desk_senders, [(desktop.desk_door, permabi::wayland_app_brand(c.word0))]);
             by = c.word0;
         }

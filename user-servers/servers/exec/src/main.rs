@@ -97,12 +97,12 @@ const ARGV_COPY_WINDOW: u64 = 0x0000_6600_0000_0000;
 const LIB_PINS_COPY_WINDOW: u64 = 0x0000_6900_0000_0000;
 
 
-/// The largest image, 64 MiB: the size of its window. The buffer grows
-/// with the reads, on the launcher's purse, so a small program costs what
-/// it is. (The desktop is 8 MiB.)
-const LOAD_IMAGE_PAGES: usize = 1 << 14;
+/// The largest image, 1 GiB: the size of its window. The buffer grows
+/// with the reads, on the launcher's purse, so a program costs what it is
+/// and the purse is the limit. (The desktop is 8 MiB, `clang` over 100.)
+const LOAD_IMAGE_PAGES: usize = 1 << 18;
 const IMAGE_SCRATCH: u64 = IMAGE_SPAN_BASE + (LOAD_IMAGE_PAGES * 4096) as u64;
-const SIDECAR_SCRATCH: u64 = IMAGE_SCRATCH + 8192;
+const SIDECAR_SCRATCH: u64 = IMAGE_SCRATCH + fs::FS_DATA_MAX_PAGES * 4096;
 /// The sidecar read's page budget (one sidecar is one page — the FS
 /// transfer unit; the counting loop's backstop).
 const SIDECAR_PAGES: usize = 8;
@@ -1391,7 +1391,7 @@ impl LaunchSeam for RealSeam {
         let _ = self.cap_drop(fs_cap);
     }
 
-    fn pool_split(&mut self, parent_pool: u64, desktop: bool) -> Option<u64> {
+    fn pool_split(&mut self, parent_pool: u64, most: usize) -> Option<u64> {
         if parent_pool == 0 || parent_pool == VOID_CAP {
             return None;
         }
@@ -1401,19 +1401,7 @@ impl LaunchSeam for RealSeam {
             SysResult::Ok(p) => p,
             SysResult::Err(_) => return None,
         };
-        // Give each app at most 64 MiB (16384 pages), always leaving at least
-        // 4 MiB (1024 pages) headroom in the caller's own pool so a shell or
-        // login session is never starved of scratch pages.
-        const APP_POOL_MAX_PAGES: usize = 16384;
-        const APP_POOL_MIN_PAGES: usize = 512;
-        const PARENT_HEADROOM_PAGES: usize = 1024;
-        let spare = left.saturating_sub(PARENT_HEADROOM_PAGES);
-        if spare < APP_POOL_MIN_PAGES {
-            return None;
-        }
-        // A desktop's share serves its programs too, each with a part of it.
-        let most = if desktop { usize::MAX } else { APP_POOL_MAX_PAGES };
-        let quota = (spare / 2).min(most).max(APP_POOL_MIN_PAGES);
+        let quota = srv_exec::image::share(left, most)?;
         match nomad::mem::pool_split(handle, kind, quota, usize::MAX) {
             SysResult::Ok(h) => Some(nomad::caps::Cap::owned(h).word()),
             SysResult::Err(_) => None,
@@ -1542,10 +1530,7 @@ impl LaunchSeam for RealSeam {
         if self.group == 0 || self.fs_cap == VOID_CAP || self.purse == VOID_CAP {
             return Err(LoadRefusal::Other(linkabi::LINK_E_NO_AUTHORITY));
         }
-        // 1. The image: page frames drawn from the purse, each the
-        //    FS's own fill target (zero copy: the session's cap train
-        //    conveys a minted reference, the FS writes the frame, the
-        //    image buffer IS the frames).
+        // 1. The image: read whole into pages drawn from the purse.
         let mut image = read_image(self, image_handle).map_err(LoadRefusal::Other)?;
         // SAFETY: the image span covers exactly the pages the reads
         // filled; the digest and the parse only read.
@@ -1605,9 +1590,14 @@ impl LaunchSeam for RealSeam {
                 return Err(LoadRefusal::Other(linkabi::LINK_E_FORMAT));
             }
             let tls = parsed.tls.is_some().then_some(&template);
-            for seg in parsed.segments.iter().take(parsed.count) {
-                install_segment(self, child, seg, base, image.base, bytes, tls)
-                    .map_err(LoadRefusal::Other)?;
+            let segments = &parsed.segments[..parsed.count];
+            // The read buffer's own pages, for the child as they are: they
+            // leave the buffer last, once nothing reads it any more.
+            let given = |seg: &elfobj::Segment| {
+                srv_exec::image::whole_pages(seg).filter(|range| !nomad::reloc::lands_in(bytes, range, tls))
+            };
+            for seg in segments {
+                install_segment(self, child, seg, given(seg), base, bytes, tls).map_err(LoadRefusal::Other)?;
             }
             // 6. Map the initial RW stack. Launch reserves space for growth
             //    after choosing the child's runtime pool.
@@ -1703,13 +1693,21 @@ impl LaunchSeam for RealSeam {
                     return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES));
                 }
             }
+            // Which pages go is settled before the first one does.
+            let gifts: alloc::vec::Vec<_> = segments.iter().filter_map(|seg| Some((*seg, given(seg)?))).collect();
+            let entry = base + parsed.entry;
+            for (seg, range) in gifts {
+                let at = seg.file_off + (range.start - seg.vaddr);
+                image.buffer.give(at as usize, (range.end - range.start) as usize, child, base + range.start, rights_of(&seg))
+                    .map_err(LoadRefusal::Other)?;
+            }
             Ok((
                 // The child's AS handle: the unique word the registry's
                 // task book keys on (the TCB does not exist until the
                 // lift — the pipeline's own order).
                 // Ours by creation: the owned cap word (`nomad::caps`).
                 nomad::caps::owned_word(child.0),
-                base + parsed.entry,
+                entry,
                 stack_top,
                 nomad::caps::owned_word(child.0),
             ))
@@ -1770,7 +1768,7 @@ fn release_child(proc: u64) {
 /// One buffered image: the span's base VA and the total byte count
 /// (the short read's tail).
 struct LoadedImage {
-    _mapping: AnonImageBuf,
+    buffer: AnonImageBuf,
     base: u64,
     bytes: u64,
     /// The read's connection, kept for the load's later page asks
@@ -1779,7 +1777,7 @@ struct LoadedImage {
 }
 
 fn copy_fs_window(as_cap: u64, frame: u64, dest: u64, len: u64) -> Result<(), u64> {
-    const SUBWINDOW: usize = IMAGE_SCRATCH as usize + 4096;
+    const SUBWINDOW: usize = SIDECAR_SCRATCH as usize + 4096;
     let cap = CapHandle(frame as usize);
     let aspace = nomad::caps::Cap::from_word(as_cap);
     // Pinned: the page is from the file server the caller named, and may
@@ -1832,78 +1830,70 @@ impl Drop for ReadConn {
     }
 }
 
-/// Reads the whole image file through the caller's FS session, one
-/// purse page per read (the srv-dev load stage's shape, verbatim).
+/// Reads the whole image file through the caller's FS session, a data
+/// area (64 KiB) at a time.
 fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
     let mut conn = ReadConn::open(seam.fs_cap, seam.as_cap, seam.ring_va)
         .ok_or(linkabi::LINK_E_NO_AUTHORITY)?;
     let session = conn.get();
-    // Order-0 anonymous pages grown on demand in 64 KiB chunks: avoids
-    // requiring a single contiguous 4 MiB (order-10) physical block from
-    // the buddy allocator, which caused intermittent ENOMEM (error 12)
-    // launch failures under memory fragmentation.
+    // The buffer is order-0 anonymous pages, never one contiguous block:
+    // under fragmentation a big block is not there to be had. The area is
+    // one, so it settles for a page.
     let mut image = AnonImageBuf::new(seam, IMAGE_SPAN_BASE, LOAD_IMAGE_PAGES * 4096);
-    let scratch = ImageMapping::new(seam, IMAGE_SCRATCH, 0)?;
+    let order = fs::FS_DATA_MAX_PAGES.trailing_zeros() as usize;
+    let area = ImageMapping::new(seam, IMAGE_SCRATCH, order).or_else(|_| ImageMapping::new(seam, IMAGE_SCRATCH, 0))?;
     let void = CapHandle(VOID_CAP as usize);
-    let mut offset = 0u64;
+    let ride = match nomad::cap::cap_mint(
+        area.frame, CapKind::Owned,
+        Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER), 0,
+    ) {
+        SysResult::Ok(h) => CapHandle(h),
+        SysResult::Err(_) => return Err(linkabi::LINK_E_RESOURCES),
+    };
+    ask_fs(session, [fs::FS_OP_BIND_DATA, 1, 0, 0], ride)?;
+    let word = fs::data_arg(handle, area.len as u32).ok_or(linkabi::LINK_E_BAD_HANDLE)?;
+    let mut offset = 0usize;
     loop {
-        let ride = match nomad::cap::cap_mint(
-            scratch.frame, CapKind::Owned,
-            Rights::READ.union(Rights::WRITE).union(Rights::MAP).union(Rights::TRANSFER), 0,
-        ) {
-            SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(_) => return Err(linkabi::LINK_E_RESOURCES),
-        };
-        let tag = offset / fs::FS_PAGE_SIZE + 1;
-        let mut msg = nomad::MsgRegs::ZEROED;
-        msg.r[1] = fs::FS_OP_READ;
-        msg.r[2] = tag;
-        msg.r[3] = handle;
-        msg.r[4] = offset;
-        let mut reply_caps = [void; 4];
-        if session.call(&mut msg, &[ride, void, void, void], &mut reply_caps).is_err() {
-            let _ = nomad::cap::cap_destroy(ride);
+        let tag = (offset / area.len) as u64 + 2;
+        let n = ask_fs(session, [fs::FS_OP_READ_DATA, tag, word, offset as u64], void)? as usize;
+        if n > area.len {
             return Err(linkabi::LINK_E_RESOURCES);
         }
-        let reply = fs::Reply::decode(
-            &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &reply_caps.map(|cap| cap.0 as u64),
-        );
-        let n = reply.result0;
-        let end = offset + n.min(fs::FS_PAGE_SIZE);
-        let error = if reply.tag != tag || n > fs::FS_PAGE_SIZE {
-            Some(linkabi::LINK_E_RESOURCES)
-        } else {
-            match reply.status {
-                fs::FS_OK if end <= image.cap as u64 => None,
-                fs::FS_OK => Some(linkabi::LINK_E_BOUNDS),
-                fs::FS_E_NOT_FOUND => Some(linkabi::LINK_E_NOT_FOUND),
-                fs::FS_E_BAD_HANDLE => Some(linkabi::LINK_E_BAD_HANDLE),
-                _ => Some(linkabi::LINK_E_RESOURCES),
-            }
-        };
-        if let Some(error) = error {
-            if reply.window_cap != VOID_CAP {
-                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
-            }
-            return Err(error);
+        if n == 0 {
+            return Ok(LoadedImage { base: IMAGE_SPAN_BASE, bytes: offset as u64, session: conn, buffer: image });
         }
-        if let Err(e) = image.ensure(end as usize) {
-            if reply.window_cap != VOID_CAP {
-                let _ = nomad::cap::cap_destroy(CapHandle(reply.window_cap as usize));
-            }
-            return Err(e);
+        image.ensure(offset + n)?;
+        // SAFETY: the server filled the area's first `n` bytes; `ensure`
+        // mapped the buffer that far, and the two never overlap.
+        unsafe {
+            core::ptr::copy_nonoverlapping(area.va as *const u8, (IMAGE_SPAN_BASE as usize + offset) as *mut u8, n);
         }
-        let dest = IMAGE_SPAN_BASE + offset;
-        if reply.window_cap != VOID_CAP {
-            copy_fs_window(seam.as_cap, reply.window_cap, dest, n)?;
-        } else if n != 0 {
-            // The FS filled this scratch frame and n fits both mappings.
-            unsafe { core::ptr::copy_nonoverlapping(IMAGE_SCRATCH as *const u8, dest as *mut u8, n as usize) };
+        offset += n;
+    }
+}
+
+/// One request of the image reader: the reply's first word. `cap` goes with
+/// it; one that never left is destroyed here.
+fn ask_fs(session: &mut nomad::session::ClientSession, words: [u64; 4], cap: CapHandle) -> Result<u64, u64> {
+    let void = CapHandle(VOID_CAP as usize);
+    let mut msg = nomad::MsgRegs::ZEROED;
+    msg.r[1..5].copy_from_slice(&words);
+    let mut reply_caps = [void; 4];
+    if session.call(&mut msg, &[cap, void, void, void], &mut reply_caps).is_err() {
+        if cap != void {
+            let _ = nomad::cap::cap_destroy(cap);
         }
-        offset = end;
-        if n < fs::FS_PAGE_SIZE {
-            return Ok(LoadedImage { base: IMAGE_SPAN_BASE, bytes: offset, session: conn, _mapping: image });
-        }
+        return Err(linkabi::LINK_E_RESOURCES);
+    }
+    let reply = fs::Reply::decode(
+        &[msg.r[1], msg.r[2], msg.r[3], msg.r[4]], &reply_caps.map(|cap| cap.0 as u64),
+    );
+    match reply.status {
+        _ if reply.tag != words[1] => Err(linkabi::LINK_E_RESOURCES),
+        fs::FS_OK => Ok(reply.result0),
+        fs::FS_E_NOT_FOUND => Err(linkabi::LINK_E_NOT_FOUND),
+        fs::FS_E_BAD_HANDLE => Err(linkabi::LINK_E_BAD_HANDLE),
+        _ => Err(linkabi::LINK_E_RESOURCES),
     }
 }
 
@@ -1916,6 +1906,8 @@ struct AnonImageBuf {
     va: usize,
     mapped: usize,
     cap: usize,
+    /// What [`Self::give`] took out, as offsets.
+    gone: alloc::vec::Vec<core::ops::Range<usize>>,
 }
 
 impl AnonImageBuf {
@@ -1928,7 +1920,27 @@ impl AnonImageBuf {
             va: va as usize,
             mapped: 0,
             cap,
+            gone: alloc::vec::Vec::new(),
         }
+    }
+
+    /// Moves whole pages of the buffer into the child. Nothing may read
+    /// them here afterwards.
+    fn give(&mut self, at: usize, len: usize, child: CapHandle, child_va: u64, rights: Rights) -> Result<(), u64> {
+        let step = nomad::abi::MEM_MOVE_MAX_PAGES * 4096;
+        // A call moves all or nothing, so `gone` is always the truth.
+        for done in (0..len).step_by(step) {
+            let part = step.min(len - done);
+            let from = at + done;
+            if let SysResult::Err(_) = mem::mem_move(
+                self.aspace.handle(), self.aspace.kind(), child, CapKind::Owned,
+                self.va + from, child_va as usize + done, part, rights,
+            ) {
+                return Err(linkabi::LINK_E_RESOURCES);
+            }
+            self.gone.push(from..from + part);
+        }
+        Ok(())
     }
 
     fn ensure(&mut self, needed: usize) -> Result<(), u64> {
@@ -1960,9 +1972,9 @@ impl AnonImageBuf {
 
 impl Drop for AnonImageBuf {
     fn drop(&mut self) {
-        if self.mapped != 0 {
-            let _ = mem::mem_unmap_kind(self.aspace.handle(), self.aspace.kind(), self.va, self.mapped);
-        }
+        srv_exec::image::gaps(self.mapped, &mut self.gone, |r| {
+            let _ = mem::mem_unmap_kind(self.aspace.handle(), self.aspace.kind(), self.va + r.start, r.len());
+        });
     }
 }
 
@@ -2000,55 +2012,61 @@ impl Drop for ImageMapping {
     }
 }
 
-/// Installs one segment: the loader's own discipline — allocate, map
-/// into the child (W^X per segment), open the RW copy window in our
-/// own space, zero and copy the bytes, apply the image's relocations
-/// (2026-12-07: `nomad::reloc` — RELATIVE and local TPOFF64; this
-/// spawner applied none before), close the window. The image bytes
-/// live at `image_base + file_off` (the FS filled the pages in file
-/// order); `bytes` is the same image as a slice.
+fn rights_of(seg: &elfobj::Segment) -> Rights {
+    match seg.kind {
+        elfobj::KIND_RX => Rights::READ.union(Rights::EXEC),
+        elfobj::KIND_RW => Rights::READ.union(Rights::WRITE),
+        _ => Rights::READ,
+    }
+}
+
+/// Installs one segment but for its `given` pages, which come later as
+/// they are ([`AnonImageBuf::give`]): fresh zeroed pages in our own space,
+/// the file's bytes, the image's relocations (`nomad::reloc`), then the
+/// pages move into the child (any count, no cap survives).
 fn install_segment(
     seam: &RealSeam,
     child: CapHandle,
     seg: &elfobj::Segment,
+    given: Option<core::ops::Range<u64>>,
     base: u64,
-    image_base: u64,
     bytes: &[u8],
     tls: Option<&nomad::tls::Template>,
 ) -> Result<(), u64> {
-    let lead = seg.vaddr & 0xfff;
-    let page_vaddr = seg.vaddr - lead;
-    let pages = (lead + seg.memsz).div_ceil(4096);
-    let rights = match seg.kind {
-        elfobj::KIND_RX => Rights::READ.union(Rights::EXEC),
-        elfobj::KIND_RW => Rights::READ.union(Rights::WRITE),
-        _ => Rights::READ,
-    };
-    let win_len = (pages * 4096) as usize;
-    let mut fill = |dst: &mut [u8]| {
-        // SAFETY: the image bytes live at `image_base + file_off` (the
-        // FS filled the pages in file order), inside the image mapping.
-        let src = unsafe {
-            core::slice::from_raw_parts((image_base + seg.file_off) as *const u8, seg.filesz as usize)
+    let from = seg.vaddr & !0xfff;
+    let end = (seg.vaddr + seg.memsz).checked_next_multiple_of(4096).ok_or(linkabi::LINK_E_FORMAT)?;
+    let given = given.unwrap_or(end..end);
+    let file = bytes.get(seg.file_off as usize..).and_then(|b| b.get(..seg.filesz as usize)).ok_or(linkabi::LINK_E_FORMAT)?;
+    for piece in [from..given.start, given.end..end] {
+        if piece.is_empty() {
+            continue;
+        }
+        // The segment's own bytes in this piece, as link addresses.
+        let lo = piece.start.max(seg.vaddr);
+        let hi = piece.end.min(seg.vaddr + seg.memsz);
+        let stored = hi.min(seg.vaddr + seg.filesz);
+        let mut fill = |dst: &mut [u8]| {
+            // The pages arrive zeroed: what the file does not store stays so.
+            let dst = &mut dst[(lo - piece.start) as usize..(hi - piece.start) as usize];
+            if lo < stored {
+                let src = &file[(lo - seg.vaddr) as usize..(stored - seg.vaddr) as usize];
+                dst[..src.len()].copy_from_slice(src);
+            }
+            nomad::reloc::apply_raw(bytes, lo, dst, base, tls);
         };
-        // The pages arrive zeroed — the memsz tail stays zero.
-        let start = lead as usize;
-        dst[start..start + src.len()].copy_from_slice(src);
-        nomad::reloc::apply_raw(bytes, seg.vaddr, &mut dst[start..start + seg.memsz as usize], base, tls);
-    };
-    // One anonymous window, filled, moved into the child whole (any
-    // page count, no frame cap — 2026-12-08).
-    nomad::loader::anon_install(
-        (nomad::caps::handle_of(seam.purse), nomad::caps::kind_of(seam.purse)),
-        (nomad::caps::handle_of(seam.as_cap), nomad::caps::kind_of(seam.as_cap)),
-        (child, CapKind::Owned),
-        LOAD_COPY_WINDOW as usize,
-        (base + page_vaddr) as usize,
-        win_len,
-        rights,
-        &mut fill,
-    )
-    .map_err(|_| linkabi::LINK_E_RESOURCES)
+        nomad::loader::anon_install(
+            (nomad::caps::handle_of(seam.purse), nomad::caps::kind_of(seam.purse)),
+            (nomad::caps::handle_of(seam.as_cap), nomad::caps::kind_of(seam.as_cap)),
+            (child, CapKind::Owned),
+            LOAD_COPY_WINDOW as usize,
+            (base + piece.start) as usize,
+            (piece.end - piece.start) as usize,
+            rights_of(seg),
+            &mut fill,
+        )
+        .map_err(|_| linkabi::LINK_E_RESOURCES)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

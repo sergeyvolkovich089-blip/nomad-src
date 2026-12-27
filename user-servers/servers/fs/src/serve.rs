@@ -209,8 +209,10 @@ pub struct FsServer<K: KernelSeam> {
     timer_ep: Option<u64>,
     /// The timer dialogue's correlation tag.
     timer_tag: u64,
-    /// Bound data areas (`FS_OP_BIND_DATA`), by connection brand:
-    /// mapped once, pinned, until the connection ends.
+    /// Bound data areas (`FS_OP_BIND_DATA`), by connection
+    /// ([`Self::area_key`]): mapped once, pinned, until it ends. Not by
+    /// brand: srv-exec reads an image over the launching program's own
+    /// session, beside that program's connection and its area.
     data_areas: alloc::collections::BTreeMap<u64, crate::transport::MapView>,
     /// The media workers (`crate::lanes`); `None`: every byte moves on
     /// this thread.
@@ -275,7 +277,6 @@ struct Pending {
 /// What finishing a job's reply needs (the front's half of the job).
 struct JobState {
     tag: u64,
-    brand: u64,
     lane: usize,
     backend: usize,
     node: NodeId,
@@ -284,8 +285,8 @@ struct JobState {
     cell: BackendCell,
     /// A client frame mapped for the job (unmapped when it is done).
     view: Option<MapView>,
-    /// The job reads or writes the brand's data area.
-    area: bool,
+    /// The data area the job reads or writes, by its key.
+    area: Option<u64>,
     then: Then,
 }
 
@@ -1004,7 +1005,7 @@ impl<K: KernelSeam> FsServer<K> {
             };
             let out = view.bytes_mut();
             let work = Work::Read { dst: out.as_mut_ptr(), len: out.len(), fill: false };
-            let job = self.job_state(tag, brand, target, Some(view), false, Then::Count);
+            let job = self.job_state(tag, target, Some(view), None, Then::Count);
             return self.launch(job, offset, work);
         }
         let mut view = match self.kernel.map_frame(frame, true) {
@@ -1060,7 +1061,7 @@ impl<K: KernelSeam> FsServer<K> {
             };
             let work = Work::Write { src: payload.as_ptr(), len: payload.len(), now_ms };
             let generation = target.generation;
-            let job = self.job_state(tag, brand, target, Some(view), false, Then::Write { generation });
+            let job = self.job_state(tag, target, Some(view), None, Then::Write { generation });
             return self.launch(job, request.offset, work);
         }
         let n = payload.ok_or(FS_E_BOUNDS).and_then(|payload| {
@@ -1129,7 +1130,7 @@ impl<K: KernelSeam> FsServer<K> {
         };
         let work = Work::Append { src: payload.as_ptr(), len: payload.len(), now_ms };
         let generation = target.generation;
-        let job = self.job_state(tag, brand, target, Some(view), false, Then::Append { generation });
+        let job = self.job_state(tag, target, Some(view), None, Then::Append { generation });
         self.launch(job, 0, work)
     }
 
@@ -1198,6 +1199,12 @@ impl<K: KernelSeam> FsServer<K> {
 
     // -- The session data area (2026-12-09) -------------------------------
 
+    /// Whose the data area of the request being served is: the
+    /// connection's; the brand's when no reply token names one.
+    fn area_key(&self, brand: u64) -> u64 {
+        self.defer.as_ref().map_or(brand, |token| token.conn())
+    }
+
     /// BIND_DATA: map the client's frame once, pinned, as this
     /// connection's data area (a second bind replaces the first).
     fn op_bind_data(&mut self, tag: u64, brand: u64, frame: u64) -> Reply {
@@ -1209,8 +1216,9 @@ impl<K: KernelSeam> FsServer<K> {
             Err(_) => return Reply::err(tag, FS_E_IO),
         };
         let len = view.pages * 4096;
-        if let Some(old) = self.data_areas.insert(brand, view) {
-            self.retire_area(brand, old);
+        let key = self.area_key(brand);
+        if let Some(old) = self.data_areas.insert(key, view) {
+            self.retire_area(key, old);
         }
         Reply::ok(tag, len, 0)
     }
@@ -1218,7 +1226,8 @@ impl<K: KernelSeam> FsServer<K> {
     /// READ_DATA: up to `len` bytes at `offset` into the data area.
     fn op_read_data(&mut self, tag: u64, brand: u64, word: u64, offset: u64) -> Reply {
         let (handle, len) = fs::decode_data_arg(word);
-        let Some(area) = self.data_areas.get_mut(&brand) else {
+        let key = self.area_key(brand);
+        let Some(area) = self.data_areas.get_mut(&key) else {
             return Reply::err(tag, fs::FS_E_BAD_OPCODE);
         };
         let Some(out) = area.bytes_mut().get_mut(..len) else {
@@ -1228,13 +1237,13 @@ impl<K: KernelSeam> FsServer<K> {
         if let Some(target) = self.lane_target(brand, handle, false) {
             return match target {
                 Ok(target) => {
-                    let job = self.job_state(tag, brand, target, None, true, Then::Count);
+                    let job = self.job_state(tag, target, None, Some(key), Then::Count);
                     self.launch(job, offset, work)
                 }
                 Err(e) => Reply::err(tag, e),
             };
         }
-        let Some(out) = self.data_areas.get_mut(&brand).and_then(|area| area.bytes_mut().get_mut(..len)) else {
+        let Some(out) = self.data_areas.get_mut(&key).and_then(|area| area.bytes_mut().get_mut(..len)) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
         match self.vfs.read(brand, handle, offset, out) {
@@ -1246,7 +1255,8 @@ impl<K: KernelSeam> FsServer<K> {
     /// WRITE_DATA: the data area's first `len` bytes at `offset`.
     fn op_write_data(&mut self, tag: u64, brand: u64, word: u64, offset: u64, now_ms: u64) -> Reply {
         let (handle, len) = fs::decode_data_arg(word);
-        let Some(area) = self.data_areas.get(&brand) else {
+        let key = self.area_key(brand);
+        let Some(area) = self.data_areas.get(&key) else {
             return Reply::err(tag, fs::FS_E_BAD_OPCODE);
         };
         let Some(payload) = area.bytes().get(..len) else {
@@ -1257,13 +1267,13 @@ impl<K: KernelSeam> FsServer<K> {
             return match target {
                 Ok(target) => {
                     let generation = target.generation;
-                    let job = self.job_state(tag, brand, target, None, true, Then::Write { generation });
+                    let job = self.job_state(tag, target, None, Some(key), Then::Write { generation });
                     self.launch(job, offset, work)
                 }
                 Err(e) => Reply::err(tag, e),
             };
         }
-        let Some(payload) = self.data_areas.get(&brand).and_then(|area| area.bytes().get(..len)) else {
+        let Some(payload) = self.data_areas.get(&key).and_then(|area| area.bytes().get(..len)) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
         match self.vfs.write(brand, handle, offset, payload, now_ms) {
@@ -1933,7 +1943,7 @@ impl<K: KernelSeam> FsServer<K> {
             let work = Work::Read { dst: view.bytes_mut().as_mut_ptr(), len: valid as usize, fill: true };
             // Counted while it fills: concurrent fills share the budget.
             self.window_outstanding_pages += pages;
-            let job = self.job_state(tag, brand, target, Some(view), false, Then::Window { frame, pages, exec, key });
+            let job = self.job_state(tag, target, Some(view), None, Then::Window { frame, pages, exec, key });
             return self.launch(job, offset, work);
         }
         let read = self.vfs.read(brand, handle, offset, &mut fill[..valid as usize]);
@@ -2021,10 +2031,9 @@ impl<K: KernelSeam> FsServer<K> {
         )
     }
 
-    fn job_state(&self, tag: u64, brand: u64, target: Target, view: Option<MapView>, area: bool, then: Then) -> JobState {
+    fn job_state(&self, tag: u64, target: Target, view: Option<MapView>, area: Option<u64>, then: Then) -> JobState {
         JobState {
             tag,
-            brand,
             lane: target.lane,
             backend: target.backend,
             node: target.node,
@@ -2070,7 +2079,7 @@ impl<K: KernelSeam> FsServer<K> {
             if lanes.submit(job).is_ok() {
                 self.next_job += 1;
                 self.defer = None;
-                let state = JobState { tag, brand, lane, backend, node, cell, view: None, area: false, then: Then::Fence };
+                let state = JobState { tag, lane, backend, node, cell, view: None, area: None, then: Then::Fence };
                 self.pending.insert(id, Pending { token, caps: [VOID_CAP; 4], job: state });
                 self.deferred = Some(id);
                 return Reply::ok(tag, 0, 0);
@@ -2084,7 +2093,7 @@ impl<K: KernelSeam> FsServer<K> {
 
     /// The reply of a job that ran.
     fn finish(&mut self, state: JobState, result: Result<(u32, u64), u64>) -> Reply {
-        let JobState { tag, brand, backend, node, cell, view, area, then, .. } = state;
+        let JobState { tag, backend, node, cell, view, area, then, .. } = state;
         // A medium removed meanwhile took its handles and pins with it;
         // the index may name another mount now.
         let live = self.routes.get(&backend).is_some_and(|(_, c)| alloc::sync::Arc::ptr_eq(c, &cell));
@@ -2115,8 +2124,8 @@ impl<K: KernelSeam> FsServer<K> {
                 self.page_filled(tag, frame, key, len, execute, result.map(|(n, _)| n))
             }
         };
-        if area {
-            self.release_retired(brand);
+        if let Some(key) = area {
+            self.release_retired(key);
         }
         reply
     }
@@ -2158,21 +2167,31 @@ impl<K: KernelSeam> FsServer<K> {
 
     /// A data area leaves its connection: unmapped now, or when the
     /// last job moving bytes through it is done.
-    fn retire_area(&mut self, brand: u64, area: MapView) {
-        if self.pending.values().any(|p| p.job.area && p.job.brand == brand) {
-            self.retired_areas.push((brand, area));
+    fn area_in_use(&self, key: u64) -> bool {
+        self.pending.values().any(|p| p.job.area == Some(key))
+    }
+
+    fn drop_area(&mut self, key: u64) {
+        if let Some(area) = self.data_areas.remove(&key) {
+            self.retire_area(key, area);
+        }
+    }
+
+    fn retire_area(&mut self, key: u64, area: MapView) {
+        if self.area_in_use(key) {
+            self.retired_areas.push((key, area));
         } else {
             let _ = self.kernel.unmap(&area);
         }
     }
 
-    fn release_retired(&mut self, brand: u64) {
-        if self.pending.values().any(|p| p.job.area && p.job.brand == brand) {
+    fn release_retired(&mut self, key: u64) {
+        if self.area_in_use(key) {
             return;
         }
         let mut i = 0;
         while i < self.retired_areas.len() {
-            if self.retired_areas[i].0 == brand {
+            if self.retired_areas[i].0 == key {
                 let (_, area) = self.retired_areas.swap_remove(i);
                 let _ = self.kernel.unmap(&area);
             } else {
@@ -2332,7 +2351,7 @@ impl<K: KernelSeam> FsServer<K> {
                 let work = Work::Read { dst: out.as_mut_ptr(), len: out.len(), fill: true };
                 self.window_outstanding_pages += 1;
                 let then = Then::Page { frame, key, len, execute };
-                let job = self.job_state(tag, brand, target, Some(view), false, then);
+                let job = self.job_state(tag, target, Some(view), None, then);
                 return self.launch(job, offset, work);
             }
             let result = (|| {
@@ -2845,9 +2864,7 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
     }
 
     fn disconnected(&mut self, badge: u64) {
-        if let Some(area) = self.data_areas.remove(&badge) {
-            self.retire_area(badge, area);
-        }
+        self.drop_area(badge);
         // A read clone (the linker's child) dies with its client; a
         // full clone or a user session outlives its connections (a
         // program reconnects; FS_OP_END_SESSION ends it).
@@ -2860,6 +2877,7 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
     }
 
     fn connection_closed(&mut self, conn: u64, principal: u64) {
+        self.drop_area(conn);
         if principal != fs::FS_MEDIA_BRAND {
             return;
         }
@@ -3987,6 +4005,36 @@ mod tests {
         assert_eq!((reply.status, reply.result0), (fs::FS_OK, 6));
         assert_eq!(unmaps(&srv), before + 1, "and goes with the job");
         assert_eq!(&srv.kernel.frame_bytes(area).unwrap()[..6], b"before");
+    }
+
+    #[test]
+    fn two_connections_of_one_session_keep_their_own_data_areas() {
+        use nomad::server::{Handler, Reply as Sent, ReplyToken};
+        let (mut srv, lanes) = laned_world();
+        let note = open_inline(&mut srv, 7, "/flash/note").result0;
+        let areas = [srv.kernel.frame(&[0u8; 4096]), srv.kernel.frame(&[0u8; 8192])];
+        let arg = fs::data_arg(note, 100).unwrap();
+        for (conn, area) in [(70, areas[0]), (71, areas[1])] {
+            let caps = [area, VOID_CAP, VOID_CAP, VOID_CAP];
+            let r = srv.request_token(ReplyToken::for_test(conn, 1), 7, [fs::FS_OP_BIND_DATA, 1, 0, 0], caps);
+            assert!(matches!(r, Sent::Transfer { data, .. } if data[1] == fs::FS_OK));
+        }
+        // The first still reads into its own area, a worker's read included.
+        let read = |srv: &mut FsServer<FakeKernel>, conn| {
+            srv.request_token(ReplyToken::for_test(conn, 2), 7, [fs::FS_OP_READ_DATA, 2, arg, 0], [VOID_CAP; 4])
+        };
+        assert!(matches!(read(&mut srv, 70), Sent::Deferred));
+        // The other one's end takes its area alone.
+        let before = unmaps(&srv);
+        srv.connection_closed(71, 7);
+        assert_eq!(unmaps(&srv), before + 1);
+        lanes.run_all();
+        assert_eq!(completed(&mut srv).unwrap().result0, 6);
+        assert_eq!(&srv.kernel.frame_bytes(areas[0]).unwrap()[..6], b"before");
+        assert_eq!(&srv.kernel.frame_bytes(areas[1]).unwrap()[..6], &[0; 6]);
+        assert!(matches!(read(&mut srv, 71), Sent::Transfer { data, .. } if data[1] == fs::FS_E_BAD_OPCODE));
+        srv.connection_closed(70, 7);
+        assert!(srv.data_areas.is_empty());
     }
 
     #[test]

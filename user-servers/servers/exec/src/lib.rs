@@ -65,6 +65,7 @@
 //! the documented dev mode — the remote gate answers `Unsigned`.
 #![no_std]
 
+pub mod image;
 pub mod launch;
 pub mod manifest;
 pub mod pipes;

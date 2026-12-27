@@ -14,7 +14,7 @@ SCHEMA = {
     "commands": list, "ports": list, "facts": dict, "root": dict, "qemu": dict,
 }
 BOOT_KEYS = {"name", "role", "priority", "image", "facts", "modules"}
-TABLE_KEYS = {"root": {"size_mib", "in_memory", "dirs", "files"}, "qemu": {"nic", "usb"}}
+TABLE_KEYS = {"root": {"size_mib", "in_memory", "dirs", "files", "trees"}, "qemu": {"nic", "usb"}}
 # Not inherited: they speak of one profile.
 OWN = ("description", "abstract", "inherits")
 
