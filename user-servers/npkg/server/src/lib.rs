@@ -16,7 +16,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use npkg_abi::*;
+use pkgabi::*;
 use npkg_format::hex_encode;
 use npkg_store::{PkgFs, StoreEngine, StoreError, TxnAction, TxnOptions};
 use npkg_trust::{TrustError, TrustOracle};

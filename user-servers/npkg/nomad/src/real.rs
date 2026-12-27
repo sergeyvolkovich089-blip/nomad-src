@@ -10,7 +10,7 @@ use nomad::mem;
 use nomad::session::ClientSession;
 use nomad::tranche::{ROLE_POOL, ROLE_SELF_AS, ROLE_SERVICE, Tranche};
 use nomad::wire::MsgRegs;
-use npkg_abi::{PKG_FRAME_SIZE, VOID_CAP};
+use pkgabi::{PKG_FRAME_SIZE, VOID_CAP};
 use npkg_server::{Sent, ServerIo};
 use npkg_store::FsError;
 

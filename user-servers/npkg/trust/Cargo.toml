@@ -2,17 +2,14 @@
 name = "npkg-trust"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license = "MIT"
 description = "libtrust-compatible certificates, chain verification, revocation tracking, and TrustOracle seam for Nomad OS npkg (no_std + alloc)."
-
-[lints]
-workspace = true
 
 [features]
 default = []
 sign = []
 
 [dependencies]
-npkg-format.workspace = true
-sha2.workspace = true
-ed25519-compact.workspace = true
+npkg-format = { path = "../format" }
+sha2 = { version = "0.10", default-features = false }
+ed25519-compact = { version = "2", default-features = false }

@@ -1,6 +1,6 @@
 # `npkg` / `srv-pkg` — пакетный менеджер для Nomad OS
 
-Nix-подобный пакетный менеджер с **удобством `rpm`**, **управлением по IPC (`srv-pkg`)** и **поддержкой GiraffaDesktop** для операционной системы Nomad (`../nomad2/nomad/`):
+Nix-подобный пакетный менеджер с **удобством `rpm`**, **управлением по IPC (`srv-pkg`)** и **поддержкой GiraffaDesktop** для Nomad:
 
 - **Строго в `/apps`** (вместо прежней идеи с `/system/apps`).
 - **Обновление ОС не входит в задачи менеджера**: любые пакеты вне видов `App | Library | Widget | Datatype | Theme` и любые пути в `/system`, `/boot`, `/nomad`, `/lib`, `/dev`, `/proc`, `/etc`, `/home`, `/tmp` или с выходом `..` отвергаются (*fail-closed*).
@@ -45,7 +45,7 @@ asset:res/style.css = "style.css"
 - На хосте форки лежат в `<каталог>/.forks/<файл>/<форк>`.
 - Подпись пакета — ровно 64 байта (`sha256(домен) || digest`), столько принимает `srv-keys` `VERIFY`. Архивы, собранные до этого изменения, нужно пересобрать.
 
-## IPC-протокол `srv-pkg` (`proto/pkg.nidl` / `npkg-abi`)
+## IPC-протокол `srv-pkg` (`proto/pkg.nidl` / `abi/pkgabi`)
 
 Сервис: `PKG_SERVICE_BRAND = tag("pkgs")`. Права задаются битами `badge` двери:
 
@@ -54,41 +54,39 @@ asset:res/style.css = "style.css"
 - **`PKG_BADGE_ADMIN`**: `TXN_BEGIN` (вкл. `TXN_FLAG_TEST` dry-run), `TXN_ADD_HANDLE` (zero-trust передача `(fs_cap, file_handle)`), `TXN_REMOVE`, `TXN_COMMIT`, `TXN_ABORT`, `ROLLBACK`, `GC`.
 - **События `WATCH`**: `INSTALLED`, `REMOVED`, `ROLLED_BACK`, `GC`, `REVOKED` (при отзыве ключа в `srv-keys` через `on_keys_event()`).
 
-## Состав проекта
+## Состав
 
-| Компонент | Описание |
+Пути — от `user-servers/`.
+
+| Где | Что |
 |---|---|
-| `proto/pkg.nidl` | NIDL-схема IPC-протокола `srv-pkg` |
-| `crates/npkg-abi` | `no_std`, zero-deps: константы, кодек фреймов `QueryFrame`, события `WATCH` |
-| `crates/npkg-format` | `no_std + alloc`: архив `.npk` (`NPK1`), XML-манифесты, `desktop.rs` (`file.mf`), `elf.rs` (`DT_SONAME`/`DT_NEEDED`), квитанции `NRCP1` |
-| `crates/npkg-trust` | `no_std + alloc`: `libtrust`-совместимые 512B сертификаты, `TrustOracle`, `LocalTrustOracle` (`NTRST1`) |
-| `crates/npkg-store` | `no_std + alloc`: `PkgFs`, `MemFs`, `StoreEngine` (пакетные транзакции, RPM-запросы, `Widget`/`Datatype`/`Theme`, `rollback`, `gc`, `audit`) |
-| `crates/npkg-server` | `no_std + alloc`: ядро IPC-сервера `PkgServer` с `badge`-правами, `TXN_*`, `WATCH` и zero-trust чтением `.npk` |
-| `crates/npkg-cli` | Хост-утилита `npkg` (вкл. `npkg build <spec>`, batch `install --test`, `files`/`owner`/`provides`/`requires`/`whatrequires`) |
-| `nomad-target` | Целевые бинарники для `x86_64-unknown-none`: `npkg.elf` и `srv-pkg.elf`. Клиенты `srv-fs`, `srv-keys` и `srv-exec`; на хосте проверяются против настоящих ядер этих серверов |
+| `proto/pkg.nidl`, `abi/pkgabi` | протокол `srv-pkg`: схема, сгенерированные из неё слова, кодек фреймов и событий `WATCH` |
+| `npkg/format` | `no_std + alloc`: архив `.npk` (`NPK1`), XML-манифесты, `desktop.rs` (`file.mf`), `elf.rs` (`DT_SONAME`/`DT_NEEDED`), квитанции `NRCP1` |
+| `npkg/trust` | `no_std + alloc`: сертификаты в формате `libtrust`, `TrustOracle`, `LocalTrustOracle` (`NTRST1`) |
+| `npkg/store` | `no_std + alloc`: `PkgFs`, `MemFs`, `StoreEngine` (пакетные транзакции, RPM-запросы, `Widget`/`Datatype`/`Theme`, `rollback`, `gc`, `audit`) |
+| `npkg/server` | `no_std + alloc`: ядро сервера `PkgServer` с правами в `badge`, `TXN_*`, `WATCH` и чтением `.npk` через сеанс клиента |
+| `npkg/cli` | `npkg` для машины сборки (вкл. `npkg build <spec>`, `install --test`, `files`/`owner`/`provides`/`requires`/`whatrequires`) |
+| `npkg/nomad` | программы для Nomad: `npkg` и `srv-pkg`. Клиенты `srv-fs`, `srv-keys` и `srv-exec`; на Linux проверяются против настоящих ядер этих серверов |
 
 ## Сборка и проверка
 
 ```sh
-# Тесты, clippy и сборка всех no_std-крейтов под x86_64-unknown-none (оффлайн)
-python3 build.py all
-
-# Клиенты и сервер Nomad на хосте, против ядер srv-fs и srv-keys из ../nomad2/nomad
-python3 build.py nomad-host
-
-# Сборка целевых бинарников Nomad OS (out/nomad/{npkg,srv-pkg}.elf)
-python3 build.py nomad
+# из user-servers/
+cargo test -p mimoza-pkgabi -p npkg-format -p npkg-trust -p npkg-store -p npkg-server -p npkg-cli -p npkg-nomad
+cargo build -p npkg-cli                       # npkg для машины сборки
+cargo build --release --target x86_64-unknown-none -p npkg-nomad --features boot   # npkg и srv-pkg для Nomad
+cargo run -p nidl                             # после правки proto/pkg.nidl
 ```
 
 ## Запуск
 
 - **Linux**: `npkg --root <каталог> run <app>[/<exe>] [аргументы]` проверяет подпись и отзыв, сверяет хеши программы и закреплённых библиотек, ставит `LD_LIBRARY_PATH` и становится программой (тот же PID). GiraffaDesktop запускает пакеты этой командой.
-- **Nomad**: `npkg.elf run` монтирует `/apps/<app>/lib` в `/lib` своей сессии `srv-fs` и передаёт образ `srv-exec`; сам файл проверяет гейт загрузчика.
+- **Nomad**: `npkg run` монтирует `/apps/<app>/lib` в `/lib` своей сессии `srv-fs` и передаёт образ `srv-exec`; сам файл проверяет гейт загрузчика.
 - Гейт загрузчика знает только корневые ключи `srv-keys`, цепочку сертификатов он не видит. Программа, подписанная ключом разработчика с сертификатом, установится, но `srv-exec` при включённой проверке подписей её не запустит.
 
 ### Чего ещё нет в системе
 
-`srv-pkg` и `npkg` собираются под Nomad, но в образ пока не включены: в `srv-init` нет роли `pkg`, в `permabi` — сервисов `keys` и `pkg`. Без них `npkg.elf`, запущенный как обычное приложение, завершается с кодом 4.
+`srv-pkg` и `npkg` собираются под Nomad, но в образ пока не включены: в `srv-init` нет роли `pkg`, в `permabi` — сервисов `keys` и `pkg`. Без них `npkg`, запущенный как обычное приложение, завершается с кодом 4.
 
 ## Примеры RPM-подобных команд `npkg`
 

@@ -1134,6 +1134,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimoza-pkgabi"
+version = "0.1.0"
+
+[[package]]
 name = "mimoza-platabi"
 version = "0.1.0"
 
@@ -1207,6 +1211,72 @@ dependencies = [
  "mimoza-pipeabi",
  "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",
+]
+
+[[package]]
+name = "npkg-cli"
+version = "0.1.0"
+dependencies = [
+ "ed25519-compact",
+ "npkg-format",
+ "npkg-store",
+ "npkg-trust",
+ "sha2",
+]
+
+[[package]]
+name = "npkg-format"
+version = "0.1.0"
+dependencies = [
+ "ed25519-compact",
+ "sha2",
+]
+
+[[package]]
+name = "npkg-nomad"
+version = "0.1.0"
+dependencies = [
+ "libnomad",
+ "mimoza-fs",
+ "mimoza-keysabi",
+ "mimoza-libmalloc",
+ "mimoza-libtrust",
+ "mimoza-permabi",
+ "mimoza-pkgabi",
+ "npkg-format",
+ "npkg-server",
+ "npkg-store",
+ "npkg-trust",
+ "srv-fs",
+ "srv-keys",
+]
+
+[[package]]
+name = "npkg-server"
+version = "0.1.0"
+dependencies = [
+ "mimoza-pkgabi",
+ "npkg-format",
+ "npkg-store",
+ "npkg-trust",
+]
+
+[[package]]
+name = "npkg-store"
+version = "0.1.0"
+dependencies = [
+ "npkg-format",
+ "npkg-trust",
+ "sha2",
+]
+
+[[package]]
+name = "npkg-trust"
+version = "0.1.0"
+dependencies = [
+ "ed25519-compact",
+ "npkg-format",
+ "sha2",
 ]
 
 [[package]]

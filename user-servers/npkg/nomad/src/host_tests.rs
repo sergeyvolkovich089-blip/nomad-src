@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use fsabi as fs;
 use nomad::server::{Handler, Reply};
-use npkg_abi::*;
+use pkgabi::*;
 use npkg_format::archive::{ArchiveFile, FileKind, PackageArchive, PackageKind, PackageMeta, PackageSignature};
 use npkg_format::elf::build_test_elf;
 use npkg_format::manifest::{LibPin, Manifest, RIGHT_FS, sign_sidecar, split_sidecar};

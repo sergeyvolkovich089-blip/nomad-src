@@ -1,7 +1,7 @@
 //! `PkgServer` as a [`nomad::server::Handler`].
 
 use nomad::server::{Handler, Reply};
-use npkg_abi::VOID_CAP;
+use pkgabi::VOID_CAP;
 use npkg_server::{PkgServer, ServerIo};
 use npkg_store::PkgFs;
 use npkg_trust::TrustOracle;

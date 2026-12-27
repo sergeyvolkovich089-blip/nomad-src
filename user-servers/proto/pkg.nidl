@@ -12,7 +12,7 @@
 ///   `TXN_ABORT`, `ROLLBACK`, `GC`.
 protocol pkg version 1;
 prefix PKG;
-out rust "crates/npkg-abi/src/proto.rs";
+out rust "abi/pkgabi/src/proto.rs";
 out c "include/nomad/proto/pkg.h";
 
 const SERVICE_BRAND: u64 = tag("pkgs");
