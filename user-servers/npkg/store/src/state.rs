@@ -8,7 +8,8 @@ use npkg_format::archive::PackageKind;
 use npkg_format::{FormatError, Reader, Writer};
 
 const STATE_MAGIC: [u8; 4] = *b"NDB1";
-const STATE_VERSION: u16 = 2;
+/// 3 added `oldest_generation`; a database of version 2 is still read.
+const STATE_VERSION: u16 = 3;
 const GEN_MAGIC: [u8; 5] = *b"NGEN1";
 const GEN_VERSION: u16 = 2;
 const PROFILE_MAGIC: [u8; 5] = *b"NPRF1";
@@ -61,7 +62,7 @@ pub struct StoreRecord {
     pub theme_name: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ActiveApp {
     pub app_name: String,
     pub store_id: String,
@@ -219,6 +220,8 @@ fn read_str_map(r: &mut Reader<'_>) -> Result<BTreeMap<String, String>, FormatEr
 pub struct StoreState {
     pub current_generation: u64,
     pub next_generation: u64,
+    /// Generations before this one are collected.
+    pub oldest_generation: u64,
     pub store: BTreeMap<String, StoreRecord>,
     pub active_apps: BTreeMap<String, ActiveApp>,
     pub active_datatypes: BTreeMap<String, String>,
@@ -236,6 +239,7 @@ impl StoreState {
         Self {
             current_generation: 0,
             next_generation: 1,
+            oldest_generation: 0,
             store: BTreeMap::new(),
             active_apps: BTreeMap::new(),
             active_datatypes: BTreeMap::new(),
@@ -249,6 +253,7 @@ impl StoreState {
         w.put_u16(STATE_VERSION);
         w.put_u64(self.current_generation);
         w.put_u64(self.next_generation);
+        w.put_u64(self.oldest_generation);
 
         let scount = u32::try_from(self.store.len()).map_err(|_| FormatError::TooLarge)?;
         w.put_u32(scount);
@@ -353,11 +358,13 @@ impl StoreState {
         if r.take_array::<4>()? != STATE_MAGIC {
             return Err(FormatError::BadMagic);
         }
-        if r.take_u16()? != STATE_VERSION {
+        let version = r.take_u16()?;
+        if !(2..=STATE_VERSION).contains(&version) {
             return Err(FormatError::UnsupportedVersion);
         }
         let current_generation = r.take_u64()?;
         let next_generation = r.take_u64()?;
+        let oldest_generation = if version >= 3 { r.take_u64()? } else { 0 };
 
         let scount = r.take_u32()? as usize;
         if scount > 50_000 {
@@ -521,6 +528,7 @@ impl StoreState {
         Ok(Self {
             current_generation,
             next_generation,
+            oldest_generation,
             store,
             active_apps,
             active_datatypes,

@@ -40,6 +40,7 @@ pub trait PkgFs {
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), FsError>;
     fn copy_file(&mut self, src: &str, dst: &str) -> Result<(), FsError>;
     fn remove_file(&mut self, path: &str) -> Result<(), FsError>;
+    /// Removes a folder with everything in it, or a single file.
     fn remove_dir_all(&mut self, path: &str) -> Result<(), FsError>;
     fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError>;
     fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError>;

@@ -124,6 +124,17 @@ pub struct InspectReport {
     pub desktop: Option<DesktopRecord>,
 }
 
+/// What [`StoreEngine::recover`] had to do. Nothing, as a rule.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoverReport {
+    /// Paths laid out again from the store.
+    pub rebuilt: Vec<String>,
+    /// Paths of packages that are not installed.
+    pub removed: Vec<String>,
+    /// What could not be put right, and why.
+    pub failures: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GcReport {
     pub removed_store_ids: Vec<String>,
@@ -243,6 +254,8 @@ pub struct StoreEngine<F: PkgFs, T: TrustOracle> {
     pub fs: F,
     pub trust: T,
     state: StoreState,
+    /// `/apps` is known to follow `state`: no change goes ahead before this.
+    settled: bool,
 }
 
 impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
@@ -251,6 +264,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             fs,
             trust,
             state: StoreState::new(),
+            settled: false,
         }
     }
 
@@ -271,17 +285,67 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             ensure_apps_scoped_path(dir)?;
             self.fs.mkdir_p(dir)?;
         }
-        // Only a missing file means a fresh store: a failed read must never
-        // replace the database with an empty one.
+        // Only an empty store without a database is a fresh one: neither a
+        // failed read nor a lost file may replace the database with nothing.
         match self.fs.read_file(STATE_DB_PATH) {
             Ok(bytes) => {
                 self.state = StoreState::decode(&bytes)
                     .map_err(|e| StoreError::CorruptState(format!("state.db: {e}")))?;
                 Ok(())
             }
-            Err(FsError::NotFound) => self.persist_state(),
+            Err(FsError::NotFound) if self.fs.list_dir(STORE_DIR)?.is_empty() => {
+                let fresh = self.state.encode()?;
+                self.write_atomic(STATE_DB_PATH, &fresh)
+            }
+            Err(FsError::NotFound) => Err(StoreError::CorruptState(format!(
+                "{STATE_DB_PATH} is missing, but {STORE_DIR} is not empty"
+            ))),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Finishes or undoes what a power cut or a failed step left half done, so
+    /// that `/apps` is what the database on the disk says. Everything in it is
+    /// a copy of the store, so everything can be made again.
+    ///
+    /// Only the one process that changes the store may call this: what it
+    /// sweeps away could be another's work in progress.
+    pub fn recover(&mut self) -> Result<RecoverReport, StoreError> {
+        self.settled = false;
+        self.init()?;
+        let mut report = RecoverReport::default();
+        let state = self.state.clone();
+        let wanted = views(&state);
+        for (path, view) in &wanted {
+            if self.is_current(path, view)? {
+                continue;
+            }
+            match self.stage(path, view, &state, true).and_then(|()| self.place(path, true)) {
+                Ok(()) => report.rebuilt.push(path.clone()),
+                Err(e) => report.failures.push(format!("{path}: {e}")),
+            }
+        }
+        for path in self.orphans(&wanted)? {
+            match self.place(&path, false) {
+                Ok(()) => report.removed.push(path),
+                Err(e) => report.failures.push(format!("{path}: {e}")),
+            }
+        }
+        // A view that could not be made keeps its earlier copy, if there is one.
+        if report.failures.is_empty() {
+            self.sweep()?;
+            self.settled = true;
+        }
+        Ok(report)
+    }
+
+    /// Before a change. What cannot be made again (a damaged store entry) does
+    /// not stand in the way: installing the package anew is the cure for it.
+    fn settle(&mut self) -> Result<(), StoreError> {
+        if !self.settled {
+            self.recover()?;
+        }
+        Ok(())
     }
 
     pub fn inspect(&self, archive_bytes: &[u8], now_ns: Option<u64>) -> Result<InspectReport, StoreError> {
@@ -400,6 +464,9 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         actions: &[TxnAction],
         opts: &TxnOptions,
     ) -> Result<TxnReport, StoreError> {
+        if !opts.dry_run {
+            self.settle()?;
+        }
         let mut installs = Vec::new();
         let mut removes = Vec::new();
         for action in actions {
@@ -475,135 +542,97 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             });
         }
 
-        let prev_state = self.state.clone();
-        let mut installed_receipts = Vec::with_capacity(plans.len());
-        let mut newly_staged_stores = Vec::new();
-        let mut activated_any_profile = false;
-
-        let commit_res: Result<Option<u64>, StoreError> = (|| {
-            for (archive, plan) in &plans {
-                let store_path = format!("{STORE_DIR}/{}", plan.store_id);
-                ensure_apps_scoped_path(&store_path)?;
-                if !self.fs.exists(&store_path) {
-                    let staging = format!("{STORE_DIR}/.staging-{}", plan.store_id);
-                    ensure_apps_scoped_path(&staging)?;
-                    if self.fs.exists(&staging) {
-                        let _ = self.fs.remove_dir_all(&staging);
-                    }
-                    if let Err(e) = self.write_store_staging(&staging, archive, plan) {
-                        let _ = self.fs.remove_dir_all(&staging);
-                        return Err(e);
-                    }
-                    if let Err(e) = self.fs.rename(&staging, &store_path) {
-                        let _ = self.fs.remove_dir_all(&staging);
-                        return Err(e.into());
-                    }
-                    newly_staged_stores.push(plan.store_id.clone());
-                }
-
-                let receipt_bytes = plan.receipt.encode()?;
-                let receipt_path = format!("{RECEIPTS_DIR}/{}.receipt", plan.store_id);
-                self.write_atomic(&receipt_path, &receipt_bytes)?;
-                let pkg_meta_path = format!("{store_path}/pkg.meta");
-                // The fork is a convenience copy: a receipt too long for one
-                // stays in the receipts directory only.
-                if self.fs.exists(&pkg_meta_path)
-                    && npkg_format::fork_fits(RECEIPT_FORK, receipt_bytes.len())
-                {
-                    self.fs.xset(&pkg_meta_path, RECEIPT_FORK, &receipt_bytes)?;
-                    self.fs.fsync(&pkg_meta_path)?;
-                }
-
-                self.state.store.insert(
-                    plan.store_id.clone(),
-                    StoreRecord {
-                        store_id: plan.store_id.clone(),
-                        name: archive.meta.name.clone(),
-                        version: archive.meta.version.clone(),
-                        kind: archive.meta.kind,
-                        description: archive.meta.description.clone(),
-                        package_digest: plan.digest,
-                        deps: plan.resolved_deps.clone(),
-                        provided_libs: plan.provided_libs.clone(),
-                        executables: plan.executables.clone(),
-                        pinned_closure: plan.pinned_closure.clone(),
-                        file_hashes: plan.file_hashes.clone(),
-                        file_forks: plan.file_forks.clone(),
-                        desktop: plan.desktop.clone(),
-                        datatype_plugins: plan.datatype_plugins.clone(),
-                        theme_name: plan.theme_name.clone(),
-                    },
-                );
-                installed_receipts.push(plan.receipt.clone());
-            }
-
-            let generation = self.state.next_generation;
-            for (archive, plan) in &plans {
-                match archive.meta.kind {
-                    PackageKind::App | PackageKind::Widget => {
-                        let active = ActiveApp {
-                            app_name: archive.meta.name.clone(),
-                            store_id: plan.store_id.clone(),
-                            version: archive.meta.version.clone(),
-                            generation,
-                            lib_closure: plan.pinned_closure.clone(),
-                            executables: plan.executables.clone(),
-                        };
-                        self.materialize_app_profile(&active, opts.install.write_compat_mf)?;
-                        self.state.active_apps.insert(archive.meta.name.clone(), active);
-                        activated_any_profile = true;
-                    }
-                    PackageKind::Datatype => {
-                        self.materialize_datatype(&plan.store_id, &plan.datatype_plugins)?;
-                        self.state
-                            .active_datatypes
-                            .insert(archive.meta.name.clone(), plan.store_id.clone());
-                        activated_any_profile = true;
-                    }
-                    PackageKind::Theme => {
-                        let tname = plan.theme_name.as_deref().unwrap_or(&archive.meta.name);
-                        self.materialize_theme(&plan.store_id, tname)?;
-                        self.state
-                            .active_themes
-                            .insert(String::from(tname), plan.store_id.clone());
-                        activated_any_profile = true;
-                    }
-                    PackageKind::Library => {}
-                }
-            }
-
-            for name in &removes {
-                self.deactivate_by_name(name)?;
-                activated_any_profile = true;
-            }
-
-            if activated_any_profile {
-                let note = build_txn_note(&plans, &removes);
-                let g = self.commit_generation(opts.install.now_ns.unwrap_or(0), &note)?;
-                Ok(Some(g))
-            } else {
-                self.persist_state()?;
-                Ok(None)
-            }
-        })();
-
-        match commit_res {
+        match self.apply_txn(&plans, &removes, &opts.install) {
             Ok(generation) => Ok(TxnReport {
                 dry_run: false,
                 generation,
-                installed: installed_receipts,
+                installed: plans.into_iter().map(|(_, p)| p.receipt).collect(),
                 removed: removes,
                 planned_capabilities,
             }),
             Err(e) => {
-                self.state = prev_state;
-                for sid in newly_staged_stores {
-                    let _ = self.fs.remove_dir_all(&format!("{STORE_DIR}/{sid}"));
-                    let _ = self.fs.remove_file(&format!("{RECEIPTS_DIR}/{sid}.receipt"));
-                }
+                // Not committed: the database on the disk says so, and what
+                // it does not name goes.
+                let _ = self.recover();
                 Err(e)
             }
         }
+    }
+
+    /// Writes the packages into the store, then moves `/apps` over to them.
+    fn apply_txn(
+        &mut self,
+        plans: &[(PackageArchive, VerifiedInstallPlan)],
+        removes: &[String],
+        opts: &InstallOptions,
+    ) -> Result<Option<u64>, StoreError> {
+        let mut next = self.state.clone();
+        for (archive, plan) in plans {
+            self.write_store_entry(archive, plan)?;
+            next.store.insert(
+                plan.store_id.clone(),
+                StoreRecord {
+                    store_id: plan.store_id.clone(),
+                    name: archive.meta.name.clone(),
+                    version: archive.meta.version.clone(),
+                    kind: archive.meta.kind,
+                    description: archive.meta.description.clone(),
+                    package_digest: plan.digest,
+                    deps: plan.resolved_deps.clone(),
+                    provided_libs: plan.provided_libs.clone(),
+                    executables: plan.executables.clone(),
+                    pinned_closure: plan.pinned_closure.clone(),
+                    file_hashes: plan.file_hashes.clone(),
+                    file_forks: plan.file_forks.clone(),
+                    desktop: plan.desktop.clone(),
+                    datatype_plugins: plan.datatype_plugins.clone(),
+                    theme_name: plan.theme_name.clone(),
+                },
+            );
+        }
+
+        let generation = next.next_generation;
+        let mut touched = BTreeSet::new();
+        for (archive, plan) in plans {
+            let name = &archive.meta.name;
+            let sid = plan.store_id.clone();
+            match archive.meta.kind {
+                PackageKind::App | PackageKind::Widget => {
+                    next.active_apps.insert(
+                        name.clone(),
+                        ActiveApp {
+                            app_name: name.clone(),
+                            store_id: sid.clone(),
+                            version: archive.meta.version.clone(),
+                            generation,
+                            lib_closure: plan.pinned_closure.clone(),
+                            executables: plan.executables.clone(),
+                        },
+                    );
+                }
+                PackageKind::Datatype => {
+                    next.active_datatypes.insert(name.clone(), sid.clone());
+                }
+                PackageKind::Theme => {
+                    let theme = plan.theme_name.as_ref().unwrap_or(name);
+                    next.active_themes.insert(theme.clone(), sid.clone());
+                }
+                PackageKind::Library => continue,
+            }
+            touched.insert(sid);
+        }
+        for name in removes {
+            deactivate(&mut next, name)?;
+        }
+
+        // Libraries alone change nothing in `/apps`, so they make no generation.
+        if touched.is_empty() && removes.is_empty() {
+            self.commit(next)?;
+            self.settled = true;
+            return Ok(None);
+        }
+        let note = build_txn_note(plans, removes);
+        self.switch(next, &touched, opts.now_ns.unwrap_or(0), &note, opts.write_compat_mf).map(Some)
     }
 
     pub fn remove(&mut self, name: &str, now_ns: Option<u64>) -> Result<(), StoreError> {
@@ -896,6 +925,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
     }
 
     pub fn rollback(&mut self, target_gen: u64, now_ns: Option<u64>) -> Result<u64, StoreError> {
+        self.settle()?;
         let snap_path = format!("{GENERATIONS_DIR}/gen-{target_gen}.snapshot");
         if !self.fs.exists(&snap_path) {
             return Err(StoreError::GenerationNotFound(target_gen));
@@ -915,77 +945,39 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             }
         }
 
-        let new_gen = self.state.next_generation;
-        let apps_to_rm: Vec<String> = self
-            .state
-            .active_apps
-            .keys()
-            .filter(|n| !snap.active_apps.contains_key(*n))
-            .cloned()
-            .collect();
-        for app in apps_to_rm {
-            self.deactivate_by_name(&app)?;
-        }
-        let dts_to_rm: Vec<String> = self
-            .state
-            .active_datatypes
-            .keys()
-            .filter(|n| !snap.active_datatypes.contains_key(*n))
-            .cloned()
-            .collect();
-        for dt in dts_to_rm {
-            self.deactivate_by_name(&dt)?;
-        }
-        let themes_to_rm: Vec<String> = self
-            .state
-            .active_themes
-            .keys()
-            .filter(|n| !snap.active_themes.contains_key(*n))
-            .cloned()
-            .collect();
-        for th in themes_to_rm {
-            self.deactivate_by_name(&th)?;
-        }
-
+        let mut next = self.state.clone();
+        next.active_apps.clear();
         for (app_name, sid) in &snap.active_apps {
-            let rec = self
-                .state
-                .store
-                .get(sid)
-                .ok_or_else(|| StoreError::NotFound(sid.clone()))?
-                .clone();
-            let active = ActiveApp {
-                app_name: app_name.clone(),
-                store_id: sid.clone(),
-                version: rec.version,
-                generation: new_gen,
-                lib_closure: rec.pinned_closure,
-                executables: rec.executables,
+            // An app that stays as it is keeps the generation it came with.
+            let active = match self.state.active_apps.get(app_name) {
+                Some(same) if same.store_id == *sid => same.clone(),
+                _ => {
+                    let rec = self.record(sid)?;
+                    ActiveApp {
+                        app_name: app_name.clone(),
+                        store_id: sid.clone(),
+                        version: rec.version.clone(),
+                        generation: next.next_generation,
+                        lib_closure: rec.pinned_closure.clone(),
+                        executables: rec.executables.clone(),
+                    }
+                }
             };
-            self.materialize_app_profile(&active, true)?;
-            self.state.active_apps.insert(app_name.clone(), active);
+            next.active_apps.insert(app_name.clone(), active);
         }
-        for (dt_name, sid) in &snap.active_datatypes {
-            let plugins = self
-                .state
-                .store
-                .get(sid)
-                .ok_or_else(|| StoreError::NotFound(sid.clone()))?
-                .datatype_plugins
-                .clone();
-            self.materialize_datatype(sid, &plugins)?;
-            self.state.active_datatypes.insert(dt_name.clone(), sid.clone());
-        }
-        for (th_name, sid) in &snap.active_themes {
-            self.materialize_theme(sid, th_name)?;
-            self.state.active_themes.insert(th_name.clone(), sid.clone());
-        }
+        next.active_datatypes = snap.active_datatypes;
+        next.active_themes = snap.active_themes;
 
         let note = format!("rollback to gen-{target_gen}");
-        self.commit_generation(now_ns.unwrap_or(0), &note)
+        let done = self.switch(next, &BTreeSet::new(), now_ns.unwrap_or(0), &note, true);
+        if done.is_err() {
+            let _ = self.recover();
+        }
+        done
     }
 
     pub fn gc(&mut self, keep_generations: usize) -> Result<GcReport, StoreError> {
+        self.settle()?;
         let mut reachable = BTreeSet::new();
         let mut work = Vec::new();
 
@@ -1020,13 +1012,6 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             }
         }
 
-        for snap in &gens[..start] {
-            let p = format!("{GENERATIONS_DIR}/gen-{}.snapshot", snap.generation);
-            if self.fs.exists(&p) {
-                let _ = self.fs.remove_file(&p);
-            }
-        }
-
         while let Some(sid) = work.pop() {
             if let Some(rec) = self.state.store.get(&sid) {
                 for dep in &rec.deps {
@@ -1042,25 +1027,20 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             }
         }
 
-        let all_ids: Vec<String> = self.state.store.keys().cloned().collect();
-        let mut removed = Vec::new();
-        for sid in all_ids {
-            if !reachable.contains(&sid) {
-                let dir = format!("{STORE_DIR}/{sid}");
-                ensure_apps_scoped_path(&dir)?;
-                if self.fs.exists(&dir) {
-                    self.fs.remove_dir_all(&dir)?;
-                }
-                let rcpt = format!("{RECEIPTS_DIR}/{sid}.receipt");
-                if self.fs.exists(&rcpt) {
-                    let _ = self.fs.remove_file(&rcpt);
-                }
-                self.state.store.remove(&sid);
-                removed.push(sid);
-            }
+        // The database forgets the entries first: one that is named there and
+        // gone from the disk could still be chosen for a new program.
+        let mut next = self.state.clone();
+        next.store.retain(|sid, _| reachable.contains(sid));
+        let removed: Vec<String> =
+            self.state.store.keys().filter(|sid| !reachable.contains(*sid)).cloned().collect();
+        next.oldest_generation = gens.get(start).map_or(next.next_generation, |g| g.generation);
+        self.commit(next)?;
+        // Collected already; what is left of it goes now or at the next chance.
+        if self.sweep().is_ok() {
+            self.settled = true;
+        } else {
+            self.recover()?;
         }
-
-        self.persist_state()?;
         Ok(GcReport {
             removed_store_ids: removed,
             kept_store_ids: self.state.store.len(),
@@ -1745,11 +1725,43 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         None
     }
 
+    /// The package in the store, whole or not at all, and its receipt.
+    fn write_store_entry(
+        &mut self,
+        archive: &PackageArchive,
+        plan: &VerifiedInstallPlan,
+    ) -> Result<(), StoreError> {
+        let store_path = format!("{STORE_DIR}/{}", plan.store_id);
+        ensure_apps_scoped_path(&store_path)?;
+        // An entry that is there but damaged is written again: that is how a
+        // package is repaired.
+        let whole = self.state.store.contains_key(&plan.store_id)
+            && plan.file_hashes.iter().all(|(rel, hash)| {
+                self.fs
+                    .read_file(&format!("{store_path}/files/{rel}"))
+                    .is_ok_and(|data| sha256(&data) == *hash)
+            });
+        if !whole {
+            let staging = beside(&store_path, STAGING);
+            self.clear(&staging)?;
+            self.write_store_staging(&staging, archive)?;
+            self.place(&store_path, true)?;
+        }
+
+        let receipt = plan.receipt.encode()?;
+        self.write_atomic(&receipt_path(&plan.store_id), &receipt)?;
+        // The fork is a convenience copy: a receipt too long for one stays in
+        // the receipts directory only.
+        if npkg_format::fork_fits(RECEIPT_FORK, receipt.len()) {
+            self.fs.xset(&format!("{store_path}/pkg.meta"), RECEIPT_FORK, &receipt)?;
+        }
+        Ok(())
+    }
+
     fn write_store_staging(
         &mut self,
         staging: &str,
         archive: &PackageArchive,
-        _plan: &VerifiedInstallPlan,
     ) -> Result<(), StoreError> {
         self.fs.mkdir_p(&format!("{staging}/files"))?;
         let meta_bytes = archive.meta.encode_bytes()?;
@@ -1777,239 +1789,286 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         Ok(())
     }
 
-    fn materialize_app_profile(
+    fn record(&self, store_id: &str) -> Result<&StoreRecord, StoreError> {
+        self.state.store.get(store_id).ok_or_else(|| StoreError::NotFound(String::from(store_id)))
+    }
+
+    /// Moves `/apps` from the current state to `next` and makes a generation.
+    ///
+    /// The new copies are made beside the old ones first; then the database is
+    /// replaced, and that is the change; then the copies only change places,
+    /// which `recover` can do again at any time. `touched` names the store
+    /// entries to lay out anew even where nothing differs.
+    fn switch(
         &mut self,
-        active: &ActiveApp,
-        write_compat_mf: bool,
-    ) -> Result<(), StoreError> {
-        let rec = self
-            .state
-            .store
-            .get(&active.store_id)
-            .ok_or_else(|| StoreError::NotFound(active.store_id.clone()))?
-            .clone();
+        mut next: StoreState,
+        touched: &BTreeSet<String>,
+        now_ns: u64,
+        note: &str,
+        compat_mf: bool,
+    ) -> Result<u64, StoreError> {
+        let generation = next.next_generation;
+        next.current_generation = generation;
+        next.next_generation = generation.saturating_add(1);
 
-        let app_dir = format!("{APPS_ROOT}/{}", active.app_name);
-        let staging = format!("{APPS_ROOT}/.staging-{}", active.app_name);
-        let prev = format!("{APPS_ROOT}/.prev-{}", active.app_name);
-        ensure_apps_scoped_path(&app_dir)?;
-        ensure_apps_scoped_path(&staging)?;
-        ensure_apps_scoped_path(&prev)?;
-
-        if self.fs.exists(&staging) {
-            let _ = self.fs.remove_dir_all(&staging);
-        }
-        if self.fs.exists(&prev) {
-            let _ = self.fs.remove_dir_all(&prev);
-        }
-
-        let stage_res: Result<(), StoreError> = (|| {
-            self.fs.mkdir_p(&staging)?;
-            self.fs.mkdir_p(&format!("{staging}/bin"))?;
-            self.fs.mkdir_p(&format!("{staging}/lib"))?;
-
-            for (rel, expected_hash) in &rec.file_hashes {
-                let src = format!("{STORE_DIR}/{}/files/{rel}", active.store_id);
-                let dst = format!("{staging}/{rel}");
-                if let Some(parent) = parent_dir(&dst) {
-                    self.fs.mkdir_p(&parent)?;
-                }
-                self.fs.copy_file(&src, &dst)?;
-                let copied = self.fs.read_file(&dst)?;
-                if sha256(&copied) != *expected_hash {
-                    return Err(StoreError::PinMismatch { path: dst });
-                }
-                if let Ok(sc) = self.fs.xget(&src, MANIFEST_FORK) {
-                    self.fs.xset(&dst, MANIFEST_FORK, &sc)?;
-                    if write_compat_mf {
-                        self.fs.write_file(&format!("{dst}.mf"), &sc)?;
-                    }
-                }
-                if let Ok(forks) = self.fs.xlist(&src) {
-                    for fk in forks {
-                        if fk == MANIFEST_FORK || fk == RECEIPT_FORK {
-                            continue;
-                        }
-                        if let Ok(data) = self.fs.xget(&src, &fk) {
-                            self.fs.xset(&dst, &fk, &data)?;
-                        }
-                    }
-                }
-                self.fs.fsync(&dst)?;
+        let old = views(&self.state);
+        let new = views(&next);
+        let mut changed: Vec<&String> = new
+            .iter()
+            .filter(|(path, view)| old.get(*path) != Some(*view) || touched.contains(view.store_id()))
+            .map(|(path, _)| path)
+            .collect();
+        for path in &changed {
+            if !old.contains_key(*path) && self.fs.exists(path) {
+                return Err(StoreError::Conflict(format!("{path} exists and belongs to no package")));
             }
+        }
+        for path in &changed {
+            self.stage(path, &new[*path], &next, compat_mf)?;
+        }
+        changed.extend(old.keys().filter(|path| !new.contains_key(*path)));
 
-            for (soname, lib_sid, expected_hash) in &active.lib_closure {
-                let Some(lib_rec) = self.state.store.get(lib_sid) else {
-                    return Err(StoreError::NotFound(lib_sid.clone()));
-                };
-                let prov = lib_rec
-                    .provided_libs
-                    .iter()
-                    .find(|l| l.soname == *soname && l.sha256 == *expected_hash)
-                    .ok_or_else(|| StoreError::NotFound(format!("{lib_sid}:{soname}")))?;
-                let src = format!("{STORE_DIR}/{lib_sid}/files/{}", prov.rel_path);
-                let dst = format!("{staging}/lib/{soname}");
-                self.fs.copy_file(&src, &dst)?;
-                let copied = self.fs.read_file(&dst)?;
-                if sha256(&copied) != *expected_hash {
-                    return Err(StoreError::PinMismatch { path: dst });
-                }
-                self.fs.fsync(&dst)?;
-            }
-
-            let profile_bytes = active.encode_profile()?;
-            let profile_path = format!("{staging}/.profile");
-            self.fs.write_file(&profile_path, &profile_bytes)?;
-            self.fs.fsync(&profile_path)?;
-            Ok(())
-        })();
-
-        if let Err(e) = stage_res {
-            let _ = self.fs.remove_dir_all(&staging);
-            return Err(e);
-        }
-
-        let had_prev = self.fs.exists(&app_dir);
-        if had_prev
-            && let Err(e) = self.fs.rename(&app_dir, &prev)
-        {
-            let _ = self.fs.remove_dir_all(&staging);
-            return Err(e.into());
-        }
-        if let Err(e) = self.fs.rename(&staging, &app_dir) {
-            if had_prev {
-                let _ = self.fs.rename(&prev, &app_dir);
-            }
-            let _ = self.fs.remove_dir_all(&staging);
-            return Err(e.into());
-        }
-        if had_prev {
-            let _ = self.fs.remove_dir_all(&prev);
-        }
-        Ok(())
-    }
-
-    fn materialize_datatype(&mut self, store_id: &str, plugins: &[String]) -> Result<(), StoreError> {
-        let rec = self
-            .state
-            .store
-            .get(store_id)
-            .ok_or_else(|| StoreError::NotFound(String::from(store_id)))?
-            .clone();
-        self.fs.mkdir_p(DATATYPES_DIR)?;
-        for plugin in plugins {
-            let (rel, expected_hash) = rec
-                .file_hashes
-                .iter()
-                .find(|(r, _)| r.rsplit('/').next() == Some(plugin.as_str()))
-                .ok_or_else(|| StoreError::NotFound(plugin.clone()))?;
-            let src = format!("{STORE_DIR}/{store_id}/files/{rel}");
-            let dst = format!("{DATATYPES_DIR}/{plugin}");
-            ensure_apps_scoped_path(&dst)?;
-            self.fs.copy_file(&src, &dst)?;
-            let copied = self.fs.read_file(&dst)?;
-            if sha256(&copied) != *expected_hash {
-                let _ = self.fs.remove_file(&dst);
-                return Err(StoreError::PinMismatch { path: dst });
-            }
-            self.fs.fsync(&dst)?;
-        }
-        Ok(())
-    }
-
-    fn materialize_theme(&mut self, store_id: &str, theme_name: &str) -> Result<(), StoreError> {
-        let rec = self
-            .state
-            .store
-            .get(store_id)
-            .ok_or_else(|| StoreError::NotFound(String::from(store_id)))?
-            .clone();
-        let target = format!("{THEMES_DIR}/{theme_name}");
-        let staging = format!("{THEMES_DIR}/.staging-{theme_name}");
-        ensure_apps_scoped_path(&target)?;
-        ensure_apps_scoped_path(&staging)?;
-        if self.fs.exists(&staging) {
-            let _ = self.fs.remove_dir_all(&staging);
-        }
-        self.fs.mkdir_p(&staging)?;
-        for (rel, expected_hash) in &rec.file_hashes {
-            let src = format!("{STORE_DIR}/{store_id}/files/{rel}");
-            let dst = format!("{staging}/{rel}");
-            if let Some(parent) = parent_dir(&dst) {
-                self.fs.mkdir_p(&parent)?;
-            }
-            self.fs.copy_file(&src, &dst)?;
-            let copied = self.fs.read_file(&dst)?;
-            if sha256(&copied) != *expected_hash {
-                let _ = self.fs.remove_dir_all(&staging);
-                return Err(StoreError::PinMismatch { path: dst });
-            }
-            self.fs.fsync(&dst)?;
-        }
-        if self.fs.exists(&target) {
-            self.fs.remove_dir_all(&target)?;
-        }
-        self.fs.rename(&staging, &target)?;
-        Ok(())
-    }
-
-    fn deactivate_by_name(&mut self, name: &str) -> Result<(), StoreError> {
-        if self.state.active_apps.remove(name).is_some() {
-            let app_dir = format!("{APPS_ROOT}/{name}");
-            ensure_apps_scoped_path(&app_dir)?;
-            if self.fs.exists(&app_dir) {
-                self.fs.remove_dir_all(&app_dir)?;
-            }
-            return Ok(());
-        }
-        if let Some(sid) = self.state.active_datatypes.remove(name) {
-            if let Some(rec) = self.state.store.get(&sid) {
-                for plugin in &rec.datatype_plugins {
-                    let p = format!("{DATATYPES_DIR}/{plugin}");
-                    if self.fs.exists(&p) {
-                        let _ = self.fs.remove_file(&p);
-                    }
-                }
-            }
-            return Ok(());
-        }
-        if self.state.active_themes.remove(name).is_some() {
-            let tdir = format!("{THEMES_DIR}/{name}");
-            ensure_apps_scoped_path(&tdir)?;
-            if self.fs.exists(&tdir) {
-                self.fs.remove_dir_all(&tdir)?;
-            }
-            return Ok(());
-        }
-        Err(StoreError::NotFound(format!("package '{name}'")))
-    }
-
-    fn commit_generation(&mut self, created_at_ns: u64, note: &str) -> Result<u64, StoreError> {
-        let generation = self.state.next_generation;
         let snap = GenerationSnapshot {
             generation,
-            created_at_ns,
+            created_at_ns: now_ns,
             note: String::from(note),
-            active_apps: self
-                .state
+            active_apps: next
                 .active_apps
                 .iter()
-                .map(|(k, v)| (k.clone(), v.store_id.clone()))
+                .map(|(name, app)| (name.clone(), app.store_id.clone()))
                 .collect(),
-            active_datatypes: self.state.active_datatypes.clone(),
-            active_themes: self.state.active_themes.clone(),
+            active_datatypes: next.active_datatypes.clone(),
+            active_themes: next.active_themes.clone(),
         };
-        let path = format!("{GENERATIONS_DIR}/gen-{generation}.snapshot");
-        self.write_atomic(&path, &snap.encode()?)?;
-        self.state.current_generation = generation;
-        self.state.next_generation = generation.saturating_add(1);
-        self.persist_state()?;
-        Ok(generation)
+        self.write_atomic(&snapshot_path(generation), &snap.encode()?)?;
+        let prev = self.commit(next)?;
+
+        let placed = changed.iter().try_for_each(|path| self.place(path, new.contains_key(*path)));
+        let Err(e) = placed else {
+            self.settled = true;
+            return Ok(generation);
+        };
+        // The change stands, a name did not follow. Once more, and if it still
+        // does not, the earlier state comes back.
+        if self.recover()?.failures.is_empty() {
+            return Ok(generation);
+        }
+        self.write_atomic(STATE_DB_PATH, &prev.encode()?)?;
+        Err(e)
     }
 
-    fn persist_state(&mut self) -> Result<(), StoreError> {
-        let bytes = self.state.encode()?;
-        self.write_atomic(STATE_DB_PATH, &bytes)
+    /// Replaces the database, which is the moment a change happens, and gives
+    /// back the earlier state. After a failure the disk decides whether it did.
+    fn commit(&mut self, next: StoreState) -> Result<StoreState, StoreError> {
+        let bytes = next.encode()?;
+        self.settled = false;
+        if let Err(e) = self.write_atomic(STATE_DB_PATH, &bytes) {
+            let there = self.fs.read_file(STATE_DB_PATH).is_ok_and(|now| now == bytes);
+            if !there {
+                return Err(e);
+            }
+            if self.fs.fsync(STATE_DB_PATH).is_err() {
+                let earlier = self.state.encode()?;
+                let _ = self.write_atomic(STATE_DB_PATH, &earlier);
+                return Err(e);
+            }
+        }
+        Ok(core::mem::replace(&mut self.state, next))
+    }
+
+    /// Makes the copy of `view` beside `path`.
+    fn stage(
+        &mut self,
+        path: &str,
+        view: &View,
+        state: &StoreState,
+        compat_mf: bool,
+    ) -> Result<(), StoreError> {
+        let staging = beside(path, STAGING);
+        ensure_apps_scoped_path(&staging)?;
+        self.clear(&staging)?;
+        let record = |sid: &str| {
+            state.store.get(sid).ok_or_else(|| StoreError::NotFound(String::from(sid)))
+        };
+        match view {
+            View::Plugin { store_id, rel_path, sha256 } => {
+                let src = format!("{STORE_DIR}/{store_id}/files/{rel_path}");
+                self.copy_checked(&src, &staging, sha256)?;
+            }
+            View::Theme { store_id } => {
+                self.fs.mkdir_p(&staging)?;
+                for (rel, hash) in &record(store_id)?.file_hashes {
+                    let src = format!("{STORE_DIR}/{store_id}/files/{rel}");
+                    self.copy_checked(&src, &format!("{staging}/{rel}"), hash)?;
+                }
+            }
+            View::App(app) => {
+                self.fs.mkdir_p(&format!("{staging}/bin"))?;
+                self.fs.mkdir_p(&format!("{staging}/lib"))?;
+                for (rel, hash) in &record(&app.store_id)?.file_hashes {
+                    let src = format!("{STORE_DIR}/{}/files/{rel}", app.store_id);
+                    let dst = format!("{staging}/{rel}");
+                    let manifest = self.copy_checked(&src, &dst, hash)?;
+                    if let Some(manifest) = manifest.filter(|_| compat_mf) {
+                        self.fs.write_file(&format!("{dst}.mf"), &manifest)?;
+                    }
+                }
+                for (soname, lib_sid, hash) in &app.lib_closure {
+                    let lib = record(lib_sid)?
+                        .provided_libs
+                        .iter()
+                        .find(|l| l.soname == *soname && l.sha256 == *hash)
+                        .ok_or_else(|| StoreError::NotFound(format!("{lib_sid}:{soname}")))?;
+                    let src = format!("{STORE_DIR}/{lib_sid}/files/{}", lib.rel_path);
+                    self.copy_checked(&src, &format!("{staging}/lib/{soname}"), hash)?;
+                }
+            }
+        }
+        // Last, so that a folder with the right profile is a whole one.
+        if let Some(profile) = view.profile()? {
+            let path = format!("{staging}/{PROFILE}");
+            self.fs.write_file(&path, &profile)?;
+            self.fs.fsync(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Copies a file of the store with its forks, but not one that has changed
+    /// since it was installed. Gives back the manifest it carries.
+    fn copy_checked(
+        &mut self,
+        src: &str,
+        dst: &str,
+        expected: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        if let Some(parent) = parent_dir(dst) {
+            self.fs.mkdir_p(&parent)?;
+        }
+        self.fs.copy_file(src, dst)?;
+        if sha256(&self.fs.read_file(dst)?) != *expected {
+            return Err(StoreError::PinMismatch { path: String::from(src) });
+        }
+        let mut manifest = None;
+        for fork in self.fs.xlist(src)? {
+            if fork == RECEIPT_FORK {
+                continue;
+            }
+            let data = self.fs.xget(src, &fork)?;
+            self.fs.xset(dst, &fork, &data)?;
+            if fork == MANIFEST_FORK {
+                manifest = Some(data);
+            }
+        }
+        self.fs.fsync(dst)?;
+        Ok(manifest)
+    }
+
+    /// Puts the copy made by `stage` in its place, or (`keep` false) takes away
+    /// what is there. A folder leaves under another name before it is deleted:
+    /// half of one must never stand where a program is looked for.
+    fn place(&mut self, path: &str, keep: bool) -> Result<(), StoreError> {
+        let staging = beside(path, STAGING);
+        let retired = beside(path, RETIRED);
+        ensure_apps_scoped_path(path)?;
+        if self.fs.is_dir(path) {
+            self.clear(&retired)?;
+            self.fs.rename(path, &retired)?;
+        } else if !keep && self.fs.exists(path) {
+            self.fs.remove_file(path)?;
+        }
+        if keep {
+            self.fs.rename(&staging, path)?;
+        }
+        self.clear(&retired)
+    }
+
+    fn clear(&mut self, path: &str) -> Result<(), StoreError> {
+        ensure_apps_scoped_path(path)?;
+        match self.fs.remove_dir_all(path) {
+            Ok(()) | Err(FsError::NotFound) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether `path` holds `view`, whole. The profile is written last and the
+    /// folder arrives by one rename, so the profile speaks for all of it;
+    /// damage done later is `verify`'s business.
+    fn is_current(&self, path: &str, view: &View) -> Result<bool, StoreError> {
+        Ok(match view {
+            View::Plugin { sha256: hash, .. } => {
+                self.fs.read_file(path).is_ok_and(|data| sha256(&data) == *hash)
+            }
+            _ => {
+                let found = self.fs.read_file(&format!("{path}/{PROFILE}")).ok();
+                found.is_some() && found == view.profile()?
+            }
+        })
+    }
+
+    /// What packages put into `/apps` and no active one owns. Anything that
+    /// did not come from a package is not ours to touch.
+    fn orphans(&self, wanted: &BTreeMap<String, View>) -> Result<Vec<String>, StoreError> {
+        let mut out = Vec::new();
+        for dir in [APPS_ROOT, THEMES_DIR] {
+            for name in self.fs.list_dir(dir)? {
+                let path = format!("{dir}/{name}");
+                if name.starts_with('.') || wanted.contains_key(&path) {
+                    continue;
+                }
+                let profile = self.fs.read_file(&format!("{path}/{PROFILE}"));
+                if profile.is_ok_and(|p| ActiveApp::decode_profile(&p).is_ok()) {
+                    out.push(path);
+                }
+            }
+        }
+        for name in self.fs.list_dir(DATATYPES_DIR)? {
+            let path = format!("{DATATYPES_DIR}/{name}");
+            if name.starts_with('.') || wanted.contains_key(&path) {
+                continue;
+            }
+            let hash = self.fs.read_file(&path).map(|data| sha256(&data));
+            let ours = self.state.store.values().any(|rec| {
+                rec.datatype_plugins.contains(&name)
+                    && rec.file_hashes.iter().any(|(_, known)| hash.as_ref() == Ok(known))
+            });
+            if ours {
+                out.push(path);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deletes what the database does not name: unfinished copies, retired
+    /// folders, store entries, receipts and generations of a change that did
+    /// not happen or of a collection that was cut short.
+    fn sweep(&mut self) -> Result<(), StoreError> {
+        let mut waste = Vec::new();
+        for dir in [APPS_ROOT, THEMES_DIR, DATATYPES_DIR] {
+            for name in self.fs.list_dir(dir)? {
+                if name.starts_with(STAGING) || name.starts_with(RETIRED) {
+                    waste.push(format!("{dir}/{name}"));
+                }
+            }
+        }
+        for name in self.fs.list_dir(STORE_DIR)? {
+            if !self.state.store.contains_key(&name) {
+                waste.push(format!("{STORE_DIR}/{name}"));
+            }
+        }
+        for name in self.fs.list_dir(RECEIPTS_DIR)? {
+            if !name.strip_suffix(".receipt").is_some_and(|sid| self.state.store.contains_key(sid)) {
+                waste.push(format!("{RECEIPTS_DIR}/{name}"));
+            }
+        }
+        for name in self.fs.list_dir(GENERATIONS_DIR)? {
+            let number = name.strip_prefix("gen-").and_then(|n| n.strip_suffix(".snapshot"));
+            let kept = self.state.oldest_generation..=self.state.current_generation;
+            if !number.and_then(|n| n.parse().ok()).is_some_and(|n: u64| kept.contains(&n)) {
+                waste.push(format!("{GENERATIONS_DIR}/{name}"));
+            }
+        }
+        waste.push(format!("{STATE_DB_PATH}.tmp"));
+        waste.iter().try_for_each(|path| self.clear(path))
     }
 
     fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), StoreError> {
@@ -2024,6 +2083,93 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         self.fs.fsync(path)?;
         Ok(())
     }
+}
+
+/// What stands in `/apps` for one active package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum View {
+    App(ActiveApp),
+    Theme { store_id: String },
+    Plugin { store_id: String, rel_path: String, sha256: [u8; 32] },
+}
+
+impl View {
+    fn store_id(&self) -> &str {
+        match self {
+            Self::App(app) => &app.store_id,
+            Self::Theme { store_id } | Self::Plugin { store_id, .. } => store_id,
+        }
+    }
+
+    /// The mark of ours a folder carries; a plugin is a single file without one.
+    fn profile(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(match self {
+            Self::App(app) => Some(app.encode_profile()?),
+            Self::Theme { store_id } => {
+                let theme = ActiveApp { store_id: store_id.clone(), ..ActiveApp::default() };
+                Some(theme.encode_profile()?)
+            }
+            Self::Plugin { .. } => None,
+        })
+    }
+}
+
+/// Everything `state` puts into `/apps`, by path.
+fn views(state: &StoreState) -> BTreeMap<String, View> {
+    let mut out = BTreeMap::new();
+    for (name, app) in &state.active_apps {
+        out.insert(format!("{APPS_ROOT}/{name}"), View::App(app.clone()));
+    }
+    for (name, store_id) in &state.active_themes {
+        let view = View::Theme { store_id: store_id.clone() };
+        out.insert(format!("{THEMES_DIR}/{name}"), view);
+    }
+    for store_id in state.active_datatypes.values() {
+        let Some(rec) = state.store.get(store_id) else { continue };
+        for plugin in &rec.datatype_plugins {
+            let file = rec
+                .file_hashes
+                .iter()
+                .find(|(rel, _)| rel.rsplit('/').next() == Some(plugin.as_str()));
+            if let Some((rel_path, sha256)) = file {
+                let view = View::Plugin {
+                    store_id: store_id.clone(),
+                    rel_path: rel_path.clone(),
+                    sha256: *sha256,
+                };
+                out.insert(format!("{DATATYPES_DIR}/{plugin}"), view);
+            }
+        }
+    }
+    out
+}
+
+fn deactivate(state: &mut StoreState, name: &str) -> Result<(), StoreError> {
+    if state.active_apps.remove(name).is_some()
+        || state.active_datatypes.remove(name).is_some()
+        || state.active_themes.remove(name).is_some()
+    {
+        return Ok(());
+    }
+    Err(StoreError::NotFound(format!("package '{name}'")))
+}
+
+const PROFILE: &str = ".profile";
+const STAGING: &str = ".staging-";
+const RETIRED: &str = ".prev-";
+
+/// `/apps/x` with `.staging-` is `/apps/.staging-x`.
+fn beside(path: &str, prefix: &str) -> String {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    format!("{dir}/{prefix}{name}")
+}
+
+fn snapshot_path(generation: u64) -> String {
+    format!("{GENERATIONS_DIR}/gen-{generation}.snapshot")
+}
+
+fn receipt_path(store_id: &str) -> String {
+    format!("{RECEIPTS_DIR}/{store_id}.receipt")
 }
 
 fn build_txn_note(plans: &[(PackageArchive, VerifiedInstallPlan)], removes: &[String]) -> String {

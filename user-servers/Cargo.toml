@@ -102,6 +102,10 @@ panic = "abort"
 [profile.dev.package.sha2]
 opt-level = 1
 
+# Tests check thousands of signatures (npkg/store/tests/crash.rs).
+[profile.dev.package.ed25519-compact]
+opt-level = 1
+
 [workspace.package]
 edition = "2024"
 version = "0.1.0"

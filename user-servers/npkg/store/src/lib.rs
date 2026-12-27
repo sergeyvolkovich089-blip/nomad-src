@@ -22,7 +22,7 @@ use npkg_trust::TrustError;
 
 pub use engine::{
     AuditEntry, AuditReport, AuditState, FileEntryInfo, GcReport, InspectReport, InstallOptions,
-    OwnerInfo, ProvidesMatch, RequiresEntry, StoreEngine, TxnAction, TxnOptions, TxnReport,
+    OwnerInfo, ProvidesMatch, RecoverReport, RequiresEntry, StoreEngine, TxnAction, TxnOptions, TxnReport,
     VerifyReport,
 };
 pub use fs::{FsError, MemFs, PkgFs};

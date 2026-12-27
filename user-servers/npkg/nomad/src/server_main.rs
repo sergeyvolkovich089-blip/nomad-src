@@ -84,8 +84,17 @@ extern "C" fn _start(tranche_va: usize) -> ! {
     }
 
     let mut engine = StoreEngine::new(FsClient::new(fs), keys);
-    if let Err(e) = engine.init() {
-        fail(&format!("srv-pkg: store: {e}"), 4);
+    // The only writer of the store, so the one to finish what a power cut left.
+    match engine.recover() {
+        Ok(report) => {
+            for path in report.rebuilt.iter().chain(&report.removed) {
+                nomad::log::log(format!("srv-pkg: put right: {path}").as_bytes());
+            }
+            for failure in &report.failures {
+                nomad::log::log(format!("srv-pkg: cannot put right: {failure}").as_bytes());
+            }
+        }
+        Err(e) => fail(&format!("srv-pkg: store: {e}"), 4),
     }
     let mut handler = PkgHandler { server: PkgServer::new(engine, NomadServerIo { own }) };
     let mut server = match ServerLoop::bind_conveyed(handle_of(door.handle), own.aspace) {

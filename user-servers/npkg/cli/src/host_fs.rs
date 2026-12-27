@@ -108,6 +108,9 @@ impl PkgFs for HostFs {
         if p == self.root {
             return Err(FsError::InvalidPath);
         }
+        if p.is_file() {
+            return self.remove_file(path);
+        }
         fs::remove_dir_all(p).map_err(map_io)
     }
 
