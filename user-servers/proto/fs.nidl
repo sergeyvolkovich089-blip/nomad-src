@@ -1,7 +1,8 @@
 /// SRV.FS, the file server. This schema covers the statuses, the media
-/// plane (opcodes 180 and up) and its frame records. The file plane's
-/// opcodes 1 to 178 are still declared by hand in `abi/fs` and move
-/// here next; SERVER-IPC.md describes them meanwhile.
+/// plane (opcodes 180 to 198), the history plane (212 to 219) and their
+/// frame records. The file plane's opcodes 1 to 178 are still declared by
+/// hand in `abi/fs` and move here next; SERVER-IPC.md describes them
+/// meanwhile.
 ///
 /// Versions only add: v1 is opcodes 1-5 and statuses 1-7, v2 opcodes
 /// 6-12 and statuses 8-13, v3 opcodes 150+ and status 14, v4 the
@@ -14,10 +15,10 @@
 /// `abi/fs`, like the rest of the file plane), v11 SESSION_USER (195),
 /// v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
 /// `abi/fs`; statuses 21-22), v13 the scoped clones (SCOPE_READ 210,
-/// SCOPE_FULL 211, by hand there too).
+/// SCOPE_FULL 211, by hand there too), v14 the history plane at 212+.
 /// An older server answers a newer opcode with E_BAD_OPCODE; there is
 /// no other negotiation.
-protocol fs version 13;
+protocol fs version 14;
 prefix FS;
 out rust "abi/fs/src/proto.rs";
 out c "include/nomad/proto/fs.h";
@@ -54,6 +55,23 @@ const TABLE_GPT: u64 = tag("GPT");
 const TABLE_MBR: u64 = tag("MBR");
 /// Partitions one PARTITION request may lay out.
 const PART_MAX: usize = 16;
+
+/// VersionRow.flags bits. VERSION_KEPT: it stays until somebody lets it
+/// go. VERSION_PRESENT: what the file holds now, the last row.
+const VERSION_KEPT: u64 = 1;
+const VERSION_PRESENT: u64 = 2;
+/// TrashRow.flags bits. TRASH_KEPT: a kept state is inside, so it does
+/// not give way when the volume runs short.
+const TRASH_KEPT: u64 = 1;
+/// TrashRow.bytes of a tree whose size is not known yet.
+const TRASH_UNCOUNTED: u64 = 0xffffffffffffffff;
+/// DROP's `what`: let the state go, but do not destroy it.
+const DROP_UNKEEP: u64 = 0x100000000;
+/// HISTORY's `rule`, and what it answers as the node's own.
+const HISTORY_ASK: u64 = 0;
+const HISTORY_ON: u64 = 1;
+const HISTORY_OFF: u64 = 2;
+const HISTORY_INHERIT: u64 = 3;
 
 /// Success.
 status OK = 0;
@@ -275,5 +293,173 @@ op FSCK = 198 {
     }
     reply {
         r0 media_id: u64;
+    }
+}
+
+/// The history plane (HLFS 0.6; every other backing answers
+/// E_UNSUPPORTED). Reading the past, and restoring it, takes the history
+/// right of the session; destroying it takes the purge right (HLFS-spec
+/// section 9). A session without the right is refused E_PERM. An old state
+/// is read like a file: `name;12`, `name;-1` and `name;label` open it
+/// read-only (OPEN, OPENAT and WALK, last component only).
+///
+/// One state of a file.
+struct VersionRow size 96 {
+    /// Its number in the document; never given twice.
+    @0 no: u32;
+    /// VERSION_*.
+    @4 flags: u32;
+    /// Bytes.
+    @8 size: u64;
+    /// When this content was written, unix milliseconds.
+    @16 mtime_ms: u64;
+    /// When the next state took its place; 0 for the present one.
+    @24 until_ms: u64;
+    /// UTF-8, NUL-padded: a label of 64 bytes has no NUL. Empty: none.
+    @32 label: [u8; 64];
+}
+
+/// Something removed from a directory.
+struct TrashRow size 288 {
+    /// Names it in RESTORE and PURGE.
+    @0 id: u64;
+    /// When it was removed, unix milliseconds.
+    @8 time_ms: u64;
+    /// The room it takes with everything inside; TRASH_UNCOUNTED.
+    @16 bytes: u64;
+    /// KIND_FILE or KIND_DIR.
+    @24 kind: u32;
+    /// TRASH_*.
+    @28 flags: u32;
+    /// UTF-8, NUL-padded.
+    @32 name: [u8; 256];
+}
+
+/// KEEP's label.
+struct LabelFrame size 64 {
+    /// UTF-8, NUL-padded. 1 to 64 bytes, not beginning with a digit, `-`,
+    /// `+` or `.`, without `;`, `/`, `*`, spaces and control characters.
+    @0 label: [u8; 64];
+}
+
+/// RESTORE's other place.
+struct PlaceFrame size 264 {
+    /// An open directory of the session, on the same volume.
+    @0 dir: u64;
+    /// The name there, UTF-8, NUL-padded.
+    @8 name: [u8; 256];
+}
+
+/// The states of a file, the oldest first, as many rows as the frame
+/// holds. History right.
+op VERSIONS = 212 {
+    request {
+        a handle: u64;
+        /// The first number wanted; 0 begins at the oldest.
+        b from: u64;
+        cap0 out: frame<VersionRow>;
+    }
+    reply {
+        r0 rows: u64;
+        /// `from` of the next page; 0 when this was the last.
+        r1 next: u64;
+    }
+}
+
+/// Keep what the file holds now as a state that does not grow old, with a
+/// label or without. E_EXISTS when another state has the label. History and
+/// write rights.
+op KEEP = 213 {
+    request {
+        a handle: u64;
+        /// No capability: no label.
+        cap0 label: frame<LabelFrame>;
+    }
+    reply {
+        r0 no: u64;
+    }
+}
+
+/// Destroy one state of a file, or with 0 all the old ones that are not
+/// kept, a part per request: ask again until nothing is left. E_BUSY: older states of the same former file go first. Purge right.
+op DROP = 214 {
+    request {
+        a handle: u64;
+        /// The number, or 0; DROP_UNKEEP on top.
+        b what: u64;
+    }
+    reply {
+        /// States still to destroy.
+        r0 left: u64;
+    }
+}
+
+/// What was removed from an open directory, as many rows as the frame
+/// holds. Entries the session could not have seen are left out. History
+/// right.
+op TRASH = 215 {
+    request {
+        a dir: u64;
+        /// The id of the last row of the page before; 0 begins.
+        b after: u64;
+        cap0 out: frame<TrashRow>;
+    }
+    reply {
+        r0 rows: u64;
+        /// `after` of the next page; 0 when this was the last.
+        r1 next: u64;
+    }
+}
+
+/// Bring something back with all its states, to where it was or to
+/// another place of the same file system (E_XDEV). A taken name is never
+/// replaced: E_EXISTS. History and create rights.
+op RESTORE = 216 {
+    request {
+        /// The directory it was removed from.
+        a dir: u64;
+        b id: u64;
+        /// No capability: under its own name, where it was.
+        cap0 to: frame<PlaceFrame>;
+    }
+    reply {
+    }
+}
+
+/// Destroy something that was removed, with all its states. Purge right.
+op PURGE = 217 {
+    request {
+        a dir: u64;
+        b id: u64;
+    }
+    reply {
+    }
+}
+
+/// Whether the history of a file, or of everything under a directory, is
+/// kept. Asking takes the read right, switching on the history and write
+/// rights, switching off and back to the directory above the purge right.
+op HISTORY = 218 {
+    request {
+        a handle: u64;
+        /// HISTORY_*.
+        b rule: u64;
+    }
+    reply {
+        /// The node's own rule: HISTORY_ON, HISTORY_OFF or HISTORY_INHERIT.
+        r0 own: u64;
+        /// 1 when history is kept here.
+        r1 kept: u64;
+    }
+}
+
+/// Remove a directory with everything in it, all at once. The handle closes
+/// as with REMOVE. E_DIR_NOT_EMPTY when something inside is not the
+/// session's to see. Remove right.
+op REMOVE_TREE = 219 {
+    request {
+        a handle: u64;
+    }
+    reply {
     }
 }

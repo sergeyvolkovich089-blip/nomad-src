@@ -488,3 +488,12 @@ fn a_ring_checkpoint_is_not_a_clean_unmount() {
         assert!(search(&mut crashed, "first", true).is_empty());
     }
 }
+
+/// Слов в документе помещается больше, чем в счётчик слова.
+#[test]
+fn a_word_repeated_beyond_its_counter_is_still_found() {
+    let mut vol = volume();
+    vol.create("/log.txt", "tick ".repeat(3 << 16).as_bytes()).expect("log");
+    vol.create("/other.txt", b"tick").expect("other");
+    assert_eq!(search(&mut vol, "tick", false), vec!["/log.txt", "/other.txt"]);
+}

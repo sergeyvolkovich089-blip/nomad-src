@@ -89,6 +89,8 @@ pub mod locks;
 pub mod media;
 pub mod mounts;
 pub mod namespace;
+#[cfg(test)]
+mod past_tests;
 pub mod ramfs;
 pub mod serve;
 pub mod server;

@@ -31,7 +31,10 @@
 //!   `handles="N"` after `service`: the app's FS handle quota, decimal
 //!   1..=[`HANDLES_MAX`] without leading zeros (srv-fs cuts it to the
 //!   launcher's own; libposix's `RLIMIT_NOFILE` follows it). Absent:
-//!   the launcher's quota;
+//!   the launcher's quota. Last in the `fs` grant may stand
+//!   `history="read"` (the app sees old states of files and what was
+//!   removed) or `history="purge"` (it may destroy them as well). An app
+//!   gets no more of this than its launcher has. Absent: nothing of it;
 //! * `lib` (0..=16): `name` — the same name shape as the root's, then
 //!   `pin` — exactly 64 lowercase hex digits, **the content address**
 //!   (the SHA-256 the linker verifies the shared object against at
@@ -124,6 +127,9 @@ pub struct Manifest {
     /// The `fs` grant's `handles` word (`0`: absent — the launcher's
     /// quota).
     pub fs_handles: u32,
+    /// The `fs` grant's right over old states ([`fs::FS_CLONE_HISTORY`],
+    /// [`fs::FS_CLONE_PURGE`]) or 0.
+    pub fs_history: u64,
     /// Launch with the POSIX filesystem view.
     pub posix_root: bool,
     /// The `memory` word, MiB (`0`: absent).
@@ -136,6 +142,11 @@ impl Manifest {
     /// The name as bytes (the parse already validated the charset).
     pub fn name(&self) -> &[u8] {
         &self.name[..self.name_len]
+    }
+
+    /// What the app's file session is asked to be (`fs::FS_CLONE_*`).
+    pub fn fs_flags(&self) -> u64 {
+        self.fs_history | if self.posix_root { fs::FS_CLONE_POSIX } else { 0 }
     }
 
     /// The declared services in dictionary order (`fs`, `net`,
@@ -226,6 +237,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     let mut libs = alloc::vec::Vec::new();
     let mut lib_count = 0usize;
     let mut fs_handles = 0u32;
+    let mut fs_history = 0u64;
     let mut plugin_dirs = alloc::vec::Vec::new();
 
     // The root's open tag: `<app name="…">`.
@@ -291,6 +303,19 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
             fs_handles = count_word(value, HANDLES_MAX).ok_or(ParseError("grant: handles is a count 1..=65536"))?;
             after = tail;
         }
+        let spaced = skip_ws(after);
+        if spaced.len() < after.len() && spaced.starts_with(b"history") {
+            if bit != permabi::RIGHT_FS {
+                return Err(ParseError("grant: history belongs to the fs grant"));
+            }
+            let (value, tail) = attr(spaced, b"history")?;
+            fs_history = match value {
+                b"read" => fs::FS_CLONE_HISTORY,
+                b"purge" => fs::FS_CLONE_PURGE,
+                _ => return Err(ParseError("grant: history is read or purge")),
+            };
+            after = tail;
+        }
         rest = self_close(after)?;
     }
 
@@ -308,7 +333,7 @@ pub fn parse(text: &[u8]) -> Result<Manifest, ParseError> {
     if !plugin_dirs.is_empty() && rights & permabi::RIGHT_FS == 0 {
         return Err(ParseError("plugin: requires the fs grant"));
     }
-    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles, posix_root, memory, plugin_dirs })
+    Ok(Manifest { name, name_len, rights, libs, lib_count, fs_handles, fs_history, posix_root, memory, plugin_dirs })
 }
 
 /// Parses one `<plugin dir="…"/>`.
@@ -548,6 +573,33 @@ mod tests {
             b"<app name=\"a\"><grant service=\"fs\" handles=\"8\" handles=\"9\"/></app>",
         ] {
             assert!(parse(bad).is_err(), "{}", core::str::from_utf8(bad).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_fs_grant_says_how_far_back_the_app_sees() {
+        let flags = |app: &str, grant: &str| parse(format!("<app name=\"a\"{app}><grant {grant}/></app>").as_bytes()).map(|m| m.fs_flags());
+        let (look, purge, posix) = (fs::FS_CLONE_HISTORY, fs::FS_CLONE_PURGE, fs::FS_CLONE_POSIX);
+        for (app, grant, want) in [
+            ("", r#"service="fs""#, 0),
+            ("", r#"service="fs" history="read""#, look),
+            ("", r#"service="fs" history="purge""#, purge),
+            ("", r#"service="fs" handles="8" history="read""#, look),
+            (r#" fs-root="posix""#, r#"service="fs""#, posix),
+            (r#" fs-root="posix""#, r#"service="fs" history="purge""#, posix | purge),
+        ] {
+            assert_eq!(flags(app, grant), Ok(want), "{app} {grant}");
+        }
+        for bad in [
+            r#"service="timer" history="read""#,
+            r#"service="fs" history="""#,
+            r#"service="fs" history="all""#,
+            r#"service="fs" history="Purge""#,
+            r#"service="fs"history="read""#,
+            r#"service="fs" history="read" history="purge""#,
+            r#"service="fs" history="read" handles="8""#,
+        ] {
+            assert!(flags("", bad).is_err(), "{bad}");
         }
     }
 

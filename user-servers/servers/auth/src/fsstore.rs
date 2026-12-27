@@ -240,7 +240,7 @@ impl FsStore {
                 let n = (n as usize).min(PAGE);
                 Ok(Some(self.scratch()[..n].to_vec()))
             }
-            Err(FS_E_NOT_FOUND) => Ok(None),
+            Err(fs::FS_E_NOATTR) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -260,8 +260,39 @@ impl FsStore {
         self.ok(FS_OP_RENAME, home, home, true).map(|_| ())
     }
 
-    /// Ensures `/home/<name>` exists and carries label `u<uid>`.
-    /// Best-effort: fails cleanly when `/` is read-only (e.g. boot image).
+    /// The history of `dir` is kept, or not, unless somebody has decided it
+    /// already. A file system without history and a read-only one have
+    /// nothing to set.
+    fn keep_history(&mut self, dir: u64, rule: u64) -> Result<(), u64> {
+        let own = match self.ok(fs::FS_OP_HISTORY, dir, fs::FS_HISTORY_ASK, false) {
+            Err(fs::FS_E_UNSUPPORTED) => return Ok(()),
+            own => own?,
+        };
+        if own != fs::FS_HISTORY_INHERIT {
+            return Ok(());
+        }
+        match self.ok(fs::FS_OP_HISTORY, dir, rule, false) {
+            Err(fs::FS_E_READ_ONLY) => Ok(()),
+            set => set.map(|_| ()),
+        }
+    }
+
+    /// The history of a home is kept (HLFS-spec §4.6), that of its caches is
+    /// not: they are rewritten all the time and can be made again.
+    fn home_history(&mut self, home: u64) -> Result<(), u64> {
+        self.keep_history(home, fs::FS_HISTORY_ON)?;
+        let cache = match self.walk_or_create_dir(home, ".cache") {
+            Err(fs::FS_E_READ_ONLY) => return Ok(()),
+            cache => cache?,
+        };
+        let set = self.keep_history(cache, fs::FS_HISTORY_OFF);
+        self.close(cache);
+        set
+    }
+
+    /// Ensures `/home/<name>` exists, carries label `u<uid>` and keeps its
+    /// history. Best-effort: fails cleanly when `/` is read-only (e.g. boot
+    /// image).
     pub fn ensure_home(&mut self, name: &str, uid: u32) -> Result<(), u64> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(u64::MAX);
@@ -307,7 +338,8 @@ impl FsStore {
             }
         };
         self.close(home);
-        let res = self.label(user_dir, &lbuf[..llen]);
+        // The label first: without it the home is everybody's.
+        let res = self.label(user_dir, &lbuf[..llen]).and_then(|()| self.home_history(user_dir));
         self.close(user_dir);
         res
     }

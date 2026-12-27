@@ -667,7 +667,9 @@ impl FsSessionSeam for UserFsSessions {
         let mut guard = self.fs.borrow_mut();
         let fs = guard.as_mut()?;
         // Best-effort: `/` may be read-only on boot images without a writable root volume.
-        let _ = fs.ensure_home(name, uid);
+        if let Err(status) = fs.ensure_home(name, uid) {
+            nomad::log::log(alloc::format!("auth: the home of {name} is not ready: status {status}").as_bytes());
+        }
         let cap = fs.open_user_session(uid, session_id).ok()?;
         self.active.push((session_id, cap));
         nomad::log::log(b"auth: user fs session opened");

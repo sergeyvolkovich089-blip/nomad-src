@@ -350,7 +350,7 @@ fn create_duplicate_and_bad_names() {
     mkfs(&mut dev, &opts(vec![], 0)).expect("mkfs");
     let mut vol = Volume::mount(dev).expect("mount");
     vol.create("/x", b"1").expect("первый");
-    assert!(matches!(vol.create("/x", b"2"), Err(HlfsError::Inval(_))));
+    assert!(matches!(vol.create("/x", b"2"), Err(HlfsError::Exists)));
     assert!(matches!(vol.create("/a;b", b"3"), Err(HlfsError::Inval(_))));
     assert!(matches!(vol.create("no-slash", b"4"), Err(HlfsError::Inval(_))));
     assert!(matches!(vol.remove("/nope"), Err(HlfsError::Noent)));
@@ -684,8 +684,8 @@ fn mkdir_tree_create_remove() {
     assert_eq!(oe.oid, oid_f);
 
     // Непустой каталог удалять нельзя.
-    assert!(matches!(vol.remove("/d"), Err(HlfsError::Inval(_))));
-    assert!(matches!(vol.remove("/d/sub"), Err(HlfsError::Inval(_))));
+    assert!(matches!(vol.remove("/d"), Err(HlfsError::NotEmpty)));
+    assert!(matches!(vol.remove("/d/sub"), Err(HlfsError::NotEmpty)));
 
     // Снизу вверх: место и таблица возвращаются (I4).
     vol.remove("/d/sub/f.bin").expect("rm file");
@@ -850,7 +850,7 @@ fn group_commit_and_abort() {
     // Авто-откат: отказ операции в группе валит всю группу.
     vol.group_begin().expect("begin 3");
     let _d = vol.create("/d", b"data-d").expect("d");
-    assert!(matches!(vol.create("/d", b"dup"), Err(HlfsError::Inval(_))));
+    assert!(matches!(vol.create("/d", b"dup"), Err(HlfsError::Exists)));
     assert!(!vol.grouping(), "отказ в группе снял группу");
     assert!(vol.lookup(1, b"d").is_err(), "атомарность: d откатился с отказавшим дубликатом");
 
@@ -920,7 +920,7 @@ fn rename_moves_and_replaces() {
     vol.create_in(sub, b"inner", KIND_FILE, b"x").expect("inner");
     assert!(matches!(
         vol.rename_in(d1, b"g", d2, b"sub"),
-        Err(HlfsError::Inval(_))
+        Err(HlfsError::NotEmpty)
     ));
     // Отказ ничего не изменил: g на месте, sub цел.
     assert_eq!(vol.lookup(d1, b"g").unwrap().oid, f);

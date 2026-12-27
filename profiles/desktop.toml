@@ -21,6 +21,7 @@ drivers = ["gpu"]
 commands = [
     "nsh", "ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "head", "tail", "grep", "wc", "hexdump",
     "find", "du", "df", "stat", "date", "load", "tasks", "pst", "uptime", "free", "devtree", "visuedit", "vistaskmgr",
+    "dlt", "vers", "keepv", "trash", "undel", "purge", "hist",
 ]
 
 # The desktop, its apps, themes, fonts and settings.

@@ -69,7 +69,7 @@ use fs::{
 };
 
 use fs::FS_E_NOATTR;
-use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat, WindowFacts};
+use crate::backend::{FsBackend, FsError, Gone, Kind, NodeId, NodeStat, State, WindowFacts, VIEW_NODE};
 use crate::mounts;
 use crate::namespace::{normalize, Binding, Namespace};
 
@@ -82,6 +82,15 @@ pub const R_WRITE: u32 = 1 << 1;
 pub const R_CREATE: u32 = 1 << 2;
 pub const R_REMOVE: u32 = 1 << 3;
 pub const R_ALL: u32 = R_READ | R_WRITE | R_CREATE | R_REMOVE;
+/// To read old states and what was removed, to keep and to restore them
+/// (v14). Not in [`R_ALL`]: a program that may read a document may not
+/// therefore read what its owner took out of it.
+pub const R_HISTORY: u32 = 1 << 4;
+/// To destroy history, and to switch it off. Without it nothing a program
+/// does to files is final where history is kept.
+pub const R_PURGE: u32 = 1 << 5;
+/// A person's own session.
+pub const R_USER: u32 = R_ALL | R_HISTORY | R_PURGE;
 
 /// The attach handle: the root Fid every session is born holding
 /// (the 9P Tattach shape — the window/cookie handoff's first knot,
@@ -182,6 +191,12 @@ impl Fid {
     /// The path inside the backend from its own root.
     fn local(&self) -> &str {
         &self.path[self.split as usize..]
+    }
+
+    /// The handle of an old state (`name;12`). Its paths keep the `;`, so
+    /// they name nothing a path-walking operation could mistake for a file.
+    fn is_view(&self) -> bool {
+        self.node & VIEW_NODE != 0
     }
 
     /// What the handle is charged: the fixed row plus both paths. A DUP
@@ -365,7 +380,7 @@ struct Watch {
 /// One queued record (the server-side twin of `fs::EventRecord`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WatchEvent {
-    kind: u16,
+    pub(crate) kind: u16,
     seq: u64,
     /// The structural row's name bytes; RENAME carries `old NUL new`
     /// (the NUL is a separator, not a terminator — the ABI's word).
@@ -681,12 +696,12 @@ impl Vfs {
     /// The fid's liveness is NOT checked here — a dead handle's own
     /// entry will refuse honestly at execution time.
     pub fn handle_backend(&self, brand: u64, handle: u64) -> Result<usize, u64> {
-        Ok(self.fid(brand, handle)?.backend)
+        Ok(self.any_fid(brand, handle)?.backend)
     }
 
     /// The backend and the node a live handle names.
     pub fn handle_node(&self, brand: u64, handle: u64) -> Result<(usize, NodeId), u64> {
-        let fid = self.fid(brand, handle)?;
+        let fid = self.any_fid(brand, handle)?;
         Ok((fid.backend, fid.node))
     }
 
@@ -945,6 +960,13 @@ impl Vfs {
         Ok(())
     }
 
+    /// The backing itself, past sessions and labels: for tests that need
+    /// what no client may do.
+    #[cfg(test)]
+    pub(crate) fn backend_mut(&mut self, backend: usize) -> &mut dyn FsBackend {
+        self.backends[backend].as_mut()
+    }
+
     pub fn backends(&self) -> usize {
         self.backends.len()
     }
@@ -1044,18 +1066,20 @@ impl Vfs {
     /// `handles`: the clone's quota — `0` the source's, never more.
     #[cfg(test)]
     pub(crate) fn clone_session(&mut self, source: u64, target: u64, handles: u64) -> Result<(), u64> {
-        self.clone_view(source, target, handles, false, false)
+        self.clone_view(source, target, handles, false, false, 0)
     }
 
+    /// `asked`: which of [`R_HISTORY`] and [`R_PURGE`] the clone keeps. The
+    /// rights over the past are never handed on by default.
     pub(crate) fn clone_view(
-        &mut self, source: u64, target: u64, handles: u64, read_only: bool, posix: bool,
+        &mut self, source: u64, target: u64, handles: u64, read_only: bool, posix: bool, asked: u32,
     ) -> Result<(), u64> {
         let session = self.session(source)?;
         if (read_only || posix) && session.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
         let user = session.user.clone();
-        let rights = if read_only { R_READ } else { session.rights };
+        let rights = if read_only { R_READ } else { session.rights & (R_ALL | asked) };
         let namespace = if posix && !session.posix_root {
             Some(self.posix_namespace(source)?)
         } else {
@@ -1097,7 +1121,7 @@ impl Vfs {
             Place {
                 backend: fid.backend,
                 root: normalize(fid.local()),
-                rights: if read_only { held & R_READ } else { held },
+                rights: if read_only { held & (R_READ | R_HISTORY) } else { held },
             }
         };
         if place.rights & R_READ == 0 {
@@ -1171,7 +1195,7 @@ impl Vfs {
     pub(crate) fn description_call(
         &mut self, brand: u64, handle: u64, opcode: u64, value: u64,
     ) -> Result<(u64, u64), u64> {
-        self.fid(brand, handle)?;
+        self.any_fid(brand, handle)?;
         let session = self.sessions.get_mut(&brand).ok_or(FS_E_BAD_HANDLE)?;
         if opcode == fs::FS_OP_OFD_INIT {
             if !session.descriptions.contains_key(&handle) {
@@ -1269,7 +1293,7 @@ impl Vfs {
         let mut buf = [0u8; 11];
         let n = fs::user_label(uid, &mut buf);
         let label = core::str::from_utf8(&buf[..n]).map_err(|_| FS_E_BAD_PATH)?;
-        self.register_with(target, label, R_ALL, None, SESSION_HANDLES_DEFAULT, false);
+        self.register_with(target, label, R_USER, None, SESSION_HANDLES_DEFAULT, false);
         let session = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
         session.auth_session = id;
         (session.labels, session.uid) = (alloc::vec![String::from(label)], Some(uid));
@@ -1608,7 +1632,21 @@ impl Vfs {
     /// check — every Fid-bearing op comes through here. A stale pair
     /// (a Fid captured before its slot was freed and reused) reads
     /// dead: `FS_E_BAD_HANDLE`, never the new tenant's bytes.
+    ///
+    /// The handle of an old state answers `FS_E_READ_ONLY` here: what works
+    /// on files has no business with it. The few operations that do ask for
+    /// [`Self::any_fid`].
     fn fid(&self, brand: u64, handle: u64) -> Result<&Fid, u64> {
+        let fid = self.any_fid(brand, handle)?;
+        if fid.is_view() {
+            return Err(FS_E_READ_ONLY);
+        }
+        Ok(fid)
+    }
+
+    /// [`Self::fid`], old states included: reading, and the handle's own
+    /// affairs (DUP, GIVE, the open file description).
+    fn any_fid(&self, brand: u64, handle: u64) -> Result<&Fid, u64> {
         let session = self.session(brand)?;
         let fid = session.fids.get(&handle).ok_or(FS_E_BAD_HANDLE)?;
         let live = self
@@ -1705,6 +1743,64 @@ impl Vfs {
     /// not free metadata — a zero-rights session learns neither the
     /// layout nor the file's facts. The gate answers before any walk.
     pub fn open(&mut self, brand: u64, path: &str) -> Result<(u64, u64, u64), u64> {
+        match self.open_file(brand, path) {
+            Err(plain) => self.open_state(brand, path, plain, |vfs, file| vfs.open_file(brand, file)),
+            opened => opened,
+        }
+    }
+
+    /// `name;state` (v14): a name that is not there as it stands (`plain` is
+    /// that answer; FAT allows a `;`) may name an old state of the file
+    /// `name`: its number, `-K` states back, `0` the present one, or a
+    /// label. `open` opens the file itself, by the same rules and past the
+    /// same checks as any other; the state is then read through a handle
+    /// that can do nothing else ([`Self::fid`]). A session without the right
+    /// gets the plain answer: to it the name means nothing.
+    fn open_state(
+        &mut self,
+        brand: u64,
+        path: &str,
+        plain: u64,
+        open: impl FnOnce(&mut Self, &str) -> Result<(u64, u64, u64), u64>,
+    ) -> Result<(u64, u64, u64), u64> {
+        let Some((file, state)) = path.rsplit_once(';').filter(|(_, state)| !state.contains('/')) else {
+            return Err(plain);
+        };
+        if self.session(brand)?.rights & R_HISTORY == 0 {
+            return Err(plain);
+        }
+        let (live, ..) = open(self, file)?;
+        let opened = match self.fid(brand, live)?.may(R_HISTORY) {
+            Ok(_) => self.view(brand, live, state, plain),
+            Err(_) => Err(plain),
+        };
+        self.clunk(brand, live)?;
+        opened
+    }
+
+    /// A handle of its own for one state of the file behind `live`.
+    fn view(&mut self, brand: u64, live: u64, state: &str, plain: u64) -> Result<(u64, u64, u64), u64> {
+        let fid = self.fid(brand, live)?.clone();
+        let b = self.backends.get_mut(fid.backend).ok_or(FS_E_NOT_FOUND)?;
+        let node = b.view(fid.node, state).map_err(|e| match e {
+            FsError::Unsupported => plain,
+            e => e.status(),
+        })?;
+        let global = format!("{};{state}", fid.global());
+        let local = format!("{};{state}", fid.local());
+        let opened = b.stat_brief(node).ok_or(FS_E_NOT_FOUND).and_then(|st| {
+            let qid = fs::pack_qid(st.kind.as_byte(), st.version).ok_or(FS_E_IO)?;
+            let generation = self.generation_of(fid.backend, node)?;
+            let handle = self.alloc_handle(brand, Fid::new(&global, &local, fid.backend, node, generation, R_READ))?;
+            Ok((handle, qid, st.size))
+        });
+        if opened.is_err() {
+            self.backends[fid.backend].release(node);
+        }
+        opened
+    }
+
+    fn open_file(&mut self, brand: u64, path: &str) -> Result<(u64, u64, u64), u64> {
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
@@ -1742,6 +1838,16 @@ impl Vfs {
     /// when the winning binding for the candidate differs from the
     /// binding governing the source.
     pub fn walk(&mut self, brand: u64, handle: u64, name: &str) -> Result<(u64, u64), u64> {
+        match self.walk_file(brand, handle, name) {
+            Err(plain) => {
+                let base = |vfs: &mut Self, file: &str| vfs.walk_file(brand, handle, file).map(|(h, qid)| (h, qid, 0));
+                self.open_state(brand, name, plain, base).map(|(h, qid, _)| (h, qid))
+            }
+            walked => walked,
+        }
+    }
+
+    fn walk_file(&mut self, brand: u64, handle: u64, name: &str) -> Result<(u64, u64), u64> {
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
@@ -1801,7 +1907,7 @@ impl Vfs {
     /// `R_READ` (plan #7): the ident and size are the file's facts,
     /// the same read-plane authority OPEN gates.
     pub fn stat(&self, brand: u64, handle: u64) -> Result<Entry, u64> {
-        let fid = self.fid(brand, handle)?;
+        let fid = self.any_fid(brand, handle)?;
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
@@ -1962,7 +2068,7 @@ impl Vfs {
         if write && self.read_only {
             return Err(FS_E_READ_ONLY);
         }
-        let fid = self.fid(brand, handle)?;
+        let fid = if write { self.fid(brand, handle)? } else { self.any_fid(brand, handle)? };
         let need = if write { R_WRITE } else { R_READ };
         if self.session(brand)?.rights & need == 0 {
             return Err(FS_E_PERM);
@@ -1996,7 +2102,7 @@ impl Vfs {
     /// (a copy backing's answer, every directory's). The rights check
     /// is READ's: a window is a read.
     pub fn window(&self, brand: u64, handle: u64) -> Result<Option<WindowFacts>, u64> {
-        let fid = self.fid(brand, handle)?;
+        let fid = self.any_fid(brand, handle)?;
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
@@ -2011,7 +2117,7 @@ impl Vfs {
     /// `READ` (and the frame-filling half of `READ_WINDOW`): `out` is
     /// the caller's buffer — the entry loop's frame window.
     pub fn read(&self, brand: u64, handle: u64, offset: u64, out: &mut [u8]) -> Result<u32, u64> {
-        let fid = self.fid(brand, handle)?;
+        let fid = self.any_fid(brand, handle)?;
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
@@ -2313,6 +2419,44 @@ impl Vfs {
 
     /// Detach the entry. A grouped REMOVE closes its handle after commit.
     pub(crate) fn remove_entry(&mut self, brand: u64, handle: u64, now_ms: u64) -> Result<(), u64> {
+        self.detach(brand, handle, false, now_ms)
+    }
+
+    /// `REMOVE_TREE` (v14): a directory with everything in it, all at once;
+    /// REMOVE's rights and rules. What the session could not have removed
+    /// one by one keeps the whole tree: an entry under a label it does not
+    /// hold.
+    pub fn remove_tree(&mut self, brand: u64, handle: u64, now_ms: u64) -> Result<(), u64> {
+        self.detach(brand, handle, true, now_ms)?;
+        self.clunk(brand, handle)
+    }
+
+    /// Whether everything below `top` is the session's to see.
+    fn owns_all(&self, brand: u64, backend: usize, top: u64) -> Result<bool, u64> {
+        if self.session(brand)?.labels.iter().any(|h| h == fs::FS_LABEL_ALL) {
+            return Ok(true);
+        }
+        let b = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
+        let labels = b.forks_under(top, LABEL_FORK).map_err(|e| e.status())?;
+        Ok(labels.iter().all(|label| self.holds(brand, label)))
+    }
+
+    /// The entry a handle was opened by, as (parent, name): the name must
+    /// still lead to that very node. Somebody may have put another file
+    /// there since (a save by rename), and that one is not the handle's.
+    fn entry_of(&self, backend: usize, local: &str, node: NodeId, scoped: bool) -> Result<(NodeId, String), u64> {
+        let (parent_local, name) = split_parent(local).ok_or(FS_E_BAD_PATH)?;
+        let parent = self.walk_backend_checked(backend, &split_comps(&parent_local), scoped)?;
+        let b = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
+        Self::require_directory(b.as_ref(), parent, scoped)?;
+        match b.lookup(parent, &name) {
+            Ok(found) if found == node => Ok((parent, name)),
+            Ok(_) => Err(FS_E_NOT_FOUND),
+            Err(e) => Err(e.status()),
+        }
+    }
+
+    fn detach(&mut self, brand: u64, handle: u64, tree: bool, now_ms: u64) -> Result<(), u64> {
         if self.read_only {
             return Err(FS_E_READ_ONLY);
         }
@@ -2332,16 +2476,24 @@ impl Vfs {
         }
         // The parent by local path (nvfs re-walked from the root too). It
         // loses the entry: a scoped session's own place stays.
-        let (parent_local, name) = split_parent(&local).ok_or(FS_E_BAD_PATH)?;
+        let (parent_local, _) = split_parent(&local).ok_or(FS_E_BAD_PATH)?;
         if self.session(brand)?.rights_at(backend, &parent_local) & R_REMOVE == 0 {
             return Err(FS_E_PERM);
         }
-        let comps = split_comps(&parent_local);
         let scoped = self.session(brand)?.namespace.is_some();
-        let parent = self.walk_backend_checked(backend, &comps, scoped)?;
-        Self::require_directory(self.backends[backend].as_ref(), parent, scoped)?;
+        let (parent, name) = self.entry_of(backend, &local, node, scoped)?;
         let parent_generation = self.generation_of(backend, parent)?;
-        let emulated = !self.backends[backend].native_forks();
+        let mut inside = Vec::new();
+        if tree {
+            Self::require_directory(self.backends[backend].as_ref(), node, true)?;
+            if !self.owns_all(brand, backend, node as u64)? {
+                return Err(fs::FS_E_DIR_NOT_EMPTY);
+            }
+            let b = &self.backends[backend];
+            let watched = self.watches.values().filter(|w| w.backend == backend && w.node != node);
+            inside.extend(watched.map(|w| w.node).filter(|&n| b.is_under(n, node)));
+        }
+        let emulated = self.moves_forks(backend) && !tree;
         if emulated {
             // A directory that holds nothing but its entries' fork
             // home is empty to every client: the home goes first.
@@ -2352,11 +2504,15 @@ impl Vfs {
                 self.drop_fork_tree(backend, node, now_ms);
             }
         }
-        self.backends
-            .get_mut(backend)
-            .ok_or(FS_E_NOT_FOUND)?
-            .remove(parent, &name, now_ms)
-            .map_err(|e| e.status())?;
+        let b = self.backends.get_mut(backend).ok_or(FS_E_NOT_FOUND)?;
+        match tree {
+            true => b.remove_tree(parent, &name, now_ms),
+            false => b.remove(parent, &name, now_ms),
+        }
+        .map_err(|e| e.status())?;
+        for node in inside {
+            self.record_event(backend, node, 0, FS_EVT_GONE, "");
+        }
         if emulated {
             self.drop_entry_forks(backend, parent, &name, now_ms);
         }
@@ -2442,6 +2598,13 @@ impl Vfs {
     /// walk boundary's rule, the server refuses, it does not lexically
     /// normalize.
     pub fn openat(&mut self, brand: u64, dir_handle: u64, path: &str) -> Result<(u64, u64, u64), u64> {
+        match self.openat_file(brand, dir_handle, path) {
+            Err(plain) => self.open_state(brand, path, plain, |vfs, file| vfs.openat_file(brand, dir_handle, file)),
+            opened => opened,
+        }
+    }
+
+    fn openat_file(&mut self, brand: u64, dir_handle: u64, path: &str) -> Result<(u64, u64, u64), u64> {
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
@@ -2613,7 +2776,7 @@ impl Vfs {
             .ok_or(FS_E_NOT_FOUND)?
             .rename(old_node, old_name, new_node, new_name, now_ms)
             .map_err(|e| e.status())?;
-        if !self.backends[old_backend].native_forks() && (old_node, old_name) != (new_node, new_name) {
+        if self.moves_forks(old_backend) && (old_node, old_name) != (new_node, new_name) {
             self.move_entry_forks(old_backend, old_node, old_name, new_node, new_name, now_ms);
         }
         // The event plane rides AFTER the move: one RENAME per affected
@@ -2753,7 +2916,7 @@ impl Vfs {
             if self.session(brand)?.rights & R_READ == 0 {
                 return Err(FS_E_PERM);
             }
-            let fid = self.fid(brand, handle)?;
+            let fid = self.any_fid(brand, handle)?;
             fid.clone()
         };
         self.alloc_handle(brand, fid)
@@ -2880,7 +3043,7 @@ impl Vfs {
         if self.session(target)?.cloned_from != Some(source) {
             return Err(FS_E_PERM);
         }
-        let fid = self.fid(source, handle)?.clone();
+        let fid = self.any_fid(source, handle)?.clone();
         if self.session(target)?.fids.contains_key(&handle) {
             return Err(fs::FS_E_BUSY);
         }
@@ -2917,7 +3080,7 @@ impl Vfs {
     /// names the mounted backing — "how full is /net" without knowing
     /// /net is a mount).
     pub fn statvfs(&mut self, brand: u64, handle: u64) -> Result<StatVfs, u64> {
-        let backend = self.fid(brand, handle)?.backend;
+        let backend = self.any_fid(brand, handle)?.backend;
         self.backends
             .get(backend)
             .ok_or(FS_E_NOT_FOUND)?
@@ -2933,7 +3096,7 @@ impl Vfs {
     /// facts, the same read-plane authority OPEN guards). A dead slot
     /// answers `FS_E_NOT_FOUND` (stat's own discipline).
     pub fn attr_row(&self, brand: u64, handle: u64) -> Result<fs::AttrRow, u64> {
-        let fid = self.fid(brand, handle)?;
+        let fid = self.any_fid(brand, handle)?;
         if self.session(brand)?.rights & R_READ == 0 {
             return Err(FS_E_PERM);
         }
@@ -3014,6 +3177,7 @@ impl Vfs {
         if b.native_forks() {
             return b.xattr_get(fid.node, name).map_err(|e| e.status());
         }
+        self.own_forks(fid.backend, fid.local(), fid.node)?;
         self.fork_get(fid.backend, fid.local(), name)
     }
 
@@ -3047,6 +3211,7 @@ impl Vfs {
         if b.native_forks() {
             b.xattr_set(node, name, value, flags, now_ms).map_err(|e| e.status())?;
         } else {
+            self.own_forks(backend, &local, node)?;
             self.fork_set(backend, &local, name, value, flags, now_ms)?;
         }
         self.record_event(backend, node, generation, FS_EVT_ATTR, "");
@@ -3064,6 +3229,7 @@ impl Vfs {
         if b.native_forks() {
             return b.xattr_list(fid.node).map_err(|e| e.status());
         }
+        self.own_forks(fid.backend, fid.local(), fid.node)?;
         self.fork_list(fid.backend, fid.local())
     }
 
@@ -3084,6 +3250,7 @@ impl Vfs {
         if b.native_forks() {
             b.xattr_remove(node, name, now_ms).map_err(|e| e.status())?;
         } else {
+            self.own_forks(backend, &local, node)?;
             self.fork_remove(backend, &local, name, now_ms)?;
         }
         self.record_event(backend, node, generation, FS_EVT_ATTR, "");
@@ -3134,6 +3301,20 @@ impl Vfs {
         let b = self.backends.get(backend).ok_or(FS_E_NOT_FOUND)?;
         let forks = b.lookup(parent, FORK_DIR).map_err(|_| FS_E_NOATTR)?;
         b.lookup(forks, &name).map_err(|_| FS_E_NOATTR)
+    }
+
+    /// Emulated forks are found by the entry's path: it must still be the
+    /// handle's own ([`Self::entry_of`]). The root has no entry and no forks.
+    fn own_forks(&self, backend: usize, local: &str, node: NodeId) -> Result<(), u64> {
+        match split_parent(local) {
+            Some(_) => self.entry_of(backend, local, node, false).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether an entry's emulated forks follow it by the core's hand.
+    fn moves_forks(&self, backend: usize) -> bool {
+        self.backends.get(backend).is_some_and(|b| !b.native_forks() && !b.carries_forks())
     }
 
     fn check_fork_name(name: &str) -> Result<(), u64> {
@@ -3292,6 +3473,133 @@ impl Vfs {
         if b.readdir(old_forks).is_ok_and(|e| e.is_empty()) {
             let _ = b.remove(old_dir, FORK_DIR, now_ms);
         }
+    }
+
+    // -- v14: the history plane (HLFS-spec §4.6, §9) -------------------
+
+    /// What the words of the history plane begin with: the rights, before
+    /// any handle is looked at, then the file. What a directory lost is an
+    /// entry of it: a scoped session's rights to it go by its place.
+    fn past(&self, brand: u64, handle: u64, need: u32, change: bool) -> Result<(usize, NodeId), u64> {
+        if change && self.read_only {
+            return Err(FS_E_READ_ONLY);
+        }
+        if self.session(brand)?.rights & need != need {
+            return Err(FS_E_PERM);
+        }
+        let fid = self.fid(brand, handle)?.may(need)?;
+        let b = self.backends.get(fid.backend).ok_or(FS_E_NOT_FOUND)?;
+        if b.stat_brief(fid.node).is_some_and(|s| s.kind == Kind::Dir) {
+            self.may_at(brand, fid, need)?;
+        }
+        Ok((fid.backend, fid.node))
+    }
+
+    /// A scoped session's rights to the entries of a directory.
+    fn may_at(&self, brand: u64, dir: &Fid, need: u32) -> Result<(), u64> {
+        let rights = self.session(brand)?.rights_at(dir.backend, dir.local());
+        if rights & need == need { Ok(()) } else { Err(FS_E_PERM) }
+    }
+
+    /// `VERSIONS`: every state of a file, the present one last.
+    pub fn states(&self, brand: u64, handle: u64) -> Result<Vec<State>, u64> {
+        let (backend, node) = self.past(brand, handle, R_READ | R_HISTORY, false)?;
+        self.backends[backend].states(node).map_err(|e| e.status())
+    }
+
+    /// `KEEP`: the present state stays, under a label or without.
+    pub fn keep(&mut self, brand: u64, handle: u64, label: &str, now_ms: u64) -> Result<u32, u64> {
+        let (backend, node) = self.past(brand, handle, R_WRITE | R_HISTORY, true)?;
+        self.backends[backend].keep(node, label, now_ms).map_err(|e| e.status())
+    }
+
+    /// `DROP`: one state, or with 0 the whole history, some of it per call:
+    /// the answer is how much is left. [`fs::FS_DROP_UNKEEP`] only lets a
+    /// state go, which is the first step of losing it: the same right.
+    pub fn drop_state(&mut self, brand: u64, handle: u64, what: u64, now_ms: u64) -> Result<u64, u64> {
+        let (backend, node) = self.past(brand, handle, R_WRITE | R_PURGE, true)?;
+        let b = &mut self.backends[backend];
+        let no = u32::try_from(what & !fs::FS_DROP_UNKEEP).map_err(|_| FS_E_BAD_PATH)?;
+        match what & fs::FS_DROP_UNKEEP {
+            0 => b.drop_state(node, no, now_ms),
+            _ => b.unkeep(node, no, now_ms).map(|()| 0),
+        }
+        .map_err(|e| e.status())
+    }
+
+    /// The removed entries of a directory that the session could have seen
+    /// there.
+    fn gone_from(&self, brand: u64, backend: usize, dir: NodeId) -> Result<Vec<Gone>, u64> {
+        let mut gone = self.backends[backend].trash(dir).map_err(|e| e.status())?;
+        gone.retain(|gone| gone.label.as_ref().is_none_or(|label| self.holds(brand, label)));
+        Ok(gone)
+    }
+
+    /// `TRASH`: what was removed from the directory.
+    pub fn trash(&self, brand: u64, dir: u64) -> Result<Vec<Gone>, u64> {
+        let (backend, node) = self.past(brand, dir, R_READ | R_HISTORY, false)?;
+        self.gone_from(brand, backend, node)
+    }
+
+    /// `RESTORE`: back under its own name, or as `to` (a directory handle
+    /// and a name). The same guards as a CREATE of that name.
+    pub fn restore(&mut self, brand: u64, dir: u64, id: u64, to: Option<(u64, &str)>, now_ms: u64) -> Result<(), u64> {
+        let (backend, from) = self.past(brand, dir, R_CREATE | R_HISTORY, true)?;
+        let gone = self.gone_from(brand, backend, from)?.into_iter().find(|gone| gone.id == id).ok_or(FS_E_NOT_FOUND)?;
+        let (place, name) = to.unwrap_or((dir, &gone.name));
+        if !fs::valid_component(name) || name == FORK_DIR {
+            return Err(FS_E_BAD_PATH);
+        }
+        let place = self.directory_fid(brand, place)?;
+        self.may_at(brand, place, R_CREATE)?;
+        let (at, node, generation, global) = (place.backend, place.node, place.generation, join_path(place.global(), name));
+        if at != backend {
+            return Err(fs::FS_E_XDEV);
+        }
+        self.check_name(brand, backend, node, name, fs::FS_E_EXISTS)?;
+        let under = format!("{global}/");
+        let bound = |b: &Binding| b.prefix == global || b.prefix.starts_with(&under);
+        if (global == format!("/{name}") && name.contains(':')) || self.namespace(brand)?.bindings().iter().any(bound) {
+            return Err(FS_E_BAD_PATH);
+        }
+        self.backends[backend].restore(from, id, node, name, now_ms).map_err(|e| e.status())?;
+        self.record_event(backend, node, generation, FS_EVT_CREATE, name);
+        Ok(())
+    }
+
+    /// `PURGE`: a removed entry is destroyed. What it holds must be the
+    /// session's to see, as for REMOVE_TREE.
+    pub fn purge(&mut self, brand: u64, dir: u64, id: u64, now_ms: u64) -> Result<(), u64> {
+        let (backend, from) = self.past(brand, dir, R_REMOVE | R_PURGE, true)?;
+        if !self.gone_from(brand, backend, from)?.iter().any(|gone| gone.id == id) {
+            return Err(FS_E_NOT_FOUND);
+        }
+        if !self.owns_all(brand, backend, id)? {
+            return Err(fs::FS_E_DIR_NOT_EMPTY);
+        }
+        self.backends[backend].purge(from, id, now_ms).map_err(|e| e.status())
+    }
+
+    /// `HISTORY`: the node's own rule and whether history is kept there.
+    pub fn history(&mut self, brand: u64, handle: u64, rule: u64, now_ms: u64) -> Result<(u64, bool), u64> {
+        // Lifting a rule may switch history off as well: what the directory
+        // above says today, it may take back tomorrow.
+        let need = match rule {
+            fs::FS_HISTORY_ASK => R_READ,
+            fs::FS_HISTORY_ON => R_WRITE | R_HISTORY,
+            _ => R_WRITE | R_PURGE,
+        };
+        let (backend, node) = self.past(brand, handle, need, rule != fs::FS_HISTORY_ASK)?;
+        let b = &mut self.backends[backend];
+        let set = match rule {
+            fs::FS_HISTORY_ASK => Ok(()),
+            fs::FS_HISTORY_ON => b.set_history(node, Some(true), now_ms),
+            fs::FS_HISTORY_OFF => b.set_history(node, Some(false), now_ms),
+            _ => b.set_history(node, None, now_ms),
+        };
+        let (own, kept) = set.and_then(|()| b.history(node)).map_err(|e| e.status())?;
+        let own = own.map_or(fs::FS_HISTORY_INHERIT, |on| if on { fs::FS_HISTORY_ON } else { fs::FS_HISTORY_OFF });
+        Ok((own, kept))
     }
 
     // -- v5: the event plane (ЗВ-3, FS-UPGRADES.md §2/§14) -----------
@@ -3680,7 +3988,7 @@ mod tests {
         for brand in [9, 10, 11] {
             holds_to_its_places(&mut v, brand);
         }
-        v.clone_view(8, 12, 0, true, false).unwrap();
+        v.clone_view(8, 12, 0, true, false, 0).unwrap();
         assert_eq!(v.open(12, "/home/bob/file"), Err(FS_E_NOT_FOUND));
         // A session whose handles were cleared (its connection came back).
         v.clear_session_handles(8);
@@ -3721,14 +4029,14 @@ mod tests {
         let work = v.open(7, "/home/anna/work").unwrap().0;
         v.scope(7, work, 9, false).unwrap();
         v.scope(7, bin, 9, true).unwrap();
-        v.clone_view(9, 10, 0, false, true).unwrap();
+        v.clone_view(9, 10, 0, false, true, 0).unwrap();
         assert_eq!(names(&v, 10, ROOT_HANDLE), ["bin", "home"]);
         assert!(v.open(10, "/bin/sh").is_ok() && v.open(10, "/home/anna/work/sub/note").is_ok());
         for hidden in ["/tmp", "/tmp/other", "/home/bob", "/home/anna/letters"] {
             assert_eq!(v.open(10, hidden), Err(FS_E_NOT_FOUND), "{hidden}");
         }
         // The same when the program itself is a POSIX one.
-        v.clone_view(7, 11, 0, false, true).unwrap();
+        v.clone_view(7, 11, 0, false, true, 0).unwrap();
         v.scope(7, work, 11, false).unwrap();
         assert_eq!(names(&v, 11, ROOT_HANDLE), ["home"]);
         assert_eq!(v.open(11, "/bin/sh"), Err(FS_E_NOT_FOUND));
@@ -3793,7 +4101,7 @@ mod tests {
         v.xattr_set(7, bob, LABEL_FORK, b"u1001", 0, 0).unwrap();
         v.user_session(8, 1000, 42).unwrap();
 
-        v.clone_view(8, 9, 32, false, true).unwrap();
+        v.clone_view(8, 9, 32, false, true, 0).unwrap();
         assert_eq!(v.session_uid(9), Ok(Some(1000)));
         assert_eq!(v.auth_session(9), Ok(42));
         assert_eq!(v.session_limits(9).unwrap().0, 32);
@@ -3805,7 +4113,7 @@ mod tests {
         v.write(9, notes, 5, b"!", 0).unwrap();
         assert_eq!(v.open(8, "/home/alice/notes").unwrap().2, 6);
 
-        v.clone_view(9, 10, 0, true, true).unwrap();
+        v.clone_view(9, 10, 0, true, true, 0).unwrap();
         let notes = v.open(10, "/home/alice/notes").unwrap().0;
         assert_eq!(v.write(10, notes, 0, b"?", 0), Err(FS_E_PERM));
         assert_eq!(v.open(10, "/bin/hello").unwrap().2, 5);
@@ -3814,7 +4122,7 @@ mod tests {
         assert_eq!(v.open(11, "/system/secret"), Err(FS_E_NOT_FOUND));
 
         v.register_scoped_session(12, "alice", R_ALL, "/home/alice").unwrap();
-        assert_eq!(v.clone_view(12, 13, 0, false, true), Err(FS_E_NOT_FOUND));
+        assert_eq!(v.clone_view(12, 13, 0, false, true, 0), Err(FS_E_NOT_FOUND));
         assert!(!v.has_session(13));
     }
 

@@ -77,19 +77,23 @@ fn the_nearest_rule_decides_and_moves_with_the_place() {
     let mut vol = again(vol);
     assert_eq!([home, work, file, cache, deep, OID_ROOT].map(|o| vol.has_history(o)), [true, true, true, false, false, false]);
     assert_eq!([home, cache, work].map(|o| vol.rule_of(o)), [Some(true), Some(false), None]);
-    // Файл перенесли туда, где истории нет, и обратно.
+    // Туда, где истории нет, файл уносит свою, и обратно — с нею же.
     vol.rename_in(work, b"a", deep, b"a").unwrap();
     vol.write(file, 0, b"two").unwrap();
-    assert_eq!(states(&mut vol, file), "");
+    assert_eq!((states(&mut vol, file), vol.rule_of(file)), ("1:one".into(), Some(true)));
+    vol.remove_in(deep, b"a").unwrap();
+    vol.restore(deep, file, None).unwrap();
     vol.rename_in(deep, b"a", work, b"a").unwrap();
     vol.release(file);
     vol.write(file, 0, b"six").unwrap();
-    assert_eq!(states(&mut vol, file), "1:two");
+    assert_eq!(states(&mut vol, file), "1:one 2:two");
     // Удаление там, где истории нет, — обычное.
     let gone = vol.create_in(deep, b"x", KIND_FILE, b"x").unwrap();
     vol.remove_in(deep, b"x").unwrap();
     assert!(vol.stat(gone).is_err() && vol.trash(None).unwrap().is_empty());
     vol.set_history(home, None).unwrap();
+    assert!(vol.has_history(file) && !vol.has_history(work));
+    vol.set_history(file, None).unwrap();
     assert!(!vol.has_history(file) && vol.set_history(OID_INDEX, Some(true)).is_err());
     again(vol);
 }
@@ -117,7 +121,7 @@ fn a_document_saved_as_a_new_file_keeps_counting() {
     }
     assert_eq!(vol.readdir(OID_ROOT).unwrap().iter().filter(|e| e.name == b"doc").count(), 1);
     // Последнее состояние файла держит и его версии: оно уходит после них.
-    assert!(matches!(vol.drop_version(doc, 5), Err(HlfsError::Inval(_))));
+    assert!(matches!(vol.drop_version(doc, 5), Err(HlfsError::Held)));
     for (no, left) in [(4, "1:one 2:two 3:three 5:Three"), (1, "2:two 3:three 5:Three"), (3, "2:two 5:Three"), (5, "2:two")] {
         vol.drop_version(doc, no).unwrap();
         assert_eq!(vol.drop_version(doc, no), Err(HlfsError::Noent));
@@ -170,7 +174,7 @@ fn a_document_over_another_sends_it_to_the_trash() {
     assert_eq!((gone.len(), gone[0].oid, gone[0].name.as_slice(), gone[0].kind, gone[0].time), (1, b, &b"b"[..], KIND_FILE as u8, 1000));
     let mut vol = again(vol);
     // Имя занято — под другим.
-    assert!(matches!(vol.restore(OID_ROOT, b, None), Err(HlfsError::Inval(_))));
+    assert!(matches!(vol.restore(OID_ROOT, b, None), Err(HlfsError::Exists)));
     vol.restore(OID_ROOT, b, Some((OID_ROOT, b"old b"))).unwrap();
     assert_eq!(vol.restore(OID_ROOT, b, None), Err(HlfsError::Noent));
     assert_eq!((oid(&mut vol, "/b"), oid(&mut vol, "/old b")), (a, b));
@@ -237,19 +241,15 @@ fn directories_go_to_the_trash_and_what_was_in_them_outlives_them() {
     vol.restore(deep, a, None).unwrap();
     assert_eq!(oid(&mut vol, "/home/notes/deep/a"), a);
     assert!(vol.has_history(a));
-    // Сам каталог уничтожен, а файл из него ещё можно вернуть.
+    // Каталог уничтожают вместе с его корзиной, а срок уносит его одного.
     vol.remove_in(deep, b"a").unwrap();
     vol.remove_in(notes, b"deep").unwrap();
-    vol.purge(notes, deep).unwrap();
-    assert_eq!((vol.purge(notes, deep), vol.stat(deep).map(drop)), (Err(HlfsError::Noent), Err(HlfsError::Noent)));
-    let mut vol = again(vol);
     assert_eq!(vol.trash(Some(deep)).unwrap().len(), 201);
-    assert_eq!(vol.restore(deep, a, None), Err(HlfsError::Noent));
     vol.restore(deep, a, Some((home, b"found"))).unwrap();
     assert_eq!(text(&mut vol, a), "in deep");
-    for &oid in &long {
-        vol.purge(deep, oid).unwrap();
-    }
+    vol.purge(notes, deep).unwrap();
+    assert_eq!((vol.purge(notes, deep), vol.stat(deep).map(drop)), (Err(HlfsError::Noent), Err(HlfsError::Noent)));
+    assert!(long.iter().all(|&oid| vol.stat(oid).is_err()));
     let mut vol = again(vol);
     assert!(vol.trash(None).unwrap().is_empty());
     // Каталог поверх пустого каталога: прежний — в корзине.

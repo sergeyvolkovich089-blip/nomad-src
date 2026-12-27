@@ -475,8 +475,7 @@ impl<D: BlockDevice> Volume<D> {
                         oe.oid, h.gen, oe.gen
                     )));
                 }
-                let kind = if oe.kind == KIND_DYING as u8 { KIND_FILE as u8 } else { oe.kind };
-                if h.kind as u8 != kind {
+                if oe.kind != KIND_DYING as u8 && h.kind as u8 != oe.kind {
                     return Err(HlfsError::Corrupt(alloc::format!(
                         "obj {}: head kind != table kind",
                         oe.oid
@@ -561,8 +560,13 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Записи каталога (§4.7): resident или цепочка HLD1.
     pub fn readdir(&mut self, oid: u64) -> HlfsResult<Vec<DirEntryRec>> {
+        self.entries_of(&self.entry_of(oid)?)
+    }
+
+    /// Записи каталога, у которого может уже не быть имени.
+    pub(crate) fn entries_of(&mut self, oe: &ObjEntry) -> HlfsResult<Vec<DirEntryRec>> {
         let mut entries = Vec::new();
-        self.visit_dir(oid, |entry| entries.push(entry.into_owned()))?;
+        self.visit_dir(oe, |entry| entries.push(entry.into_owned()))?;
         Ok(entries)
     }
 
@@ -570,24 +574,19 @@ impl<D: BlockDevice> Volume<D> {
     /// reserved names — srv-fs hides its `.forks` homes).
     pub fn dir_entry_count_excluding(&mut self, oid: u64, skip: &[u8]) -> HlfsResult<u64> {
         let mut count = 0;
-        self.visit_dir(oid, |entry| count += u64::from(entry.name != skip))?;
+        self.visit_dir(&self.entry_of(oid)?, |entry| count += u64::from(entry.name != skip))?;
         Ok(count)
     }
 
     /// Число записей проверенного каталога.
     pub fn dir_entry_count(&mut self, oid: u64) -> HlfsResult<u64> {
         let mut count = 0;
-        self.visit_dir(oid, |_| count += 1)?;
+        self.visit_dir(&self.entry_of(oid)?, |_| count += 1)?;
         Ok(count)
     }
 
-    fn visit_dir(
-        &mut self,
-        oid: u64,
-        mut visit: impl FnMut(DirEntryRef<'_>),
-    ) -> HlfsResult<()> {
-        let oe = self.entry_of(oid)?;
-        let hr = self.load_head(&oe)?;
+    pub(crate) fn visit_dir(&mut self, oe: &ObjEntry, mut visit: impl FnMut(DirEntryRef<'_>)) -> HlfsResult<()> {
+        let hr = self.load_head(oe)?;
         if hr.kind() != KIND_DIR {
             return Err(HlfsError::NotDir);
         }
@@ -628,10 +627,11 @@ impl<D: BlockDevice> Volume<D> {
         Ok(leaves)
     }
 
-    /// `lookup(dir, имя)` (§5). Грамматика `имя;версия` — M3 (ЗВ-4).
+    /// `lookup(dir, имя)` (§5). Имён с `;` в каталоге не бывает: состояние
+    /// `имя;12` ищет тот, кто спрашивает ([`Volume::which`]).
     pub fn lookup(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<ObjEntry> {
-        if name.iter().any(|&b| b == b';') {
-            return Err(HlfsError::Unsupported("version grammar (M3)"));
+        if name.contains(&b';') {
+            return Err(HlfsError::Noent);
         }
         DirEntryRec::validate_name(name)?;
         let oe = self.entry_of(dir_oid)?;

@@ -141,9 +141,21 @@ pub mod file {
         f: File,
         nblocks: u64,
         read_only: bool,
+        barriers: bool,
     }
 
     impl FileDevice {
+        /// Барьеры ничего не ждут: том, который ещё собирают. Готовым его
+        /// делает [`Self::finish`]; до неё обрыв питания оставляет мусор.
+        pub fn without_barriers(self) -> Self {
+            FileDevice { barriers: false, ..self }
+        }
+
+        /// Всё записанное — на носителе.
+        pub fn finish(&mut self) -> std::io::Result<()> {
+            self.f.sync_all()
+        }
+
         /// Открыть (создать/усечь) образ размером `size_bytes`.
         pub fn create(path: &Path, size_bytes: u64) -> std::io::Result<Self> {
             let f = OpenOptions::new()
@@ -158,6 +170,7 @@ pub mod file {
                 f,
                 nblocks: size_bytes / BLK as u64,
                 read_only: false,
+                barriers: true,
             })
         }
 
@@ -175,6 +188,7 @@ pub mod file {
                 f,
                 nblocks: len / BLK as u64,
                 read_only,
+                barriers: true,
             })
         }
     }
@@ -206,13 +220,16 @@ pub mod file {
             self.f
                 .write_all(data)
                 .map_err(ioerr)?;
-            if fua {
+            if fua && self.barriers {
                 self.f.sync_data().map_err(ioerr)?;
             }
             Ok(())
         }
 
         fn flush(&mut self) -> HlfsResult<()> {
+            if !self.barriers {
+                return Ok(());
+            }
             self.f.sync_all().map_err(ioerr)
         }
     }

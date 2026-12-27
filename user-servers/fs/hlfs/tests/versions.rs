@@ -349,7 +349,7 @@ impl Run {
                 let h = self.hidden.get_mut(&oid).unwrap();
                 let whole = h.line.iter().find(|state| state.0 == no).copied();
                 if whole.is_some_and(|(_, base)| old.iter().any(|&n| n > base && n < no)) {
-                    assert!(matches!(self.vol.drop_version(oid, no), Err(HlfsError::Inval(_))), "drop {name};{no}");
+                    assert!(matches!(self.vol.drop_version(oid, no), Err(HlfsError::Held)), "drop {name};{no}");
                     return Ok(format!("not yet {name};{no}"));
                 }
                 h.forget(no);
@@ -405,7 +405,7 @@ impl Run {
                 let to = NAMES[self.rng.below(NAMES.len() as u64) as usize];
                 let place = (to != was).then_some((OID_ROOT, to.as_bytes()));
                 if self.tree.files.contains_key(to) {
-                    assert!(matches!(self.vol.restore(OID_ROOT, gone, place), Err(HlfsError::Inval(_))), "restore {to}");
+                    assert!(matches!(self.vol.restore(OID_ROOT, gone, place), Err(HlfsError::Exists)), "restore {to}");
                     return Ok("busy".into());
                 }
                 self.vol.restore(OID_ROOT, gone, place)?;
@@ -650,7 +650,7 @@ fn check(run: &Run, base: &Media, at: usize, rng: &mut Rng, seed: u64) -> [u64; 
             match vol.drop_version(oid, no) {
                 Ok(()) => drop(file.old.remove(&no)),
                 // The last state of an earlier file goes after its others.
-                Err(HlfsError::Inval(_)) if file.old.range(..no).next().is_some() => {}
+                Err(HlfsError::Held) if file.old.range(..no).next().is_some() => {}
                 Err(e) => panic!("{when}: drop {name};{no}: {e}"),
             }
         }

@@ -50,7 +50,7 @@ use fs::{
 
 use crate::backend::NodeId;
 use crate::lanes::{Done, Job, Lanes, Work};
-use crate::server::{Vfs, R_ALL};
+use crate::server::{Vfs, R_ALL, R_HISTORY, R_PURGE};
 use crate::shared::BackendCell;
 use crate::transport::{KernelSeam, MapView};
 use crate::media::{self, Media};
@@ -650,6 +650,10 @@ impl<K: KernelSeam> FsServer<K> {
                 self.op_append(req.tag, brand, req.handle, req.frame_cap, req.opcode, now_ms)
             }
             fs::FS_OP_SEARCH => self.op_search(req.tag, brand, &req, inv),
+            op if fs::is_history_opcode(op) => match self.serve_history(brand, &req, now_ms) {
+                Ok((r0, r1)) => Reply::ok(req.tag, r0, r1),
+                Err(e) => Reply::err(req.tag, e),
+            },
             fs::FS_OP_BIND_DATA => self.op_bind_data(req.tag, brand, req.frame_cap),
             fs::FS_OP_READ_DATA => self.op_read_data(req.tag, brand, req.handle, req.offset),
             fs::FS_OP_WRITE_DATA => self.op_write_data(req.tag, brand, req.handle, req.offset, now_ms),
@@ -809,6 +813,113 @@ impl<K: KernelSeam> FsServer<K> {
         let reply = self.serve_media_op(inv, req, now_ms);
         self.refresh_routes();
         reply
+    }
+
+    /// The history plane (v14): the core decides, this moves the frames.
+    fn serve_history(&mut self, brand: u64, req: &fs::Request, now_ms: u64) -> Result<(u64, u64), u64> {
+        let (handle, word) = (req.handle, req.offset);
+        match req.opcode {
+            fs::FS_OP_VERSIONS => {
+                let states = self.vfs.states(brand, handle)?;
+                let from = states.partition_point(|state| u64::from(state.no) < word);
+                let rows = states[from..].iter().map(|state| {
+                    let mut label = [0; 64];
+                    let n = state.label.len().min(label.len());
+                    label[..n].copy_from_slice(&state.label[..n]);
+                    let kept = if state.kept { fs::FS_VERSION_KEPT } else { 0 };
+                    let present = if state.present { fs::FS_VERSION_PRESENT } else { 0 };
+                    fs::VersionRow {
+                        no: state.no,
+                        flags: (kept | present) as u32,
+                        size: state.size,
+                        mtime_ms: state.mtime_ms,
+                        until_ms: state.until_ms,
+                        label,
+                    }
+                });
+                let filled = self.fill_rows(req.frame_cap, fs::VersionRow::LEN, rows, |row, out| row.encode_into(out).is_some())?;
+                Ok((filled as u64, states.get(from + filled).map_or(0, |next| u64::from(next.no))))
+            }
+            fs::FS_OP_KEEP => {
+                let label = match req.frame_cap == VOID_CAP {
+                    true => String::new(),
+                    false => {
+                        let frame = self.frame_record(req.frame_cap, fs::LabelFrame::decode)?;
+                        String::from(padded(&frame.label).filter(|label| !label.is_empty()).ok_or(FS_E_BAD_PATH)?)
+                    }
+                };
+                self.vfs.keep(brand, handle, &label, now_ms).map(|no| (u64::from(no), 0))
+            }
+            fs::FS_OP_DROP => self.vfs.drop_state(brand, handle, word, now_ms).map(|left| (left, 0)),
+            fs::FS_OP_TRASH => {
+                let gone = self.vfs.trash(brand, handle)?;
+                let from = gone.partition_point(|gone| gone.id <= word);
+                let rows = gone[from..].iter().map(|gone| {
+                    let mut name = [0; 256];
+                    // Of 255 bytes at most, so a NUL ends it.
+                    let n = gone.name.len().min(name.len() - 1);
+                    name[..n].copy_from_slice(&gone.name.as_bytes()[..n]);
+                    fs::TrashRow {
+                        id: gone.id,
+                        time_ms: gone.time_ms,
+                        bytes: gone.bytes.unwrap_or(fs::FS_TRASH_UNCOUNTED),
+                        kind: gone.kind.as_byte().into(),
+                        flags: if gone.kept { fs::FS_TRASH_KEPT as u32 } else { 0 },
+                        name,
+                    }
+                });
+                let filled = self.fill_rows(req.frame_cap, fs::TrashRow::LEN, rows, |row, out| row.encode_into(out).is_some())?;
+                let more = from + filled < gone.len();
+                Ok((filled as u64, if more { gone[from + filled - 1].id } else { 0 }))
+            }
+            fs::FS_OP_RESTORE => {
+                let place = match req.frame_cap == VOID_CAP {
+                    true => None,
+                    false => Some(self.frame_record(req.frame_cap, fs::PlaceFrame::decode)?),
+                };
+                let to = match &place {
+                    None => None,
+                    Some(place) => Some((place.dir, padded(&place.name).ok_or(FS_E_BAD_PATH)?)),
+                };
+                self.vfs.restore(brand, handle, word, to, now_ms).map(|()| (0, 0))
+            }
+            fs::FS_OP_PURGE => self.vfs.purge(brand, handle, word, now_ms).map(|()| (0, 0)),
+            fs::FS_OP_HISTORY => self.vfs.history(brand, handle, word, now_ms).map(|(own, kept)| (own, kept.into())),
+            fs::FS_OP_REMOVE_TREE => self.vfs.remove_tree(brand, handle, now_ms).map(|()| (0, 0)),
+            _ => Err(FS_E_BAD_OPCODE),
+        }
+    }
+
+    /// As many `rows` of `size` bytes as the frame holds; how many that was.
+    /// A frame too small for one is the client's mistake, not an end.
+    fn fill_rows<T>(
+        &mut self,
+        frame: u64,
+        size: usize,
+        mut rows: impl ExactSizeIterator<Item = T>,
+        encode: impl Fn(&T, &mut [u8]) -> bool,
+    ) -> Result<usize, u64> {
+        let mut filled = 0;
+        let all = rows.len();
+        self.fill_frame(frame, |out| {
+            for slot in out.chunks_exact_mut(size) {
+                let Some(row) = rows.next() else { break };
+                if !encode(&row, slot) {
+                    return false;
+                }
+                filled += 1;
+            }
+            filled > 0 || all == 0
+        })?;
+        Ok(filled)
+    }
+
+    /// The record a request's frame carries.
+    fn frame_record<T>(&mut self, frame: u64, decode: impl FnOnce(&[u8]) -> Option<T>) -> Result<T, u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let record = decode(view.bytes());
+        self.kernel.unmap(&view).map_err(|_| FS_E_IO)?;
+        record.ok_or(FS_E_BOUNDS)
     }
 
     fn retire_provider(&mut self, id: u64) -> Result<(), u64> {
@@ -2255,10 +2366,16 @@ impl<K: KernelSeam> FsServer<K> {
 
     fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool, handles: u64, flags: u64) -> Reply {
         let open_files = flags == fs::FS_CLONE_HANDLES && !read_only && handles == 0;
-        if !open_files && flags & !fs::FS_CLONE_POSIX != 0 {
+        let rights = if read_only { 0 } else { fs::FS_CLONE_HISTORY | fs::FS_CLONE_PURGE };
+        if !open_files && flags & !(fs::FS_CLONE_POSIX | rights) != 0 {
             return Reply::err(tag, FS_E_BOUNDS);
         }
-        let posix = flags == fs::FS_CLONE_POSIX;
+        let posix = flags & fs::FS_CLONE_POSIX != 0;
+        let asked = match flags {
+            f if f & fs::FS_CLONE_PURGE != 0 => R_HISTORY | R_PURGE,
+            f if f & fs::FS_CLONE_HISTORY != 0 => R_HISTORY,
+            _ => 0,
+        };
         if self.link_sessions.len() >= LINK_SESSIONS_MAX {
             return Reply::err(tag, FS_E_BUSY);
         }
@@ -2278,7 +2395,7 @@ impl<K: KernelSeam> FsServer<K> {
             }
             self.vfs.clone_open_files(parent, brand)
         } else {
-            self.vfs.clone_view(parent, brand, handles, read_only, posix)
+            self.vfs.clone_view(parent, brand, handles, read_only, posix, asked)
         };
         if let Err(status) = cloned {
             return Reply::err(tag, status);
@@ -2925,6 +3042,8 @@ fn reads_no_clock(opcode: u64) -> bool {
             | fs::FS_OP_USER_SESSION
             | fs::FS_OP_SESSION_LIMITS
             | fs::FS_OP_SESSION_USER
+            | fs::FS_OP_VERSIONS
+            | fs::FS_OP_TRASH
             | FS_OP_OPENAT
             | FS_OP_DUP
             | FS_OP_STATVFS
@@ -2934,6 +3053,12 @@ fn reads_no_clock(opcode: u64) -> bool {
             | FS_OP_WATCH
             | FS_OP_EVENTS
     )
+}
+
+/// The text of a NUL-padded field, `None` when it is not UTF-8.
+fn padded(field: &[u8]) -> Option<&str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    core::str::from_utf8(&field[..end]).ok()
 }
 
 /// Session trains move REF entries into this process. Once dispatch has

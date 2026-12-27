@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use fs::{AttrRow, AttrSet, StatVfs, TimeSet};
 
-use crate::backend::{Fence, FsBackend, FsError, Kind, NodeId, NodeStat, WindowFacts};
+use crate::backend::{Fence, FsBackend, FsError, Gone, Kind, NodeId, NodeStat, State, WindowFacts};
 use crate::disk::Slice;
 use crate::sync::{Guard, Lock};
 
@@ -286,6 +286,9 @@ impl FsBackend for SharedBackend {
     fn native_forks(&self) -> bool {
         self.0.lock().native_forks()
     }
+    fn carries_forks(&self) -> bool {
+        self.0.lock().carries_forks()
+    }
     fn xattr_get(&self, node: NodeId, name: &str) -> Result<Vec<u8>, FsError> {
         self.0.lock().xattr_get(node, name)
     }
@@ -297,6 +300,45 @@ impl FsBackend for SharedBackend {
     }
     fn xattr_remove(&mut self, node: NodeId, name: &str, now_ms: u64) -> Result<(), FsError> {
         self.0.lock().xattr_remove(node, name, now_ms)
+    }
+    fn view(&mut self, node: NodeId, named: &str) -> Result<NodeId, FsError> {
+        self.0.lock().view(node, named)
+    }
+    fn states(&self, node: NodeId) -> Result<Vec<State>, FsError> {
+        self.0.lock().states(node)
+    }
+    fn keep(&mut self, node: NodeId, label: &str, now_ms: u64) -> Result<u32, FsError> {
+        self.0.lock().keep(node, label, now_ms)
+    }
+    fn unkeep(&mut self, node: NodeId, no: u32, now_ms: u64) -> Result<(), FsError> {
+        self.0.lock().unkeep(node, no, now_ms)
+    }
+    fn drop_state(&mut self, node: NodeId, no: u32, now_ms: u64) -> Result<u64, FsError> {
+        self.0.lock().drop_state(node, no, now_ms)
+    }
+    fn trash(&self, dir: NodeId) -> Result<Vec<Gone>, FsError> {
+        self.0.lock().trash(dir)
+    }
+    fn restore(&mut self, dir: NodeId, id: u64, to: NodeId, name: &str, now_ms: u64) -> Result<NodeId, FsError> {
+        self.0.lock().restore(dir, id, to, name, now_ms)
+    }
+    fn purge(&mut self, dir: NodeId, id: u64, now_ms: u64) -> Result<(), FsError> {
+        self.0.lock().purge(dir, id, now_ms)
+    }
+    fn history(&self, node: NodeId) -> Result<(Option<bool>, bool), FsError> {
+        self.0.lock().history(node)
+    }
+    fn set_history(&mut self, node: NodeId, rule: Option<bool>, now_ms: u64) -> Result<(), FsError> {
+        self.0.lock().set_history(node, rule, now_ms)
+    }
+    fn remove_tree(&mut self, dir: NodeId, name: &str, now_ms: u64) -> Result<NodeId, FsError> {
+        self.0.lock().remove_tree(dir, name, now_ms)
+    }
+    fn forks_under(&self, top: u64, fork: &str) -> Result<Vec<Vec<u8>>, FsError> {
+        self.0.lock().forks_under(top, fork)
+    }
+    fn is_under(&self, node: NodeId, top: NodeId) -> bool {
+        self.0.lock().is_under(node, top)
     }
     fn search(
         &self,

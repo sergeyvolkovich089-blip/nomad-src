@@ -546,7 +546,7 @@ fn model(seed: u64, versioned: bool) {
             let no = *doc.old.keys().nth(rng.below(doc.old.len() as u64) as usize).unwrap();
             match v.drop_version(doc.oid, no) {
                 Ok(()) => drop(doc.old.remove(&no)),
-                Err(HlfsError::Inval(_)) if doc.old.range(..no).next().is_some() => {}
+                Err(HlfsError::Held) if doc.old.range(..no).next().is_some() => {}
                 Err(e) => panic!("seed {seed}, {step}: drop {};{no}: {e}", doc.oid),
             }
         }

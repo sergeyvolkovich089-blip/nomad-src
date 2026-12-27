@@ -93,7 +93,16 @@ fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
     let mut plugins = String::new();
     for option in options.chunks(2) {
         match option {
-            ["--grant", service] => grants += &format!("<grant service=\"{service}\"/>"),
+            // "fs history=read": the service, then its attributes.
+            ["--grant", words] => {
+                let mut words = words.split_whitespace();
+                grants += &format!("<grant service=\"{}\"", words.next().ok_or("a grant without a service")?);
+                for word in words {
+                    let (name, value) = pair(word)?;
+                    grants += &format!(" {name}=\"{value}\"");
+                }
+                grants += "/>";
+            }
             ["--fs-root", "posix"] if root.is_empty() => root = " fs-root=\"posix\"",
             ["--memory", mib] if memory.is_empty() && mib.parse::<u32>().is_ok_and(|n| n > 0) => {
                 memory = format!(" memory=\"{mib}\"");
@@ -568,12 +577,14 @@ mod tests {
 
     #[test]
     fn an_app_manifest_lists_its_grants() {
-        let text = app_manifest("lynx", &["--grant", "fs", "--grant", "net"]).unwrap();
+        let text = app_manifest("lynx", &["--grant", "fs handles=64 history=read", "--grant", "net"]).unwrap();
         let (xml, signature) = text.split_at(text.len() - 64);
-        assert_eq!(xml, b"<app name=\"lynx\"><grant service=\"fs\"/><grant service=\"net\"/></app>");
+        assert_eq!(xml, b"<app name=\"lynx\"><grant service=\"fs\" handles=\"64\" history=\"read\"/><grant service=\"net\"/></app>");
         assert_eq!(signature, [0; 64]);
         let text = app_manifest("cc", &["--memory", "1024", "--fs-root", "posix"]).unwrap();
         assert!(text.starts_with(b"<app name=\"cc\" fs-root=\"posix\" memory=\"1024\"></app>"));
         assert!(app_manifest("cc", &["--memory", "0"]).is_err());
+        assert!(app_manifest("lynx", &["--grant", ""]).is_err());
+        assert!(app_manifest("lynx", &["--grant", "fs history"]).is_err());
     }
 }
