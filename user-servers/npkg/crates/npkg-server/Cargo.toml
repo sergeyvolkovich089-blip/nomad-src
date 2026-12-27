@@ -1,0 +1,19 @@
+[package]
+name = "npkg-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "srv-pkg IPC server core for Nomad OS: badge-gated admin transactions, zero-trust file-handle archive reads, RPM queries, WATCH events, and srv-keys revocation propagation (no_std + alloc)."
+
+[lints]
+workspace = true
+
+[dependencies]
+npkg-abi.workspace = true
+npkg-format.workspace = true
+npkg-trust.workspace = true
+npkg-store.workspace = true
+
+[dev-dependencies]
+npkg-format = { workspace = true, features = ["sign", "test-helpers"] }
+npkg-trust = { workspace = true, features = ["sign"] }

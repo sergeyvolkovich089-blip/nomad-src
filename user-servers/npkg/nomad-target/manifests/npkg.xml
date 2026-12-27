@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<app name="npkg">
+  <grant service="fs" handles="1024"/>
+</app>

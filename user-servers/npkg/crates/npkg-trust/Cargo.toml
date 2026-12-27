@@ -1,0 +1,18 @@
+[package]
+name = "npkg-trust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "libtrust-compatible certificates, chain verification, revocation tracking, and TrustOracle seam for Nomad OS npkg (no_std + alloc)."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+sign = []
+
+[dependencies]
+npkg-format.workspace = true
+sha2.workspace = true
+ed25519-compact.workspace = true

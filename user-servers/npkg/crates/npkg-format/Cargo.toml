@@ -1,0 +1,18 @@
+[package]
+name = "npkg-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nomad OS package archive (.npk), capability manifest, ELF64 dependency inspector, and installation signature receipt formats (no_std + alloc)."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+sign = []
+test-helpers = []
+
+[dependencies]
+sha2.workspace = true
+ed25519-compact.workspace = true

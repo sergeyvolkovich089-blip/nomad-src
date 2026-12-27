@@ -1,0 +1,165 @@
+/// SRV.Pkg: Nomad OS Nix-like + RPM-ergonomic package manager daemon.
+///
+/// Strictly manages packages under `/apps` (App, Library, Widget, Datatype, Theme).
+/// OS updates are explicitly outside this protocol's scope.
+///
+/// Rights are carried on the client's IPC door badge:
+/// - Any valid door: query plane (`LIST`, `INFO`, `FILES`, `OWNER`, `PROVIDES`,
+///   `REQUIRES`, `WHATREQUIRES`, `RECEIPT`, `VERIFY`, `AUDIT`, `GENERATIONS`,
+///   `INSPECT_HANDLE`, `WATCH`).
+/// - `BADGE_LAUNCH` or `BADGE_ADMIN`: `PREPARE_RUN` (blocks revoked keys).
+/// - `BADGE_ADMIN`: `TXN_BEGIN`, `TXN_ADD_HANDLE`, `TXN_REMOVE`, `TXN_COMMIT`,
+///   `TXN_ABORT`, `ROLLBACK`, `GC`.
+protocol pkg version 1;
+prefix PKG;
+out rust "crates/npkg-abi/src/proto.rs";
+out c "include/nomad/proto/pkg.h";
+
+const SERVICE_BRAND: u64 = tag("pkgs");
+/// Badge bit permitting mutating admin transactions, rollback, and GC.
+const BADGE_ADMIN: u64 = 9223372036854775808;
+/// Badge bit permitting isolated launch preparation (`PREPARE_RUN`).
+const BADGE_LAUNCH: u64 = 4611686018427387904;
+
+/// TXN_BEGIN flags.
+const TXN_FLAG_TEST: u64 = 1;
+const TXN_FLAG_ALLOW_DEV: u64 = 2;
+const TXN_FLAG_NO_COMPAT_MF: u64 = 4;
+
+/// WATCH events (high 32 bits of delivered doorbell word).
+const EVENT_INSTALLED: u64 = 1;
+const EVENT_REMOVED: u64 = 2;
+const EVENT_ROLLED_BACK: u64 = 3;
+const EVENT_GC: u64 = 4;
+const EVENT_REVOKED: u64 = 5;
+
+status OK = 0;
+status E_BAD_OPCODE = 1;
+status E_DENIED = 32;
+status E_NOT_FOUND = 33;
+status E_BAD_ARCHIVE = 34;
+status E_BAD_SIG = 35;
+status E_REVOKED = 36;
+status E_MISSING_DEP = 37;
+status E_FORBIDDEN_PATH = 38;
+status E_TXN_BUSY = 39;
+status E_NO_TXN = 40;
+status E_BAD_FRAME = 41;
+status E_FULL = 42;
+status E_IO = 43;
+status E_DEV_REQUIRED = 44;
+status E_CONFLICT = 45;
+
+struct QueryFrame size 4096 {
+    @0 len: u32;
+    @4 data: [u8; 4092];
+}
+
+/// Query plane (any door).
+op LIST = 1 {
+    request { a store_flag: u64; cap0 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 count: u64; }
+}
+
+op INFO = 2 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 found: u64; }
+}
+
+op FILES = 3 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 count: u64; }
+}
+
+op OWNER = 4 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 found: u64; }
+}
+
+op PROVIDES = 5 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 count: u64; }
+}
+
+op REQUIRES = 6 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 count: u64; }
+}
+
+op WHATREQUIRES = 7 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 count: u64; }
+}
+
+op RECEIPT = 8 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 epoch: u64; }
+}
+
+op VERIFY = 9 {
+    request { cap0 out: frame<QueryFrame>; }
+    reply { r0 checked: u64; r1 failures: u64; }
+}
+
+op AUDIT = 10 {
+    request { cap0 out: frame<QueryFrame>; }
+    reply { r0 epoch: u64; r1 critical: u64; }
+}
+
+op GENERATIONS = 11 {
+    request { cap0 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 current_gen: u64; }
+}
+
+/// Zero-trust inspection: client passes (fs_cap, file_handle).
+op INSPECT_HANDLE = 12 {
+    request { a file_handle: u64; cap0 fs_cap: cap; cap1 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 via_dev: u64; }
+}
+
+/// Subscribe to package events (`EVENT_* << 32 | detail`).
+op WATCH = 13 {
+    request { a custom_word: u64; cap0 notify: cap; }
+}
+
+/// Launch plane (`BADGE_LAUNCH | BADGE_ADMIN`). The query is `<app>` (its first
+/// executable) or `<app>/<exe>`; the answer is `store_id LF bin_path LF lib_dir`.
+op PREPARE_RUN = 20 {
+    request { cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 has_pinned_libs: u64; }
+}
+
+/// Admin transaction plane (`BADGE_ADMIN` only).
+op TXN_BEGIN = 32 {
+    request { a flags: u64; }
+    reply { r0 txn_id: u64; }
+}
+
+op TXN_ADD_HANDLE = 33 {
+    request { a txn_id: u64; b file_handle: u64; cap0 fs_cap: cap; }
+    reply { r0 queued: u64; }
+}
+
+op TXN_REMOVE = 34 {
+    request { a txn_id: u64; cap0 name: frame<QueryFrame>; }
+    reply { r0 queued: u64; }
+}
+
+op TXN_COMMIT = 35 {
+    request { a txn_id: u64; cap0 out: frame<QueryFrame>; }
+    reply { r0 generation: u64; r1 installed_count: u64; }
+}
+
+op TXN_ABORT = 36 {
+    request { a txn_id: u64; }
+}
+
+op ROLLBACK = 37 {
+    request { a target_gen: u64; }
+    reply { r0 new_gen: u64; }
+}
+
+op GC = 38 {
+    request { a keep_generations: u64; }
+    reply { r0 removed: u64; r1 kept: u64; }
+}

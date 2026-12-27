@@ -1,0 +1,22 @@
+[package]
+name = "npkg-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nix-like HLFS-native package store engine under /apps with versioned library isolation, signature receipts, generations, rollback, and GC (no_std + alloc)."
+
+[lints]
+workspace = true
+
+[features]
+default = []
+sign = ["npkg-format/sign", "npkg-trust/sign"]
+
+[dependencies]
+npkg-format.workspace = true
+npkg-trust.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+npkg-format = { workspace = true, features = ["sign", "test-helpers"] }
+npkg-trust = { workspace = true, features = ["sign"] }
