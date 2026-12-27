@@ -7,11 +7,14 @@
 
 mod common;
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use common::*;
 use npkg_format::archive::{FileKind, PackageKind};
 use npkg_format::elf::build_test_elf;
 use npkg_format::manifest::{RIGHT_FS, RIGHT_NET};
-use npkg_store::{FsError, MemFs, PkgFs, StoreEngine, StoreError, TxnAction, TxnOptions};
+use npkg_store::{FsError, MemFs, Monitor, Phase, PkgFs, StoreEngine, StoreError, TxnAction, TxnOptions};
 use npkg_trust::LocalTrustOracle;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -209,7 +212,62 @@ fn torture(name: &str, start: &MemFs, keys: &Keys, change: impl Fn(&mut Engine) 
         assert!(tree(&engine.fs.inner) == *expected, "{name}: {result:?} at step {at} of {steps}, and /apps says otherwise");
     }
     assert!(undone > 0 && finished > 0, "{name}: undone {undone}, finished {finished}");
+    cancel_everywhere(name, start, keys, &change, &after);
     done
+}
+
+/// Says stop from the `from`-th question on, and never takes it back.
+#[derive(Clone, Default)]
+struct Stop {
+    from: usize,
+    asked: Rc<Cell<usize>>,
+    seen: Rc<RefCell<Vec<(Phase, u64, u64)>>>,
+}
+
+impl Monitor for Stop {
+    fn at(&self, phase: Phase, done: u64, total: u64) {
+        self.seen.borrow_mut().push((phase, done, total));
+    }
+    fn cancelled(&self) -> bool {
+        self.asked.set(self.asked.get() + 1);
+        self.asked.get() > self.from
+    }
+}
+
+/// A change stopped at any question leaves everything as it was, and the same
+/// engine can then make it. After the last question it is too late.
+fn cancel_everywhere(name: &str, start: &MemFs, keys: &Keys, change: impl Fn(&mut Engine) -> Result<(), StoreError>, after: &Tree) {
+    let run = |from| {
+        let mut engine = open(start.clone(), keys, Fault::None);
+        let stop = Stop { from, ..Stop::default() };
+        engine.set_monitor(Box::new(stop.clone()));
+        let result = change(&mut engine);
+        (engine, stop, result)
+    };
+    let (_, all, _) = run(usize::MAX);
+    let questions = all.asked.get();
+    assert!(questions > 1, "{name} cannot be stopped");
+    let before = tree(start);
+    for from in 0..questions {
+        let (mut engine, _, result) = run(from);
+        assert_eq!(result, Err(StoreError::Cancelled), "{name}: question {from} of {questions}");
+        assert!(tree(&engine.fs.inner) == before, "{name}: not undone after question {from}");
+        engine.set_monitor(Box::new(()));
+        change(&mut engine).unwrap();
+        assert!(tree(&engine.fs.inner) == *after, "{name}: question {from} left something behind");
+    }
+    let (engine, _, result) = run(questions);
+    assert_eq!(result, Ok(()), "{name}: stopped when it was too late");
+    assert!(tree(&engine.fs.inner) == *after);
+
+    // What is shown to people adds up: no phase goes past its end, and those
+    // with an end reach it.
+    let seen = all.seen.borrow();
+    for (i, (phase, done, total)) in seen.iter().enumerate().filter(|(_, (.., total))| *total > 0) {
+        assert!(done <= total, "{name}: {phase:?} {done} of {total}");
+        let last = seen.get(i + 1).is_none_or(|(next, ..)| next != phase);
+        assert!(!last || done == total, "{name}: {phase:?} ended at {done} of {total}");
+    }
 }
 
 fn txn(engine: &mut Engine, actions: &[TxnAction], keys: &Keys) -> Result<(), StoreError> {
@@ -349,4 +407,19 @@ fn a_lost_database_is_not_an_empty_store() {
     assert!(matches!(engine.recover(), Err(StoreError::CorruptState(_))));
     assert!(engine.fs.exists("/apps/editor/bin/editor"));
     assert_eq!(engine.fs.list_dir("/apps/.store").unwrap().len(), 5);
+}
+
+/// The stop is meant for the change, not for what is put right before it.
+#[test]
+fn a_stop_does_not_reach_the_repair() {
+    let keys = Keys::new(false);
+    let (one, two) = (set("1.0.0", &keys), set("2.0.0", &keys));
+    let whole = after(&keys, &[&|e| txn(e, &one, &keys)]);
+    let mut cut = whole.clone();
+    cut.remove_dir_all("/apps/editor").unwrap();
+    let mut engine = StoreEngine::new(Faulty { inner: cut, fault: Fault::None, steps: 0 }, keys.oracle.clone());
+    engine.init().unwrap();
+    engine.set_monitor(Box::new(Stop::default()));
+    assert_eq!(txn(&mut engine, &two, &keys), Err(StoreError::Cancelled));
+    assert!(tree(&engine.fs.inner) == tree(&whole));
 }

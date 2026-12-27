@@ -669,7 +669,7 @@ fn map_store_error(err: &StoreError) -> u64 {
         }
         StoreError::ForbiddenPath(_) => PKG_E_FORBIDDEN_PATH,
         StoreError::DevModeRequired => PKG_E_DEV_REQUIRED,
-        StoreError::Conflict(_) => PKG_E_CONFLICT,
+        StoreError::Conflict(_) | StoreError::Needed { .. } | StoreError::Cancelled => PKG_E_CONFLICT,
         StoreError::PinMismatch { .. } | StoreError::CorruptState(_) => PKG_E_BAD_ARCHIVE,
         StoreError::Fs(_) | StoreError::LaunchFailed(_) => PKG_E_IO,
     }

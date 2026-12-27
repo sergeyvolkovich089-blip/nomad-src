@@ -187,6 +187,37 @@ fn transitive_library_dependency_closure_and_whatrequires() {
 }
 
 #[test]
+fn what_others_need_stays() {
+    let keys = Keys::new(false);
+    let mut engine = StoreEngine::new(MemFs::new(), keys.oracle.clone());
+    engine.init().unwrap();
+    let opts = TxnOptions { install: keys.sign_opts(false), dry_run: false };
+    let theme = |version: &str, deps: &[(&str, &str)]| {
+        let css = format!("/* {version} */");
+        let name = if deps.is_empty() { "base" } else { "dark" };
+        build_dep_pkg(PackageKind::Theme, name, version, &[("t.css", FileKind::Asset, css.as_bytes())], deps, &keys)
+    };
+    let base = |version| TxnAction::Install(theme(version, &[]));
+    let dark = || TxnAction::Install(theme("1.0.0", &[("base", "1.0.0")]));
+    let remove = |name: &str| TxnAction::Remove(name.into());
+    let needed = Err(StoreError::Needed { package: "base".into(), by: "dark".into() });
+    let mut run = |actions: &[TxnAction]| engine.execute_txn(actions, &opts).map(|_| ());
+
+    run(&[base("1.0.0"), dark()]).unwrap();
+    assert_eq!(run(&[remove("base")]), needed);
+    // A newer one takes its place, and is needed as much.
+    run(&[base("1.1.0")]).unwrap();
+    assert_eq!(run(&[remove("base")]), needed);
+    // Together they may go, in any order.
+    run(&[remove("base"), remove("dark")]).unwrap();
+    // In the store is not installed.
+    assert_eq!(run(&[dark()]), Err(StoreError::MissingDependency("base-1.0.0".into())));
+    run(&[base("1.0.0"), dark()]).unwrap();
+    run(&[remove("dark")]).unwrap();
+    run(&[remove("base")]).unwrap();
+}
+
+#[test]
 fn installation_signature_receipt_and_revocation_audit() {
     let keys = Keys::new(false);
     let mut engine = StoreEngine::new(MemFs::new(), keys.oracle.clone());

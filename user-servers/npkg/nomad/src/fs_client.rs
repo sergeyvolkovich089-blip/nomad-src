@@ -287,6 +287,10 @@ impl<W: FsWire> PkgFs for FsClient<W> {
         self.conn.borrow_mut().with_open(path, |c, h| c.read_all(h, usize::MAX))
     }
 
+    fn file_size(&self, path: &str) -> Result<u64, FsError> {
+        self.conn.borrow_mut().with_open(path, |c, h| c.stat(h).map(|(_, size)| size))
+    }
+
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
         let conn = self.conn.get_mut();
         if conn.kind_of(path)? == Some(true) {

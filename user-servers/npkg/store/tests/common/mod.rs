@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use npkg_format::archive::{ArchiveFile, FileKind, PackageArchive, PackageKind, PackageMeta, PackageSignature};
+use npkg_format::archive::{ArchiveFile, DepSpec, FileKind, PackageArchive, PackageKind, PackageMeta, PackageSignature};
 use npkg_format::elf::build_test_elf;
 use npkg_format::manifest::{LibPin, Manifest, sign_sidecar};
 use npkg_format::{ALG_ED25519, sha256};
@@ -194,13 +194,33 @@ pub fn build_data_pkg(
     files: &[(&str, FileKind, &[u8])],
     keys: &Keys,
 ) -> Vec<u8> {
+    build_dep_pkg(kind, name, version, files, &[], keys)
+}
+
+/// The same with dependencies, by name and version.
+pub fn build_dep_pkg(
+    kind: PackageKind,
+    name: &str,
+    version: &str,
+    files: &[(&str, FileKind, &[u8])],
+    deps: &[(&str, &str)],
+    keys: &Keys,
+) -> Vec<u8> {
     let mut pkg = PackageArchive {
         meta: PackageMeta {
             name: name.into(),
             version: version.into(),
             kind,
             description: format!("{name} {version}"),
-            deps: Vec::new(),
+            deps: deps
+                .iter()
+                .map(|(name, version)| DepSpec {
+                    name: (*name).into(),
+                    version: (*version).into(),
+                    expected_store_hash: None,
+                    soname_pins: Vec::new(),
+                })
+                .collect(),
         },
         files: files
             .iter()

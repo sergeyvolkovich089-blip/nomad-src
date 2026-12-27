@@ -6,6 +6,7 @@
 //! - `Datatype`       -> `/apps/.datatypes/<plugin>` (GiraffaDesktop `.datatype` C ABI v1)
 //! - `Theme`          -> `/apps/.themes/<name>/` (data-only HTML/CSS/assets)
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
@@ -26,6 +27,7 @@ use npkg_trust::{Cert, KeyId, TrustError, TrustOracle, purpose};
 use crate::StoreError;
 use crate::fs::{FsError, PkgFs};
 use crate::launcher::{LaunchSpec, PkgLauncher};
+use crate::progress::{Course, Monitor, Phase};
 use crate::state::{
     ActiveApp, DesktopRecord, GenerationSnapshot, ProvidedLib, StoreRecord, StoreState,
 };
@@ -256,6 +258,7 @@ pub struct StoreEngine<F: PkgFs, T: TrustOracle> {
     state: StoreState,
     /// `/apps` is known to follow `state`: no change goes ahead before this.
     settled: bool,
+    course: Course,
 }
 
 impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
@@ -265,7 +268,18 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             trust,
             state: StoreState::new(),
             settled: false,
+            course: Course::new(),
         }
+    }
+
+    /// Who is told how far a change is, and may stop it.
+    pub fn set_monitor(&mut self, monitor: Box<dyn Monitor>) {
+        self.course.monitor = monitor;
+    }
+
+    /// Takes over a state read elsewhere (`StoreReader`).
+    pub(crate) fn adopt(&mut self, state: StoreState) {
+        self.state = state;
     }
 
     pub fn state(&self) -> &StoreState {
@@ -312,6 +326,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
     /// sweeps away could be another's work in progress.
     pub fn recover(&mut self) -> Result<RecoverReport, StoreError> {
         self.settled = false;
+        self.course.set(Phase::Undo, 0);
         self.init()?;
         let mut report = RecoverReport::default();
         let state = self.state.clone();
@@ -350,6 +365,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
 
     pub fn inspect(&self, archive_bytes: &[u8], now_ns: Option<u64>) -> Result<InspectReport, StoreError> {
         let archive = PackageArchive::decode(archive_bytes)?;
+        self.course.enter(Phase::Check, 0)?;
         let digest = archive.compute_digest()?;
         let store_id = archive.store_id()?;
         let verdict = self.trust.verify_package_sig(&digest, &archive.signature, now_ns)?;
@@ -467,6 +483,8 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         if !opts.dry_run {
             self.settle()?;
         }
+        let packages = actions.iter().filter(|a| matches!(a, TxnAction::Install(_))).count();
+        self.course.enter(Phase::Check, packages as u64)?;
         let mut installs = Vec::new();
         let mut removes = Vec::new();
         for action in actions {
@@ -517,7 +535,9 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
                 plan.store_id.clone(),
             ));
             plans.push((archive, plan));
+            self.course.step(1)?;
         }
+        let (next, touched) = self.next_state(&plans, &removes)?;
 
         let planned_capabilities: Vec<(String, u64)> = plans
             .iter()
@@ -542,7 +562,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             });
         }
 
-        match self.apply_txn(&plans, &removes, &opts.install) {
+        match self.apply_txn(&plans, &removes, next, &touched, &opts.install) {
             Ok(generation) => Ok(TxnReport {
                 dry_run: false,
                 generation,
@@ -559,16 +579,15 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         }
     }
 
-    /// Writes the packages into the store, then moves `/apps` over to them.
-    fn apply_txn(
-        &mut self,
+    /// What the database will say after the change, and the store entries that
+    /// are to be laid out anew.
+    fn next_state(
+        &self,
         plans: &[(PackageArchive, VerifiedInstallPlan)],
         removes: &[String],
-        opts: &InstallOptions,
-    ) -> Result<Option<u64>, StoreError> {
+    ) -> Result<(StoreState, BTreeSet<String>), StoreError> {
         let mut next = self.state.clone();
         for (archive, plan) in plans {
-            self.write_store_entry(archive, plan)?;
             next.store.insert(
                 plan.store_id.clone(),
                 StoreRecord {
@@ -624,15 +643,55 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         for name in removes {
             deactivate(&mut next, name)?;
         }
+        self.check_needs(&next, &touched)?;
+        Ok((next, touched))
+    }
+
+    /// Refuses a change that leaves an active package without another one it
+    /// was installed with. A newer version of what is needed will do.
+    fn check_needs(&self, next: &StoreState, touched: &BTreeSet<String>) -> Result<(), StoreError> {
+        let active = next.active_apps.values().map(|app| &app.store_id);
+        for sid in active.chain(next.active_datatypes.values()).chain(next.active_themes.values()) {
+            let Some(rec) = next.store.get(sid) else { continue };
+            for need in rec.deps.iter().filter_map(|dep| next.store.get(dep)) {
+                if is_active(next, need) {
+                    continue;
+                }
+                if is_active(&self.state, need) {
+                    return Err(StoreError::Needed { package: need.name.clone(), by: rec.name.clone() });
+                }
+                if touched.contains(sid) {
+                    return Err(StoreError::MissingDependency(format!("{}-{}", need.name, need.version)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the packages into the store, then moves `/apps` over to them.
+    fn apply_txn(
+        &mut self,
+        plans: &[(PackageArchive, VerifiedInstallPlan)],
+        removes: &[String],
+        next: StoreState,
+        touched: &BTreeSet<String>,
+        opts: &InstallOptions,
+    ) -> Result<Option<u64>, StoreError> {
+        let bytes = plans.iter().map(|(archive, _)| content_size(archive)).sum();
+        self.course.enter(Phase::Store, bytes)?;
+        for (archive, plan) in plans {
+            self.write_store_entry(archive, plan)?;
+        }
 
         // Libraries alone change nothing in `/apps`, so they make no generation.
         if touched.is_empty() && removes.is_empty() {
+            self.course.enter(Phase::Switch, 0)?;
             self.commit(next)?;
             self.settled = true;
             return Ok(None);
         }
         let note = build_txn_note(plans, removes);
-        self.switch(next, &touched, opts.now_ns.unwrap_or(0), &note, opts.write_compat_mf).map(Some)
+        self.switch(next, touched, opts.now_ns.unwrap_or(0), &note, opts.write_compat_mf).map(Some)
     }
 
     pub fn remove(&mut self, name: &str, now_ns: Option<u64>) -> Result<(), StoreError> {
@@ -916,8 +975,12 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
                 && rest.ends_with(".snapshot")
             {
                 let path = format!("{GENERATIONS_DIR}/{entry}");
-                let bytes = self.fs.read_file(&path)?;
-                snaps.push(GenerationSnapshot::decode(&bytes)?);
+                match self.fs.read_file(&path) {
+                    Ok(bytes) => snaps.push(GenerationSnapshot::decode(&bytes)?),
+                    // Collected while a `StoreReader` was listing.
+                    Err(FsError::NotFound) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         snaps.sort_by_key(|s| s.generation);
@@ -926,6 +989,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
 
     pub fn rollback(&mut self, target_gen: u64, now_ns: Option<u64>) -> Result<u64, StoreError> {
         self.settle()?;
+        self.course.enter(Phase::Check, 0)?;
         let snap_path = format!("{GENERATIONS_DIR}/gen-{target_gen}.snapshot");
         if !self.fs.exists(&snap_path) {
             return Err(StoreError::GenerationNotFound(target_gen));
@@ -978,6 +1042,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
 
     pub fn gc(&mut self, keep_generations: usize) -> Result<GcReport, StoreError> {
         self.settle()?;
+        self.course.enter(Phase::Check, 0)?;
         let mut reachable = BTreeSet::new();
         let mut work = Vec::new();
 
@@ -1034,6 +1099,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         let removed: Vec<String> =
             self.state.store.keys().filter(|sid| !reachable.contains(*sid)).cloned().collect();
         next.oldest_generation = gens.get(start).map_or(next.next_generation, |g| g.generation);
+        self.course.enter(Phase::Sweep, 0)?;
         self.commit(next)?;
         // Collected already; what is left of it goes now or at the next chance.
         if self.sweep().is_ok() {
@@ -1050,8 +1116,10 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
     pub fn verify(&self, app_filter: Option<&str>) -> Result<VerifyReport, StoreError> {
         let mut checked_files = 0usize;
         let mut failures = Vec::new();
+        self.course.enter(Phase::Check, self.state.store.len() as u64)?;
 
         for rec in self.state.store.values() {
+            self.course.step(1)?;
             if let Some(filter) = app_filter
                 && rec.name != filter
                 && rec.store_id != filter
@@ -1155,8 +1223,10 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
     pub fn audit(&self, now_ns: Option<u64>) -> Result<AuditReport, StoreError> {
         let (live_epoch, dev_mode) = self.trust.epoch_and_devmode()?;
         let mut entries = Vec::new();
+        self.course.enter(Phase::Check, self.state.store.len() as u64)?;
 
         for rec in self.state.store.values() {
+            self.course.step(1)?;
             let rcpt_path = format!("{RECEIPTS_DIR}/{}.receipt", rec.store_id);
             let rcpt_bytes = match self.fs.read_file(&rcpt_path) {
                 Ok(b) => b,
@@ -1364,24 +1434,13 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
     }
 
     fn is_record_active(&self, rec: &StoreRecord) -> bool {
+        let same = |sid: Option<&String>| sid == Some(&rec.store_id);
         match rec.kind {
-            PackageKind::App | PackageKind::Widget => self
-                .state
-                .active_apps
-                .get(&rec.name)
-                .is_some_and(|a| a.store_id == rec.store_id),
-            PackageKind::Datatype => self
-                .state
-                .active_datatypes
-                .get(&rec.name)
-                .is_some_and(|s| *s == rec.store_id),
-            PackageKind::Theme => {
-                let tname = rec.theme_name.as_deref().unwrap_or(&rec.name);
-                self.state
-                    .active_themes
-                    .get(tname)
-                    .is_some_and(|s| *s == rec.store_id)
+            PackageKind::App | PackageKind::Widget => {
+                same(self.state.active_apps.get(&rec.name).map(|app| &app.store_id))
             }
+            PackageKind::Datatype => same(self.state.active_datatypes.get(&rec.name)),
+            PackageKind::Theme => same(self.state.active_themes.get(theme_of(rec))),
             PackageKind::Library => self
                 .state
                 .active_apps
@@ -1741,7 +1800,9 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
                     .read_file(&format!("{store_path}/files/{rel}"))
                     .is_ok_and(|data| sha256(&data) == *hash)
             });
-        if !whole {
+        if whole {
+            self.course.step(content_size(archive))?;
+        } else {
             let staging = beside(&store_path, STAGING);
             self.clear(&staging)?;
             self.write_store_staging(&staging, archive)?;
@@ -1783,6 +1844,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
                 self.fs.xset(&dst, fname, fdata)?;
             }
             self.fs.fsync(&dst)?;
+            self.course.step(f.data.len() as u64)?;
         }
         self.fs.fsync(&format!("{staging}/pkg.meta"))?;
         self.fs.fsync(&format!("{staging}/pkg.sig"))?;
@@ -1823,6 +1885,9 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
                 return Err(StoreError::Conflict(format!("{path} exists and belongs to no package")));
             }
         }
+        let parts = changed.iter().map(|path| parts(&new[*path], &next)).collect::<Result<Vec<_>, _>>()?;
+        let bytes = parts.iter().flatten().map(|part| self.fs.file_size(&part.src).unwrap_or(0)).sum();
+        self.course.enter(Phase::Stage, bytes)?;
         for path in &changed {
             self.stage(path, &new[*path], &next, compat_mf)?;
         }
@@ -1841,9 +1906,13 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             active_themes: next.active_themes.clone(),
         };
         self.write_atomic(&snapshot_path(generation), &snap.encode()?)?;
+        self.course.enter(Phase::Switch, changed.len() as u64)?;
         let prev = self.commit(next)?;
 
-        let placed = changed.iter().try_for_each(|path| self.place(path, new.contains_key(*path)));
+        let placed = changed.iter().try_for_each(|path| {
+            self.place(path, new.contains_key(*path))?;
+            self.course.step(1)
+        });
         let Err(e) = placed else {
             self.settled = true;
             return Ok(generation);
@@ -1887,42 +1956,21 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         let staging = beside(path, STAGING);
         ensure_apps_scoped_path(&staging)?;
         self.clear(&staging)?;
-        let record = |sid: &str| {
-            state.store.get(sid).ok_or_else(|| StoreError::NotFound(String::from(sid)))
+        let folders: &[&str] = match view {
+            View::Plugin { .. } => &[],
+            View::Theme { .. } => &[""],
+            View::App(_) => &["/bin", "/lib"],
         };
-        match view {
-            View::Plugin { store_id, rel_path, sha256 } => {
-                let src = format!("{STORE_DIR}/{store_id}/files/{rel_path}");
-                self.copy_checked(&src, &staging, sha256)?;
+        for folder in folders {
+            self.fs.mkdir_p(&format!("{staging}{folder}"))?;
+        }
+        for part in parts(view, state)? {
+            let dst = format!("{staging}{}", part.dst);
+            let (manifest, size) = self.copy_checked(&part.src, &dst, &part.sha256)?;
+            if let Some(manifest) = manifest.filter(|_| compat_mf && part.own) {
+                self.fs.write_file(&format!("{dst}.mf"), &manifest)?;
             }
-            View::Theme { store_id } => {
-                self.fs.mkdir_p(&staging)?;
-                for (rel, hash) in &record(store_id)?.file_hashes {
-                    let src = format!("{STORE_DIR}/{store_id}/files/{rel}");
-                    self.copy_checked(&src, &format!("{staging}/{rel}"), hash)?;
-                }
-            }
-            View::App(app) => {
-                self.fs.mkdir_p(&format!("{staging}/bin"))?;
-                self.fs.mkdir_p(&format!("{staging}/lib"))?;
-                for (rel, hash) in &record(&app.store_id)?.file_hashes {
-                    let src = format!("{STORE_DIR}/{}/files/{rel}", app.store_id);
-                    let dst = format!("{staging}/{rel}");
-                    let manifest = self.copy_checked(&src, &dst, hash)?;
-                    if let Some(manifest) = manifest.filter(|_| compat_mf) {
-                        self.fs.write_file(&format!("{dst}.mf"), &manifest)?;
-                    }
-                }
-                for (soname, lib_sid, hash) in &app.lib_closure {
-                    let lib = record(lib_sid)?
-                        .provided_libs
-                        .iter()
-                        .find(|l| l.soname == *soname && l.sha256 == *hash)
-                        .ok_or_else(|| StoreError::NotFound(format!("{lib_sid}:{soname}")))?;
-                    let src = format!("{STORE_DIR}/{lib_sid}/files/{}", lib.rel_path);
-                    self.copy_checked(&src, &format!("{staging}/lib/{soname}"), hash)?;
-                }
-            }
+            self.course.step(size)?;
         }
         // Last, so that a folder with the right profile is a whole one.
         if let Some(profile) = view.profile()? {
@@ -1934,18 +1982,19 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
     }
 
     /// Copies a file of the store with its forks, but not one that has changed
-    /// since it was installed. Gives back the manifest it carries.
+    /// since it was installed. Gives back the manifest it carries and its size.
     fn copy_checked(
         &mut self,
         src: &str,
         dst: &str,
         expected: &[u8; 32],
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<(Option<Vec<u8>>, u64), StoreError> {
         if let Some(parent) = parent_dir(dst) {
             self.fs.mkdir_p(&parent)?;
         }
         self.fs.copy_file(src, dst)?;
-        if sha256(&self.fs.read_file(dst)?) != *expected {
+        let data = self.fs.read_file(dst)?;
+        if sha256(&data) != *expected {
             return Err(StoreError::PinMismatch { path: String::from(src) });
         }
         let mut manifest = None;
@@ -1953,14 +2002,14 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             if fork == RECEIPT_FORK {
                 continue;
             }
-            let data = self.fs.xget(src, &fork)?;
-            self.fs.xset(dst, &fork, &data)?;
+            let value = self.fs.xget(src, &fork)?;
+            self.fs.xset(dst, &fork, &value)?;
             if fork == MANIFEST_FORK {
-                manifest = Some(data);
+                manifest = Some(value);
             }
         }
         self.fs.fsync(dst)?;
-        Ok(manifest)
+        Ok((manifest, data.len() as u64))
     }
 
     /// Puts the copy made by `stage` in its place, or (`keep` false) takes away
@@ -2112,6 +2161,77 @@ impl View {
             Self::Plugin { .. } => None,
         })
     }
+}
+
+/// A file of a view: where it lies in the store and where it goes.
+struct Part {
+    src: String,
+    /// Added to the path of the view; empty for a view that is one file.
+    dst: String,
+    sha256: [u8; 32],
+    /// The package's own, not a library copied from another.
+    own: bool,
+}
+
+/// The files `view` is made of.
+fn parts(view: &View, state: &StoreState) -> Result<Vec<Part>, StoreError> {
+    let record = |sid: &str| state.store.get(sid).ok_or_else(|| StoreError::NotFound(String::from(sid)));
+    let own = |sid: &str| -> Result<Vec<Part>, StoreError> {
+        let files = record(sid)?.file_hashes.iter();
+        Ok(files
+            .map(|(rel, hash)| Part {
+                src: format!("{STORE_DIR}/{sid}/files/{rel}"),
+                dst: format!("/{rel}"),
+                sha256: *hash,
+                own: true,
+            })
+            .collect())
+    };
+    match view {
+        View::Plugin { store_id, rel_path, sha256 } => Ok(Vec::from([Part {
+            src: format!("{STORE_DIR}/{store_id}/files/{rel_path}"),
+            dst: String::new(),
+            sha256: *sha256,
+            own: true,
+        }])),
+        View::Theme { store_id } => own(store_id),
+        View::App(app) => {
+            let mut out = own(&app.store_id)?;
+            for (soname, sid, hash) in &app.lib_closure {
+                let lib = record(sid)?
+                    .provided_libs
+                    .iter()
+                    .find(|l| l.soname == *soname && l.sha256 == *hash)
+                    .ok_or_else(|| StoreError::NotFound(format!("{sid}:{soname}")))?;
+                out.push(Part {
+                    src: format!("{STORE_DIR}/{sid}/files/{}", lib.rel_path),
+                    dst: format!("/lib/{soname}"),
+                    sha256: *hash,
+                    own: false,
+                });
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn theme_of(rec: &StoreRecord) -> &str {
+    rec.theme_name.as_deref().unwrap_or(&rec.name)
+}
+
+/// Whether a package of this name is in use, in whatever version. A library
+/// always is: each program has its own copy, so nobody misses it.
+fn is_active(state: &StoreState, rec: &StoreRecord) -> bool {
+    match rec.kind {
+        PackageKind::App | PackageKind::Widget => state.active_apps.contains_key(&rec.name),
+        PackageKind::Datatype => state.active_datatypes.contains_key(&rec.name),
+        PackageKind::Theme => state.active_themes.contains_key(theme_of(rec)),
+        PackageKind::Library => true,
+    }
+}
+
+fn content_size(archive: &PackageArchive) -> u64 {
+    archive.files.iter().map(|f| f.data.len() as u64).sum()
 }
 
 /// Everything `state` puts into `/apps`, by path.

@@ -78,6 +78,11 @@ impl PkgFs for HostFs {
         fs::read(p).map_err(map_io)
     }
 
+    fn file_size(&self, path: &str) -> Result<u64, FsError> {
+        let p = self.resolve(path)?;
+        fs::metadata(p).map(|m| m.len()).map_err(map_io)
+    }
+
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
         let p = self.resolve(path)?;
         let mut f = fs::File::create(p).map_err(map_io)?;

@@ -14,6 +14,8 @@ extern crate alloc;
 pub mod engine;
 pub mod fs;
 pub mod launcher;
+pub mod progress;
+mod reader;
 pub mod state;
 
 use alloc::string::String;
@@ -27,6 +29,8 @@ pub use engine::{
 };
 pub use fs::{FsError, MemFs, PkgFs};
 pub use launcher::{LaunchSpec, MockLauncher, PkgLauncher};
+pub use progress::{Monitor, Phase};
+pub use reader::StoreReader;
 pub use state::{ActiveApp, DesktopRecord, GenerationSnapshot, ProvidedLib, StoreRecord, StoreState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +59,13 @@ pub enum StoreError {
     CorruptState(String),
     LaunchFailed(String),
     Conflict(String),
+    /// `by` stays and does not work without `package`.
+    Needed {
+        package: String,
+        by: String,
+    },
+    /// Stopped by whoever asked for it; nothing has changed.
+    Cancelled,
 }
 
 impl From<FormatError> for StoreError {
@@ -97,6 +108,8 @@ impl core::fmt::Display for StoreError {
             Self::CorruptState(s) => write!(f, "corrupt store state: {s}"),
             Self::LaunchFailed(s) => write!(f, "launch failed: {s}"),
             Self::Conflict(s) => write!(f, "conflict: {s}"),
+            Self::Needed { package, by } => write!(f, "'{package}' is needed by '{by}'"),
+            Self::Cancelled => f.write_str("cancelled"),
         }
     }
 }

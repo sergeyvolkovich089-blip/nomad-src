@@ -37,6 +37,9 @@ impl core::fmt::Display for FsError {
 pub trait PkgFs {
     fn mkdir_p(&mut self, path: &str) -> Result<(), FsError>;
     fn read_file(&self, path: &str) -> Result<Vec<u8>, FsError>;
+    fn file_size(&self, path: &str) -> Result<u64, FsError> {
+        Ok(self.read_file(path)?.len() as u64)
+    }
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), FsError>;
     fn copy_file(&mut self, src: &str, dst: &str) -> Result<(), FsError>;
     fn remove_file(&mut self, path: &str) -> Result<(), FsError>;
