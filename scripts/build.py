@@ -124,8 +124,10 @@ def main():
     image_task("userspace", "a", "srv-init и boot.pak")
     port = tasks.add_parser("port", help="отдельный порт", parents=[common])
     port.add_argument("name", nargs="+", help=f"имя из ports ({', '.join(ports.names())})")
+    programs = tasks.add_parser("programs", help="программы на C: названные или все", parents=[common])
+    programs.add_argument("program", nargs="*", help="имя из build/components.toml")
     for name, text in (("kernel", "ELF ядра с отладочными символами"), ("bootloader", "BOOTX64.efi"),
-                       ("sdk", "SDK целиком: C, C++, Rust, POSIX, Zig, окна рабочего стола"), ("programs", "все программы на C"),
+                       ("sdk", "SDK целиком: C, C++, Rust, POSIX, Zig, окна рабочего стола"),
                        ("test", "тесты user-servers на машине сборки"),
                        ("profiles", "показать профили"), ("fetch", "заранее скачать всё для сборки без сети"),
                        ("clean", "удалить out/")):
@@ -169,7 +171,8 @@ def main():
         configure()
         if args.task == "test":
             return run_tests(args)
-        targets = {"kernel": ["kernel-elf"], "bootloader": ["bootloader"], "sdk": ["sdk-full"], "programs": ["programs"],
+        targets = {"kernel": ["kernel-elf"], "bootloader": ["bootloader"], "sdk": ["sdk-full"],
+                   "programs": [f"out/common/programs/{name}" for name in getattr(args, "program", ())] or ["programs"],
                    "port": [f"port/{name}" for name in getattr(args, "name", ())]}
         ninja(targets.get(args.task) or [f"{args.profile}/{args.task}"], args)
         results = {

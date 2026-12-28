@@ -193,6 +193,13 @@ rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "srv-pkg"]
 
 [program.npkg]
 rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "npkg"]
+# What `npkg run` starts has no more services and memory than this.
+grants = ["fs", "pkg"]
+memory = 1024
+
+[program.pkg-smoke]
+grants = ["fs", "pkg"]
+rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "pkg-smoke"]
 
 [program.srv-acpi]
 parts = [
@@ -258,7 +265,7 @@ parts = [{ flavor = "login", sources = [
 # ceiling of everything it starts; the console narrows them to the
 # account's rights at launch.
 [program.nsh]
-grants = ["fs history=purge", "auth", "devices", "media", "net"]
+grants = ["fs history=purge", "auth", "devices", "media", "net", "pkg"]
 # Its share is what the programs started from it have between them.
 memory = 2048
 parts = [{ flavor = "utility", sources = [

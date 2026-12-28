@@ -84,8 +84,9 @@ members = [
     "tools/nidl",
 ]
 resolver = "3"
-# Patched third-party copy, used through [patch.crates-io] below.
-exclude = ["vendor/crab-usb"]
+# A patched third-party copy, used through [patch.crates-io] below, and a
+# library whose other users are not in this workspace.
+exclude = ["vendor/crab-usb", "native/libpad/rust"]
 
 # Everything here is no_std capability code: there is nothing to unwind
 # into, ever (the library's panic policy is fail-fast `ud2`). Host test

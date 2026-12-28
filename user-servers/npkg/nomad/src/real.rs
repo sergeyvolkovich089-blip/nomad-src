@@ -65,6 +65,12 @@ pub fn service(t: &Tranche<'_>, brand: u64) -> Option<u64> {
     t.all(ROLE_SERVICE).find(|e| e.badge as u32 == brand as u32).map(|e| e.handle)
 }
 
+/// The sender of `srv-pkg` the process manager gave this program, under the
+/// program's own badge.
+pub fn pkg_service(t: &Tranche<'_>) -> Option<u64> {
+    t.all(ROLE_SERVICE).find(|e| pkgabi::is_app(e.badge)).map(|e| e.handle)
+}
+
 pub struct PageConn {
     session: Option<ClientSession>,
     own: Own,

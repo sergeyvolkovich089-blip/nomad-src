@@ -4,7 +4,7 @@
 //! `srv-keys` and `srv-pkg` itself over a one-call seam; `handler` puts
 //! `PkgServer` on the server loop. These run on the host too, against the
 //! servers' own cores (`host_tests`). `real` is the thin part that touches the
-//! kernel.
+//! kernel, `program` what a client does over std.
 
 #![cfg_attr(target_os = "nomad", feature(nomad_ext, rustc_private), allow(exported_private_dependencies))]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -20,6 +20,8 @@ pub mod fs_client;
 pub mod handler;
 pub mod keys_client;
 pub mod pkg_client;
+#[cfg(target_os = "nomad")]
+pub mod program;
 pub mod real;
 
 #[cfg(test)]

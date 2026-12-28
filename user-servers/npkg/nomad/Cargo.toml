@@ -22,6 +22,11 @@ name = "srv-pkg"
 path = "src/server_main.rs"
 required-features = ["boot"]
 
+[[bin]]
+name = "pkg-smoke"
+path = "src/smoke.rs"
+required-features = ["boot"]
+
 [dependencies]
 pkgabi = { package = "mimoza-pkgabi", path = "../../abi/pkgabi" }
 npkg-format = { path = "../format" }
@@ -35,6 +40,10 @@ keysabi = { package = "mimoza-keysabi", path = "../../abi/keysabi" }
 # On Nomad it comes with std: a program has one runtime (src/lib.rs).
 [target.'cfg(not(target_os = "nomad"))'.dependencies]
 nomad = { package = "libnomad", path = "../../libnomad" }
+
+# The shell's window, over std.
+[target.'cfg(target_os = "nomad")'.dependencies]
+nomad-pad = { path = "../../native/libpad/rust" }
 
 # The servers' own cores: the host tests run the clients against them.
 [dev-dependencies]

@@ -1,0 +1,5 @@
+# The root key of the profile `pkg`: the public half of user-servers/npkg/acceptance/test.key.
+u64 perm.key.w0 5769037879874252340
+u64 perm.key.w1 6342875167838699512
+u64 perm.key.w2 621799932899852472
+u64 perm.key.w3 10825631785972467649
