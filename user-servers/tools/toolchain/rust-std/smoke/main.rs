@@ -200,7 +200,8 @@ fn process_smoke() -> std::io::Result<()> {
     use std::process::Command;
     let exe = "/system/bin/rust-std-smoke";
     assert_eq!(Command::new("/tmp/nomad-no-such-program").spawn().unwrap_err().kind(), std::io::ErrorKind::NotFound);
-    assert_eq!(Command::new(exe).arg("x".repeat(3000)).spawn().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    // One argument over the whole of what a program is started with (64 KiB).
+    assert_eq!(Command::new(exe).arg("x".repeat(65 * 1024)).spawn().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     let mut child = Command::new("rust-std-smoke")
         .arg("native-child").arg("argument")
         .env("PATH", "/system/bin").env("NATIVE_CHILD", "yes").env_remove("EMPTY")
@@ -226,7 +227,7 @@ fn process_smoke() -> std::io::Result<()> {
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|_| eprintln!("RUST-STD-SMOKE-FAIL")));
+    std::panic::set_hook(Box::new(|info| eprintln!("RUST-STD-SMOKE-FAIL: {info}")));
     if let Some(mode) = std::env::args().nth(1) {
         if mode.starts_with("native-") { native_child(&mode); }
     }
