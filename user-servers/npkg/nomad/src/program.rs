@@ -39,7 +39,7 @@ pub fn install(pkg: &mut NomadPkg, files: &[&str]) -> Result<u64, String> {
     // The server reads the files later, so nobody closes the handles.
     let mut handles = Vec::new();
     for file in files {
-        std::fs::metadata(file).map_err(|e| format!("{file}: {e}"))?;
+        std::fs::metadata(file).map_err(|e| format!("{file}: {}", e.kind()))?;
         handles.push(open(file).map_err(|status| format!("{file}: cannot be opened (srv-fs: status {status})"))?);
     }
     // std's session is open by now, and the sender may go: once, for all the

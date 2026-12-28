@@ -46,7 +46,15 @@ fn command(pkg: &mut NomadPkg, args: &[&str]) -> Result<u8, String> {
         ["info", name] => return ask(pkg, PKG_OP_INFO, name, 1),
         ["files", name] => return ask(pkg, PKG_OP_FILES, name, 1),
         ["owner", path] => return ask(pkg, PKG_OP_OWNER, path, 2),
-        ["generations"] => return ask(pkg, PKG_OP_GENERATIONS, "", 5),
+        ["generations"] => {
+            for line in pkg.ask(PKG_OP_GENERATIONS, "").map_err(words)?.lines() {
+                if let [number, time, programs, current, note] = line.split('\t').collect::<Vec<_>>()[..] {
+                    let mark = if current == "current" { '*' } else { ' ' };
+                    println!("{mark} {number}  {}  programs: {programs}  {note}", date(time.parse().unwrap_or(0)));
+                }
+            }
+            return Ok(0);
+        }
         ["jobs"] => {
             for job in pkg.jobs().map_err(words)? {
                 println!("{} {} {}", short(job.id), kind_name(job.kind), state_text(&job));
@@ -93,11 +101,35 @@ fn follow(pkg: &mut NomadPkg, job: u64) -> Result<u8, String> {
     match info.state {
         PKG_STATE_DONE => {
             show(&text, 3);
-            Ok(u8::from(matches!(info.kind, PKG_KIND_VERIFY | PKG_KIND_AUDIT) && info.value != 0))
+            let faults = matches!(info.kind, PKG_KIND_VERIFY | PKG_KIND_AUDIT) && info.value != 0;
+            if info.kind == PKG_KIND_VERIFY && !faults {
+                println!("every file is as it was installed");
+            }
+            Ok(u8::from(faults))
         }
         PKG_STATE_CANCELLED => Err(words(PkgError::Status(PKG_E_CANCELLED))),
         _ => Err(text.trim_end().into()),
     }
+}
+
+/// `2026-12-28 06:45` (UTC) of nanoseconds since 1601.
+fn date(ns: u64) -> String {
+    let minutes = ns / 60_000_000_000;
+    let (mut day, mut year) = (minutes / 1440, 1601);
+    let leap = |year: u64| u64::from(year.is_multiple_of(4) && !year.is_multiple_of(100) || year.is_multiple_of(400));
+    while day >= 365 + leap(year) {
+        day -= 365 + leap(year);
+        year += 1;
+    }
+    let mut month = 0;
+    for days in [31, 28 + leap(year), 31, 30, 31, 30, 31, 31, 30, 31, 30] {
+        if day < days {
+            break;
+        }
+        day -= days;
+        month += 1;
+    }
+    format!("{year}-{:02}-{:02} {:02}:{:02}", month + 1, day + 1, minutes / 60 % 24, minutes % 60)
 }
 
 fn kind_name(kind: u64) -> &'static str {

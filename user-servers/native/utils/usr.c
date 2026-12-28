@@ -305,7 +305,7 @@ static bool ask_new(struct pad *out, const char *cmd, struct nm_users_user_edit 
 static int usage(struct pad *out) {
     pad_text(out, PAD_ERROR, "usage: usr [list | settings | who | log | logoff SESSION]");
     pad_text(out, PAD_ERROR, "       usr add|passwd|del|lock|unlock|expire|noexpire|admin|noadmin NAME [--as ADMIN]");
-    pad_text(out, PAD_ERROR, "       usr rights NAME [fs net timer auth media devices wayland] [--as ADMIN]");
+    pad_text(out, PAD_ERROR, "       usr rights NAME [fs net timer auth media devices wayland pkg] [--as ADMIN]");
     return 2;
 }
 

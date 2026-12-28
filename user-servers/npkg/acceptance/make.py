@@ -17,7 +17,8 @@ MIB = 1 << 20
 
 
 def main():
-    subprocess.run([sys.executable, "scripts/build.py", "programs", "dyn-smoke", "libsmoke.so"], cwd=ROOT, check=True)
+    for words in (("programs", "dyn-smoke", "libsmoke.so"), ("port", "jove")):
+        subprocess.run([sys.executable, "scripts/build.py", *words], cwd=ROOT, check=True)
     tool = ["cargo", "run", "--locked", "-q", "-p", "npkg-cli", "--"]
     work = OUT.with_name("pkg-test-work")
     for folder in (OUT, work):
@@ -54,6 +55,18 @@ exe:bin/dyn = "{PROGRAMS / 'dyn-smoke'}"
 asset:res/version = "{work / f'version-{version}'}"
 """)
         npkg("build", spec, "--key", HERE / "test.key", "--lib-dir", PROGRAMS, "--out", OUT / f"dyn-{version}.npk")
+    # A program for the whole screen: `npkg run !edit`.
+    spec = work / "edit.spec"
+    spec.write_text(f"""[package]
+name = "edit"
+version = "1.0"
+kind = "app"
+[capabilities]
+grants = ["fs"]
+[files]
+exe:bin/edit = "{ROOT / 'out/common/ports/jove/files/jove'}"
+""")
+    npkg("build", spec, "--key", HERE / "test.key", "--out", OUT / "edit-1.0.npk")
     # What must be refused: another's signature, and a byte that changed.
     pack("stranger", "1.0", "theme", [f"asset:version={work / 'version-1.0'}"], key="stranger.key")
     good = bytearray((OUT / "dyn-2.0.npk").read_bytes())
