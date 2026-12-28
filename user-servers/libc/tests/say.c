@@ -10,17 +10,57 @@
  *   say-c pad          printf among the records of libpad (native only)
  *   say-c late         the same, but the window is stdio's already
  *   say-posix starts PROGRAM [ARGUMENT]
- *                      its lines stand around those of PROGRAM */
+ *                      its lines stand around those of PROGRAM
+ *   say-posix files PROGRAM [ARGUMENT]
+ *                      PROGRAM writes into a file of this one's, after what
+ *                      stands there; then say-c reads that file */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef SAY_POSIX
+#include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define NAME "say-posix"
 extern char **environ;
+
+/* argv[0], with `in` and `out` for its streams unless they are -1. */
+static int run(char **argv, int in, int out) {
+    posix_spawn_file_actions_t to;
+    posix_spawn_file_actions_init(&to);
+    if (in >= 0)
+        posix_spawn_file_actions_adddup2(&to, in, 0);
+    if (out >= 0) {
+        posix_spawn_file_actions_adddup2(&to, out, 1);
+        posix_spawn_file_actions_adddup2(&to, out, 2);
+    }
+    pid_t pid;
+    int status = -1, err = posix_spawn(&pid, argv[0], &to, NULL, argv, environ);
+    if (err || waitpid(pid, &status, 0) != pid)
+        printf(NAME ": not started: %s\n", strerror(err));
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static int files(char **argv) {
+    static const char path[] = "/tmp/say.txt", head[] = "head\n", tail[] = "tail\n";
+    int out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    write(out, head, sizeof head - 1);
+    int first = run(argv, -1, out);
+    close(out);
+    out = open(path, O_WRONLY | O_APPEND);
+    int second = run(argv, -1, out);
+    write(out, tail, sizeof tail - 1);
+    off_t size = lseek(out, 0, SEEK_END);
+    close(out);
+    printf(NAME ": exits %d and %d, %ld bytes\n", first, second, (long)size);
+    fflush(stdout);
+    int in = open(path, O_RDONLY);
+    first = run((char *[]){"/system/binaries/say-c", "reads", NULL}, in, -1);
+    printf(NAME ": read, exit %d\n", first);
+    return unlink(path);
+}
 #else
 #include <nomad/pad.h>
 #include <nomad/padconsole.h>
@@ -117,13 +157,11 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "starts") && argc > 2) {
         printf(NAME ": before\n");
         fflush(stdout);
-        pid_t pid;
-        int status = -1, err = posix_spawn(&pid, argv[2], NULL, NULL, argv + 2, environ);
-        if (err || waitpid(pid, &status, 0) != pid)
-            printf(NAME ": not started: %s\n", strerror(err));
-        printf(NAME ": after, exit %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        printf(NAME ": after, exit %d\n", run(argv + 2, -1, -1));
         return 0;
     }
+    if (!strcmp(mode, "files") && argc > 2)
+        return files(argv + 2);
 #endif
     printf(NAME ": stdout\n");
     fflush(stdout);

@@ -1,18 +1,86 @@
 //! Native standard streams. The birth record selects console, EOF/sink,
-//! or a granted pipe. No POSIX descriptors are created.
+//! a granted pipe, or a file a POSIX program opened. No POSIX descriptors are
+//! created.
 extern crate alloc as heap;
-use self::heap::vec::Vec;
+use self::heap::{boxed::Box, vec::Vec};
 use core::{ptr::null_mut, sync::atomic::{AtomicPtr, Ordering}};
-use crate::{exec::Stdio, lock::Lock, pipe::{Error, Pipe}};
+use nomad::birth::OpenFile;
+use crate::{exec::Stdio, fs, lock::Lock, pipe::{Error, Pipe}, relay::{Relay, Sink}};
 #[derive(Clone, Debug)]
-pub enum Stream { Default, Null, Pipe(Pipe) }
+pub enum Stream { Default, Null, Pipe(Pipe), File(&'static File) }
+
+/// A file the launcher opened. srv-fs gave this program's session the same
+/// handle; it is open until the program ends.
+pub struct File {
+    opened: OpenFile,
+    /// Where the next byte goes, for all the streams of this file.
+    at: Lock<u64>,
+    children: Relay,
+}
+
+impl core::fmt::Debug for File {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.opened.fmt(f)
+    }
+}
+
+impl Sink for File {
+    fn put(&self, bytes: &[u8]) {
+        let _ = self.write(bytes);
+    }
+}
+
+impl File {
+    /// `None`: this program has no such file (its manifest asks for no `fs`).
+    fn adopt(opened: OpenFile) -> Option<&'static Self> {
+        fs::with(|c| c.call(fs::wire::FS_OP_STAT, opened.handle, 0, true)).ok()?;
+        Some(Box::leak(Box::new(Self { opened, at: Lock::new(opened.at), children: Relay::new() })))
+    }
+
+    fn read(&self, out: &mut [u8]) -> Result<usize, Error> {
+        self.at.with(|at| {
+            let n = fs::with(|c| c.read(self.opened.handle, *at, out)).map_err(|_| Error::Transport)?;
+            *at += n as u64;
+            Ok(n)
+        })
+    }
+
+    /// Writes it all: the words of two threads do not mix.
+    fn write(&self, bytes: &[u8]) -> Result<usize, Error> {
+        self.at.with(|at| {
+            let mut done = 0;
+            while done < bytes.len() {
+                let wrote = fs::with(|c| c.write(self.opened.handle, *at, &bytes[done..], self.opened.append));
+                match wrote {
+                    Ok((n @ 1.., end)) => {
+                        done += n;
+                        *at = end;
+                    }
+                    _ if done > 0 => break,
+                    _ => return Err(Error::Transport),
+                }
+            }
+            Ok(done)
+        })
+    }
+}
 impl Stream {
-    pub fn spec(&self) -> Stdio {
-        match self { Self::Default => Stdio::Default, Self::Null => Stdio::Null, Self::Pipe(p) => Stdio::Pipe(p.id()) }
+    /// What a child gets for its stream `slot`, which this stream is to be.
+    pub fn spec(&self, slot: usize) -> Stdio {
+        match self {
+            Self::Default => Stdio::Default,
+            Self::Null => Stdio::Null,
+            Self::Pipe(p) => Stdio::Pipe(p.id()),
+            Self::File(_) if slot == 0 => Stdio::Null,
+            // Two positions in one file would write over each other: a child
+            // writes through this program.
+            Self::File(file) => file.children.pipe(*file).map_or(Stdio::Default, Stdio::Pipe),
+        }
     }
     pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> {
         match self {
             Self::Pipe(p) => p.read(out),
+            Self::File(file) => file.read(out),
             Self::Null => Ok(0),
             Self::Default => Ok(crate::window::read(out)),
         }
@@ -20,6 +88,7 @@ impl Stream {
     pub fn write(&self, bytes: &[u8]) -> Result<usize, Error> {
         match self {
             Self::Pipe(p) => p.write(bytes),
+            Self::File(file) => file.write(bytes),
             Self::Null => Ok(bytes.len()),
             Self::Default => { crate::window::write(bytes); Ok(bytes.len()) }
         }
@@ -38,6 +107,14 @@ pub(crate) fn adopt(spec: [Stdio; 3]) -> Result<(), Error> {
                 adopted.push(p.clone());
                 Stream::Pipe(p)
             }
+            Stdio::File(opened) => {
+                let same = streams.iter().find(|s| matches!(s, Stream::File(f) if f.opened.handle == opened.handle));
+                match same.cloned().or_else(|| File::adopt(opened).map(Stream::File)) {
+                    Some(stream) => stream,
+                    None if slot == 0 => Stream::Null,
+                    None => Stream::Default,
+                }
+            }
         };
     }
     STDIO.with(|s| *s = streams);
@@ -47,6 +124,18 @@ pub fn get(slot: usize) -> Stream { STDIO.with(|s| s.get(slot).cloned().unwrap_o
 pub fn close(slot: usize) {
     let old = STDIO.with(|s| s.get_mut(slot).map(|s| core::mem::replace(s, Stream::Null)));
     drop(old);
+}
+
+/// The streams of a child: where it would have no place for its words, this
+/// program passes them on.
+pub(crate) fn lend(mut streams: [Stdio; 3]) -> [Stdio; 3] {
+    let mute = |s: &Stdio| matches!(s, Stdio::Default);
+    if streams[1..].iter().any(mute) {
+        if let Some(id) = crate::window::children_pipe() {
+            streams[1..].iter_mut().filter(|s| mute(s)).for_each(|s| *s = Stdio::Pipe(id));
+        }
+    }
+    streams
 }
 
 /// Where a program shows its words itself when its launcher named no place
@@ -88,7 +177,7 @@ pub fn print(slot: usize, bytes: &[u8]) -> Result<usize, Error> {
 
 /// The program ends: what it printed is shown, an unfinished line too.
 pub(crate) fn finish() {
-    crate::window::drain();
+    crate::relay::drain();
     if let Some(console) = unsafe { CONSOLE.swap(null_mut(), Ordering::AcqRel).as_ref() } {
         (console.finish)();
     }

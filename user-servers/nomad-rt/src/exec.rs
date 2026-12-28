@@ -221,7 +221,7 @@ pub fn spawn(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], 
     spawn_with_stdio(image, sidecar, args, env, cwd, [Stdio::Default; 3])
 }
 pub fn spawn_with_stdio(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], cwd: &str, streams: [Stdio; 3]) -> Result<u32, Error> {
-    let streams = crate::window::lend(streams);
+    let streams = crate::stdio::lend(streams);
     // Too large for the stack of a small thread.
     let mut blob = heap::vec![0; BIRTH_MAX];
     let n = nomad::birth::encode_with_stdio(args, env, cwd, streams, &mut blob).map_err(|e| match e {
@@ -297,7 +297,7 @@ pub fn try_wait(pid: u32) -> Result<Option<u64>, Error> {
         let r = m.call(PM_OP_WAIT, pid as u64, PM_WAIT_FLAG_NOHANG, VOID)?;
         match r.word0 { 0 => Ok(None), 1 => Ok(Some(r.word1)), _ => Err(Error::Transport) }
     })
-    .inspect(|dead| if dead.is_some() { crate::window::drain() })
+    .inspect(|dead| if dead.is_some() { crate::relay::drain() })
 }
 
 struct Wake(CapHandle);
@@ -316,7 +316,7 @@ pub fn wait(pid: u32) -> Result<u64, Error> {
         match r.word0 {
             1 => {
                 // Its words stand before what its parent says next.
-                crate::window::drain();
+                crate::relay::drain();
                 return Ok(r.word1);
             }
             0 if r.word1 == PM_WAIT_PARKED => {

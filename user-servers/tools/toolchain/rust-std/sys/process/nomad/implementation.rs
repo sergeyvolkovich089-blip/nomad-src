@@ -109,7 +109,7 @@ pub(super) fn spawn(c: &mut Command, default: Stdio, needs_stdin: bool) -> io::R
     let (errors, stderr) = stream(c.stderr.as_ref().unwrap_or(&default), 2)?;
     let pid = exec::spawn_with_stdio(image, Some(&sidecar), &args, &env,
         cwd.to_str().ok_or(io::ErrorKind::InvalidInput)?,
-        [input.spec(), output.spec(), errors.spec()]).map_err(error)?;
+        [input.spec(0), output.spec(1), errors.spec(2)]).map_err(error)?;
     drop((input, output, errors));
     Ok((Process { pid, status: None }, StdioPipes { stdin, stdout, stderr }))
 }

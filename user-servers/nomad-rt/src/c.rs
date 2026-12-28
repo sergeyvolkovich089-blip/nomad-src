@@ -294,7 +294,7 @@ pub extern "C" fn __nomad_native_stdio_close(slot: i32) {
 }
 
 /// Where a standard stream goes. 0: the launcher said nothing (the
-/// console), 1: nowhere, 2: a pipe.
+/// console), 1: nowhere, 2: a pipe, 3: a file.
 #[unsafe(no_mangle)]
 pub extern "C" fn __nomad_native_stdio_kind(slot: i32) -> i32 {
     if !(0..=2).contains(&slot) { return 1; }
@@ -302,6 +302,7 @@ pub extern "C" fn __nomad_native_stdio_kind(slot: i32) -> i32 {
         crate::stdio::Stream::Default => 0,
         crate::stdio::Stream::Null => 1,
         crate::stdio::Stream::Pipe(_) => 2,
+        crate::stdio::Stream::File(_) => 3,
     }
 }
 
@@ -362,7 +363,7 @@ pub unsafe extern "C" fn __nomad_rt_spawn(
         reader = Some(r);
         (Stream::Pipe(w.clone()), Stream::Pipe(w))
     };
-    let streams = [crate::exec::Stdio::Null, out.spec(), err.spec()];
+    let streams = [crate::exec::Stdio::Null, out.spec(1), err.spec(2)];
     match crate::exec::spawn_with_stdio(path, Some(beside), &args, &env, dir, streams) {
         Ok(child) => {
             unsafe { pid.write(child) };

@@ -638,7 +638,7 @@ fn native_birth(cwd: &str, birth: &nomad::birth::Birth) -> BirthBlob {
         let fd = fd as i32;
         let (handle, flags, kind, plane) = match stream {
             Stdio::Default => (0, crate::api::O_RDWR, 3, PLANE_CONSOLE),
-            Stdio::Null => (0, crate::api::O_RDWR, 3, PLANE_NULL),
+            Stdio::Null | Stdio::File(_) => (0, crate::api::O_RDWR, 3, PLANE_NULL),
             Stdio::Pipe(id) if fd == 0 => (id << 2 | permabi::PM_PIPE_READ, crate::api::O_RDONLY, 0, PLANE_PIPE),
             Stdio::Pipe(id) => (id << 2 | permabi::PM_PIPE_WRITE, crate::api::O_WRONLY, 0, PLANE_PIPE),
         };

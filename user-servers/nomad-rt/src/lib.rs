@@ -21,6 +21,7 @@ pub mod net;
 pub mod process;
 pub mod exec;
 pub mod pipe;
+pub mod relay;
 pub mod stdio;
 pub mod thread;
 pub mod window;

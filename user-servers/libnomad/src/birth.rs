@@ -1,16 +1,26 @@
 //! Native process launch data in ROLE_ARGV. Legacy argv/envp
 //! sections remain readable; a native context is an optional, distinct
-//! third section. Of a POSIX fd map a native program takes the pipes and
-//! the nothing its standard streams are; a file or a pty there is lost on
-//! it, and its words go where they go without a map.
+//! third section. Of a POSIX fd map a native program takes the pipes, the
+//! files and the nothing its standard streams are; a pty there is lost on
+//! it: its words go where they go without a map, and it reads nothing.
 
 pub const MAX_BLOB: usize = 64 * 1024;
 pub const CONTEXT: &[u8] = b"nomad-context-v1";
 const CWD: &[u8] = b"cwd=";
 /// A native standard stream; meaning of Default is determined by its
-/// slot (stdin EOF, stdout/stderr console). Pipe IDs are not authority.
+/// slot (the console, if the program has one). Pipe IDs are not authority.
+/// A file comes from a POSIX launcher only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stdio { Default, Null, Pipe(u64) }
+pub enum Stdio { Default, Null, Pipe(u64), File(OpenFile) }
+
+/// A handle in the program's own session with srv-fs, and the position in
+/// the file its launcher was at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenFile {
+    pub handle: u64,
+    pub at: u64,
+    pub append: bool,
+}
 
 const STREAM_KEYS: [&[u8]; 3] = [b"stdin=", b"stdout=", b"stderr="];
 
@@ -36,17 +46,29 @@ const TERMINAL_MAP: &[u8] = b"map\x000:0:2:0:1:0\x001:0:2:0:1:0\x002:0:2:0:1:0\x
 /// The first row of an fd map (libposix/src/task.rs).
 const MAP: &[u8] = b"map";
 /// The planes of an fd map's row that a native stream can be.
+const PLANE_FS: u64 = 0;
+const PLANE_CONSOLE: u64 = 1;
 const PLANE_NULL: u64 = 2;
 const PLANE_PIPE: u64 = 5;
+/// `O_APPEND` of libposix, in the row's flags.
+const APPEND: u64 = 0o2000;
+/// `FS_KIND_FILE`, the row's kind of a plain file.
+const KIND_FILE: u64 = 0;
 
 /// `fd:handle:flags:kind:plane:cursor`, if it is about a standard stream.
 fn mapped(row: &[u8]) -> Option<(usize, Stdio)> {
     let mut fields = core::str::from_utf8(row).ok()?.split(':').map(|f| f.parse::<u64>().ok());
     let mut next = || fields.next().flatten();
-    let (fd, handle, _flags, _kind, plane) = (next()?, next()?, next()?, next()?, next()?);
+    let (fd, handle, flags, kind, plane) = (next()?, next()?, next()?, next()?, next()?);
     let stream = match plane {
         PLANE_NULL => Stdio::Null,
         PLANE_PIPE if handle >> 2 != 0 => Stdio::Pipe(handle >> 2),
+        PLANE_FS if kind == KIND_FILE => {
+            Stdio::File(OpenFile { handle, at: next().unwrap_or(0), append: flags & APPEND != 0 })
+        }
+        PLANE_CONSOLE => Stdio::Default,
+        // Not the user's words instead of what the launcher named.
+        _ if fd == 0 => Stdio::Null,
         _ => Stdio::Default,
     };
     (fd < 3).then_some((fd as usize, stream))
@@ -130,6 +152,8 @@ impl<'a> Birth<'a> {
             cwd = Some(path);
         } else if tail.starts_with(MAP) && tail.get(MAP.len()) == Some(&0) {
             let (map, _) = section(tail).ok_or(Error::Invalid)?;
+            // A map names all that is open.
+            stdio[0] = Stdio::Null;
             for (slot, stream) in rows(map).skip(1).filter_map(mapped) {
                 stdio[slot] = stream;
             }
@@ -170,7 +194,7 @@ pub fn encode(argv: &[&[u8]], env: &[&[u8]], cwd: &str, out: &mut [u8]) -> Resul
 /// Encode native stream assignments in the optional context, without an
 /// fd map. Every Pipe must additionally be passed through srv-exec.
 pub fn encode_with_stdio(argv: &[&[u8]], env: &[&[u8]], cwd: &str, stdio: [Stdio; 3], out: &mut [u8]) -> Result<usize, Error> {
-    if stdio.iter().any(|s| matches!(s, Stdio::Pipe(id) if *id == 0 || *id > u64::MAX >> 8))
+    if stdio.iter().any(|s| matches!(s, Stdio::File(_)) || matches!(s, Stdio::Pipe(id) if *id == 0 || *id > u64::MAX >> 8))
         || !valid_cwd(cwd)
     {
         return Err(Error::Invalid);
@@ -184,7 +208,7 @@ pub fn encode_with_stdio(argv: &[&[u8]], env: &[&[u8]], cwd: &str, stdio: [Stdio
             put(key)?;
             match stream {
                 Stdio::Default => put(b"default")?,
-                Stdio::Null => put(b"null")?,
+                Stdio::Null | Stdio::File(_) => put(b"null")?,
                 Stdio::Pipe(id) => {
                     put(b"pipe:")?;
                     let mut hex = [0u8; 16];
@@ -279,8 +303,18 @@ mod tests {
         // As nsh and libposix write them: a console, two pipe ends, a file.
         let blob = b"p\0\0\0map\x000:0:2:0:1:0\x001:30:1:0:5:0\x002:0:2:3:2:0\x003:9:0:0:0:7\0\0";
         assert_eq!(Birth::parse(blob).unwrap().stdio(), [Stdio::Default, Stdio::Pipe(7), Stdio::Null]);
-        // A native program has no use for the rest, whatever it says.
-        assert_eq!(Birth::parse(b"p\0\0\0map\0junk\0\0").unwrap().stdio(), [Stdio::Default; 3]);
+        // One file on two streams, at the end and at byte 7; a directory, a
+        // pty and what is closed are nothing to read.
+        let log = Stdio::File(OpenFile { handle: 9, at: 7, append: true });
+        let blob = b"p\0\0\0map\x000:3:0:0:0:0\x001:9:1025:0:0:7\x002:9:1025:0:0:7\0\0";
+        let input = Stdio::File(OpenFile { handle: 3, at: 0, append: false });
+        assert_eq!(Birth::parse(blob).unwrap().stdio(), [input, log, log]);
+        for row in [&b"0:3:0:1:0:0"[..], b"0:12:2:2:9:0", b"junk", b"0:3:0:0"] {
+            let blob = [b"p\0\0\0map\0", row, b"\0\0"].concat();
+            assert_eq!(Birth::parse(&blob).unwrap().stdio(), [Stdio::Null, Stdio::Default, Stdio::Default]);
+        }
+        let mut out = [0; 64];
+        assert_eq!(encode_with_stdio(&[b"p"], &[], "/", [log; 3], &mut out), Err(Error::Invalid));
     }
     #[test]
     fn malformed_context_and_bounds() {

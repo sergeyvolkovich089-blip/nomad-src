@@ -179,7 +179,7 @@ rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--b
 
 # What programs print, seen from the shell (profile `output`).
 [program.say-c]
-grants = []
+grants = ["fs"]
 parts = [{ flavor = "utility", sources = [
     "libc/tests/say.c", "native/libpad/src/pad.c", "native/libpad/src/wire.c", "native/libpad/src/draw.c",
     "native/libpad/src/console.c", "native/libnomad-c/src/nm.c", "native/libgfx/src/gfx.c", "native/libgfx/src/font8x16.c",
