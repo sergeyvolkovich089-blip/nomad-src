@@ -124,7 +124,7 @@ pub const PAD_ALIGN_RIGHT: u64 = 1;
 pub const PAD_OK: u64 = 0;
 /// The opcode is not one this provider speaks.
 pub const PAD_E_BAD_OPCODE: u64 = 1;
-/// The session is already open, or closed for good.
+/// The session is closed for good.
 pub const PAD_E_BUSY: u64 = 2;
 /// The provider could not allocate the ring.
 pub const PAD_E_NO_MEMORY: u64 = 3;
@@ -133,7 +133,9 @@ pub const PAD_E_VERSION: u64 = 4;
 // Opcodes: stable, never renumbered.
 
 /// Open the session: the provider allocates the ring frame (order
-/// RING_ORDER, stamped) and grants it.
+/// RING_ORDER, stamped) and grants it. A second OPEN is the program's
+/// next image (`execve`): what the first one left unfinished ends, and
+/// the ring starts anew.
 pub const PAD_OP_OPEN: u64 = 1;
 /// The client published records (NOTIFY: no reply).
 pub const PAD_OP_EVENT_KICK: u64 = 2;
@@ -328,7 +330,9 @@ pub mod msg {
     use super::*;
 
     /// Open the session: the provider allocates the ring frame (order
-    /// RING_ORDER, stamped) and grants it.
+    /// RING_ORDER, stamped) and grants it. A second OPEN is the program's
+    /// next image (`execve`): what the first one left unfinished ends, and
+    /// the ring starts anew.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct OpenRequest {
         pub tag: u64,

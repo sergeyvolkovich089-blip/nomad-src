@@ -383,3 +383,13 @@ void pad_reader_finish(struct pad_ring *r, struct pad_reader *rd, struct pad *ou
     rd->asking = false;
     __atomic_store_n(word32(r, HDR_CLOSED), 1, __ATOMIC_RELEASE);
 }
+
+void pad_ring_restart(struct pad_ring *r, struct pad_reader *rd, struct pad *out, size_t frame_bytes) {
+    /* A client that goes on writing does not keep the console here. */
+    for (int i = 0; i < 64 && !rd->broken && pad_wire_take(r, rd, out, 256) > 0; i++) {}
+    if (!rd->broken)
+        pad_reader_finish(r, rd, out);
+    memset_explicit(r->base + NM_PAD_ANSWER_OFFSET, 0, NM_PAD_ANSWER_MAX);
+    pad_ring_stamp(r, frame_bytes);
+    pad_reader_init(rd, rd->max_rows);
+}

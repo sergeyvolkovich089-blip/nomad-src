@@ -435,6 +435,9 @@ pub struct Native {
     pub children: fn() -> Option<u64>,
     /// Waits until what the children wrote is shown.
     pub drain: fn(),
+    /// Runs the launch of `execve`, which gets the window's door for the
+    /// next image, and answers whether it succeeded.
+    pub hand_over: fn(&mut dyn FnMut(Option<nomad::cap::CapHandle>) -> bool),
     /// Reads what the user types in the window; `None` — not yet. Without
     /// a window that is the end.
     pub read: fn(&mut [u8]) -> Option<usize>,

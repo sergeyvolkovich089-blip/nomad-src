@@ -117,6 +117,7 @@ fn posix_birth(tranche: &nomad::tranche::Tranche<'_>, tranche_va: u64) -> i32 {
         print: nomad_rt::window::write,
         children: nomad_rt::window::children_pipe,
         drain: nomad_rt::relay::drain,
+        hand_over: nomad_rt::window::hand_over,
         read: nomad_rt::window::try_read,
         ready: nomad_rt::window::ready,
         rings: nomad_rt::window::ring,

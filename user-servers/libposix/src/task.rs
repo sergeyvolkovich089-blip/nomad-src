@@ -962,6 +962,10 @@ pub trait TaskPlane {
     /// Unmaps the pipe and drops the references (both ends gone here).
     fn pipe_forget(&mut self, _pipe: &SharedPipe) {}
 
+    /// The next launch does not happen: what was handed on for it (pipes,
+    /// files, sockets, words) is not for the one after it.
+    fn launch_dropped(&mut self) {}
+
     /// PM v12: the next launch hands the child a copy of this FS handle
     /// under the same number in its own session. `ENOSYS` — an old
     /// manager: the child shares the session (the DUP alias word).
@@ -1059,6 +1063,8 @@ pub struct FakeTaskPlane {
     pub sock_passes: Vec<u64>,
     /// The `FILE_PASS` ledger.
     pub file_passes: Vec<u64>,
+    /// Every launch is refused.
+    pub refuses: bool,
 }
 
 impl FakeTaskPlane {
@@ -1094,6 +1100,7 @@ impl FakeTaskPlane {
             memfd_passes: Vec::new(),
             sock_passes: Vec::new(),
             file_passes: Vec::new(),
+            refuses: false,
         }
     }
 
@@ -1187,7 +1194,17 @@ impl TaskPlane for FakeTaskPlane {
         Ok(())
     }
 
+    fn launch_dropped(&mut self) {
+        self.passes.clear();
+        self.memfd_passes.clear();
+        self.sock_passes.clear();
+        self.file_passes.clear();
+    }
+
     fn spawn(&mut self, req: &SpawnRequest) -> Result<u64, Errno> {
+        if self.refuses {
+            return Err(Errno::NoEnt);
+        }
         let pid = self.next_slot;
         self.next_slot += 1;
         self.spawned.push((pid, None));

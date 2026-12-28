@@ -2718,6 +2718,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             Err(e) => {
                 self.close_child_handles(&aliases);
+                self.planes.task().launch_dropped();
                 Err(e)
             }
         }
@@ -2842,6 +2843,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             for row in extra.iter().filter(|r| r.plane == crate::task::PLANE_FS) {
                 let _ = self.vfs.close(row.handle);
             }
+            self.planes.task().launch_dropped();
         }
         map
     }
@@ -3289,6 +3291,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 // opens made for the image that never launched close
                 // now (the inherited handles stay the caller's own).
                 self.close_child_handles(&opened);
+                self.planes.task().launch_dropped();
                 Err(e)
             }
         }

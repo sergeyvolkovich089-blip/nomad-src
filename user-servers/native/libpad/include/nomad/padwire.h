@@ -96,6 +96,10 @@ bool pad_ring_room_claim(struct pad_ring *r);
  * ring is marked closed. */
 void pad_reader_finish(struct pad_ring *r, struct pad_reader *rd, struct pad *out);
 
+/* The program behind the ring is replaced: shows what it left, and stamps
+ * the ring for the next one. */
+void pad_ring_restart(struct pad_ring *r, struct pad_reader *rd, struct pad *out, size_t frame_bytes);
+
 /* Internal to libpad: the wire backend's record emitters. */
 void pad__wire_text(struct pad *p, enum pad_style style, const char *line, size_t n);
 void pad__wire_table(struct pad *p, const struct pad_table *t);

@@ -11,6 +11,8 @@
  *   say-c late         the same, but the window is stdio's already
  *   say-posix starts PROGRAM [ARGUMENT]
  *                      its lines stand around those of PROGRAM
+ *   say-posix becomes PROGRAM [ARGUMENT]
+ *                      execve, after one that fails
  *   say-posix files PROGRAM [ARGUMENT]
  *                      PROGRAM writes into a file of this one's, after what
  *                      stands there; then say-c reads that file */
@@ -18,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef SAY_POSIX
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
@@ -159,6 +162,14 @@ int main(int argc, char **argv) {
         fflush(stdout);
         printf(NAME ": after, exit %d\n", run(argv + 2, -1, -1));
         return 0;
+    }
+    if (!strcmp(mode, "becomes") && argc > 2) {
+        execve("/no/such/program", argv + 2, environ);
+        printf(NAME ": still here: %s\n" NAME ": no end", strerror(errno));
+        fflush(stdout);
+        execve(argv[2], argv + 2, environ);
+        printf(NAME ": not started: %s\n", strerror(errno));
+        return 1;
     }
     if (!strcmp(mode, "files") && argc > 2)
         return files(argv + 2);

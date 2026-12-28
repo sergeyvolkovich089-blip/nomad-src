@@ -23,10 +23,12 @@ enum Place {
 
 struct Out {
     place: Place,
+    /// The program's next image has the window ([`hand_over`]).
+    left: bool,
     line: Line,
 }
 
-static OUT: Lock<Out> = Lock::new(Out { place: Place::Unknown, line: Line::new() });
+static OUT: Lock<Out> = Lock::new(Out { place: Place::Unknown, left: false, line: Line::new() });
 
 impl Out {
     fn place(&mut self) -> &Place {
@@ -39,6 +41,9 @@ impl Out {
 
     fn write(&mut self, bytes: &[u8]) -> bool {
         self.place();
+        if self.left {
+            return false;
+        }
         match &self.place {
             Place::Own(window) => self.line.feed(bytes, |line| text(window, line)),
             Place::Client(client) => self.line.feed(bytes, |line| client(line.as_ptr(), line.len())),
@@ -74,6 +79,20 @@ pub fn window() -> Option<&'static Window> {
         Place::Own(window) => Some(unsafe { &*core::ptr::from_ref(window) }),
         _ => None,
     })
+}
+
+/// Replaces the program (`execve`). `launch` gets the window's door for the
+/// next image and says whether that one runs now; until then nobody prints.
+pub fn hand_over(launch: &mut dyn FnMut(Option<CapHandle>) -> bool) {
+    crate::relay::drain();
+    OUT.with(|out| {
+        out.finish();
+        let door = match out.place() {
+            Place::Own(window) => Some(window.door()),
+            _ => None,
+        };
+        out.left = launch(door);
+    });
 }
 
 /// Writes records that stay together, after what was printed before them.
@@ -136,7 +155,7 @@ static IN: Lock<In> = Lock::new(In {
 fn question(kind: u64, prompt: Option<&[u8]>) -> bool {
     OUT.with(|out| {
         out.place();
-        let Out { place: Place::Own(window), line } = out else { return false };
+        let Out { place: Place::Own(window), left: false, line } = out else { return false };
         let mut unfinished = [0; QUESTION_MAX];
         let prompt = match prompt {
             Some(prompt) => {

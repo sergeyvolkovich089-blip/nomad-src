@@ -90,7 +90,8 @@ impl Pipe {
 
     /// Adopt the exact, launcher-conveyed endpoint. A pipe ID in the
     /// context alone conveys no authority. Reuse an existing local
-    /// mapping and end if stdout/stderr refer to the same pipe.
+    /// mapping and end if stdout/stderr refer to the same pipe. A POSIX
+    /// launcher may hand on the other end too.
     pub(crate) fn adopt(id: u64, read: bool, previous: &[Self]) -> Result<Self, Error> {
         let direction = if read { w::PM_PIPE_READ } else { w::PM_PIPE_WRITE };
         if let Some(p) = previous.iter().find(|p| p.id() == id && p.0.direction == direction) {
@@ -98,10 +99,9 @@ impl Pipe {
         }
         let t = crate::tranche().ok_or(Error::Transport)?;
         let mut raw = [None; 3];
-        for e in t.all(pipeabi::PIPE_ROLE_FD_CAP).filter(|e| e.aux >> 8 == id) {
-            if e.badge & direction == 0 { return Err(Error::Invalid); }
+        for e in t.all(pipeabi::PIPE_ROLE_FD_CAP).filter(|e| e.aux >> 8 == id && e.badge & direction != 0) {
             let slot = raw.get_mut((e.aux & 0xff) as usize).ok_or(Error::Invalid)?;
-            if slot.replace(CapHandle(e.handle as usize)).is_some() { return Err(Error::Invalid); }
+            slot.get_or_insert(CapHandle(e.handle as usize));
         }
         let [Some(frame), Some(data), Some(room)] = raw else { return Err(Error::Invalid); };
         let map = if let Some(p) = previous.iter().find(|p| p.id() == id) {

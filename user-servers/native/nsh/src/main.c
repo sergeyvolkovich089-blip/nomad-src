@@ -277,6 +277,8 @@ static int64_t launch(const char *path, const char *blob, size_t blob_len, bool 
         (void)nomad_cap_destroy(proc);
     result = status == PM_OK ? (int64_t)out[0] : status < 0 ? -1 : -status;
 done:
+    if (result < 0) /* what was sent for it is not for the next launch */
+        (void)nm_pm_call(&S.pm, NM_PM_OP_ARGV_RESET, 0, 0, out);
     if (sidecar != image)
         nm_fs_close(&S.fs, sidecar);
     nm_fs_close(&S.fs, image);

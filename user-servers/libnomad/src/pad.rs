@@ -37,7 +37,8 @@ fn after(ms: usize) -> usize {
 }
 
 /// The session with the console. It lasts as long as the program: the
-/// console gives a program one, and takes no second OPEN.
+/// console gives a program one, and a second OPEN takes it over
+/// ([`Window::door`]).
 pub struct Window {
     door: CapHandle,
     /// Our reply channel, where the console says "room" and "answered".
@@ -195,6 +196,12 @@ impl Window {
     pub fn ring(&self, other: Option<(CapHandle, usize)>) -> bool {
         let (handle, badge) = other.unwrap_or((self.bell, 1));
         ok(ipc::ipc_channel_notify(self.reply, CapKind::Owned, handle, CapKind::Owned, badge)).is_some()
+    }
+
+    /// The console's door, for the program's next image (`execve`): its OPEN
+    /// ends this window.
+    pub fn door(&self) -> CapHandle {
+        self.door
     }
 
     /// A place on the console for a program this one starts: the sender for

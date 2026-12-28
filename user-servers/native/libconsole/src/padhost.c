@@ -59,10 +59,12 @@ struct lw_padhost *lw_padhost_create(uint64_t badge, uint64_t ring_va) {
 }
 
 int64_t lw_padhost_sender(const struct lw_padhost *h) {
-    return nomad_cap_mint(h->door, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, h->badge);
+    /* MINT: `execve` hands a copy on, and keeps its own if it fails. */
+    return nomad_cap_mint(h->door, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER | NOMAD_RIGHT_MINT,
+                          h->badge);
 }
 
-static bool open_client(struct lw_padhost *h, uint64_t reply, uint64_t version) {
+static bool open_client(struct lw_padhost *h, struct pad *out, uint64_t reply, uint64_t version) {
     nomad_cap_info_t info;
     if (nomad_cap_info(reply, NOMAD_CAP_REF, &info, sizeof info) < 0 || info.object_type != NOMAD_KOBJ_CHANNEL ||
         !(info.rights_kind & NOMAD_RIGHT_WRITE))
@@ -71,9 +73,16 @@ static bool open_client(struct lw_padhost *h, uint64_t reply, uint64_t version) 
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_PAD_E_VERSION);
         return false;
     }
-    if (h->opened || h->closed) {
+    if (h->closed) {
         (void)nomad_ipc_try_send(reply, NOMAD_CAP_REF, NM_PAD_E_BUSY);
         return false;
+    }
+    if (h->opened) {
+        /* The program's next image. */
+        pad_ring_restart(&h->ring, &h->rd, out, RING_BYTES);
+        (void)nomad_cap_destroy(h->reply);
+        h->opened = false;
+        h->reply = 0;
     }
     int64_t ring = nomad_cap_mint(h->frame, NOMAD_CAP_OWNED,
                                   NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE | NOMAD_RIGHT_MAP | NOMAD_RIGHT_TRANSFER, 0);
@@ -113,7 +122,7 @@ void lw_padhost_service(struct lw_padhost *h, struct pad *out) {
         if (word < 0)
             break;
         if (badge == h->badge) {
-            if (((uint64_t)word & 255) == NM_PAD_OP_OPEN && cap[0] == 1 && open_client(h, cap[1], (uint64_t)word >> 8))
+            if (((uint64_t)word & 255) == NM_PAD_OP_OPEN && cap[0] == 1 && open_client(h, out, cap[1], (uint64_t)word >> 8))
                 cap[0] = 0; /* the reply ref is the session's now */
             if (word == (int64_t)NM_PAD_OP_CLOSE && cap[0] == 0)
                 h->closed = true;

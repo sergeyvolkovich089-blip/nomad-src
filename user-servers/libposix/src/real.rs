@@ -2108,7 +2108,7 @@ impl RealTask {
     /// Send the startup blob, image and sidecar handles, and the purse
     /// to `LAUNCH` and return the new pid.
     fn do_spawn(&mut self, req: &crate::task::SpawnRequest, terminal: Option<(CapHandle, u64)>) -> Result<u64, Errno> {
-        self.do_spawn_inner(req, terminal, None)
+        self.do_spawn_inner(req, terminal, None, None)
     }
 
     fn do_spawn_inner(
@@ -2116,12 +2116,18 @@ impl RealTask {
         req: &crate::task::SpawnRequest,
         terminal: Option<(CapHandle, u64)>,
         respawn_pid: Option<u64>,
+        // The shell's window goes to the next image (`execve`) alone.
+        window: Option<CapHandle>,
     ) -> Result<u64, Errno> {
         // The controlling terminal goes on unless the child starts a
         // session of its own (it may pass it on in turn: MINT).
         let minted = terminal.is_none();
         let terminal = terminal.or_else(|| {
-            let door = self.terminal?;
+            let (door, opcode) = match (self.terminal, window) {
+                (Some(door), _) => (door, permabi::PM_OP_LAUNCH_TERMINAL),
+                (None, Some(door)) => (door, permabi::PM_OP_LAUNCH_PAD),
+                (None, None) => return None,
+            };
             if matches!(req.group, crate::task::SpawnGroup::NewSession) {
                 return None;
             }
@@ -2131,7 +2137,7 @@ impl RealTask {
                 Rights::WRITE.union(Rights::TRANSFER).union(Rights::MINT),
                 0,
             ) {
-                SysResult::Ok(h) => Some((CapHandle(h), permabi::PM_OP_LAUNCH_TERMINAL)),
+                SysResult::Ok(h) => Some((CapHandle(h), opcode)),
                 SysResult::Err(_) => None,
             }
         });
@@ -2232,7 +2238,15 @@ impl RealTask {
     /// stream the replacement's blob, launch — `Ok(())` = the caller
     /// may exit (the server suppresses the relay's own death word).
     fn do_respawn(&mut self, pid: u64, req: &crate::task::SpawnRequest) -> Result<(), Errno> {
-        self.do_spawn_inner(req, None, Some(pid)).map(|_| ())
+        let Some(native) = crate::stdio::native() else {
+            return self.do_spawn_inner(req, None, Some(pid), None).map(|_| ());
+        };
+        let mut launched = Err(Errno::NoSys);
+        (native.hand_over)(&mut |window| {
+            launched = self.do_spawn_inner(req, None, Some(pid), window).map(|_| ());
+            launched.is_ok()
+        });
+        launched
     }
 
     /// One `WAIT` poll: `Ok(Some((pid, death_word)))` when reaped,
@@ -2524,6 +2538,10 @@ impl crate::task::TaskPlane for RealTask {
 
     fn pipe_forget(&mut self, pipe: &crate::task::SharedPipe) {
         pipes::unmap(pipe);
+    }
+
+    fn launch_dropped(&mut self) {
+        let _ = self.pm_word(permabi::PM_OP_ARGV_RESET, 0, 0);
     }
 
     fn file_pass(&mut self, handle: u64) -> Result<(), Errno> {

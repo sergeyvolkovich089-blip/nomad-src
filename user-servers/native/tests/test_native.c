@@ -285,6 +285,23 @@ static void test_pad_wire(void) {
     CHECK(p.closed && pad_close(&p) == 0);
     free(mem);
 
+    /* The program's next image: what the first one left is shown, its
+     * question goes, and the ring is new. */
+    mem = wt_open(&w, &p, NM_PAD_DATA_OFFSET + 4096, &b, 100);
+    pad_text(&p, PAD_NORMAL, "before");
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_ASK, NM_PAD_ASK_SECRET, "who? ", 5, &kick) == PAD_PUT_OK);
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_TEXT, 0, "last", 4, &kick) == PAD_PUT_OK);
+    pad_ring_restart(&w.cring, &w.rd, &w.out, NM_PAD_DATA_OFFSET + 4096);
+    CHECK_STR(b.s, "before\nlast\n");
+    CHECK(!w.rd.asking && !w.rd.secret && !w.rd.broken && w.rd.max_rows > 0);
+    struct pad_ring next = {.base = w.cring.base};
+    CHECK(pad_ring_check(&next, NM_PAD_DATA_OFFSET + 4096) == 0);
+    sink_of(&b);
+    CHECK(pad_ring_put(&next, NM_PAD_KIND_TEXT, 0, "after", 5, &kick) == PAD_PUT_OK && kick);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 1);
+    CHECK_STR(b.s, "after\n");
+    free(mem);
+
     /* Malformed records end the session. */
     struct {
         unsigned kind, arg;

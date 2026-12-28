@@ -125,7 +125,7 @@ const ALIGN_RIGHT: u64 = 1;
 status OK = 0;
 /// The opcode is not one this provider speaks.
 status E_BAD_OPCODE = 1;
-/// The session is already open, or closed for good.
+/// The session is closed for good.
 status E_BUSY = 2;
 /// The provider could not allocate the ring.
 status E_NO_MEMORY = 3;
@@ -174,7 +174,9 @@ struct Record size 8 {
 }
 
 /// Open the session: the provider allocates the ring frame (order
-/// RING_ORDER, stamped) and grants it.
+/// RING_ORDER, stamped) and grants it. A second OPEN is the program's
+/// next image (`execve`): what the first one left unfinished ends, and
+/// the ring starts anew.
 op OPEN = 1 {
     request {
         a version: u64;
