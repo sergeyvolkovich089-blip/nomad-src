@@ -559,10 +559,15 @@ impl<K: KernelSeam> FsServer<K> {
         if fs::is_media_opcode(req.opcode) {
             return self.serve_media(inv, req, now_ms);
         }
+        if fs::is_install_opcode(req.opcode) {
+            let reply = self.serve_install(inv, &req, now_ms).unwrap_or_else(|status| Reply::err(req.tag, status));
+            self.refresh_routes();
+            return reply;
+        }
 
         // A utility's media badge is never a file session — not even
         // through the policy's auto-registration below.
-        if fs::is_media_user_brand(brand) {
+        if fs::is_media_user_brand(brand) || fs::is_installer_brand(brand) {
             return Reply::err(req.tag, fs::FS_E_PERM);
         }
 
@@ -815,6 +820,42 @@ impl<K: KernelSeam> FsServer<K> {
         reply
     }
 
+    /// The installer's plane (v16, `crate::install`).
+    fn serve_install(&mut self, inv: &Invocation, req: &fs::Request, now_ms: u64) -> Result<Reply, u64> {
+        if !fs::is_installer_brand(inv.brand) {
+            return Err(fs::FS_E_PERM);
+        }
+        if inv.resume_cap == VOID_CAP {
+            return Err(FS_E_BAD_OPCODE);
+        }
+        let (id, frame) = (req.handle, req.frame_cap);
+        let framed = req.opcode != fs::FS_OP_INSTALLED;
+        let absent = |cap: u64| cap == VOID_CAP || cap == 0;
+        if framed == absent(frame) || inv.caps[1..].iter().any(|&cap| !absent(cap)) {
+            return Err(FS_E_BOUNDS);
+        }
+        let (r0, r1) = match req.opcode {
+            fs::FS_OP_DISKS => {
+                let room = self.kernel.map_frame(frame, true).map_err(|_| FS_E_IO)?;
+                let count = room.bytes().len() / fs::DiskRow::LEN;
+                self.kernel.unmap(&room).map_err(|_| FS_E_IO)?;
+                let (rows, next) = self.media.disks(&self.vfs, id, count);
+                let rows = rows.into_iter();
+                (self.fill_rows(frame, fs::DiskRow::LEN, rows, |row, out| row.encode_into(out).is_some())? as u64, next)
+            }
+            fs::FS_OP_INSTALL => {
+                let place = self.frame_record(frame, fs::InstallFrame::decode)?;
+                let (boot, root) = self.media.install(&mut self.vfs, inv.brand, id, req.offset, &place, now_ms)?;
+                (boot.into(), root.into())
+            }
+            _ => {
+                self.media.installed(&mut self.vfs, inv.brand, id)?;
+                (0, 0)
+            }
+        };
+        Ok(Reply::ok(req.tag, r0, r1))
+    }
+
     /// The history plane (v14): the core decides, this moves the frames.
     fn serve_history(&mut self, brand: u64, req: &fs::Request, now_ms: u64) -> Result<(u64, u64), u64> {
         let (handle, word) = (req.handle, req.offset);
@@ -960,8 +1001,8 @@ impl<K: KernelSeam> FsServer<K> {
                 if absent(inv.caps[0]) || absent(inv.caps[1]) {
                     return Reply::err(tag, FS_E_BOUNDS);
                 }
-                let name = match self.frame_name(inv.caps[1]) {
-                    Ok(name) => name,
+                let (name, model) = match self.frame_medium(inv.caps[1]) {
+                    Ok(label) => label,
                     Err(status) => return Reply::err(tag, status),
                 };
                 if fs::is_fixed_media(id) {
@@ -984,7 +1025,10 @@ impl<K: KernelSeam> FsServer<K> {
                     return Reply::err(tag, fs::FS_E_UNSUPPORTED);
                 };
                 match self.media.arrive(&mut self.vfs, id, &name, req.offset, |slot| connect(inv.caps[0], slot)) {
-                    Ok(mount) => return Reply::ok(tag, id, mount.err().unwrap_or(fs::FS_OK)),
+                    Ok(mount) => {
+                        self.media.describe(id, model);
+                        return Reply::ok(tag, id, mount.err().unwrap_or(fs::FS_OK));
+                    }
                     Err(status) => Err(status),
                 }
             }
@@ -1495,6 +1539,18 @@ impl<K: KernelSeam> FsServer<K> {
         let name = fs::decode_name(view.bytes()).map(String::from);
         let _ = self.kernel.unmap(&view);
         name.ok_or(FS_E_BAD_PATH)
+    }
+
+    /// A medium's label: `name NUL`, then the maker's name of the disk,
+    /// `model NUL`, which older providers leave out.
+    fn frame_medium(&mut self, frame: u64) -> Result<(String, String), u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let bytes = view.bytes();
+        let name = fs::decode_name(bytes).map(String::from);
+        let model = name.as_ref().and_then(|name| nul_str(&bytes[name.len() + 1..]));
+        let model = model.filter(|text| !text.chars().any(char::is_control)).map(|text| String::from(text.trim()));
+        let _ = self.kernel.unmap(&view);
+        Ok((name.ok_or(FS_E_BAD_PATH)?, model.unwrap_or_default()))
     }
 
     /// Maps a frame and decodes its two NUL-terminated components —

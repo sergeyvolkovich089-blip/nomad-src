@@ -2,8 +2,8 @@
  * change the schema and run `cargo run -p nidl`. */
 /*
  * SRV.FS, the file server. This schema covers the statuses, the media
- * plane (opcodes 180 to 198), the history plane (212 to 219) and their
- * frame records. The file plane's opcodes 1 to 178 are still declared by
+ * plane (opcodes 180 to 198), the history plane (212 to 219), the
+ * installer's plane (220 to 222) and their frame records. The file plane's opcodes 1 to 178 are still declared by
  * hand in `abi/fs` and move here next; SERVER-IPC.md describes them
  * meanwhile.
  *
@@ -19,7 +19,7 @@
  * v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
  * `abi/fs`; statuses 21-22), v13 the scoped clones (SCOPE_READ 210,
  * SCOPE_FULL 211, by hand there too), v14 the history plane at 212+,
- * v15 the locks of one handle (by hand).
+ * v15 the locks of one handle (by hand), v16 the installer's plane at 220+.
  * An older server answers a newer opcode with E_BAD_OPCODE; there is
  * no other negotiation.
  */
@@ -32,7 +32,7 @@
 extern "C" {
 #endif
 
-#define NM_FS_VERSION UINT64_C(15)
+#define NM_FS_VERSION UINT64_C(16)
 /*
  * The badge of the storage supervisor's FS sender: only it may use
  * the whole media plane.
@@ -47,6 +47,14 @@ extern "C" {
  * session: every file-plane word refuses E_PERM.
  */
 #define NM_FS_MEDIA_USER_TAG UINT64_C(0x6d66) /* tag("fm") */
+/*
+ * The top 16 bits of an installer's badge (`tag << 48 | pid`, minted by
+ * the process manager for programs whose manifest grants `install`). The
+ * installer's plane is this badge's alone, not the storage supervisor's
+ * either: a driver that brings disks must not divide another driver's.
+ * Like `fm` it is no file session.
+ */
+#define NM_FS_INSTALL_USER_TAG UINT64_C(0x6966) /* tag("fi") */
 /*
  * FSCK levels: the structure check, the same with every page's CRC,
  * and the allocator reconciliation on top.
@@ -81,6 +89,47 @@ extern "C" {
  * Partitions one PARTITION request may lay out.
  */
 #define NM_FS_PART_MAX UINT64_C(0x10)
+/*
+ * DiskRow.kind: the disk itself, a partition of it, unused space.
+ */
+#define NM_FS_DISK_WHOLE UINT64_C(0x0)
+#define NM_FS_DISK_PART UINT64_C(0x1)
+#define NM_FS_DISK_FREE UINT64_C(0x2)
+/*
+ * DiskRow.flags bits. DISK_READ_ONLY: the device refuses writes.
+ * DISK_BUILT_IN: it came without MEDIA_WHOLE. DISK_IN_USE: the running
+ * system's own (its root volume, the medium it was started from), no place
+ * for another. DISK_TABLE: there is a partition table. DISK_DIVIDES: a
+ * sound GPT, so a place inside it can be had; other disks are taken whole.
+ * DISK_MOUNTED: a partition whose volume is mounted.
+ */
+#define NM_FS_DISK_READ_ONLY UINT64_C(0x1)
+#define NM_FS_DISK_BUILT_IN UINT64_C(0x2)
+#define NM_FS_DISK_IN_USE UINT64_C(0x4)
+#define NM_FS_DISK_TABLE UINT64_C(0x8)
+#define NM_FS_DISK_DIVIDES UINT64_C(0x10)
+#define NM_FS_DISK_MOUNTED UINT64_C(0x20)
+/*
+ * DiskRow.content: what the start of a partition says it holds; 0 when
+ * nothing is recognized. HLFS and the FAT family use the FORMAT words.
+ */
+#define NM_FS_CONTENT_NTFS UINT64_C(0x5346544e) /* tag("NTFS") */
+#define NM_FS_CONTENT_BITLOCKER UINT64_C(0x4b434f4c544942) /* tag("BITLOCK") */
+#define NM_FS_CONTENT_EXT UINT64_C(0x545845) /* tag("EXT") */
+#define NM_FS_CONTENT_BTRFS UINT64_C(0x5346525442) /* tag("BTRFS") */
+#define NM_FS_CONTENT_XFS UINT64_C(0x534658) /* tag("XFS") */
+#define NM_FS_CONTENT_LUKS UINT64_C(0x534b554c) /* tag("LUKS") */
+#define NM_FS_CONTENT_LVM UINT64_C(0x4d564c) /* tag("LVM") */
+#define NM_FS_CONTENT_SWAP UINT64_C(0x50415753) /* tag("SWAP") */
+/*
+ * INSTALL's flags. INSTALL_WHOLE: the disk gets a new table, and all that
+ * was on it is gone.
+ */
+#define NM_FS_INSTALL_WHOLE UINT64_C(0x1)
+/*
+ * Partitions one INSTALL may replace.
+ */
+#define NM_FS_REPLACE_MAX UINT64_C(0x10)
 /*
  * VersionRow.flags bits. VERSION_KEPT: it stays until somebody lets it
  * go. VERSION_PRESENT: what the file holds now, the last row.
@@ -301,6 +350,28 @@ extern "C" {
  * session's to see. Remove right.
  */
 #define NM_FS_OP_REMOVE_TREE UINT64_C(219)
+/*
+ * The disks with their partitions and unused space, as many rows as the
+ * frame holds. A disk comes first, its parts follow by position.
+ */
+#define NM_FS_OP_DISKS UINT64_C(220)
+/*
+ * Make a place for a system: remove the partitions named, lay out a boot
+ * partition (FAT) and a root volume (HLFS), format and mount both. All is
+ * checked before the first write; no sector outside the place and the
+ * partition table changes. Until INSTALLED these two volumes are the only
+ * ones of the disk that can be written, whatever the disk is. An INSTALL
+ * takes the place of an unfinished one, unless its files are still open
+ * (E_BUSY). E_READ_ONLY: the running system's disk or a device that
+ * refuses writes. E_NOT_FOUND: the disk has changed since it was listed.
+ */
+#define NM_FS_OP_INSTALL UINT64_C(221)
+/*
+ * The installation is complete: everything on the disk, both volumes
+ * unmounted, the disk as protected as before. Only for the badge that
+ * began it.
+ */
+#define NM_FS_OP_INSTALLED UINT64_C(222)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_fs_known_opcode(uint64_t opcode) {
@@ -321,6 +392,9 @@ static inline bool nm_fs_known_opcode(uint64_t opcode) {
     case NM_FS_OP_PURGE:
     case NM_FS_OP_HISTORY:
     case NM_FS_OP_REMOVE_TREE:
+    case NM_FS_OP_DISKS:
+    case NM_FS_OP_INSTALL:
+    case NM_FS_OP_INSTALLED:
         return true;
     default:
         return false;
@@ -859,6 +933,263 @@ static inline bool nm_fs_place_frame_decode(struct nm_fs_place_frame *v, const u
 }
 
 /*
+ * A disk, or a part of one, as an installer shows it.
+ * Wire layout, little-endian, 192 bytes at most; bytes no field covers are zero:
+ * [0..8] media_id
+ * [8..16] start
+ * [16..24] bytes
+ * [24..32] content
+ * [32..36] kind
+ * [36..40] flags
+ * [40..44] partition
+ * [44..48] sector
+ * [48..64] guid
+ * [64..80] type_guid
+ * [80..128] name
+ * [128..192] volume
+ */
+#define NM_FS_DISK_ROW_LEN 192u
+struct nm_fs_disk_row {
+    uint64_t media_id;
+    /*
+     * Bytes from the start of the disk.
+     */
+    uint64_t start;
+    uint64_t bytes;
+    /*
+     * CONTENT_* or FORMAT_*; 0 unknown.
+     */
+    uint64_t content;
+    /*
+     * DISK_WHOLE, DISK_PART or DISK_FREE.
+     */
+    uint32_t kind;
+    /*
+     * DISK_* bits.
+     */
+    uint32_t flags;
+    /*
+     * The table slot plus one of a partition, else 0.
+     */
+    uint32_t partition;
+    uint32_t sector;
+    /*
+     * The disk's GUID or the partition's own; zero without a GPT.
+     */
+    uint8_t guid[16];
+    /*
+     * The partition's type; for MBR the code in byte 0.
+     */
+    uint8_t type_guid[16];
+    /*
+     * The disk's model (its volume name when it has none), or the
+     * partition's name. NUL-padded UTF-8, cut to fit.
+     */
+    uint8_t name[48];
+    /*
+     * The volume's name in the file tree (`sata0a.2`), NUL-padded.
+     */
+    uint8_t volume[64];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_disk_row_encoded_len(const struct nm_fs_disk_row *v) {
+    (void)v;
+    return NM_FS_DISK_ROW_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_disk_row_encode(const struct nm_fs_disk_row *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_disk_row_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_put_le(out + 0, (uint64_t)v->media_id, 8);
+    nm_put_le(out + 8, (uint64_t)v->start, 8);
+    nm_put_le(out + 16, (uint64_t)v->bytes, 8);
+    nm_put_le(out + 24, (uint64_t)v->content, 8);
+    nm_put_le(out + 32, (uint64_t)v->kind, 4);
+    nm_put_le(out + 36, (uint64_t)v->flags, 4);
+    nm_put_le(out + 40, (uint64_t)v->partition, 4);
+    nm_put_le(out + 44, (uint64_t)v->sector, 4);
+    nm_copy(out + 48, v->guid, 16);
+    nm_copy(out + 64, v->type_guid, 16);
+    nm_copy(out + 80, v->name, 48);
+    nm_copy(out + 128, v->volume, 64);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_disk_row_decode(struct nm_fs_disk_row *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 8) return false;
+    v->media_id = (uint64_t)nm_get_le(in + 0, 8);
+    if (len < 16) return false;
+    v->start = (uint64_t)nm_get_le(in + 8, 8);
+    if (len < 24) return false;
+    v->bytes = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 32) return false;
+    v->content = (uint64_t)nm_get_le(in + 24, 8);
+    if (len < 36) return false;
+    v->kind = (uint32_t)nm_get_le(in + 32, 4);
+    if (len < 40) return false;
+    v->flags = (uint32_t)nm_get_le(in + 36, 4);
+    if (len < 44) return false;
+    v->partition = (uint32_t)nm_get_le(in + 40, 4);
+    if (len < 48) return false;
+    v->sector = (uint32_t)nm_get_le(in + 44, 4);
+    if (len < 64) return false;
+    nm_copy(v->guid, in + 48, 16);
+    if (len < 80) return false;
+    nm_copy(v->type_guid, in + 64, 16);
+    if (len < 128) return false;
+    nm_copy(v->name, in + 80, 48);
+    if (len < 192) return false;
+    nm_copy(v->volume, in + 128, 64);
+    return true;
+}
+
+/*
+ * A partition the installer means to replace, as it saw it.
+ * Wire layout, little-endian, 32 bytes at most; bytes no field covers are zero:
+ * [0..16] guid
+ * [16..24] start
+ * [24..32] bytes
+ */
+#define NM_FS_REPLACED_PART_LEN 32u
+struct nm_fs_replaced_part {
+    uint8_t guid[16];
+    uint64_t start;
+    uint64_t bytes;
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_replaced_part_encoded_len(const struct nm_fs_replaced_part *v) {
+    (void)v;
+    return NM_FS_REPLACED_PART_LEN;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_replaced_part_encode(const struct nm_fs_replaced_part *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_replaced_part_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_copy(out + 0, v->guid, 16);
+    nm_put_le(out + 16, (uint64_t)v->start, 8);
+    nm_put_le(out + 24, (uint64_t)v->bytes, 8);
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_replaced_part_decode(struct nm_fs_replaced_part *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 16) return false;
+    nm_copy(v->guid, in + 0, 16);
+    if (len < 24) return false;
+    v->start = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 32) return false;
+    v->bytes = (uint64_t)nm_get_le(in + 24, 8);
+    return true;
+}
+
+/*
+ * The INSTALL request record.
+ * Wire layout, little-endian, 640 bytes at most; bytes no field covers are zero:
+ * [0..16] disk
+ * [16..24] start
+ * [24..32] bytes
+ * [32..40] boot_bytes
+ * [40..56] boot_guid
+ * [56..72] root_guid
+ * [72..88] new_disk
+ * [88..92] count
+ * [96..608] replaced
+ */
+#define NM_FS_INSTALL_FRAME_LEN 640u
+struct nm_fs_install_frame {
+    /*
+     * The disk's GUID as listed, zero when it had none.
+     */
+    uint8_t disk[16];
+    /*
+     * The place: bytes from the start of the disk. With INSTALL_WHOLE the
+     * whole disk as listed.
+     */
+    uint64_t start;
+    uint64_t bytes;
+    /*
+     * The boot partition's size; the root volume takes the rest.
+     */
+    uint64_t boot_bytes;
+    /*
+     * New GUIDs, nobody's yet: of the boot partition, of the root volume's
+     * (its volume UUID too), and with INSTALL_WHOLE of the disk.
+     */
+    uint8_t boot_guid[16];
+    uint8_t root_guid[16];
+    uint8_t new_disk[16];
+    uint32_t count;
+    /*
+     * The partitions inside the place. Each must still be what it was, and
+     * no other may touch the place.
+     * The first `count` entries are used (0 at least).
+     */
+    struct nm_fs_replaced_part replaced[16];
+};
+
+/* The bytes `v` encodes to; 0 when a count is out of range. */
+static inline size_t nm_fs_install_frame_encoded_len(const struct nm_fs_install_frame *v) {
+    if (v->count < 0u || v->count > 16u) return 0;
+    return 96 + (size_t)v->count * 32;
+}
+
+/* Writes the encoding to `out`; returns its length, 0 if it does not fit. */
+static inline size_t nm_fs_install_frame_encode(const struct nm_fs_install_frame *v, uint8_t *out, size_t cap) {
+    size_t len = nm_fs_install_frame_encoded_len(v);
+    if (len == 0 || cap < len) return 0;
+    nm_zero(out, len);
+    nm_copy(out + 0, v->disk, 16);
+    nm_put_le(out + 16, (uint64_t)v->start, 8);
+    nm_put_le(out + 24, (uint64_t)v->bytes, 8);
+    nm_put_le(out + 32, (uint64_t)v->boot_bytes, 8);
+    nm_copy(out + 40, v->boot_guid, 16);
+    nm_copy(out + 56, v->root_guid, 16);
+    nm_copy(out + 72, v->new_disk, 16);
+    nm_put_le(out + 88, (uint64_t)v->count, 4);
+    for (size_t i = 0; i < (size_t)v->count; i++) {
+        if (!nm_fs_replaced_part_encode(&v->replaced[i], out + 96 + i * 32, 32)) return 0;
+    }
+    return len;
+}
+
+/* Reads an encoding; false when `len` is short or a count is out of range. */
+static inline bool nm_fs_install_frame_decode(struct nm_fs_install_frame *v, const uint8_t *in, size_t len) {
+    nm_zero(v, sizeof *v);
+    if (len < 16) return false;
+    nm_copy(v->disk, in + 0, 16);
+    if (len < 24) return false;
+    v->start = (uint64_t)nm_get_le(in + 16, 8);
+    if (len < 32) return false;
+    v->bytes = (uint64_t)nm_get_le(in + 24, 8);
+    if (len < 40) return false;
+    v->boot_bytes = (uint64_t)nm_get_le(in + 32, 8);
+    if (len < 56) return false;
+    nm_copy(v->boot_guid, in + 40, 16);
+    if (len < 72) return false;
+    nm_copy(v->root_guid, in + 56, 16);
+    if (len < 88) return false;
+    nm_copy(v->new_disk, in + 72, 16);
+    if (len < 92) return false;
+    v->count = (uint32_t)nm_get_le(in + 88, 4);
+    if (v->count < 0u || v->count > 16u) return false;
+    for (size_t i = 0; i < (size_t)v->count; i++) {
+        size_t at = 96 + i * 32;
+        if (len < at + 32) return false;
+        if (!nm_fs_replaced_part_decode(&v->replaced[i], in + at, 32)) return false;
+    }
+    return true;
+}
+
+/*
  * Register a medium the supervisor found. Also accepted as NOTIFY,
  * so a USB driver can keep serving GIO while FS probes the medium.
  */
@@ -875,7 +1206,8 @@ struct nm_fs_media_arrive_request {
      */
     uint64_t gio;
     /*
-     * `name NUL`, read-only.
+     * `name NUL model NUL`, read-only. The model (what the maker
+     * calls the disk) is for people and may be missing.
      * A frame capability.
      */
     uint64_t name;
@@ -1804,6 +2136,193 @@ static inline void nm_fs_remove_tree_reply_encode(const struct nm_fs_remove_tree
 }
 
 static inline void nm_fs_remove_tree_reply_decode(struct nm_fs_remove_tree_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * The disks with their partitions and unused space, as many rows as the
+ * frame holds. A disk comes first, its parts follow by position.
+ */
+struct nm_fs_disks_request {
+    uint64_t tag;
+    /*
+     * `next` of the page before; 0 begins.
+     */
+    uint64_t cursor;
+    /*
+     * A frame capability carrying DiskRow.
+     */
+    uint64_t out;
+};
+
+static inline void nm_fs_disks_request_encode(const struct nm_fs_disks_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_DISKS;
+    data[1] = m->tag;
+    data[2] = m->cursor;
+    data[3] = 0;
+    caps[0] = m->out;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_disks_request_decode(struct nm_fs_disks_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_DISKS) return false;
+    m->tag = data[1];
+    m->cursor = data[2];
+    m->out = caps[0];
+    return true;
+}
+
+struct nm_fs_disks_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t rows;
+    /*
+     * 0 when this was the last.
+     */
+    uint64_t next;
+};
+
+static inline void nm_fs_disks_reply_encode(const struct nm_fs_disks_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->rows;
+    data[3] = m->next;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_disks_reply_decode(struct nm_fs_disks_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->rows = data[2];
+    m->next = data[3];
+    (void)caps;
+}
+
+/*
+ * Make a place for a system: remove the partitions named, lay out a boot
+ * partition (FAT) and a root volume (HLFS), format and mount both. All is
+ * checked before the first write; no sector outside the place and the
+ * partition table changes. Until INSTALLED these two volumes are the only
+ * ones of the disk that can be written, whatever the disk is. An INSTALL
+ * takes the place of an unfinished one, unless its files are still open
+ * (E_BUSY). E_READ_ONLY: the running system's disk or a device that
+ * refuses writes. E_NOT_FOUND: the disk has changed since it was listed.
+ */
+struct nm_fs_install_request {
+    uint64_t tag;
+    uint64_t media_id;
+    /*
+     * INSTALL_WHOLE or 0.
+     */
+    uint64_t flags;
+    /*
+     * A frame capability carrying InstallFrame.
+     */
+    uint64_t frame;
+};
+
+static inline void nm_fs_install_request_encode(const struct nm_fs_install_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_INSTALL;
+    data[1] = m->tag;
+    data[2] = m->media_id;
+    data[3] = m->flags;
+    caps[0] = m->frame;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_install_request_decode(struct nm_fs_install_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_INSTALL) return false;
+    m->tag = data[1];
+    m->media_id = data[2];
+    m->flags = data[3];
+    m->frame = caps[0];
+    return true;
+}
+
+struct nm_fs_install_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * The partition numbers, as in DiskRow.partition.
+     */
+    uint64_t boot;
+    uint64_t root;
+};
+
+static inline void nm_fs_install_reply_encode(const struct nm_fs_install_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->boot;
+    data[3] = m->root;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_install_reply_decode(struct nm_fs_install_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->boot = data[2];
+    m->root = data[3];
+    (void)caps;
+}
+
+/*
+ * The installation is complete: everything on the disk, both volumes
+ * unmounted, the disk as protected as before. Only for the badge that
+ * began it.
+ */
+struct nm_fs_installed_request {
+    uint64_t tag;
+    uint64_t media_id;
+};
+
+static inline void nm_fs_installed_request_encode(const struct nm_fs_installed_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_FS_OP_INSTALLED;
+    data[1] = m->tag;
+    data[2] = m->media_id;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_fs_installed_request_decode(struct nm_fs_installed_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_FS_OP_INSTALLED) return false;
+    m->tag = data[1];
+    m->media_id = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_fs_installed_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_fs_installed_reply_encode(const struct nm_fs_installed_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_fs_installed_reply_decode(struct nm_fs_installed_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

@@ -687,6 +687,11 @@ impl Vfs {
         self.pivot.is_none() && guid.is_some() && guid == self.root_volume
     }
 
+    /// Whether this is the root volume's GUID, wherever that volume is.
+    pub(crate) fn is_root_guid(&self, guid: &[u8; 16]) -> bool {
+        self.root_volume.as_ref() == Some(guid)
+    }
+
     /// The backend serving `//`, if the pivot happened.
     pub fn root_backend(&self) -> Option<usize> {
         self.pivot

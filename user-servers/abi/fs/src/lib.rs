@@ -743,7 +743,17 @@ pub const FS_LINE_SYNC: u64 = 0xF6;
 /// Media opcodes. Generated in `proto.rs`, listed here for the
 /// dispatcher: every one of them needs the `FS_MEDIA_BRAND` badge.
 pub const fn is_media_opcode(opcode: u64) -> bool {
-    ops::known(opcode) && !is_history_opcode(opcode)
+    ops::known(opcode) && !is_history_opcode(opcode) && !is_install_opcode(opcode)
+}
+
+/// The installer's plane (v16): only the [`is_installer_brand`] badges.
+pub const fn is_install_opcode(opcode: u64) -> bool {
+    matches!(opcode, FS_OP_DISKS | FS_OP_INSTALL | FS_OP_INSTALLED)
+}
+
+/// An installer's badge: `fi` in the top 16 bits, the pid below.
+pub const fn is_installer_brand(brand: u64) -> bool {
+    brand >> 48 == FS_INSTALL_USER_TAG
 }
 
 /// The history plane (v14, HLFS 0.6), generated too: file words, under the

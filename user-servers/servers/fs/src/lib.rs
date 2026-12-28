@@ -89,6 +89,9 @@ pub mod heap;
 pub mod hlfs_backend;
 pub mod lanes;
 pub mod locks;
+pub mod install;
+#[cfg(test)]
+mod install_tests;
 pub mod media;
 pub mod mounts;
 pub mod namespace;

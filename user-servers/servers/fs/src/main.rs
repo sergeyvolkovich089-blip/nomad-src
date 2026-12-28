@@ -356,6 +356,11 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         Err(err) => boot_fail(&err, 4),
     }
     let mut media = Media::default();
+    match load_boot_disk(&mut kernel, br.config) {
+        Ok(Some(disk)) => media.set_started_from(disk),
+        Ok(None) => {}
+        Err(err) => boot_fail(&err, 4),
+    }
     let mut providers = alloc::vec![("root", 0), ("ramfs", 1)];
     let mut vol_mounted = false;
     // Before any other disk: the root is taken once this one is mounted.
@@ -763,6 +768,24 @@ fn load_root_volume(kernel: &mut RealKernel, config: Option<(u64, u64)>) -> Resu
     })();
     kernel.unmap(&view).map_err(|_| String::from("cannot unmap config"))?;
     result
+}
+
+/// `fs.boot.disk`: the GUID of the disk this system was started from, when
+/// its root volume is not on it.
+fn load_boot_disk(kernel: &mut RealKernel, config: Option<(u64, u64)>) -> Result<Option<[u8; 16]>, String> {
+    use boot_protocol::{VarError, var_id, vars::VarWindow};
+
+    let Some((cap, _)) = config else { return Ok(None) };
+    let view = kernel.map_frame(cap, false).map_err(|_| String::from("cannot map config"))?;
+    let disk = VarWindow::open(view.bytes()).and_then(|window| {
+        window.str_var(var_id("fs.boot.disk")).map(srv_fs::media::parse_guid)
+    });
+    kernel.unmap(&view).map_err(|_| String::from("cannot unmap config"))?;
+    match disk {
+        Ok(Some(disk)) => Ok(Some(disk)),
+        Err(VarError::NotFound) => Ok(None),
+        _ => Err(String::from("invalid fs.boot.disk")),
+    }
 }
 
 fn load_sessions(

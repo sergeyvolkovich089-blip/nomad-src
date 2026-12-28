@@ -1,6 +1,6 @@
 /// SRV.FS, the file server. This schema covers the statuses, the media
-/// plane (opcodes 180 to 198), the history plane (212 to 219) and their
-/// frame records. The file plane's opcodes 1 to 178 are still declared by
+/// plane (opcodes 180 to 198), the history plane (212 to 219), the
+/// installer's plane (220 to 222) and their frame records. The file plane's opcodes 1 to 178 are still declared by
 /// hand in `abi/fs` and move here next; SERVER-IPC.md describes them
 /// meanwhile.
 ///
@@ -16,10 +16,10 @@
 /// v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
 /// `abi/fs`; statuses 21-22), v13 the scoped clones (SCOPE_READ 210,
 /// SCOPE_FULL 211, by hand there too), v14 the history plane at 212+,
-/// v15 the locks of one handle (by hand).
+/// v15 the locks of one handle (by hand), v16 the installer's plane at 220+.
 /// An older server answers a newer opcode with E_BAD_OPCODE; there is
 /// no other negotiation.
-protocol fs version 15;
+protocol fs version 16;
 prefix FS;
 out rust "abi/fs/src/proto.rs";
 out c "include/nomad/proto/fs.h";
@@ -34,6 +34,12 @@ const MEDIA_BRAND: u64 = tag("fsmd");
 /// MEDIA_REMOVE, PARTITION, MEDIA_EJECT or MEDIA_MOUNT. It is no file
 /// session: every file-plane word refuses E_PERM.
 const MEDIA_USER_TAG: u64 = tag("fm");
+/// The top 16 bits of an installer's badge (`tag << 48 | pid`, minted by
+/// the process manager for programs whose manifest grants `install`). The
+/// installer's plane is this badge's alone, not the storage supervisor's
+/// either: a driver that brings disks must not divide another driver's.
+/// Like `fm` it is no file session.
+const INSTALL_USER_TAG: u64 = tag("fi");
 /// FSCK levels: the structure check, the same with every page's CRC,
 /// and the allocator reconciliation on top.
 const FSCK_STRUCTURE: u64 = 0;
@@ -56,6 +62,38 @@ const TABLE_GPT: u64 = tag("GPT");
 const TABLE_MBR: u64 = tag("MBR");
 /// Partitions one PARTITION request may lay out.
 const PART_MAX: usize = 16;
+
+/// DiskRow.kind: the disk itself, a partition of it, unused space.
+const DISK_WHOLE: u64 = 0;
+const DISK_PART: u64 = 1;
+const DISK_FREE: u64 = 2;
+/// DiskRow.flags bits. DISK_READ_ONLY: the device refuses writes.
+/// DISK_BUILT_IN: it came without MEDIA_WHOLE. DISK_IN_USE: the running
+/// system's own (its root volume, the medium it was started from), no place
+/// for another. DISK_TABLE: there is a partition table. DISK_DIVIDES: a
+/// sound GPT, so a place inside it can be had; other disks are taken whole.
+/// DISK_MOUNTED: a partition whose volume is mounted.
+const DISK_READ_ONLY: u64 = 1;
+const DISK_BUILT_IN: u64 = 2;
+const DISK_IN_USE: u64 = 4;
+const DISK_TABLE: u64 = 8;
+const DISK_DIVIDES: u64 = 16;
+const DISK_MOUNTED: u64 = 32;
+/// DiskRow.content: what the start of a partition says it holds; 0 when
+/// nothing is recognized. HLFS and the FAT family use the FORMAT words.
+const CONTENT_NTFS: u64 = tag("NTFS");
+const CONTENT_BITLOCKER: u64 = tag("BITLOCK");
+const CONTENT_EXT: u64 = tag("EXT");
+const CONTENT_BTRFS: u64 = tag("BTRFS");
+const CONTENT_XFS: u64 = tag("XFS");
+const CONTENT_LUKS: u64 = tag("LUKS");
+const CONTENT_LVM: u64 = tag("LVM");
+const CONTENT_SWAP: u64 = tag("SWAP");
+/// INSTALL's flags. INSTALL_WHOLE: the disk gets a new table, and all that
+/// was on it is gone.
+const INSTALL_WHOLE: u64 = 1;
+/// Partitions one INSTALL may replace.
+const REPLACE_MAX: usize = 16;
 
 /// VersionRow.flags bits. VERSION_KEPT: it stays until somebody lets it
 /// go. VERSION_PRESENT: what the file holds now, the last row.
@@ -170,7 +208,8 @@ op MEDIA_ARRIVE = 180 {
         b flags: u64;
         /// The provider's GIO connect endpoint; FS keeps it on success.
         cap0 gio: cap;
-        /// `name NUL`, read-only.
+        /// `name NUL model NUL`, read-only. The model (what the maker
+        /// calls the disk) is for people and may be missing.
         cap1 name: frame;
     }
     reply {
@@ -460,6 +499,108 @@ op HISTORY = 218 {
 op REMOVE_TREE = 219 {
     request {
         a handle: u64;
+    }
+    reply {
+    }
+}
+
+/// A disk, or a part of one, as an installer shows it.
+struct DiskRow size 192 {
+    @0 media_id: u64;
+    /// Bytes from the start of the disk.
+    @8 start: u64;
+    @16 bytes: u64;
+    /// CONTENT_* or FORMAT_*; 0 unknown.
+    @24 content: u64;
+    /// DISK_WHOLE, DISK_PART or DISK_FREE.
+    @32 kind: u32;
+    /// DISK_* bits.
+    @36 flags: u32;
+    /// The table slot plus one of a partition, else 0.
+    @40 partition: u32;
+    @44 sector: u32;
+    /// The disk's GUID or the partition's own; zero without a GPT.
+    @48 guid: [u8; 16];
+    /// The partition's type; for MBR the code in byte 0.
+    @64 type_guid: [u8; 16];
+    /// The disk's model (its volume name when it has none), or the
+    /// partition's name. NUL-padded UTF-8, cut to fit.
+    @80 name: [u8; 48];
+    /// The volume's name in the file tree (`sata0a.2`), NUL-padded.
+    @128 volume: [u8; 64];
+}
+
+/// The disks with their partitions and unused space, as many rows as the
+/// frame holds. A disk comes first, its parts follow by position.
+op DISKS = 220 {
+    request {
+        /// `next` of the page before; 0 begins.
+        a cursor: u64;
+        cap0 out: frame<DiskRow>;
+    }
+    reply {
+        r0 rows: u64;
+        /// 0 when this was the last.
+        r1 next: u64;
+    }
+}
+
+/// A partition the installer means to replace, as it saw it.
+struct ReplacedPart size 32 {
+    @0 guid: [u8; 16];
+    @16 start: u64;
+    @24 bytes: u64;
+}
+
+/// The INSTALL request record.
+struct InstallFrame size 640 {
+    /// The disk's GUID as listed, zero when it had none.
+    @0 disk: [u8; 16];
+    /// The place: bytes from the start of the disk. With INSTALL_WHOLE the
+    /// whole disk as listed.
+    @16 start: u64;
+    @24 bytes: u64;
+    /// The boot partition's size; the root volume takes the rest.
+    @32 boot_bytes: u64;
+    /// New GUIDs, nobody's yet: of the boot partition, of the root volume's
+    /// (its volume UUID too), and with INSTALL_WHOLE of the disk.
+    @40 boot_guid: [u8; 16];
+    @56 root_guid: [u8; 16];
+    @72 new_disk: [u8; 16];
+    @88 count: u32;
+    /// The partitions inside the place. Each must still be what it was, and
+    /// no other may touch the place.
+    @96 replaced: [ReplacedPart; 16] count count;
+}
+
+/// Make a place for a system: remove the partitions named, lay out a boot
+/// partition (FAT) and a root volume (HLFS), format and mount both. All is
+/// checked before the first write; no sector outside the place and the
+/// partition table changes. Until INSTALLED these two volumes are the only
+/// ones of the disk that can be written, whatever the disk is. An INSTALL
+/// takes the place of an unfinished one, unless its files are still open
+/// (E_BUSY). E_READ_ONLY: the running system's disk or a device that
+/// refuses writes. E_NOT_FOUND: the disk has changed since it was listed.
+op INSTALL = 221 {
+    request {
+        a media_id: u64;
+        /// INSTALL_WHOLE or 0.
+        b flags: u64;
+        cap0 frame: frame<InstallFrame>;
+    }
+    reply {
+        /// The partition numbers, as in DiskRow.partition.
+        r0 boot: u64;
+        r1 root: u64;
+    }
+}
+
+/// The installation is complete: everything on the disk, both volumes
+/// unmounted, the disk as protected as before. Only for the badge that
+/// began it.
+op INSTALLED = 222 {
+    request {
+        a media_id: u64;
     }
     reply {
     }

@@ -198,7 +198,11 @@ impl Slice {
     /// The same window, open to writes: the one partition of a protected
     /// medium the system owns ([`crate::media`]).
     pub(crate) fn unprotected(self) -> Self {
-        Self { read_only: false, ..self }
+        self.with_read_only(false)
+    }
+
+    pub(crate) fn with_read_only(self, read_only: bool) -> Self {
+        Self { read_only, ..self }
     }
 
     pub fn disk(&self) -> &SharedDisk {
