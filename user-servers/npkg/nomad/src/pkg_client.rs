@@ -44,6 +44,8 @@ impl std::fmt::Display for PkgError {
                 PKG_E_NEEDED => "other packages need it",
                 PKG_E_BUSY => "programs are being replaced at this moment",
                 PKG_E_CANCELLED => "cancelled",
+                PKG_E_NO_STORE => "the disk with the packages is not there yet",
+                PKG_E_BAD_STORE => "the database of the packages is damaged",
                 other => return write!(f, "srv-pkg: status {other}"),
             },
         };

@@ -10,7 +10,7 @@ use npkg_format::archive::{ArchiveFile, FileKind, PackageArchive, PackageKind, P
 use npkg_format::elf::build_test_elf;
 use npkg_format::manifest::{Manifest, RIGHT_FS, sign_sidecar};
 use npkg_format::{ALG_ED25519, sha256};
-use npkg_store::{FsError, MemFs, Phase, StoreEngine};
+use npkg_store::{FsError, MemFs, Phase, StoreEngine, StoreState};
 use npkg_trust::{Anchor, LocalTrustOracle, pubkey_of_seed, purpose};
 
 use super::*;
@@ -148,12 +148,15 @@ impl Bench {
         let progress = Arc::new(Progress::default());
         let mut engine = StoreEngine::new(disk.clone(), oracle.clone());
         engine.recover().unwrap();
-        let store = StoreReader::new(disk.clone(), oracle, engine.state().clone());
+        let store = StoreReader::new(disk.clone(), oracle, StoreState::default());
+        lane.0.borrow_mut().1.push_back(Outcome::opened(Ok(engine.state().clone())));
         let ring = || RINGS.with(|n| n.set(n.get() + 1));
         let worker = Worker::new(engine, files.clone(), progress.clone(), ring);
         let mut io = Io::default();
         io.frames.insert(FRAME, Vec::new());
-        Self { front: PkgServer::new(store, io, lane.clone(), progress, EPOCH), worker, lane, files, disk }
+        let mut front = PkgServer::new(store, io, lane.clone(), progress, EPOCH);
+        front.on_worker();
+        Self { front, worker, lane, files, disk }
     }
 
     fn ask_to(&mut self, badge: u64, op: u64, [a, b]: [u64; 2], cap: u64, to: Option<u32>) -> Option<[u64; 3]> {
@@ -526,5 +529,32 @@ fn the_protocol_and_the_engine_count_phases_alike() {
     ] {
         assert_eq!(phase as u64, number);
         assert_eq!(Phase::from_u8(phase as u8), phase);
+    }
+}
+
+#[test]
+fn until_the_volume_is_there_nobody_waits_and_nobody_is_lied_to() {
+    for (opened, status) in [
+        (Ok(StoreState::default()), PKG_OK),
+        (Err(StoreError::CorruptState("state.db".into())), PKG_E_BAD_STORE),
+    ] {
+        let mut b = Bench::new();
+        b.front.closed = PKG_E_NO_STORE;
+        // Who waits for the store may say so at once.
+        assert_eq!(b.ask_to(VIEWER, PKG_OP_WATCH, [0, 0], NOTIFY, None).unwrap()[0], PKG_OK);
+        assert_eq!(b.ask_to(ADMIN, PKG_OP_ATTACH_FS, [0, 0], FS, None).unwrap()[0], PKG_OK);
+        assert_eq!(b.page(VIEWER, PKG_OP_LIST, 0, 0, "").0, PKG_E_NO_STORE);
+        for op in [PKG_OP_TXN_BEGIN, PKG_OP_GC, PKG_OP_AUDIT, PKG_OP_JOB_LIST] {
+            assert_eq!(b.ask(ADMIN, op, 0, 0)[0], PKG_E_NO_STORE);
+        }
+        assert_eq!(b.ask_to(VIEWER, PKG_OP_JOB_WAIT, [1, 0], VOID_CAP, Some(5)).unwrap()[0], PKG_E_NO_STORE);
+        b.front.on_keys_event();
+        assert!(b.lane.0.borrow().0.is_none(), "there is nothing to look at yet");
+
+        b.lane.0.borrow_mut().1.push_back(Outcome::opened(opened));
+        b.front.on_worker();
+        assert_eq!(b.front.io.words, [event_word(PKG_EVENT_STORE, 0)]);
+        assert_eq!(b.page(VIEWER, PKG_OP_LIST, 0, 0, "").0, status);
+        assert_eq!(b.ask(ADMIN, PKG_OP_TXN_BEGIN, 0, 0)[0], status);
     }
 }

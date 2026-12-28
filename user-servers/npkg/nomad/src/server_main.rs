@@ -8,18 +8,21 @@
 //! is one session behind one lock, where the front would wait for the worker's
 //! disk, and it knows no forks.
 //!
+//! The packages are on the root volume, and that may come long after us (a USB
+//! disk). The worker waits for it, the front answers from the first moment.
+//!
 //! | tranche role | authority |
 //! |---|---|
 //! | `ROLE_SELF_AS`, `ROLE_POOL` | own address space, heap and rings |
 //! | `ROLE_DOORBELL` | the service channel |
 //! | `ROLE_DOOR_MINT` | the senders the worker and `srv-keys` ring |
-//! | `ROLE_SERVICE` `fses`, `keys` | the store's files, the verdicts |
+//! | `ROLE_SERVICE` `fspk`, `keys` | the one session that may write in `/apps`, the verdicts |
 //!
 //! In the boot plan its priority must be 100, that of std's threads: the heap's
 //! lock is one that yields, and between two priorities it would yield for ever.
 //!
-//! Exit codes: 1 tranche, 2 a missing service, 3 a refused connection, 4 the
-//! store does not open, 5 the loop ended.
+//! Exit codes: 1 tranche, 2 a missing service, 3 a refused connection, 5 the
+//! loop ended.
 
 #![feature(nomad_ext, rustc_private)]
 
@@ -27,7 +30,9 @@ use std::process::exit;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
+use npkg_format::APPS_ROOT;
 use npkg_nomad::fs_client::FsClient;
 use npkg_nomad::handler::{KEYS_LINE, PkgHandler, WORKER_LINE};
 use npkg_nomad::keys_client::KeysClient;
@@ -41,7 +46,7 @@ use npkg_nomad::real::{
     PageConn, service,
 };
 use npkg_server::{Lane, Order, Outcome, PkgServer, Progress, Worker};
-use npkg_store::{StoreEngine, StoreReader, StoreState};
+use npkg_store::{PkgFs, StoreEngine, StoreReader, StoreState};
 
 fn fail(msg: &str, code: i32) -> ! {
     eprintln!("srv-pkg: {msg}");
@@ -76,6 +81,26 @@ fn ring() {
     }
 }
 
+/// Hands the front an outcome. The ring for this one must arrive; the front
+/// never waits for us, so it can be waited for.
+fn hand_over(outcomes: &Sender<Outcome>, outcome: Outcome) -> bool {
+    let sent = outcomes.send(outcome).is_ok();
+    if let Some(bell) = BELL.get() {
+        let _ = ipc::ipc_send(*bell, CapKind::Ref, irq_word(WORKER_LINE));
+    }
+    sent
+}
+
+/// Until there is `/apps`. The volume brings the folder: before it is the root
+/// nobody can make one, so no store ever begins in the wrong place.
+fn wait_for_volume(fs: &NomadFs) {
+    let mut pause = Duration::from_millis(50);
+    while !fs.is_dir(APPS_ROOT) {
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+}
+
 /// The senders this server was started with.
 #[derive(Clone, Copy)]
 struct Doors {
@@ -84,23 +109,17 @@ struct Doors {
     keys: u64,
 }
 
-/// The second thread: the only writer of the store. `opened` hears first what
-/// state it is in.
-fn work(
-    doors: Doors,
-    progress: Arc<Progress>,
-    opened: Sender<Result<StoreState, String>>,
-    orders: Receiver<Order>,
-    outcomes: Sender<Outcome>,
-) {
+/// The second thread: the only writer of the store.
+fn work(doors: Doors, progress: Arc<Progress>, orders: Receiver<Order>, outcomes: Sender<Outcome>) {
     let own = doors.own;
     let (Some(fs), Some(keys)) =
         (PageConn::open(doors.fs, own, LANE_WORKER_FS), PageConn::open(doors.keys, own, LANE_WORKER_KEYS))
     else {
-        let _ = opened.send(Err("no connection for the worker".into()));
-        return;
+        fail("no connection for the worker", 3)
     };
-    let mut engine = StoreEngine::new(FsClient::new(fs), KeysClient::new(keys));
+    let fs = FsClient::new(fs);
+    wait_for_volume(&fs);
+    let mut engine = StoreEngine::new(fs, KeysClient::new(keys));
     // The one to finish what a power cut left.
     let state = engine.recover().map(|report| {
         for path in report.rebuilt.iter().chain(&report.removed) {
@@ -111,20 +130,18 @@ fn work(
         }
         engine.state().clone()
     });
+    match &state {
+        Ok(state) => println!("srv-pkg: {} packages", state.store.len()),
+        Err(e) => println!("srv-pkg: the store does not open: {e}"),
+    }
     let usable = state.is_ok();
-    let _ = opened.send(state.map_err(|e| e.to_string()));
-    if !usable {
+    if !hand_over(&outcomes, Outcome::opened(state)) || !usable {
         return;
     }
     let mut worker: Worker<NomadFs, NomadKeys, _> = Worker::new(engine, NomadWorkerIo { own }, progress, ring);
     for order in orders {
-        if outcomes.send(worker.run(order)).is_err() {
+        if !hand_over(&outcomes, worker.run(order)) {
             return;
-        }
-        // This one must arrive. The front never waits for us, so it can be
-        // waited for.
-        if let Some(bell) = BELL.get() {
-            let _ = ipc::ipc_send(*bell, CapKind::Ref, irq_word(WORKER_LINE));
         }
     }
 }
@@ -145,7 +162,7 @@ fn main() {
     else {
         fail("tranche incomplete", 1)
     };
-    let Some(fs) = service(&t, fsabi::FS_SERVICE_BRAND) else { fail("no fs service", 2) };
+    let Some(fs) = service(&t, fsabi::FS_PKG_BRAND) else { fail("no fs service", 2) };
     let Some(keys) = service(&t, keysabi::KEYS_SERVICE_BRAND) else { fail("no keys service", 2) };
     match cap_mint(handle_of(mint.handle), kind_of(mint.handle), Rights::WRITE, 0) {
         SysResult::Ok(bell) => BELL.get_or_init(|| CapHandle(bell)),
@@ -155,14 +172,8 @@ fn main() {
     let progress = Arc::new(Progress::default());
     let (orders, inbox) = mpsc::channel();
     let (outbox, outcomes) = mpsc::channel();
-    let (opened, state) = mpsc::channel();
     let (doors, shared) = (Doors { own, fs, keys }, progress.clone());
-    thread::spawn(move || work(doors, shared, opened, inbox, outbox));
-    let state = match state.recv() {
-        Ok(Ok(state)) => state,
-        Ok(Err(e)) => fail(&format!("store: {e}"), 4),
-        Err(_) => fail("the worker is gone", 4),
-    };
+    thread::spawn(move || work(doors, shared, inbox, outbox));
 
     let Some(front_fs) = PageConn::open(fs, own, LANE_FS) else { fail("srv-fs refused", 3) };
     let Some(front_keys) = PageConn::open(keys, own, LANE_KEYS).map(KeysClient::new) else {
@@ -173,7 +184,7 @@ fn main() {
     if !watch_keys(&front_keys, mint.handle) {
         println!("srv-pkg: no keys watch, REVOKED events are off");
     }
-    let store = StoreReader::new(FsClient::new(front_fs), front_keys, state);
+    let store = StoreReader::new(FsClient::new(front_fs), front_keys, StoreState::default());
     // Another number in every life of the server.
     let epoch = match time::time_boot() {
         SysResult::Ok(ticks) => (ticks >> 20) as u32,

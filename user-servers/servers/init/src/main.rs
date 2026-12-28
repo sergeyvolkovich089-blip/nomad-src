@@ -1004,6 +1004,20 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 aux: 0,
             });
         }
+        BootRole::SrvPkg => {
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            push(&mut grants, &mut n, service_grant(fs_door, fs::FS_PKG_BRAND, 0));
+            // Without SRV.Keys nobody could say whose a package is.
+            let keys_door = door_of(world, BootRole::SrvKeys)?;
+            push(&mut grants, &mut n, service_grant(keys_door, keysabi::KEYS_SERVICE_BRAND, 0));
+            // The senders its worker and SRV.Keys wake it with.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
+        }
         BootRole::SrvExec => {
             // The application loader: the applications' group (the
             // children's `AS_CREATE` authority — the loader mints the

@@ -14,6 +14,10 @@
 //!   INSPECT and a transaction with TXN_FLAG_TEST), and everybody's JOB_STATUS;
 //! - `ADMIN_TAG`: the jobs that change something, and the jobs of others.
 //!
+//! **The start.** The packages are on the root volume, which may come later
+//! than this server. Until then only WATCH and ATTACH_FS are served, all else
+//! is E_NO_STORE; EVENT_STORE says that the wait is over.
+//!
 //! **Texts.** Many answers are lines of text, longer than a page as it may be.
 //! `at` is 0 for the first page; the reply's `mark` holds the whole length in
 //! its low 32 bits, and `mark` with these bits replaced by an offset is the
@@ -47,6 +51,8 @@ pub const PKG_EVENT_GC: u64 = 4;
 pub const PKG_EVENT_REVOKED: u64 = 5;
 /// A job began or ended.
 pub const PKG_EVENT_JOB: u64 = 6;
+/// The packages are there (or cannot be read: ask and see).
+pub const PKG_EVENT_STORE: u64 = 7;
 /// JobInfo.kind.
 pub const PKG_KIND_TXN: u64 = 1;
 pub const PKG_KIND_ROLLBACK: u64 = 2;
@@ -105,6 +111,10 @@ pub const PKG_E_CANCELLED: u64 = 48;
 pub const PKG_E_STALE: u64 = 49;
 /// ATTACH_FS comes first.
 pub const PKG_E_NO_FS: u64 = 50;
+/// There is no root volume yet.
+pub const PKG_E_NO_STORE: u64 = 51;
+/// The database of the packages cannot be read. The server's log says why.
+pub const PKG_E_BAD_STORE: u64 = 52;
 
 // Opcodes: stable, never renumbered.
 

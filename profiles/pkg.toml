@@ -1,0 +1,31 @@
+description = "приёмка пакетного менеджера: консоль с srv-keys и srv-pkg"
+inherits = "base"
+
+boot = [
+    { name = "ps2", role = "platform:PNP0303", priority = 115, image = "drv-ps2" },
+    { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
+    { name = "input", role = "input", priority = 112, image = "srv-input" },
+    { name = "srv-net", role = "net", priority = 90, image = "srv-net" },
+    # Before exec: Init hands the manager its door.
+    { name = "srv-auth", role = "auth", priority = 74, image = "srv-auth", facts = "auth" },
+    { name = "keys", role = "keys", priority = 83, image = "srv-keys", facts = "perm" },
+    # A program of std: its priority is that of std's threads.
+    { name = "pkg", role = "pkg", priority = 100, image = "srv-pkg" },
+    { name = "exec", role = "exec", priority = 80, image = "srv-exec" },
+    { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
+    { name = "srv-log", role = "log", priority = 20, image = "srv-log" },
+    { name = "lwsyslogin", role = "console", priority = 100, image = "lwsyslogin" },
+]
+
+# //system/binaries
+commands = ["ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "tasks", "usr", "nsh"]
+
+ports = ["jove"]
+
+[facts]
+auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+
+[root]
+size_mib = 128
+dirs = ["system/configs", "system/lib", "home/sergey"]
+files = { "system/configs/session.nsh" = "profiles/files/session.nsh" }

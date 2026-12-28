@@ -1616,6 +1616,7 @@ dependencies = [
  "mimoza-fs",
  "mimoza-gio",
  "mimoza-inputabi",
+ "mimoza-keysabi",
  "mimoza-netsockabi",
  "mimoza-pci",
  "mimoza-permabi",

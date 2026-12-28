@@ -931,6 +931,10 @@ pub const FS_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"fses") as u64;
 /// namespace that holds the `auth` visibility label — the user store
 /// lives in entries labeled so, invisible to every other session.
 pub const FS_AUTH_BRAND: u64 = u32::from_le_bytes(*b"fsau") as u64;
+/// SRV.Pkg's own FS door (2026-12-28): the one session that may change
+/// `/apps`. Not `fses`: that one is shared by every server without a door of
+/// its own.
+pub const FS_PKG_BRAND: u64 = u32::from_le_bytes(*b"fspk") as u64;
 /// The label SRV.Auth's store carries.
 pub const FS_AUTH_LABEL: &str = "auth";
 /// The label that holds every label (SRV.Auth's session: it labels the

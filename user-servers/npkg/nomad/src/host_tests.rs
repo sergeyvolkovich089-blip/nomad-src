@@ -15,7 +15,7 @@ use npkg_format::elf::build_test_elf;
 use npkg_format::manifest::{LibPin, Manifest, RIGHT_FS, sign_sidecar, split_sidecar};
 use npkg_format::{ALG_ED25519, FORK_PAGE, MANIFEST_FORK, sha256};
 use npkg_server::{Lane, Order, Outcome, PkgServer, Progress, Sent, ServerIo, Worker, WorkerIo};
-use npkg_store::{FsError, MemFs, PkgFs, StoreEngine, StoreError, StoreReader};
+use npkg_store::{FsError, MemFs, PkgFs, StoreEngine, StoreError, StoreReader, StoreState};
 use npkg_trust::{Cert, KeyId, TrustError, TrustOracle, pubkey_of_seed, purpose};
 use srv_fs::server::{R_ALL, Vfs};
 use srv_keys::core::{Clock, Frames, Keys, Snapshot};
@@ -466,10 +466,12 @@ const WATCH: u64 = 60;
 fn server(vfs: &SharedVfs, keys: &SharedKeys) -> SharedSrv {
     let mut engine = StoreEngine::new(session(vfs, WORKER_BRAND), oracle(keys));
     engine.recover().unwrap();
-    let store = StoreReader::new(session(vfs, FRONT_BRAND), oracle(keys), engine.state().clone());
+    let store = StoreReader::new(session(vfs, FRONT_BRAND), oracle(keys), StoreState::default());
     let (progress, slots) = (Arc::new(Progress::default()), Slots::default());
+    slots.0.borrow_mut().1 = Some(Outcome::opened(Ok(engine.state().clone())));
     let worker = Worker::new(engine, ClientFiles(vfs.clone()), progress.clone(), || {});
-    let front = PkgHandler { server: PkgServer::new(store, Io::default(), slots.clone(), progress, 1) };
+    let mut front = PkgHandler { server: PkgServer::new(store, Io::default(), slots.clone(), progress, 1) };
+    front.irq(WORKER_LINE);
     Rc::new(RefCell::new(Srv { front, worker, slots }))
 }
 

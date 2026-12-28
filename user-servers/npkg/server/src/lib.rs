@@ -27,7 +27,7 @@ use npkg_trust::{TrustError, TrustOracle};
 use pkgabi::*;
 
 use jobs::{Jobs, NOBODY};
-use worker::{changes, lines, plain};
+use worker::{OPENING, changes, lines, plain};
 pub use worker::{ARCHIVES_MAX, Done, Order, Outcome, Progress, Step, Work, Worker, WorkerIo};
 
 pub const MAX_WATCHERS: usize = 32;
@@ -113,6 +113,8 @@ pub struct PkgServer<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> {
     pub store: StoreReader<F, T>,
     pub io: IO,
     pub lane: L,
+    /// PKG_OK, or why the store is not open.
+    closed: u64,
     progress: Arc<Progress>,
     /// Counts the states: a text that goes over pages is of one state.
     revision: u32,
@@ -126,12 +128,15 @@ pub struct PkgServer<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> {
 }
 
 impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, W> {
-    /// `epoch`: any number that no earlier life of the server had.
+    /// The store is taken for open when the worker says so
+    /// ([`Outcome::opened`]). `epoch`: any number that no earlier life of the
+    /// server had.
     pub fn new(store: StoreReader<F, T>, io: IO, lane: L, progress: Arc<Progress>, epoch: u32) -> Self {
         Self {
             store,
             io,
             lane,
+            closed: PKG_E_NO_STORE,
             progress,
             revision: 1,
             jobs: Jobs::new(epoch),
@@ -150,6 +155,9 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
         let [op, tag, a, b] = data;
         let kept = matches!(op, PKG_OP_WATCH | PKG_OP_ATTACH_FS);
         let reply = match op {
+            PKG_OP_WATCH => self.watch(badge, a, caps[0]),
+            PKG_OP_ATTACH_FS => self.attach_fs(badge, caps[0]),
+            _ if self.closed != PKG_OK => Err(self.closed),
             PKG_OP_JOB_WAIT => {
                 let now = self.wait_reply(a, b);
                 match (now, to) {
@@ -162,8 +170,6 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
                     (None, None) => Ok((0, 0)),
                 }
             }
-            PKG_OP_WATCH => self.watch(badge, a, caps[0]),
-            PKG_OP_ATTACH_FS => self.attach_fs(badge, caps[0]),
             PKG_OP_VERIFY => self.verify(badge, caps[0]),
             PKG_OP_AUDIT => self.add_job(badge, Work::Audit, VOID_CAP),
             PKG_OP_INSPECT => {
@@ -221,6 +227,9 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
 
     /// `srv-keys` says that the trust changed: looks at all signatures anew.
     pub fn on_keys_event(&mut self) {
+        if self.closed != PKG_OK {
+            return;
+        }
         let waits = |j: &jobs::Job| j.owner == NOBODY && j.state == PKG_STATE_QUEUED;
         if !self.jobs.iter().any(waits) {
             let _ = self.jobs.add(NOBODY, Work::Audit, VOID_CAP);
@@ -276,6 +285,11 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
         if let Some(state) = outcome.state {
             self.store.adopt(state);
             self.revision = self.revision.wrapping_add(1).max(1);
+        }
+        if outcome.job == OPENING {
+            self.closed = if outcome.result.is_ok() { PKG_OK } else { PKG_E_BAD_STORE };
+            self.tell(event_word(PKG_EVENT_STORE, 0));
+            return;
         }
         let Some(job) = self.jobs.get_mut(outcome.job) else { return };
         let mut events = Vec::new();

@@ -639,7 +639,8 @@ class Build:
         files, dirs = dict(about.get("files", {})), [*about.get("dirs", ())]
         # `state`: what the system's servers keep between releases. They
         # cannot make their folders in it, srv-fs guards the names.
-        dirs += ["system/binaries", "system/drv", "state/auth"]
+        # `apps` is srv-pkg's: it waits for the folder to know its volume.
+        dirs += ["system/binaries", "system/drv", "state/auth", "apps"]
         # Whole folders that are made outside the graph (build/compilers.py).
         for place, folder in about.get("trees", {}).items():
             if not (ROOT / folder).is_dir():

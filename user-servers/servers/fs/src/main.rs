@@ -409,6 +409,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // `*`: srv-auth labels the users' homes (`u<uid>`) and keeps its
     // own store under `auth`.
     let _ = vfs.grant_labels(fs::FS_AUTH_BRAND, &[fs::FS_AUTH_LABEL, fs::FS_LABEL_ALL]);
+    vfs.register_session(fs::FS_PKG_BRAND, "srv-pkg", R_ALL);
     if let Err(err) = load_sessions(&mut kernel, br.config, &mut vfs) {
         boot_fail(&format!("fs: session table: {err}"), 4);
     }

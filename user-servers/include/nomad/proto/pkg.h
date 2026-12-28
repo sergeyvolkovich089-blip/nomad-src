@@ -14,6 +14,10 @@
  *   INSPECT and a transaction with TXN_FLAG_TEST), and everybody's JOB_STATUS;
  * - `ADMIN_TAG`: the jobs that change something, and the jobs of others.
  *
+ * **The start.** The packages are on the root volume, which may come later
+ * than this server. Until then only WATCH and ATTACH_FS are served, all else
+ * is E_NO_STORE; EVENT_STORE says that the wait is over.
+ *
  * **Texts.** Many answers are lines of text, longer than a page as it may be.
  * `at` is 0 for the first page; the reply's `mark` holds the whole length in
  * its low 32 bits, and `mark` with these bits replaced by an offset is the
@@ -62,6 +66,10 @@ extern "C" {
  * A job began or ended.
  */
 #define NM_PKG_EVENT_JOB UINT64_C(0x6)
+/*
+ * The packages are there (or cannot be read: ask and see).
+ */
+#define NM_PKG_EVENT_STORE UINT64_C(0x7)
 /*
  * JobInfo.kind.
  */
@@ -143,6 +151,14 @@ extern "C" {
  * ATTACH_FS comes first.
  */
 #define NM_PKG_E_NO_FS UINT64_C(50)
+/*
+ * There is no root volume yet.
+ */
+#define NM_PKG_E_NO_STORE UINT64_C(51)
+/*
+ * The database of the packages cannot be read. The server's log says why.
+ */
+#define NM_PKG_E_BAD_STORE UINT64_C(52)
 
 /* Opcodes: stable, never renumbered. */
 /*

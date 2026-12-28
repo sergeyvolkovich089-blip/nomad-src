@@ -201,6 +201,9 @@ pub enum BootRole {
     /// loader's gate consult in perm's place (exec gets this door
     /// under `pgsv`).
     SrvKeys,
+    /// SRV.Pkg: the one that installs programs. The FS door of its own
+    /// (`fspk`), SRV.Keys' door and the mint over its own.
+    SrvPkg,
     /// SRV.Exec: the application loader — the pool, the root task
     /// group and the gate's door (SRV.Keys' or SRV.Perm's) under `pgsv`.
     SrvExec,
@@ -259,6 +262,7 @@ impl BootRole {
             "usb" => BootRole::Usb,
             "perm" => BootRole::SrvPerm,
             "keys" => BootRole::SrvKeys,
+            "pkg" => BootRole::SrvPkg,
             "exec" => BootRole::SrvExec,
             "authrem" => BootRole::Authrem,
             "kdcref" => BootRole::Kdcref,
@@ -422,7 +426,7 @@ mod tests {
             "timer", "dev", "net", "auth", "fs", "usb", "perm", "exec", "authrem", "kdcref", "smoke-auth",
             "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "display-smoke", "console",
             "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303", "keys",
-            "compositor", "login",
+            "compositor", "login", "pkg",
         ];
         let roles: std::vec::Vec<BootRole> = words.iter().map(|w| BootRole::from_word(w).unwrap()).collect();
         for (i, a) in roles.iter().enumerate() {

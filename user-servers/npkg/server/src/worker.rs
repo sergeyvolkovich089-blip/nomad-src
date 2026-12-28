@@ -81,6 +81,19 @@ pub struct Outcome {
     pub state: Option<StoreState>,
 }
 
+/// No job has this number: the outcome of opening the store.
+pub(crate) const OPENING: u64 = 0;
+
+impl Outcome {
+    /// The first thing the front hears of the worker.
+    pub fn opened(state: Result<StoreState, StoreError>) -> Self {
+        match state {
+            Ok(state) => Self { job: OPENING, result: Ok(Done::default()), state: Some(state) },
+            Err(e) => Self { job: OPENING, result: Err(e), state: None },
+        }
+    }
+}
+
 /// Where the running job is. The worker writes it, the front reads it and
 /// leaves the wish to stop.
 #[derive(Default)]
