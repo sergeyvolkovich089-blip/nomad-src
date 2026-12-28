@@ -10,6 +10,7 @@ const KICK: usize = 32;
 const CLOSED: usize = 36;
 const ROOM: usize = 40;
 const ANSWER: usize = 44;
+const CANCEL: usize = 48;
 const RECORD: usize = 8;
 pub const PAYLOAD: usize = PAD_RECORD_MAX - RECORD;
 
@@ -123,6 +124,21 @@ impl Ring {
 
     pub fn closed(&self) -> bool {
         self.word32(CLOSED).load(Ordering::Acquire) != 0
+    }
+
+    /// How many times Ctrl+C was pressed in front of a child's pad.
+    pub fn cancels(&self) -> u32 {
+        self.word32(CANCEL).load(Ordering::Acquire)
+    }
+
+    /// Leaves a child's name for the console.
+    pub fn name(&self, name: &str) {
+        let name = &name.as_bytes()[..cut(name, PAD_NAME_MAX)];
+        let area = unsafe { self.base.add(PAD_NAME_OFFSET) };
+        for (i, byte) in name.iter().chain(&[0]).enumerate() {
+            unsafe { area.add(i).write_volatile(*byte) };
+        }
+        fence(Ordering::Release);
     }
 
     /// The answer, wiped from the shared page.
@@ -283,6 +299,16 @@ mod tests {
             c.ring.word32(ANSWER).store(word, Ordering::Release);
             assert_eq!(c.ring.take_answer(), Some(Taken::None));
         }
+    }
+
+    #[test]
+    fn a_childs_name_ends_in_its_place() {
+        let c = Console::new(PAD_RECORD_MAX as u32);
+        c.ring.name(&"ї".repeat(PAD_NAME_MAX));
+        let area = |i| unsafe { c.ring.base.add(PAD_NAME_OFFSET + i).read() };
+        assert_eq!((area(PAD_NAME_MAX - 2), area(PAD_NAME_MAX - 1), area(PAD_NAME_MAX)), ("ї".as_bytes()[1], 0, 0));
+        c.ring.name("dyn");
+        assert_eq!([area(0), area(1), area(2), area(3)], *b"dyn\0");
     }
 
     #[test]

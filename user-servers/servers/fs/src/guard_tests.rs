@@ -71,6 +71,7 @@ fn world() -> (Vfs, usize) {
         ("/releases/1/binaries/.forks/ld/nomad.manifest", Some("signed")),
         ("/releases/1/configs/session.nsh", Some("echo")),
         ("/releases/1/posix/bin/sh", Some("sh")),
+        ("/releases/1/lib/libc.so", Some("libc 1")),
         ("/releases/2/binaries/ld", Some("ld 2")),
         ("/state/auth/users.db", Some("accounts")),
         ("/apps/jove/jove", Some("jove")),
@@ -344,6 +345,20 @@ fn a_search_does_not_tell_of_hidden_places() {
     }
     let own = vfs.open(FS_AUTH_BRAND, "/state/auth").unwrap().0;
     assert_eq!(found(&vfs, FS_AUTH_BRAND, own, "users"), ["users.db"]);
+}
+
+#[test]
+fn a_package_brings_its_own_libraries() {
+    let (mut vfs, _) = world();
+    for who in [USER, CLONE] {
+        assert!(vfs.open(who, "/lib/libc.so").is_ok(), "the system's own");
+    }
+    let own = vfs.open(USER, "/apps/jove").unwrap().0;
+    vfs.mount(USER, own, "/lib").unwrap();
+    assert_eq!(vfs.open(USER, "/lib/libc.so"), Err(FS_E_NOT_FOUND));
+    assert!(vfs.open(CLONE, "/lib/libc.so").is_ok(), "nobody else sees that");
+    // The system's libraries are no more to be written than before.
+    assert_eq!(attack(&mut vfs, SYSTEM, "/lib", "libc.so"), 2);
 }
 
 #[test]

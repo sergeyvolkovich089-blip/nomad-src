@@ -707,6 +707,10 @@ impl Vfs {
             }
             // Bound all the same: no other folder may pass for it.
             self.ns.bind(guards::SYSTEM, &dir, backend);
+            let lib = format!("{dir}{}", guards::LIB);
+            if self.walk_backend(backend, &split_comps(&lib)).is_ok() {
+                self.ns.bind(guards::LIB, &lib, backend);
+            }
         }
         self.guards = Guards::of(backend, self.release);
         self.pivot = Some(backend);

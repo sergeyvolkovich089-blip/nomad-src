@@ -27,6 +27,10 @@ fn stream(bytes: &[u8]) -> Result<Stdio, Error> {
     }
 }
 
+/// The third section of a program in a terminal of its own, in libposix's
+/// words: its three standard descriptors are the console, read-write.
+const TERMINAL_MAP: &[u8] = b"map\x000:0:2:0:1:0\x001:0:2:0:1:0\x002:0:2:0:1:0\x00\x00";
+
 const FORK_MARK: &[u8] = b"LIBPOSIX_FORK_PID=";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,24 +142,12 @@ pub fn encode(argv: &[&[u8]], env: &[&[u8]], cwd: &str, out: &mut [u8]) -> Resul
 /// fd map. Every Pipe must additionally be passed through srv-exec.
 pub fn encode_with_stdio(argv: &[&[u8]], env: &[&[u8]], cwd: &str, stdio: [Stdio; 3], out: &mut [u8]) -> Result<usize, Error> {
     if stdio.iter().any(|s| matches!(s, Stdio::Pipe(id) if *id == 0 || *id > u64::MAX >> 8))
-        || !valid_cwd(cwd) || argv.iter().any(|r| r.is_empty() || r.contains(&0))
-        || env.iter().any(|r| !valid_env(r))
+        || !valid_cwd(cwd)
     {
         return Err(Error::Invalid);
     }
-    let cap = out.len().min(MAX_BLOB);
-    let mut n = 0usize;
-    let mut put = |bytes: &[u8]| -> Result<(), Error> {
-        let end = n.checked_add(bytes.len()).ok_or(Error::Bounds)?;
-        if end > cap { return Err(Error::Bounds); }
-        out[n..end].copy_from_slice(bytes);
-        n = end;
-        Ok(())
-    };
-    for r in argv { put(r)?; put(&[0])?; }
-    put(&[0])?;
-    for r in env { put(r)?; put(&[0])?; }
-    put(&[0])?;
+    let mut n = encode_rows(argv, env, out)?;
+    let mut put = |bytes: &[u8]| append(out, &mut n, bytes);
     put(CONTEXT)?; put(&[0])?;
     put(CWD)?; put(cwd.as_bytes())?; put(&[0])?;
     if stdio != [Stdio::Default; 3] {
@@ -177,6 +169,35 @@ pub fn encode_with_stdio(argv: &[&[u8]], env: &[&[u8]], cwd: &str, stdio: [Stdio
         }
     }
     put(&[0])?;
+    Ok(n)
+}
+
+/// Encode the launch of a program into a terminal of its own. Its working
+/// directory is the `PWD` of `env`.
+pub fn encode_for_terminal(argv: &[&[u8]], env: &[&[u8]], out: &mut [u8]) -> Result<usize, Error> {
+    let mut n = encode_rows(argv, env, out)?;
+    append(out, &mut n, TERMINAL_MAP)?;
+    Ok(n)
+}
+
+fn append(out: &mut [u8], n: &mut usize, bytes: &[u8]) -> Result<(), Error> {
+    let end = n.checked_add(bytes.len()).ok_or(Error::Bounds)?;
+    if end > out.len().min(MAX_BLOB) { return Err(Error::Bounds); }
+    out[*n..end].copy_from_slice(bytes);
+    *n = end;
+    Ok(())
+}
+
+/// The first two sections.
+fn encode_rows(argv: &[&[u8]], env: &[&[u8]], out: &mut [u8]) -> Result<usize, Error> {
+    if argv.iter().any(|r| r.is_empty() || r.contains(&0)) || env.iter().any(|r| !valid_env(r)) {
+        return Err(Error::Invalid);
+    }
+    let mut n = 0;
+    for rows in [argv, env] {
+        for r in rows { append(out, &mut n, r)?; append(out, &mut n, &[0])?; }
+        append(out, &mut n, &[0])?;
+    }
     Ok(n)
 }
 
@@ -205,6 +226,15 @@ mod tests {
         let mut buf = [0u8; 128];
         let n = encode(&[b"prog"], &[b"PWD=/home"], "/tmp", &mut buf).unwrap();
         assert_eq!(cwd(&buf[..n]), "/tmp");
+    }
+    #[test]
+    fn a_program_in_a_terminal() {
+        let mut buf = [0u8; 128];
+        let n = encode_for_terminal(&[b"jove", b"a"], &[b"PWD=/home"], &mut buf).unwrap();
+        // The words of the shell (native/nsh/src/main.c, birth_blob).
+        assert_eq!(&buf[..n], b"jove\0a\0\0PWD=/home\0\0map\x000:0:2:0:1:0\x001:0:2:0:1:0\x002:0:2:0:1:0\0\0");
+        assert_eq!(Birth::parse(&buf[..n]).unwrap().cwd(), "/home");
+        assert_eq!(encode_for_terminal(&[b"jove"], &[], &mut buf[..20]), Err(Error::Bounds));
     }
     #[test]
     fn stdio_round_trip() {

@@ -12,7 +12,8 @@
 //! ```
 //!
 //! A program started without a shell (or with its output in a pipe) has
-//! no pad: `open` says `None`, and the program prints to stdout.
+//! no pad: `open` says `None`, and the program prints to stdout. A program
+//! that only prints calls [`output::open`] instead.
 #![cfg_attr(target_os = "nomad", feature(nomad_ext, rustc_private))]
 
 pub mod ring;
@@ -20,6 +21,8 @@ pub mod ring;
 mod session;
 #[cfg(target_os = "nomad")]
 pub use session::Pad;
+#[cfg(target_os = "nomad")]
+pub mod output;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]

@@ -19,6 +19,9 @@ use alloc::vec::Vec;
 use crate::server::{R_READ, within};
 
 pub(crate) const SYSTEM: &str = "/system";
+/// Where the loader looks for a library: the release's folder of them, until a
+/// program is started with its package's own bound there.
+pub(crate) const LIB: &str = "/lib";
 const RELEASES: &str = "/releases";
 const STATE: &str = "/state";
 const APPS: &str = "/apps";

@@ -117,7 +117,8 @@ impl Manager {
         Ok(r)
     }
 
-    fn spawn(&mut self, image: u64, manifest: u64, blob: &[u8], streams: [Stdio; 3]) -> Result<u32, Error> {
+    /// `console`: the opcode of a launch with a console sender, and the sender.
+    fn spawn(&mut self, image: u64, manifest: u64, blob: &[u8], streams: [Stdio; 3], console: Option<(u64, Sender)>) -> Result<u32, Error> {
         self.call(PM_OP_ARGV_RESET, 0, 0, VOID)?;
         let result = (|| {
             let mut sent = 0;
@@ -154,7 +155,8 @@ impl Manager {
             }))?;
             // Void FS/purse: srv-exec uses our registered session and pool
             // and enforces the parent's grant ceiling.
-            let r = self.call(PM_OP_LAUNCH, image, manifest, VOID)?;
+            let (op, conveyed) = console.map_or((PM_OP_LAUNCH, VOID), |(op, sender)| (op, sender.convey()));
+            let r = self.call(op, image, manifest, conveyed)?;
             if !(PM_PID_FIRST..=PM_PID_MAX).contains(&r.word0) { return Err(Error::Transport); }
             Ok(r.word0 as u32)
         })();
@@ -185,6 +187,19 @@ pub(crate) fn exit(status: i32) {
     }
 }
 
+/// A console's sender for a child, spent by the launch.
+struct Sender(CapHandle);
+impl Sender {
+    fn convey(self) -> CapHandle {
+        let sender = self.0;
+        core::mem::forget(self);
+        sender
+    }
+}
+impl Drop for Sender {
+    fn drop(&mut self) { let _ = cap::cap_destroy(self.0); }
+}
+
 struct Handle(u64);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -212,6 +227,37 @@ pub fn spawn_with_stdio(image: &str, sidecar: Option<&str>, args: &[&[u8]], env:
         nomad::birth::Error::Bounds => Error::Bounds,
         nomad::birth::Error::Invalid => Error::Invalid,
     })?;
+    launch(image, sidecar, &blob[..n], streams, None)
+}
+
+/// What a program gets from the console of the one that starts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Console {
+    /// Its own part of the shell's window (proto/pad.nidl).
+    Pad,
+    /// The whole screen as a terminal (proto/term.nidl).
+    Terminal,
+}
+
+/// Spawn into a place on the console: `sender` is the door of the child's
+/// session there (`PAD_OP_CHILD`), spent whatever the answer. The child's
+/// working directory is the `PWD` of `env`.
+pub fn spawn_on_console(image: &str, args: &[&[u8]], env: &[&[u8]], console: Console, sender: u64) -> Result<u32, Error> {
+    let sender = Sender(CapHandle(sender as usize));
+    let mut blob = heap::vec![0; BIRTH_MAX];
+    let cwd = env.iter().find_map(|row| row.strip_prefix(b"PWD=")).and_then(|cwd| core::str::from_utf8(cwd).ok());
+    let (op, encoded) = match console {
+        Console::Pad => (PM_OP_LAUNCH_PAD, nomad::birth::encode(args, env, cwd.unwrap_or("/"), &mut blob)),
+        Console::Terminal => (PM_OP_LAUNCH_TERMINAL, nomad::birth::encode_for_terminal(args, env, &mut blob)),
+    };
+    let n = encoded.map_err(|e| match e {
+        nomad::birth::Error::Bounds => Error::Bounds,
+        nomad::birth::Error::Invalid => Error::Invalid,
+    })?;
+    launch(image, None, &blob[..n], [Stdio::Default; 3], Some((op, sender)))
+}
+
+fn launch(image: &str, sidecar: Option<&str>, blob: &[u8], streams: [Stdio; 3], console: Option<(u64, Sender)>) -> Result<u32, Error> {
     // Fail without opening files if the boot task lacks srv-exec.
     with(|_| Ok(()))?;
     let image = open(image)?;
@@ -223,7 +269,7 @@ pub fn spawn_with_stdio(image: &str, sidecar: Option<&str>, args: &[&[u8]], env:
         },
         None => None,
     };
-    with(|m| m.spawn(image.0, sidecar.as_ref().map_or(image.0, |h| h.0), &blob[..n], streams))
+    with(|m| m.spawn(image.0, sidecar.as_ref().map_or(image.0, |h| h.0), blob, streams, console))
 }
 
 pub(crate) fn pipe_word(op: u64, id: u64, ends: u64) -> Result<Reply, Error> {
@@ -237,6 +283,12 @@ pub fn id() -> u32 {
 
 pub fn kill(pid: u32) -> Result<(), Error> {
     with(|m| m.call(PM_OP_KILL, pid as u64, 0, VOID).map(drop))
+}
+
+/// Sends a program this one started a POSIX signal. Who does not handle it
+/// ends by it.
+pub fn signal(pid: u32, signal: u8) -> Result<(), Error> {
+    with(|m| m.call(PM_OP_SIGNAL, pid as u64, u64::from(signal), VOID).map(drop))
 }
 
 pub fn try_wait(pid: u32) -> Result<Option<u64>, Error> {

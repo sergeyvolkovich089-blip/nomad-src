@@ -208,6 +208,58 @@ impl Pad {
         }
         Answer::Gone
     }
+
+    /// A place on the console for a program this one starts: the sender for
+    /// its launch and the number of its session. Until [`Pad::child_end`] it
+    /// stands in front of this program's own.
+    pub fn child(&self, terminal: bool, name: &str) -> Option<(u64, u64)> {
+        // One at a time: the name has one place.
+        let _whole = self.writing.lock().unwrap();
+        self.ring.name(name);
+        let lane = CapHandle(ok(ipc::ipc_channel_create(2))?);
+        let _ = ipc::ipc_channel_orphan_close(lane);
+        let made = (|| {
+            let sender = CapHandle(ok(cap::cap_mint(lane, CapKind::Owned, Rights::WRITE.union(Rights::TRANSFER), 0))?);
+            let kind = if terminal { PAD_CHILD_TERMINAL } else { PAD_CHILD_PAD };
+            let word = (PAD_OP_CHILD | kind << 8) as usize;
+            if ok(ipc::ipc_try_send_cap(self.door, CapKind::Ref, word, sender, CapKind::Ref, false)).is_none() {
+                let _ = cap::cap_destroy(sender);
+                return None;
+            }
+            if ok(ipc::ipc_recv(lane, CapKind::Owned).0)? as u64 != PAD_OK {
+                return None;
+            }
+            let mut caps = [0u64; 2];
+            let session = ok(ipc::ipc_recv_buf(lane, CapKind::Owned, caps.as_mut_ptr() as usize, 2).0);
+            (caps[0] != 0 && caps[1] != 0 && caps[1] != VOID_CAP).then_some((caps[1], session? as u64))
+        })();
+        let _ = ipc::ipc_channel_close(lane, CapKind::Owned);
+        let _ = cap::cap_destroy_owned(lane);
+        made
+    }
+
+    /// The child of `session` is gone, with this status.
+    pub fn child_end(&self, session: u64, status: u8) {
+        let word = PAD_OP_CHILD_END | (session & 0xFFFF_FFFF) << 8 | u64::from(status) << 40;
+        let _ = ipc::ipc_try_send(self.door, CapKind::Ref, word as usize);
+    }
+
+    /// How many times Ctrl+C was pressed in front of a child's pad.
+    pub fn cancels(&self) -> u32 {
+        self.ring.cancels()
+    }
+
+    /// Waits for one more Ctrl+C than `seen`; `false`: the child is `over`, or
+    /// the console gone.
+    pub fn wait_cancel(&self, seen: u32, over: &AtomicBool) -> bool {
+        while self.ring.cancels() == seen {
+            if over.load(Ordering::Acquire) || self.gone() {
+                return false;
+            }
+            let _ = sleep::sleep_wait_until(self.bell, CapKind::Owned, after(LOOK_MS));
+        }
+        true
+    }
 }
 
 impl Drop for Pad {
