@@ -1075,6 +1075,13 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     ..service_grant(dev_door, permabi::PM_DEVICES_BRAND, 0)
                 });
             }
+            // SRV.Pkg's door, delegable: the apps' `pkg` grants.
+            if let Some(pkg_door) = door_of(world, BootRole::SrvPkg) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
+                    ..service_grant(pkg_door, permabi::PM_PKG_BRAND, 0)
+                });
+            }
             // SRV.Net's door, delegable: the apps' `net` grants. Absent on
             // a stand without srv-net. Unbadged: srv-net keys sockets by
             // badge, so the manager badges each app's grant (`nt` + pid)

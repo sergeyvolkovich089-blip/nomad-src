@@ -421,6 +421,9 @@ pub struct LaunchAuthority {
     /// SRV.Dev's door for the apps' `devices` grants (Init's grant under
     /// `PM_DEVICES_BRAND`, delegable). `0` = none.
     pub devices_door: u64,
+    /// SRV.Pkg's door for the apps' `pkg` grants (Init's grant under
+    /// `PM_PKG_BRAND`, delegable). `0` = none.
+    pub pkg_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -736,6 +739,7 @@ fn launch_with<S: LaunchSeam>(
         net: auth.net_door,
         devices: auth.devices_door,
         wayland: limits.desk_door,
+        pkg: auth.pkg_door,
     };
     let plan = match GrantPlan::plan(&manifest, req, doors, limits.withhold) {
         Ok(plan) => plan,
@@ -756,6 +760,7 @@ fn launch_with<S: LaunchSeam>(
     //     session grants no service the account does not hold. The
     //     missing bits ride the detail word; a user whose rights cannot
     //     be had holds none.
+    let mut admin = false;
     let auth_session = match seam.user_rights(req.caps[0], auth.auth_door) {
         Ok(None) => 0,
         Ok(Some((rights, id))) => {
@@ -763,6 +768,7 @@ fn launch_with<S: LaunchSeam>(
             if missing != 0 {
                 return Err((permabi::PM_E_NO_AUTHORITY, missing));
             }
+            admin = rights & authabi::users::USERS_RIGHT_USERS != 0;
             id
         }
         Err(_) => return Err((permabi::PM_E_NO_AUTHORITY, plan.mask)),
@@ -888,6 +894,11 @@ fn launch_with<S: LaunchSeam>(
             // `devices`: each app its own viewer badge (SRV.Dev answers
             // the `dv` tag the read-only catalog words alone).
             (*conveyed, permabi::devices_app_brand(pid))
+        } else if word == permabi::SERVICE_PKG {
+            // `pkg`: SRV.Pkg reads in the tag who may change the programs.
+            // Only somebody can be an administrator, a session of no user is
+            // none. A fork does not get the service (`fork_service`).
+            (*conveyed, permabi::pkg_app_brand(pid, admin))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
             // keys the sockets by it). v13: the caller's sockets the child

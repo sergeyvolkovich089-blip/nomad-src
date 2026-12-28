@@ -150,7 +150,7 @@ static const struct { const char *name; uint32_t bit; } services[] = {
     {"fs", NM_USERS_RIGHT_FS},           {"net", NM_USERS_RIGHT_NET},
     {"timer", NM_USERS_RIGHT_TIMER},     {"auth", NM_USERS_RIGHT_AUTH},
     {"media", NM_USERS_RIGHT_MEDIA},     {"devices", NM_USERS_RIGHT_DEVICES},
-    {"wayland", NM_USERS_RIGHT_WAYLAND},
+    {"wayland", NM_USERS_RIGHT_WAYLAND}, {"pkg", NM_USERS_RIGHT_PKG},
 };
 #define SERVICES (sizeof services / sizeof services[0])
 

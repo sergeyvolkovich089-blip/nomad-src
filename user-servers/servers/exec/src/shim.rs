@@ -423,7 +423,7 @@ mod tests {
             registry: &mut apps, pending: &mut ArgvStore::new(), waits: &mut PendingWaits::new(),
             watches: &mut Watches::new(), gate: gate(), pipes: &mut crate::pipes::Pipes::new(), memfds: &mut crate::memfds::Memfds::new(),
             authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 1,
-                media_door: 0, net_door: 0, devices_door: 0 },
+                media_door: 0, net_door: 0, devices_door: 0, pkg_door: 0 },
         };
         let mut seam = DestroyOnly { sent: std::vec![], destroyed: std::vec![], woken: std::vec![], doors: std::vec![] };
         for _ in 0..2 {
@@ -462,7 +462,7 @@ mod tests {
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, pkg_door: 0 },
             gate: gate(),
         };
         let mut seam = DestroyOnly { sent: std::vec::Vec::new(), destroyed: std::vec::Vec::new(), woken: std::vec::Vec::new(), doors: std::vec::Vec::new() };
@@ -521,7 +521,7 @@ mod tests {
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, pkg_door: 0 },
             gate: gate(),
         };
         let mut seam = DestroyOnly { sent: std::vec::Vec::new(), destroyed: std::vec::Vec::new(), woken: std::vec::Vec::new(), doors: std::vec::Vec::new() };
@@ -547,7 +547,7 @@ mod tests {
             watches: std::boxed::Box::leak(std::boxed::Box::new(Watches::new())),
             pipes: std::boxed::Box::leak(std::boxed::Box::new(crate::pipes::Pipes::new())),
             memfds: std::boxed::Box::leak(std::boxed::Box::new(crate::memfds::Memfds::new())),
-            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0 },
+            authority: LaunchAuthority { keeper_start: 0, service_ep: 0, death_ep: 0, auth_door: 0, media_door: 0, net_door: 0, devices_door: 0, pkg_door: 0 },
             gate: gate(),
         };
         let sink_badge = permabi::PM_WATCH_SINK_BADGE | 1;

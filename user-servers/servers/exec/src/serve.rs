@@ -1694,6 +1694,8 @@ mod tests {
         /// And what else they were asked to be (`FS_CLONE_*`).
         fs_flags: Vec<u64>,
         user_rights: Result<Option<u64>, u64>,
+        /// The senders the programs got: whose, and under which badge.
+        granted: Vec<(u64, u64)>,
         /// Manifest `<lib name="..." pin="..."/>` rows forwarded to `load_suspended`.
         seen_libs: Vec<crate::manifest::LibPin>,
         app_pool: Option<u64>,
@@ -1748,6 +1750,7 @@ mod tests {
                 fs_quotas: Vec::new(),
                 fs_flags: Vec::new(),
                 user_rights: Ok(None),
+                granted: Vec::new(),
                 seen_libs: Vec::new(),
                 app_pool: None,
                 stack_reserves: Vec::new(),
@@ -1890,10 +1893,11 @@ mod tests {
         fn endpoint_grant(
             &mut self,
             _receiver: u64,
-            _conveyed: u64,
+            conveyed: u64,
             _brand: u64,
         ) -> Result<u64, u64> {
             self.log.push("grant");
+            self.granted.push((conveyed, _brand));
             // "late_grant": the grants refuse once a session was cloned.
             if self.fail_step == Some("grant") || (self.fail_step == Some("late_grant") && !self.cloned_from.is_empty()) {
                 return Err(77);
@@ -2085,6 +2089,7 @@ mod tests {
                 media_door: 0,
                 net_door: 0,
                 devices_door: 0,
+                pkg_door: 0,
             },
             gate: gate(),
         }
@@ -2154,6 +2159,37 @@ mod tests {
         assert_eq!(go(Ok(Some(fs | timer | permabi::RIGHT_NET))).0, PM_OK);
         assert_eq!(go(Ok(Some(fs))), (permabi::PM_E_NO_AUTHORITY, timer));
         assert_eq!(go(Err(6)), (permabi::PM_E_NO_AUTHORITY, fs | timer));
+    }
+
+    /// Who may change the packages is the account's right to manage accounts,
+    /// read in the badge. No user at all is no administrator either.
+    #[test]
+    fn the_package_service_tells_an_administrator_by_the_badge() {
+        const DOOR: u64 = 0x99;
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        perm.authority.pkg_door = DOOR;
+        let held = permabi::RIGHT_FS | permabi::RIGHT_PKG;
+        for (rights, admin) in [
+            (Some(held | authabi::users::USERS_RIGHT_USERS), true),
+            (Some(held), false),
+            (None, false),
+        ] {
+            let mut seam = FakeSeam::new();
+            let app = b"<app name=\"npkg\"><grant service=\"fs\"/><grant service=\"pkg\"/></app>";
+            seam.files.push((9, signed_sidecar(app, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.user_rights = Ok(rights);
+            let reply = serve(&mut perm, &mut seam, launch_req(), 0xAA);
+            assert_eq!((reply.status, reply.word1), (PM_OK, held));
+            let doors: Vec<_> = seam.granted.iter().filter(|(door, _)| *door == DOOR).collect();
+            assert_eq!(doors, [&(DOOR, permabi::pkg_app_brand(reply.word0, admin))]);
+            // A fork would come with a badge nobody asked SRV.Auth about.
+            let app = perm.registry.by_pid(reply.word0).unwrap();
+            assert_eq!(app.fork_grants & permabi::RIGHT_PKG, 0);
+        }
     }
 
     /// v17: the login screen starts a user's desktop with the screen and
@@ -2784,6 +2820,7 @@ mod tests {
                 media_door: 0,
                 net_door: 0,
                 devices_door: 0,
+                pkg_door: 0,
             },
             gate: &off,
         };

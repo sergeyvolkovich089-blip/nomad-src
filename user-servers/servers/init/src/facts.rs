@@ -462,6 +462,10 @@ mod tests {
         assert_eq!(netsockabi::NET_MANAGER_BRAND, permabi::PM_NET_BRAND);
         assert_eq!(netsockabi::NET_APP_TAG, permabi::NET_APP_TAG);
         assert_eq!(netsockabi::net_app_badge(0x1234), permabi::net_app_brand(0x1234));
+        // srv-pkg reads its clients' rights in the tags the manager mints.
+        for admin in [false, true] {
+            assert_eq!(pkgabi::app_badge(0x1234, admin), permabi::pkg_app_brand(0x1234, admin));
+        }
         // srv-auth's: `asrv`; drv-serial's: `gio\0`; the timer's:
         // `tsrv` (the wires' own words — see their crates).
         assert_eq!(authabi::AUTH_SERVICE_BRAND, u32::from_le_bytes(*b"asrv") as u64);

@@ -56,15 +56,19 @@ extern "C" {
 #define NM_USERS_RIGHT_DEVICES UINT64_C(0x20)
 #define NM_USERS_RIGHT_WAYLAND UINT64_C(0x40)
 /*
+ * The packages (srv-pkg). Changing them takes RIGHT_USERS as well.
+ */
+#define NM_USERS_RIGHT_PKG UINT64_C(0x80)
+/*
  * Every service bit.
  */
-#define NM_USERS_RIGHTS_SERVICES UINT64_C(0x7f)
+#define NM_USERS_RIGHTS_SERVICES UINT64_C(0xff)
 /*
  * What an account without a single service bit holds: everything but
  * raw media. USER_ADD with no service bit creates such an account; to
  * take everything away, lock the account.
  */
-#define NM_USERS_RIGHTS_DEFAULT UINT64_C(0x6f)
+#define NM_USERS_RIGHTS_DEFAULT UINT64_C(0xef)
 /*
  * The longest login name (LOGON carries it inline).
  */

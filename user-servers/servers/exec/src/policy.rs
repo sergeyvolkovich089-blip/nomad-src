@@ -38,6 +38,7 @@ pub struct Doors {
     pub net: u64,
     pub devices: u64,
     pub wayland: u64,
+    pub pkg: u64,
 }
 
 /// Why a plan refused.
@@ -59,6 +60,9 @@ impl GrantPlan {
     /// `net` rides `net_door` when the request conveys no net cap;
     /// `devices` rides `doors.devices`, the manager's SRV.Dev door.
     ///
+    /// `pkg` rides `doors.pkg`, and alone of all may be missing: the shell
+    /// has it for `npkg`, and must start on a system without SRV.Pkg.
+    ///
     /// What the parent withholds (`withhold`, `RIGHT_*` bits) is left out
     /// first: the child starts without it, so whether this system runs
     /// such a server at all does not matter.
@@ -74,12 +78,17 @@ impl GrantPlan {
                 continue;
             }
             let slot = permabi::service_slot(word).unwrap_or(usize::MAX);
+            if word == permabi::SERVICE_PKG && doors.pkg == 0 {
+                continue;
+            }
             let cap = if word == permabi::SERVICE_AUTH {
                 doors.auth
             } else if word == permabi::SERVICE_MEDIA {
                 doors.media
             } else if word == permabi::SERVICE_DEVICES {
                 doors.devices
+            } else if word == permabi::SERVICE_PKG {
+                doors.pkg
             } else if word == permabi::SERVICE_WAYLAND && desktop {
                 // The desktop's door is made with it. The word is here for
                 // the ceiling of what the desktop starts.
@@ -139,7 +148,7 @@ mod tests {
             b"<app name=\"a\"><grant service=\"timer\"/><grant service=\"fs\"/></app>",
         );
         let req = request([0x40, 0x51, 0x62, 0x73]);
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }, 0).unwrap();
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0, pkg: 0 }, 0).unwrap();
         assert_eq!(plan.len, 2);
         assert_eq!(plan.grants[0], (Some(permabi::SERVICE_FS), 0x40));
         assert_eq!(plan.grants[1], (Some(permabi::SERVICE_TIMER), 0x73));
@@ -155,7 +164,7 @@ mod tests {
         // only power).
         let m = manifest_of(b"<app name=\"a\"><grant service=\"fs\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, 0x73]);
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }, 0).unwrap();
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0, pkg: 0 }, 0).unwrap();
         assert_eq!(plan.len, 1);
         assert_eq!(plan.grants[0], (Some(permabi::SERVICE_FS), 0x40));
         assert_eq!(plan.mask, RIGHT_FS);
@@ -168,7 +177,7 @@ mod tests {
         // does not hold — never a silent grant-drop).
         let m = manifest_of(b"<app name=\"a\"><grant service=\"net\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
-        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }, 0), Err(PlanError::NoService(permabi::SERVICE_NET)));
+        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0, pkg: 0 }, 0), Err(PlanError::NoService(permabi::SERVICE_NET)));
         // `fs` rides caps[0] — the reads' own authority — so it is
         // always conveyable when the session can read the sidecar at
         // all; a void fs cap is the request-shape's own refusal.
@@ -197,8 +206,8 @@ mod tests {
         let m = manifest_of(b"<app name=\"usr\"><grant service=\"fs\"/><grant service=\"auth\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
         // Init granted the manager no SRV.Auth door: the launch refuses.
-        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0 }, 0), Err(PlanError::NoService(permabi::SERVICE_AUTH)));
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0, wayland: 0 }, 0).unwrap();
+        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0, net: 0, devices: 0, wayland: 0, pkg: 0 }, 0), Err(PlanError::NoService(permabi::SERVICE_AUTH)));
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0, wayland: 0, pkg: 0 }, 0).unwrap();
         assert_eq!(plan.len, 2);
         assert_eq!(plan.grants[1], (Some(permabi::SERVICE_AUTH), 0x77));
         assert_eq!(plan.mask, RIGHT_FS | permabi::RIGHT_AUTH);
@@ -209,8 +218,8 @@ mod tests {
     fn media_rides_the_managers_fs_door() {
         let m = manifest_of(b"<app name=\"invol\"><grant service=\"media\"/></app>");
         let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
-        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0, wayland: 0 }, 0), Err(PlanError::NoService(permabi::SERVICE_MEDIA)));
-        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0x88, net: 0, devices: 0, wayland: 0 }, 0).unwrap();
+        assert_eq!(GrantPlan::plan(&m, &req, Doors { auth: 0x77, media: 0, net: 0, devices: 0, wayland: 0, pkg: 0 }, 0), Err(PlanError::NoService(permabi::SERVICE_MEDIA)));
+        let plan = GrantPlan::plan(&m, &req, Doors { auth: 0, media: 0x88, net: 0, devices: 0, wayland: 0, pkg: 0 }, 0).unwrap();
         assert_eq!((plan.len, plan.grants[0]), (1, (Some(permabi::SERVICE_MEDIA), 0x88)));
         assert_eq!(plan.mask, permabi::RIGHT_MEDIA);
         assert_eq!(permabi::media_app_brand(7) >> 48, 28006);
@@ -231,4 +240,18 @@ mod tests {
         assert_eq!(permabi::devices_app_brand(7) >> 48, u16::from_le_bytes(*b"dv") as u64);
     }
 
+
+    #[test]
+    fn a_system_without_packages_leaves_the_service_out() {
+        let m = manifest_of(b"<app name=\"nsh\"><grant service=\"fs\"/><grant service=\"pkg\"/></app>");
+        let req = request([0x40, VOID_CAP, VOID_CAP, VOID_CAP]);
+        let plan = GrantPlan::plan(&m, &req, Doors { pkg: 0x99, ..Doors::default() }, 0).unwrap();
+        assert_eq!(plan.grants[..2], [(Some(permabi::SERVICE_FS), 0x40), (Some(permabi::SERVICE_PKG), 0x99)]);
+        assert_eq!(plan.mask, RIGHT_FS | permabi::RIGHT_PKG);
+        // No SRV.Pkg, or a parent that keeps it to itself.
+        for (door, withhold) in [(0, 0), (0x99, permabi::RIGHT_PKG)] {
+            let plan = GrantPlan::plan(&m, &req, Doors { pkg: door, ..Doors::default() }, withhold).unwrap();
+            assert_eq!((plan.len, plan.mask), (1, RIGHT_FS));
+        }
+    }
 }

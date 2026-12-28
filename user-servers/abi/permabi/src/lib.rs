@@ -906,6 +906,22 @@ pub const fn net_app_brand(pid: u64) -> u64 {
     (NET_APP_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The `pkg` service (2026-12-28): SRV.Pkg, the packages in `/apps`. The
+/// manager holds the door from Init ([`PM_PKG_BRAND`]) and mints each app its
+/// own badge ([`pkg_app_brand`]), whose tag says whether the program runs for
+/// an administrator of the accounts. A system without SRV.Pkg just leaves the
+/// service out: a shell has it for the sake of what it starts.
+pub const SERVICE_PKG: &str = "pkg";
+/// The brand of the SRV.Pkg door Init grants the manager for `pkg`.
+pub const PM_PKG_BRAND: u64 = u32::from_le_bytes(*b"pkpm") as u64;
+
+/// An app's own badge at SRV.Pkg: the pid under the `pk` tag, `pa` for one
+/// that may change what is installed (pkgabi's `APP_TAG`, `ADMIN_TAG`).
+pub const fn pkg_app_brand(pid: u64, admin: bool) -> u64 {
+    let tag = if admin { *b"pa" } else { *b"pk" };
+    (u16::from_le_bytes(tag) as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
 /// projects — the session owner's ceiling word and the manager's
 /// dictionary share the alphabet).
@@ -921,7 +937,9 @@ pub const RIGHT_MEDIA: u64 = 16;
 /// The dictionary's bit for `devices`.
 pub const RIGHT_DEVICES: u64 = 32;
 pub const RIGHT_WAYLAND: u64 = 64;
-pub const SERVICE_COUNT: usize = 7;
+/// The dictionary's bit for `pkg`.
+pub const RIGHT_PKG: u64 = 128;
+pub const SERVICE_COUNT: usize = 8;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -946,6 +964,7 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_MEDIA => Some(RIGHT_MEDIA),
         SERVICE_DEVICES => Some(RIGHT_DEVICES),
         SERVICE_WAYLAND => Some(RIGHT_WAYLAND),
+        SERVICE_PKG => Some(RIGHT_PKG),
         _ => None,
     }
 }
@@ -1311,6 +1330,7 @@ mod tests {
         assert_eq!(service_slot(SERVICE_TIMER), Some(3));
         assert_eq!(service_slot("audio"), None, "not a word of the dictionary");
         assert_eq!(service_right(SERVICE_FS), Some(RIGHT_FS));
+        assert_eq!((service_right(SERVICE_PKG), service_slot(SERVICE_PKG)), (Some(RIGHT_PKG), None));
         assert_eq!(mask_of(&[SERVICE_FS, SERVICE_TIMER]), RIGHT_FS | RIGHT_TIMER);
         assert_eq!(mask_of(&[]), 0);
     }

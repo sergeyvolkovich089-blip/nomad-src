@@ -44,12 +44,14 @@ pub const USERS_RIGHT_AUTH: u64 = 8;
 pub const USERS_RIGHT_MEDIA: u64 = 16;
 pub const USERS_RIGHT_DEVICES: u64 = 32;
 pub const USERS_RIGHT_WAYLAND: u64 = 64;
+/// The packages (srv-pkg). Changing them takes RIGHT_USERS as well.
+pub const USERS_RIGHT_PKG: u64 = 128;
 /// Every service bit.
-pub const USERS_RIGHTS_SERVICES: u64 = 127;
+pub const USERS_RIGHTS_SERVICES: u64 = 255;
 /// What an account without a single service bit holds: everything but
 /// raw media. USER_ADD with no service bit creates such an account; to
 /// take everything away, lock the account.
-pub const USERS_RIGHTS_DEFAULT: u64 = 111;
+pub const USERS_RIGHTS_DEFAULT: u64 = 239;
 /// The longest login name (LOGON carries it inline).
 pub const USERS_NAME_MAX: usize = 15;
 /// The account flags.

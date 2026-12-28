@@ -22,6 +22,10 @@ pub const fn app_badge(pid: u64, admin: bool) -> u64 {
     tag << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+pub const fn is_app(badge: u64) -> bool {
+    matches!(badge >> 48, PKG_APP_TAG | PKG_ADMIN_TAG)
+}
+
 pub const fn is_admin(badge: u64) -> bool {
     badge >> 48 == PKG_ADMIN_TAG
 }

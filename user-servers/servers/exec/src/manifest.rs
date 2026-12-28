@@ -162,6 +162,7 @@ impl Manifest {
             (permabi::SERVICE_MEDIA, permabi::RIGHT_MEDIA),
             (permabi::SERVICE_DEVICES, permabi::RIGHT_DEVICES),
             (permabi::SERVICE_WAYLAND, permabi::RIGHT_WAYLAND),
+            (permabi::SERVICE_PKG, permabi::RIGHT_PKG),
         ] {
             if self.rights & bit != 0 {
                 out[at] = Some(word);
@@ -483,10 +484,7 @@ mod tests {
         let m = parse(HELLO).unwrap();
         assert_eq!(m.name(), b"hello");
         assert_eq!(m.rights, permabi::RIGHT_FS | permabi::RIGHT_TIMER);
-        assert_eq!(
-            m.services(),
-            [Some(permabi::SERVICE_FS), Some(permabi::SERVICE_TIMER), None, None, None, None, None]
-        );
+        assert!(m.services().into_iter().flatten().eq([permabi::SERVICE_FS, permabi::SERVICE_TIMER]));
         // No lib refs: the empty library set is the legal default.
         assert_eq!(m.lib_count, 0);
     }

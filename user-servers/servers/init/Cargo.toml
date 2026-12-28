@@ -59,3 +59,4 @@ gio = { package = "mimoza-gio", path = "../../abi/gio" }
 devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
 fs = { package = "mimoza-fs", path = "../../abi/fs" }
 permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+pkgabi = { package = "mimoza-pkgabi", path = "../../abi/pkgabi" }

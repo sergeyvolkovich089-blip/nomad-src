@@ -29,6 +29,7 @@ pub const SERVICE_AUTH: &str = "auth";
 pub const SERVICE_MEDIA: &str = "media";
 pub const SERVICE_DEVICES: &str = "devices";
 pub const SERVICE_WAYLAND: &str = "wayland";
+pub const SERVICE_PKG: &str = "pkg";
 
 pub const RIGHT_FS: u64 = 1;
 pub const RIGHT_NET: u64 = 2;
@@ -37,6 +38,7 @@ pub const RIGHT_AUTH: u64 = 8;
 pub const RIGHT_MEDIA: u64 = 16;
 pub const RIGHT_DEVICES: u64 = 32;
 pub const RIGHT_WAYLAND: u64 = 64;
+pub const RIGHT_PKG: u64 = 128;
 
 pub fn service_right(word: &str) -> Option<u64> {
     match word {
@@ -47,6 +49,7 @@ pub fn service_right(word: &str) -> Option<u64> {
         SERVICE_MEDIA => Some(RIGHT_MEDIA),
         SERVICE_DEVICES => Some(RIGHT_DEVICES),
         SERVICE_WAYLAND => Some(RIGHT_WAYLAND),
+        SERVICE_PKG => Some(RIGHT_PKG),
         _ => None,
     }
 }
@@ -62,6 +65,7 @@ pub fn service_names(rights: u64) -> Vec<&'static str> {
         (SERVICE_MEDIA, RIGHT_MEDIA),
         (SERVICE_DEVICES, RIGHT_DEVICES),
         (SERVICE_WAYLAND, RIGHT_WAYLAND),
+        (SERVICE_PKG, RIGHT_PKG),
     ] {
         if rights & bit != 0 {
             out.push(name);
