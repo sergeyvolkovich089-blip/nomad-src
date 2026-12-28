@@ -159,6 +159,7 @@ fn announce(lane: &Lane, bdf: usize, server: &mut ServerLoop, handler: &mut impl
     let medium = Medium {
         id: fs::FS_VIRTIO_MEDIA_PREFIX | bdf as u64,
         name: &alloc::format!("vd{bdf:04x}"),
+        model: "",
         flags: fs::FS_MEDIA_WHOLE,
         badge: 0,
     };

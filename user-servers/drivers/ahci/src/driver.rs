@@ -241,12 +241,12 @@ pub fn run(arg0: usize, read_only: bool) -> ! {
         .unwrap_or_else(|_| fail("bind the service door"));
     let lane = Lane { fs_door, door_mint, pool, as_cap, ring_va: FS_RING_VA };
     let mut session = lane.connect().unwrap_or_else(|| fail("connect to SRV.FS"));
-    let places: Vec<_> = disks.iter().map(|disk| (disk.port, disk.badge)).collect();
+    let places: Vec<_> = disks.iter().map(|disk| (disk.port, disk.badge, disk.model())).collect();
     let resolver = FrameResolverReal::with_window(as_cap, FRAME_WINDOW, FRAME_WINDOW + FRAMES_BYTES);
     let mut handler = Disks { controller, disks, resolver };
-    for (port, badge) in places {
+    for (port, badge, model) in places {
         let name = name(bdf, port);
-        let medium = Medium { id: fs::FS_SATA_MEDIA_PREFIX | u64::from(port) << 16 | bdf, name: &name, flags: 0, badge };
+        let medium = Medium { id: fs::FS_SATA_MEDIA_PREFIX | u64::from(port) << 16 | bdf, name: &name, model: &model, flags: 0, badge };
         say(&match lane.arrive(&mut session, &medium, &mut server, &mut handler) {
             Some(true) => format!("{name} mounted"),
             Some(false) => format!("{name} registered"),

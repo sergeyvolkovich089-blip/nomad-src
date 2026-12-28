@@ -922,6 +922,28 @@ pub const fn pkg_app_brand(pid: u64, admin: bool) -> u64 {
     (u16::from_le_bytes(tag) as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The `install` service (2026-12-28): the file server's installer plane, a
+/// place for another system on a disk. The manager holds the door from Init
+/// ([`PM_INSTALL_BRAND`]) only on a system whose boot plan says so
+/// (`doors=install`: an installer's image) and mints each app its own badge
+/// ([`install_app_brand`]). Elsewhere the service is left out, as `pkg` is:
+/// a desktop lists it for the sake of what it starts.
+pub const SERVICE_INSTALL: &str = "install";
+/// The brand of the FS door Init grants the manager for `install`.
+pub const PM_INSTALL_BRAND: u64 = u32::from_le_bytes(*b"inpm") as u64;
+
+/// An app's own badge at the installer plane: the pid under the `fi` tag
+/// (`fs::FS_INSTALL_USER_TAG`).
+pub const fn install_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"fi") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// Services a system may do without: a program that lists one starts there
+/// all the same, without it.
+pub fn service_optional(service: &str) -> bool {
+    matches!(service, SERVICE_PKG | SERVICE_INSTALL)
+}
+
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
 /// projects — the session owner's ceiling word and the manager's
 /// dictionary share the alphabet).
@@ -939,7 +961,9 @@ pub const RIGHT_DEVICES: u64 = 32;
 pub const RIGHT_WAYLAND: u64 = 64;
 /// The dictionary's bit for `pkg`.
 pub const RIGHT_PKG: u64 = 128;
-pub const SERVICE_COUNT: usize = 8;
+/// The dictionary's bit for `install`.
+pub const RIGHT_INSTALL: u64 = 256;
+pub const SERVICE_COUNT: usize = 9;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -965,6 +989,7 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_DEVICES => Some(RIGHT_DEVICES),
         SERVICE_WAYLAND => Some(RIGHT_WAYLAND),
         SERVICE_PKG => Some(RIGHT_PKG),
+        SERVICE_INSTALL => Some(RIGHT_INSTALL),
         _ => None,
     }
 }
@@ -1331,6 +1356,7 @@ mod tests {
         assert_eq!(service_slot("audio"), None, "not a word of the dictionary");
         assert_eq!(service_right(SERVICE_FS), Some(RIGHT_FS));
         assert_eq!((service_right(SERVICE_PKG), service_slot(SERVICE_PKG)), (Some(RIGHT_PKG), None));
+        assert_eq!((service_right(SERVICE_INSTALL), service_slot(SERVICE_INSTALL)), (Some(RIGHT_INSTALL), None));
         assert_eq!(mask_of(&[SERVICE_FS, SERVICE_TIMER]), RIGHT_FS | RIGHT_TIMER);
         assert_eq!(mask_of(&[]), 0);
     }

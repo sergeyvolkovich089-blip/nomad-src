@@ -278,7 +278,7 @@ def iso(args):
     stage.mkdir()
     (stage / "efiboot.img").write_bytes(disk.esp_partition(args.esp.read_bytes()))
     subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "NOMAD", "-e", "efiboot.img", "-no-emul-boot",
-                    "-isohybrid-gpt-basdat", "-o", args.out, stage], check=True)
+                    "-isohybrid-gpt-basdat", "--gpt_disk_guid", str(disk.STICK_GUID), "-o", args.out, stage], check=True)
     shutil.rmtree(stage)
 
 

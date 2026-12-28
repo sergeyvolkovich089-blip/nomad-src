@@ -300,6 +300,8 @@ pub struct PlanLine<'a> {
     pub modules: &'a str,
     /// A disk image in the pack (SRV.FS keeps it in memory).
     pub disk: Option<&'a str>,
+    /// SRV.Exec also hands out the `install` service (`doors=install`).
+    pub install: bool,
 }
 
 /// Why a plan line refused.
@@ -309,7 +311,8 @@ pub enum PlanError {
     Short,
     UnknownRole,
     BadPriority,
-    /// An option other than `facts=`/`modules=`/`disk=`, or one given twice.
+    /// An option other than `facts=`/`modules=`/`disk=`/`doors=`, one given
+    /// twice, or doors nobody knows.
     BadOption,
 }
 
@@ -317,7 +320,7 @@ pub enum PlanError {
 ///
 /// ```text
 /// # comment
-/// <name> <role> <prio> <image> [facts=<file>] [modules=<file>,<file>…] [disk=<file>]
+/// <name> <role> <prio> <image> [facts=<file>] [modules=<file>,<file>…] [disk=<file>] [doors=install]
 /// fs     fs     110    srv-fs  facts=facts-fs.bin modules=net.elf,net.drv
 /// rtc    platform:PNP0B00 125 drv-rtc
 /// ```
@@ -339,6 +342,7 @@ pub fn parse_plan_line(line: &str) -> Result<Option<PlanLine<'_>>, PlanError> {
         return Err(PlanError::BadPriority);
     }
     let (mut facts, mut modules, mut disk) = (None, None, None);
+    let mut install = false;
     for word in words {
         if let Some(v) = word.strip_prefix("facts=") {
             if facts.replace(v).is_some() || v.is_empty() {
@@ -352,11 +356,13 @@ pub fn parse_plan_line(line: &str) -> Result<Option<PlanLine<'_>>, PlanError> {
             if disk.replace(v).is_some() || v.is_empty() {
                 return Err(PlanError::BadOption);
             }
+        } else if word == "doors=install" && role == BootRole::SrvExec && !install {
+            install = true;
         } else {
             return Err(PlanError::BadOption);
         }
     }
-    Ok(Some(PlanLine { name, role, prio, image, facts, modules: modules.unwrap_or(""), disk }))
+    Ok(Some(PlanLine { name, role, prio, image, facts, modules: modules.unwrap_or(""), disk, install }))
 }
 
 /// One boot-set entry, resolved against the mapped pack (the slices
@@ -378,11 +384,13 @@ pub struct BootEntry {
     pub modules: &'static str,
     /// SRV.FS's disk in memory: a disk image in the pack.
     pub disk: Option<&'static [u8]>,
+    /// SRV.Exec's: the door to the installer's plane of SRV.FS.
+    pub install: bool,
 }
 
 impl BootEntry {
     pub const EMPTY: Self =
-        Self { name: "", role: BootRole::Timer, prio: 0, image: &[], facts: None, modules: "", disk: None };
+        Self { name: "", role: BootRole::Timer, prio: 0, image: &[], facts: None, modules: "", disk: None, install: false };
 }
 
 #[cfg(test)]
@@ -406,6 +414,11 @@ mod tests {
         let l = parse_plan_line("fs fs 110 srv-fs disk=root.img").unwrap().unwrap();
         assert_eq!(l.disk, Some("root.img"));
         assert_eq!(parse_plan_line("fs fs 110 srv-fs disk="), Err(PlanError::BadOption));
+        assert!(!l.install);
+        assert!(parse_plan_line("exec exec 80 srv-exec doors=install").unwrap().unwrap().install);
+        for bad in ["exec exec 80 srv-exec doors=all", "exec exec 80 srv-exec doors=install doors=install", "fs fs 110 srv-fs doors=install"] {
+            assert_eq!(parse_plan_line(bad), Err(PlanError::BadOption), "{bad}");
+        }
         let l = parse_plan_line("rtc platform:PNP0B00 125 drv-rtc").unwrap().unwrap();
         assert_eq!(l.role, BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS });
         assert_eq!(l.facts, None);

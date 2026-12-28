@@ -27,6 +27,8 @@ pub struct Lane {
 pub struct Medium<'a> {
     pub id: u64,
     pub name: &'a str,
+    /// What the maker calls the disk, for people; may be empty.
+    pub model: &'a str,
     /// `MEDIA_ARRIVE`'s flags: without [`fs::FS_MEDIA_WHOLE`] only the
     /// system's own partition may change.
     pub flags: u64,
@@ -79,7 +81,7 @@ impl Lane {
         server: &mut ServerLoop,
         handler: &mut impl Handler,
     ) -> Option<bool> {
-        let name: Vec<u8> = format!("{}\0", medium.name).into_bytes();
+        let name: Vec<u8> = format!("{}\0{}\0", medium.name, medium.model).into_bytes();
         if name.len() > 4096 {
             return None;
         }

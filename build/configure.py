@@ -21,6 +21,7 @@ import fetch
 import ports
 import profiles
 import toolchain
+from disk import STICK_GUID
 from common import BUILD, COMMON, KERNEL, OUT, PORTS, PROFILES, ROOT, SETTINGS, TARGET, USER, BuildError, write_if_changed
 
 sys.path += [str(USER / "libc"), str(USER / "libcxx")]
@@ -563,6 +564,8 @@ class Build:
                 line += f" modules={','.join(n for n, _, _ in served)}"
                 if in_memory:
                     line += " disk=root.img"
+            if entry["role"] == "exec" and profile.get("doors"):
+                line += f" doors={','.join(profile['doors'])}"
             plan.append(line)
         if not profile.get("boot"):
             init = []
@@ -628,6 +631,9 @@ class Build:
             if guid:
                 words += ["--str", f"fs.root.guid={guid}"]
                 texts = [*texts, self.written(out / "release.txt", f"u64 fs.release {self.release}\n")]
+            # An installer must not take the stick it runs from.
+            if "install" in profile.get("doors", ()):
+                words += ["--str", f"fs.boot.disk={STICK_GUID}"]
                 inputs += [guid, texts[-1]]
         return self.make(target, "facts", [target, *words, *texts], inputs)
 

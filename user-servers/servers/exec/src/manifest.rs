@@ -163,6 +163,7 @@ impl Manifest {
             (permabi::SERVICE_DEVICES, permabi::RIGHT_DEVICES),
             (permabi::SERVICE_WAYLAND, permabi::RIGHT_WAYLAND),
             (permabi::SERVICE_PKG, permabi::RIGHT_PKG),
+            (permabi::SERVICE_INSTALL, permabi::RIGHT_INSTALL),
         ] {
             if self.rights & bit != 0 {
                 out[at] = Some(word);

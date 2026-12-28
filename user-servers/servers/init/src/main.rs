@@ -295,6 +295,7 @@ fn load_plan(self_as: CapHandle) -> usize {
             facts,
             modules: parsed.modules,
             disk,
+            install: parsed.install,
         };
         // SAFETY: the single boot thread, before any reader.
         unsafe { (*core::ptr::addr_of_mut!(PLAN))[n] = entry };
@@ -1064,6 +1065,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 push(&mut grants, &mut n, Entry {
                     kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
                     ..service_grant(fs_door, permabi::PM_MEDIA_BRAND, 0)
+                });
+            }
+            // The same door again for the apps' `install` grants, on a
+            // system that is an installer's: elsewhere no manifest gets it.
+            if let Some(fs_door) = door_of(world, BootRole::SrvFs).filter(|_| entry.install) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
+                    ..service_grant(fs_door, permabi::PM_INSTALL_BRAND, 0)
                 });
             }
             // SRV.Dev's door, delegable: the apps' `devices` grants (the

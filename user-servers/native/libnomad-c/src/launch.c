@@ -129,6 +129,7 @@ uint64_t nm_services_held(void) {
         {0, NM_USERS_RIGHT_WAYLAND, 'w' | 'l' << 8},
         {0, NM_USERS_RIGHT_PKG, 'p' | 'k' << 8},
         {0, NM_USERS_RIGHT_PKG, 'p' | 'a' << 8},
+        {0, NM_USERS_RIGHT_INSTALL, 'f' | 'i' << 8},
     };
     /* A desktop has the door its programs' `wayland` leads to. */
     uint64_t held = nm_tranche_find(NM_ROLE_DOORBELL, NM_TAG('w', 'a', 'y', 'l'), 0) ? NM_USERS_RIGHT_WAYLAND : 0;

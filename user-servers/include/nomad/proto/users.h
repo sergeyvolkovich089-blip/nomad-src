@@ -60,12 +60,17 @@ extern "C" {
  */
 #define NM_USERS_RIGHT_PKG UINT64_C(0x80)
 /*
+ * Making a place for another system on a disk. Only an installer's image
+ * has the service at all.
+ */
+#define NM_USERS_RIGHT_INSTALL UINT64_C(0x100)
+/*
  * Every service bit.
  */
-#define NM_USERS_RIGHTS_SERVICES UINT64_C(0xff)
+#define NM_USERS_RIGHTS_SERVICES UINT64_C(0x1ff)
 /*
  * What an account without a single service bit holds: everything but
- * raw media. USER_ADD with no service bit creates such an account; to
+ * raw media and installing. USER_ADD with no service bit creates such an account; to
  * take everything away, lock the account.
  */
 #define NM_USERS_RIGHTS_DEFAULT UINT64_C(0xef)

@@ -243,21 +243,28 @@ impl Names {
         self.used[slot] = false;
     }
 
-    /// A transferable read-only reference to the slot's name frame.
-    fn frame(&mut self, slot: usize) -> usize {
+    /// A transferable read-only reference to the slot's name frame, with the
+    /// maker's name of the disk that takes the slot.
+    fn frame(&mut self, slot: usize, model: &str) -> usize {
         let frame = *self.frames[slot].get_or_insert_with(|| {
-            let frame = CapHandle(checked(mem::mem_alloc_kind(self.pool, CapKind::Ref, 0), "allocate mount name"));
-            checked(mem::mem_map(frame, CapKind::Owned, self.as_cap, CapKind::Ref, NAME_VA,
-                Rights::READ.union(Rights::WRITE)), "map mount name");
-            let mut name = *b"usb\0\0";
-            if slot > 0 {
-                name[3] = b'0' + slot as u8;
-            }
-            // SAFETY: the name points into our own writable one-page mapping.
-            unsafe { ptr::copy_nonoverlapping(name.as_ptr(), NAME_VA as *mut u8, name.len()) };
-            checked(mem::mem_unmap_kind(self.as_cap, CapKind::Ref, NAME_VA, 4096), "unmap mount name");
-            frame
+            CapHandle(checked(mem::mem_alloc_kind(self.pool, CapKind::Ref, 0), "allocate mount name"))
         });
+        checked(mem::mem_map(frame, CapKind::Owned, self.as_cap, CapKind::Ref, NAME_VA,
+            Rights::READ.union(Rights::WRITE)), "map mount name");
+        let mut label = [0; 64];
+        label[..3].copy_from_slice(b"usb");
+        let at = if slot > 0 {
+            label[3] = b'0' + slot as u8;
+            5
+        } else {
+            4
+        };
+        // INQUIRY gives 24 characters at most.
+        let n = model.len().min(label.len() - at - 1);
+        label[at..at + n].copy_from_slice(&model.as_bytes()[..n]);
+        // SAFETY: the label points into our own writable one-page mapping.
+        unsafe { ptr::copy_nonoverlapping(label.as_ptr(), NAME_VA as *mut u8, label.len()) };
+        checked(mem::mem_unmap_kind(self.as_cap, CapKind::Ref, NAME_VA, 4096), "unmap mount name");
         checked(cap_mint(frame, CapKind::Owned,
             Rights::READ.union(Rights::MAP).union(Rights::TRANSFER), 0), "mint mount name")
     }
@@ -634,6 +641,7 @@ impl Media {
                 return State::Idle;
             }
         };
+        let model = alloc::string::String::from(scsi.model());
         let Ok(volume) = Volume::new(scsi) else {
             log(format_args!("usb: device {} LUN {}: invalid geometry", lun.usb_id, lun.lun));
             return State::Idle;
@@ -645,7 +653,7 @@ impl Media {
         self.generation = self.generation.checked_add(1).unwrap_or_else(|| fail("media generation exhausted"));
         let endpoint = checked(cap_mint(self.door, CapKind::Owned,
             Rights::WRITE.union(Rights::TRANSFER), self.generation as usize), "mint GIO sender");
-        let name = self.names.frame(slot);
+        let name = self.names.frame(slot, &model);
         media_notice(fs, fs::FS_OP_MEDIA_ARRIVE, self.generation, fs::FS_MEDIA_WHOLE,
             [endpoint as u64, name as u64, fs::VOID_CAP, fs::VOID_CAP]);
         log(format_args!("usb: medium {} announced (device {} LUN {}, {} blocks of {}{})",

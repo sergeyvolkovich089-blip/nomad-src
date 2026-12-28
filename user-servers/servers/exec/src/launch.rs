@@ -424,6 +424,10 @@ pub struct LaunchAuthority {
     /// SRV.Pkg's door for the apps' `pkg` grants (Init's grant under
     /// `PM_PKG_BRAND`, delegable). `0` = none.
     pub pkg_door: u64,
+    /// The file server's door for the apps' `install` grants (Init's grant
+    /// under `PM_INSTALL_BRAND`, delegable). `0` = none: not an installer's
+    /// system.
+    pub install_door: u64,
 }
 
 /// A successful launch's whole answer.
@@ -740,6 +744,7 @@ fn launch_with<S: LaunchSeam>(
         devices: auth.devices_door,
         wayland: limits.desk_door,
         pkg: auth.pkg_door,
+        install: auth.install_door,
     };
     let plan = match GrantPlan::plan(&manifest, req, doors, limits.withhold) {
         Ok(plan) => plan,
@@ -899,6 +904,10 @@ fn launch_with<S: LaunchSeam>(
             // Only somebody can be an administrator, a session of no user is
             // none. A fork does not get the service (`fork_service`).
             (*conveyed, permabi::pkg_app_brand(pid, admin))
+        } else if word == permabi::SERVICE_INSTALL {
+            // `install`: the file server knows an installer by the tag, and
+            // its disk by the whole badge. Not a fork's either.
+            (*conveyed, permabi::install_app_brand(pid))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
             // keys the sockets by it). v13: the caller's sockets the child

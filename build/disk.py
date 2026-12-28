@@ -28,6 +28,8 @@ ENTRY_SECTORS = ENTRIES * ENTRY_SIZE // SECTOR  # 32
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 # The Nomad root volume's partition type (proto: srv-fs media probe).
 NOMAD_ROOT_TYPE = uuid.UUID("e6c5aea4-5110-45fa-82e7-1b729bd0a6fb")
+# The disk GUID of every image without a root volume (mkimage.zig, DISK_GUID).
+STICK_GUID = uuid.UUID("616d6f6e-2d64-7365-7000-000000000001")
 
 
 def esp_partition(esp_image: bytes) -> bytes:

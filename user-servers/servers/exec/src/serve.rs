@@ -2090,6 +2090,7 @@ mod tests {
                 net_door: 0,
                 devices_door: 0,
                 pkg_door: 0,
+                install_door: 0,
             },
             gate: gate(),
         }
@@ -2821,6 +2822,7 @@ mod tests {
                 net_door: 0,
                 devices_door: 0,
                 pkg_door: 0,
+                install_door: 0,
             },
             gate: &off,
         };
