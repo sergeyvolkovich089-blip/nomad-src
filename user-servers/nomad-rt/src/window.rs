@@ -145,6 +145,7 @@ fn children() -> Option<Pipe> {
                 return None;
             }
             let (reader, writer) = pipe::pipe().ok()?;
+            reader.set_shown();
             let reader = Box::into_raw(Box::new(reader));
             if unsafe { NativeThread::spawn(64 * 1024, relay_entry(), reader as usize) }.is_err() {
                 drop(unsafe { Box::from_raw(reader) });

@@ -1,7 +1,8 @@
 //! Native process launch data in ROLE_ARGV. Legacy argv/envp
 //! sections remain readable; a native context is an optional, distinct
-//! third section. Of a POSIX fd map a native program takes its three
-//! standard streams, nothing else.
+//! third section. Of a POSIX fd map a native program takes the pipes and
+//! the nothing its standard streams are; a file or a pty there is lost on
+//! it, and its words go where they go without a map.
 
 pub const MAX_BLOB: usize = 64 * 1024;
 pub const CONTEXT: &[u8] = b"nomad-context-v1";

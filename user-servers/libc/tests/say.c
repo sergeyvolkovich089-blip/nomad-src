@@ -5,6 +5,8 @@
  *   say-c many         more than the window's ring holds
  *   say-c dies         a line, then abort()
  *   say-c reads        its stdin, line by line
+ *   say-c pad          printf among the records of libpad (native only)
+ *   say-c late         the same, but the window is stdio's already
  *   say-posix starts PROGRAM [ARGUMENT]
  *                      its lines stand around those of PROGRAM */
 #include <stdio.h>
@@ -16,7 +18,38 @@
 #define NAME "say-posix"
 extern char **environ;
 #else
+#include <nomad/pad.h>
+#include <nomad/padconsole.h>
 #define NAME "say-c"
+
+static void to_stdout(void *ctx, const char *text, size_t len) {
+    (void)ctx;
+    fwrite(text, 1, len, stdout);
+}
+
+static int beside_records(bool late) {
+    struct pad out;
+    if (late)
+        printf(NAME ": 0 printf\n");
+    int opened = pad_console_open(&out, UINT64_C(0x630000000000));
+    if (opened != 0)
+        pad_open_text(&out, (struct pad_sink){to_stdout, nullptr});
+    pad_text(&out, PAD_STRONG, NAME ": 1 record, open=%d", opened);
+    printf(NAME ": 2 printf without its end");
+    pad_text(&out, PAD_NORMAL, NAME ": 3 record");
+    printf(NAME ": 4 printf\n");
+    static const char *const head[] = {"row", "text"};
+    pad_table_begin(&out, 2, head);
+    pad_table_row(&out, (const char *const[]){"5", "first"});
+    printf(NAME ": 7 printf from inside the table\n");
+    pad_table_row(&out, (const char *const[]){"6", "second"});
+    pad_table_end(&out);
+    printf(NAME ": 8 printf, the last");
+    pad_close(&out);
+    if (opened == 0)
+        pad_console_close(&out);
+    return 0;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -41,7 +74,10 @@ int main(int argc, char **argv) {
         fflush(stdout);
         abort();
     }
-#ifdef SAY_POSIX
+#ifndef SAY_POSIX
+    if (!strcmp(mode, "pad") || !strcmp(mode, "late"))
+        return beside_records(mode[0] == 'l');
+#else
     if (!strcmp(mode, "starts") && argc > 2) {
         printf(NAME ": before\n");
         fflush(stdout);

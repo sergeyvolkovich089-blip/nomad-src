@@ -23,6 +23,11 @@ fn main() {
             let ended = Command::new(program).args(arguments).status();
             println!("say-rust: after, {ended:?}");
         }
+        // Gone before the program it started.
+        ["leaves", program, ref arguments @ ..] => {
+            let started = Command::new(program).args(arguments).spawn();
+            println!("say-rust: leaves, started: {}", started.is_ok());
+        }
         // The first one ends while the others still write.
         ["crowd", program] => {
             let all: Vec<_> = (0..4).map(|_| Command::new(program).spawn()).collect();

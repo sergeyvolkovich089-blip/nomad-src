@@ -68,7 +68,8 @@ void pad_console_child_show(struct pad *p, uint64_t session, bool front);
  * waits on it too); 0 without a console. */
 uint64_t pad_console_wake(const struct pad *p);
 
-/* After pad_close: tells the console the output is complete. */
+/* After pad_close: tells the console the output is complete. What the
+ * program prints later goes to the log. */
 void pad_console_close(struct pad *p);
 
 #ifdef __cplusplus

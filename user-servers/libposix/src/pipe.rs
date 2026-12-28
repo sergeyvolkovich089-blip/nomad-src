@@ -27,6 +27,7 @@
 use crate::errno::Errno;
 use crate::file::{Cx, FileOps, Ready};
 use crate::stat::{S_IFIFO, Stat};
+use crate::stdio::{Console, LogConsole};
 use crate::table::OpenFile;
 use crate::task::SharedPipe;
 use alloc::collections::VecDeque;
@@ -369,7 +370,11 @@ impl WriteEnd {
         }
         if let Some(p) = self.0.shared() {
             let me = cx.planes.task().pid() as u32;
-            let done = ring_of(&p).write(data, me).map_err(|f| fault(f, cx))?;
+            let done = match ring_of(&p).write(data, me) {
+                // Whoever showed this program's words is gone.
+                Err(Fault::Broken) if ring_of(&p).shown() => return LogConsole.write(data),
+                done => done.map_err(|f| fault(f, cx))?,
+            };
             if done.ring {
                 cx.planes.task().pipe_ring(p.data);
             }
@@ -393,7 +398,7 @@ impl WriteEnd {
     pub(crate) fn ready(&self) -> Ready {
         if let Some(p) = self.0.shared() {
             let r = ring_of(&p);
-            let broken = !r.readers_alive();
+            let broken = !r.readers_alive() && !r.shown();
             return Ready { write: !broken && r.writable(1), err: broken, ..Ready::default() };
         }
         let open = self.0.reader_open.get();

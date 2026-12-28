@@ -1,5 +1,5 @@
 description = "вывод программ в окне оболочки: консоль из pkg и программы say-*"
 inherits = "pkg"
 
-commands = ["date", "netcfg", "say-c", "say-cxx", "say-posix", "say-rust"]
+commands = ["date", "netcfg", "say-c", "say-cxx", "say-posix", "say-rust", "zig-smoke"]
 ports = ["gnu-hello"]

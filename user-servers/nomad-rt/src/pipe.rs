@@ -83,6 +83,8 @@ impl Pipe {
     }
     pub fn id(&self) -> u64 { self.0.map.id }
     pub fn is_reader(&self) -> bool { self.0.direction == w::PM_PIPE_READ }
+    /// What comes through it is shown in this program's window.
+    pub(crate) fn set_shown(&self) { self.0.map.ring().set_shown() }
     /// How many bytes were written into it since it was made.
     pub(crate) fn written(&self) -> u64 { self.0.map.ring().written() }
 
@@ -150,7 +152,14 @@ impl Pipe {
     }
     pub fn write(&self, bytes: &[u8]) -> Result<usize, Error> {
         if bytes.is_empty() && !self.is_reader() { return Ok(0); }
-        self.transfer(false, |r| r.write(bytes, exec::id()))
+        match self.transfer(false, |r| r.write(bytes, exec::id())) {
+            // Whoever showed this program's words is gone.
+            Err(Error::Broken) if self.0.map.ring().shown() => {
+                crate::window::write(bytes);
+                Ok(bytes.len())
+            }
+            done => done,
+        }
     }
 }
 struct Wait(CapHandle);
