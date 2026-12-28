@@ -1,0 +1,38 @@
+//! say.c in Rust (libc/tests/say.c).
+use std::process::Command;
+use std::thread;
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["many"] => {
+            // Two threads: the lines stay whole.
+            thread::scope(|s| {
+                for name in ["a", "b"] {
+                    s.spawn(move || (1..=1500).for_each(|i| println!("say-rust {name} {i:4} {}", ".".repeat(40))));
+                }
+            });
+            println!("say-rust: 3000 lines");
+        }
+        ["dies"] => {
+            println!("say-rust: the last words");
+            panic!("as asked");
+        }
+        ["starts", program, ref arguments @ ..] => {
+            println!("say-rust: before");
+            let ended = Command::new(program).args(arguments).status();
+            println!("say-rust: after, {ended:?}");
+        }
+        // The first one ends while the others still write.
+        ["crowd", program] => {
+            let all: Vec<_> = (0..4).map(|_| Command::new(program).spawn()).collect();
+            let ended = all.into_iter().filter(|c| c.as_ref().is_ok()).map(|c| c.unwrap().wait()).filter(|e| e.is_ok());
+            println!("say-rust: {} of 4 ended", ended.count());
+        }
+        _ => {
+            println!("say-rust: stdout");
+            eprintln!("say-rust: stderr");
+            print!("say-rust: no end");
+        }
+    }
+}

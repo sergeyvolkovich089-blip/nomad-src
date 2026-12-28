@@ -2135,13 +2135,23 @@ impl RealTask {
                 SysResult::Err(_) => None,
             }
         });
+        // Without a terminal a child has no place for its words: they come
+        // back through a pipe, and this program's runtime shows them. Not
+        // after `execve`: the runtime goes with the old image.
+        let mut fd_map = req.fd_map.clone();
+        if terminal.is_none() && respawn_pid.is_none() {
+            crate::task::lend_console(&mut fd_map, || {
+                let id = (crate::stdio::native()?.children)()?;
+                self.pm_word(permabi::PM_OP_PIPE_PASS, id, permabi::PM_PIPE_WRITE).ok().map(|_| id)
+            });
+        }
         let Some(pm) = self.pm.as_mut() else {
             if let Some((copy, _)) = terminal {
                 let _ = nomad::cap::cap_destroy(copy);
             }
             return Err(Errno::NoSys); // no psrv grant: the honest word
         };
-        let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &req.fd_map, &req.signals);
+        let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &fd_map, &req.signals);
         // The session's handles are its brand's, whatever connection
         // carries them: `fexecve`'s copy of its descriptor's handle is
         // good on this one too, and closes with the launch below.
@@ -2279,6 +2289,10 @@ impl RealTask {
         }
         pm_errno(reply.status)?;
         if reply.word0 != 0 {
+            // Its words stand before what its parent says next.
+            if let Some(native) = crate::stdio::native() {
+                (native.drain)();
+            }
             Ok(Some(crate::task::WaitWord {
                 // An any-child or group wait answers the reaped pid.
                 pid: if pid == 0 || group != 0 { reply.word0 } else { pid },

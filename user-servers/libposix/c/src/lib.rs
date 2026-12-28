@@ -113,6 +113,12 @@ fn posix_birth(tranche: &nomad::tranche::Tranche<'_>, tranche_va: u64) -> i32 {
     if fs == 0 {
         return 0;
     }
+    static NATIVE: libposix::Native = libposix::Native {
+        print: nomad_rt::window::write,
+        children: nomad_rt::window::children_pipe,
+        drain: nomad_rt::window::drain,
+    };
+    libposix::set_native(&NATIVE);
     let door = tranche.first(ROLE_DOORBELL);
     let has_terminal = tranche.first(libposix::TERMINAL_ROLE).is_some();
     let rc = libposix::c::posix_init_full(

@@ -112,6 +112,11 @@ impl Ring {
         Ok(capacity as u64)
     }
 
+    /// Bytes written since [`Ring::init`], a word of the page as it is.
+    pub fn written(&self) -> u64 {
+        self.u64(OFF_HEAD).load(Ordering::SeqCst)
+    }
+
     /// `head - tail`, checked against the capacity.
     fn filled(&self, capacity: u64) -> Result<(u64, u64, u64), Fault> {
         let head = self.u64(OFF_HEAD).load(Ordering::SeqCst);

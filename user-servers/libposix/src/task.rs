@@ -419,6 +419,21 @@ pub struct FdRow {
     pub cursor: u64,
 }
 
+/// A child whose console is not a terminal gets, for writing, a `pipe` of
+/// its parent's (its id; asked once) in the console's place.
+pub fn lend_console(map: &mut [FdRow], pipe: impl FnOnce() -> Option<u64>) {
+    let mute = |row: &&mut FdRow| row.plane == PLANE_CONSOLE && row.fd != 0;
+    if !map.iter_mut().any(|row| mute(&row)) {
+        return;
+    }
+    if let Some(id) = pipe() {
+        for row in map.iter_mut().filter(mute) {
+            let flags = crate::api::O_WRONLY;
+            *row = FdRow { handle: id << 2 | permabi::PM_PIPE_WRITE, flags, kind: 0, plane: PLANE_PIPE, ..*row };
+        }
+    }
+}
+
 /// One reaped child: the pid and the exit word it died with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitWord {
@@ -520,6 +535,11 @@ pub struct BirthBlob {
 /// as [`PLANE_FS`] rows at cursor 0. A malformed row refuses whole
 /// (the birth is fail-closed — never a half-adopted child).
 pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
+    // A native launcher (nomad-rt) names the working directory and the
+    // three streams, and no descriptors.
+    if let Some((cwd, streams)) = nomad::birth::Birth::parse(blob).ok().and_then(|b| Some((b.context()?, b))) {
+        return Ok(native_birth(cwd, &streams));
+    }
     let mut sections: Vec<Vec<String>> = Vec::new();
     let mut rows: Vec<String> = Vec::new();
     // The 2026-12-06 fix: the padded tail's zeros ride behind the
@@ -607,6 +627,25 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
         map,
         signals,
     })
+}
+
+fn native_birth(cwd: &str, birth: &nomad::birth::Birth) -> BirthBlob {
+    use nomad::birth::Stdio;
+    let text = |row: &[u8]| core::str::from_utf8(row).ok().map(|s| s.to_string());
+    let mut envp: Vec<String> = birth.env().filter_map(text).filter(|row| !row.starts_with("PWD=")).collect();
+    envp.push(alloc::format!("PWD={cwd}"));
+    let row = |(fd, stream)| {
+        let fd = fd as i32;
+        let (handle, flags, kind, plane) = match stream {
+            Stdio::Default => (0, crate::api::O_RDWR, 3, PLANE_CONSOLE),
+            Stdio::Null => (0, crate::api::O_RDWR, 3, PLANE_NULL),
+            Stdio::Pipe(id) if fd == 0 => (id << 2 | permabi::PM_PIPE_READ, crate::api::O_RDONLY, 0, PLANE_PIPE),
+            Stdio::Pipe(id) => (id << 2 | permabi::PM_PIPE_WRITE, crate::api::O_WRONLY, 0, PLANE_PIPE),
+        };
+        FdRow { fd, handle, flags, kind, plane, cursor: 0 }
+    };
+    let fds = birth.stdio().into_iter().enumerate().map(row).collect();
+    BirthBlob { argv: birth.args().filter_map(text).collect(), envp, fds, map: true, signals: None }
 }
 
 /// Compiles the child's fd map (the fdmap round's own pure half): the
@@ -1318,6 +1357,35 @@ mod tests {
         let term = signal_exit_word(15) as u64;
         assert_eq!(death_word_to_status((1 << 60) | term), -15, "a default action's death");
         assert_eq!(death_word_to_status((1 << 60) | 143), 143, "a plain exit stays an exit");
+    }
+
+    #[test]
+    fn a_childs_console_is_a_pipe_of_its_parents() {
+        let console = |fd| FdRow { fd, handle: 0, flags: 2, kind: 3, plane: PLANE_CONSOLE, cursor: 0 };
+        let file = FdRow { fd: 3, handle: 17, flags: 0, kind: 0, plane: PLANE_FS, cursor: 120 };
+        let mut map = [console(0), console(1), console(2), file];
+        lend_console(&mut map, || Some(5));
+        let pipe = |fd| FdRow { fd, handle: 5 << 2 | 2, flags: 1, kind: 0, plane: PLANE_PIPE, cursor: 0 };
+        assert_eq!(map, [console(0), pipe(1), pipe(2), file]);
+        // Nothing to give, or nobody to give it to.
+        let mut map = [console(1)];
+        lend_console(&mut map, || None);
+        assert_eq!(map, [console(1)]);
+        lend_console(&mut [console(0), file], || panic!());
+    }
+
+    #[test]
+    fn a_native_launcher_gives_a_directory_and_streams() {
+        use nomad::birth::{Stdio, encode_with_stdio};
+        let mut blob = [0; 256];
+        let streams = [Stdio::Null, Stdio::Pipe(7), Stdio::Default];
+        let env: [&[u8]; 2] = [b"A=42", b"PWD=/"];
+        let n = encode_with_stdio(&[b"hello", b"-t"], &env, "/home", streams, &mut blob).unwrap();
+        let birth = parse_birth_blob(&blob[..n]).unwrap();
+        assert_eq!((birth.argv, birth.envp), (vec!["hello".into(), "-t".into()], vec!["A=42".into(), "PWD=/home".into()]));
+        let row = |fd, handle, flags, kind, plane| FdRow { fd, handle, flags, kind, plane, cursor: 0 };
+        let rows = [row(0, 0, 2, 3, PLANE_NULL), row(1, 7 << 2 | 2, 1, 0, PLANE_PIPE), row(2, 0, 2, 3, PLANE_CONSOLE)];
+        assert_eq!((birth.fds.as_slice(), birth.map), (rows.as_slice(), true));
     }
 
     /// The birth blob's round trip: argv/envp/fd rows whole (the 6-field

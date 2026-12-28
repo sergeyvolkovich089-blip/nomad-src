@@ -23,6 +23,7 @@ pub mod exec;
 pub mod pipe;
 pub mod stdio;
 pub mod thread;
+pub mod window;
 #[cfg(feature = "c-abi")]
 pub mod c;
 
@@ -47,7 +48,9 @@ pub fn tranche() -> Option<Tranche<'static>> {
 #[doc(hidden)]
 pub unsafe fn start(tranche_address: usize, main: fn() -> i32) -> ! {
     unsafe { initialize(tranche_address) };
-    exit(main());
+    let status = main();
+    stdio::finish();
+    exit(status);
 }
 
 /// Set up the process heap and save the loader's birth information.

@@ -1,6 +1,7 @@
 //! Native process launch data in ROLE_ARGV. Legacy argv/envp
 //! sections remain readable; a native context is an optional, distinct
-//! third section. POSIX fd-map/signal sections are not native context.
+//! third section. Of a POSIX fd map a native program takes its three
+//! standard streams, nothing else.
 
 pub const MAX_BLOB: usize = 64 * 1024;
 pub const CONTEXT: &[u8] = b"nomad-context-v1";
@@ -30,6 +31,25 @@ fn stream(bytes: &[u8]) -> Result<Stdio, Error> {
 /// The third section of a program in a terminal of its own, in libposix's
 /// words: its three standard descriptors are the console, read-write.
 const TERMINAL_MAP: &[u8] = b"map\x000:0:2:0:1:0\x001:0:2:0:1:0\x002:0:2:0:1:0\x00\x00";
+
+/// The first row of an fd map (libposix/src/task.rs).
+const MAP: &[u8] = b"map";
+/// The planes of an fd map's row that a native stream can be.
+const PLANE_NULL: u64 = 2;
+const PLANE_PIPE: u64 = 5;
+
+/// `fd:handle:flags:kind:plane:cursor`, if it is about a standard stream.
+fn mapped(row: &[u8]) -> Option<(usize, Stdio)> {
+    let mut fields = core::str::from_utf8(row).ok()?.split(':').map(|f| f.parse::<u64>().ok());
+    let mut next = || fields.next().flatten();
+    let (fd, handle, _flags, _kind, plane) = (next()?, next()?, next()?, next()?, next()?);
+    let stream = match plane {
+        PLANE_NULL => Stdio::Null,
+        PLANE_PIPE if handle >> 2 != 0 => Stdio::Pipe(handle >> 2),
+        _ => Stdio::Default,
+    };
+    (fd < 3).then_some((fd as usize, stream))
+}
 
 const FORK_MARK: &[u8] = b"LIBPOSIX_FORK_PID=";
 
@@ -107,6 +127,11 @@ impl<'a> Birth<'a> {
                 return Err(Error::Invalid);
             }
             cwd = Some(path);
+        } else if tail.starts_with(MAP) && tail.get(MAP.len()) == Some(&0) {
+            let (map, _) = section(tail).ok_or(Error::Invalid)?;
+            for (slot, stream) in rows(map).skip(1).filter_map(mapped) {
+                stdio[slot] = stream;
+            }
         }
         Ok(Self { argv, env, cwd, stdio })
     }
@@ -129,6 +154,9 @@ impl<'a> Birth<'a> {
         self.cwd.or_else(pwd).unwrap_or("/")
     }
     pub fn stdio(&self) -> [Stdio; 3] { self.stdio }
+    /// The working directory of a native launcher's context record; `None`:
+    /// the launcher gave none.
+    pub fn context(&self) -> Option<&'a str> { self.cwd }
 }
 
 /// Encode the native context, retaining the legacy first two sections.
@@ -244,6 +272,14 @@ mod tests {
         assert_eq!(Birth::parse(&out[..n]).unwrap().stdio(), streams);
         assert!(Birth::parse(b"x\0\0\0nomad-context-v1\0cwd=/\0stdin=pipe:bad\0\0").is_err());
         assert_eq!(encode_with_stdio(&[b"prog"], &[], "/", [Stdio::Pipe(0); 3], &mut out), Err(Error::Invalid));
+    }
+    #[test]
+    fn streams_of_a_posix_launcher() {
+        // As nsh and libposix write them: a console, two pipe ends, a file.
+        let blob = b"p\0\0\0map\x000:0:2:0:1:0\x001:30:1:0:5:0\x002:0:2:3:2:0\x003:9:0:0:0:7\0\0";
+        assert_eq!(Birth::parse(blob).unwrap().stdio(), [Stdio::Default, Stdio::Pipe(7), Stdio::Null]);
+        // A native program has no use for the rest, whatever it says.
+        assert_eq!(Birth::parse(b"p\0\0\0map\0junk\0\0").unwrap().stdio(), [Stdio::Default; 3]);
     }
     #[test]
     fn malformed_context_and_bounds() {

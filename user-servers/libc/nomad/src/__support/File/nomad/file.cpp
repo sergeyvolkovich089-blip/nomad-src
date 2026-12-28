@@ -299,15 +299,21 @@ void __fseterr(FILE *stream) {
   reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->set_error();
 }
 
-void __nomad_stdio_flush_all(void) {
+int __nomad_stdio_flush_all(void) {
   using namespace LIBC_NAMESPACE;
+  int error = 0;
+  auto flush = [&error](File &f) {
+    int result = f.flush();
+    error = error ? error : result;
+  };
   {
     cpp::lock_guard guard(list_lock);
     for (NomadFile *f = open_files; f; f = f->next)
-      f->flush();
+      flush(*f);
   }
-  StdOut.flush();
-  StdErr.flush();
+  flush(StdOut);
+  flush(StdErr);
+  return error;
 }
 
 } // extern "C"

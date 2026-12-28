@@ -17,7 +17,7 @@ impl Stream {
         match self {
             Self::Pipe(p) => p.write(bytes),
             Self::Null => Ok(bytes.len()),
-            Self::Default => { crate::console_write(bytes); Ok(bytes.len()) }
+            Self::Default => { crate::window::write(bytes); Ok(bytes.len()) }
         }
     }
 }
@@ -45,9 +45,8 @@ pub fn close(slot: usize) {
     drop(old);
 }
 
-/// Where a program shows its words when its launcher named no place for
-/// them. By itself that is the system's log; a program with a window in
-/// the shell says so with [`set_console`].
+/// Where a program shows its words itself when its launcher named no place
+/// for them; without [`set_console`] that is [`crate::window`].
 pub struct Console {
     pub show: fn(&[u8]),
     /// The program ends: the last line may lack its newline.
@@ -59,21 +58,35 @@ pub fn set_console(console: &'static Console) {
     CONSOLE.store(core::ptr::from_ref(console).cast_mut(), Ordering::Release);
 }
 
-/// Writes to a standard stream of the program.
-pub fn print(slot: usize, bytes: &[u8]) -> Result<usize, Error> {
-    let stream = get(slot);
+pub(crate) fn hooked() -> bool {
+    !CONSOLE.load(Ordering::Acquire).is_null()
+}
+
+/// Shows words that have no other place.
+pub(crate) fn show(bytes: &[u8]) {
     // Only ever a `&'static`.
     match unsafe { CONSOLE.load(Ordering::Acquire).as_ref() } {
-        Some(console) if matches!(stream, Stream::Default) => {
-            (console.show)(bytes);
-            Ok(bytes.len())
-        }
-        _ => stream.write(bytes),
+        Some(console) => (console.show)(bytes),
+        None => crate::window::write(bytes),
     }
 }
 
+/// Writes to a standard stream of the program.
+pub fn print(slot: usize, bytes: &[u8]) -> Result<usize, Error> {
+    match get(slot) {
+        Stream::Default => {
+            show(bytes);
+            Ok(bytes.len())
+        }
+        stream => stream.write(bytes),
+    }
+}
+
+/// The program ends: what it printed is shown, an unfinished line too.
 pub(crate) fn finish() {
+    crate::window::drain();
     if let Some(console) = unsafe { CONSOLE.swap(null_mut(), Ordering::AcqRel).as_ref() } {
         (console.finish)();
     }
+    crate::window::finish();
 }

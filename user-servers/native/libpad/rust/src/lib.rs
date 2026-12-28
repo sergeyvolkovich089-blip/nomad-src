@@ -1,6 +1,5 @@
-//! A program's window in the shell. `println!` goes to the system log;
-//! what the user should see is a record on the pad the shell gave the
-//! program: a line in a style, a table, or a question.
+//! A program's window in the shell. `println!` writes there by itself; this
+//! is for more than plain lines: a line in a style, a table, a question.
 //!
 //! ```ignore
 //! use nomad_pad::{Pad, Style};
@@ -11,18 +10,25 @@
 //! }
 //! ```
 //!
-//! A program started without a shell (or with its output in a pipe) has
-//! no pad: `open` says `None`, and the program prints to stdout. A program
-//! that only prints calls [`output::open`] instead.
+//! A program started without a shell has no window: `open` says `None`, and
+//! what it prints goes to the system's log.
 #![cfg_attr(target_os = "nomad", feature(nomad_ext, rustc_private))]
 
-pub mod ring;
+pub mod text;
 #[cfg(target_os = "nomad")]
 mod session;
 #[cfg(target_os = "nomad")]
 pub use session::Pad;
 #[cfg(target_os = "nomad")]
 pub mod output;
+
+/// The longest payload of a record.
+pub const PAYLOAD: usize = padabi::PAD_RECORD_MAX - 8;
+
+/// The longest start of `s` that is at most `max` bytes of whole characters.
+fn cut(s: &str, max: usize) -> usize {
+    if s.len() <= max { s.len() } else { s.floor_char_boundary(max) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]

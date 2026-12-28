@@ -176,7 +176,7 @@ static unsigned char *wt_open(struct wire_test *w, struct pad *p, size_t frame, 
     CHECK(pad_ring_check(&check, frame) == 0 && check.capacity == frame - NM_PAD_DATA_OFFSET);
     pad_reader_init(&w->rd, max_rows);
     pad_open_text(&w->out, sink_of(b));
-    pad_open_wire(p, w->ring, (struct pad_wire_io){wt_kick, wt_wait, w});
+    pad_open_wire(p, w->ring, (struct pad_wire_io){.kick = wt_kick, .wait = wt_wait, .ctx = w});
     return mem;
 }
 
@@ -345,7 +345,7 @@ static void test_pad_wire(void) {
         race.cring = race.ring;
         pad_reader_init(&race.rd, 100);
         pad_open_text(&race.out, sink_of(&b));
-        pad_open_wire(&prace, race.ring, (struct pad_wire_io){nullptr, race_wait, &race});
+        pad_open_wire(&prace, race.ring, (struct pad_wire_io){.wait = race_wait, .ctx = &race});
         for (int i = 0; i < 120; i++)
             pad_text(&prace, PAD_NORMAL, "filler line %03d fills the small ring", i);
         CHECK(race.drains == 1);

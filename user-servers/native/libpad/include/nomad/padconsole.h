@@ -2,8 +2,10 @@
  *
  * A launcher that shows records (the console's nsh) grants the program
  * a pad session (ROLE_PAD, proto/pad.nidl). pad_console_open finds it,
- * opens it and puts the pad on the shared ring; without one it returns
- * -1 and the program prints plain text (pad_open_text) as before.
+ * opens it and puts the pad on the shared ring; what the program prints
+ * with stdio goes there too. Without a session, or when the program has
+ * printed before, it returns -1 and the program prints plain text
+ * (pad_open_text), which has its place in the window by itself.
  *
  *     struct pad out;
  *     if (pad_console_open(&out, RING_VA) != 0)

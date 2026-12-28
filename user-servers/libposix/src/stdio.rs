@@ -7,11 +7,10 @@
 //! the non-blocking read discipline), and `LogConsole` stays the
 //! fallback the headless world rides:
 //!
-//! * `write(1, …)`/`write(2, …)` ride the **kernel log** — the
-//!   boot-protocol log ring every process's `nomad::log` speaks
-//!   (a real, readable console for a headless machine — the same
-//!   plane the boot log's own lines ride). The full count is
-//!   reported (the log never refuses).
+//! * `write(1, …)`/`write(2, …)` go into the program's window in the
+//!   shell, which its runtime holds ([`Native`]), and without one ride
+//!   the **kernel log** — the boot-protocol log ring every process's
+//!   `nomad::log` speaks. The full count is reported (neither refuses).
 //! * `read(0, …)` answers **EOF** (`Ok(0)` — the `/dev/null`-like
 //!   word; no console input plane exists to refuse or deliver;
 //!   the tty's own "nothing yet" word is `Err(EAGAIN)`, the
@@ -33,7 +32,7 @@ use crate::stat::Stat;
 use crate::table::OpenFile;
 use crate::tty::{ONLCR, OPOST, TOSTOP};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 /// This process's group, as a shared terminal compares it with its
 /// foreground (0 — ask the manager again: `setpgid`/`setsid` forget it).
@@ -420,10 +419,33 @@ impl FileOps for Tty {
     }
 }
 
-/// The kernel-log console: the log ring's own 31-byte line budget a
-/// chunk at a time (the ring truncates at its own door; the full
-/// count rides home regardless — the log is a witness, not a
-/// backpressure plane).
+/// What the program's runtime does for a console that is no terminal
+/// (nomad-rt, which every C program has): it holds the shell's window.
+pub struct Native {
+    /// Shows bytes of a stream in the window, or in the log without one.
+    pub print: fn(&[u8]),
+    /// The pipe a child writes to for this program to show it.
+    pub children: fn() -> Option<u64>,
+    /// Waits until what the children wrote is shown.
+    pub drain: fn(),
+}
+
+static NATIVE: AtomicPtr<Native> = AtomicPtr::new(core::ptr::null_mut());
+
+/// `libposix.a` says so before the program's birth.
+pub fn set_native(native: &'static Native) {
+    NATIVE.store(core::ptr::from_ref(native).cast_mut(), Release);
+}
+
+pub(crate) fn native() -> Option<&'static Native> {
+    // SAFETY: only ever a `&'static`.
+    unsafe { NATIVE.load(Acquire).as_ref() }
+}
+
+/// The console that is no terminal: the runtime's ([`Native`]), else the
+/// kernel's log: the ring's own 31-byte line budget a chunk at a time (it
+/// truncates at its own door; the full count rides home regardless — the
+/// log is a witness, not a backpressure plane).
 pub struct LogConsole;
 
 impl LogConsole {
@@ -433,6 +455,10 @@ impl LogConsole {
 
 impl Console for LogConsole {
     fn write(&mut self, data: &[u8]) -> Result<usize, crate::Errno> {
+        if let Some(native) = native() {
+            (native.print)(data);
+            return Ok(data.len());
+        }
         let mut off = 0;
         while off < data.len() {
             let end = (off + Self::CHUNK).min(data.len());

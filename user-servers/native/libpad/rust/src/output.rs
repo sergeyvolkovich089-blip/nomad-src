@@ -1,50 +1,13 @@
-//! What a program prints goes into the shell's window, line by line, in
-//! place of the system's log.
-use std::os::nomad::rt::stdio;
-use std::sync::{Mutex, OnceLock};
+//! A program that only prints needs nothing for it: `println!` writes into
+//! its window. This is the window beside that.
+use std::sync::OnceLock;
 
-use crate::{Pad, Style};
+use crate::Pad;
 
-static WINDOW: OnceLock<Pad> = OnceLock::new();
-/// The line that is not finished.
-static LINE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static WINDOW: OnceLock<Option<Pad>> = OnceLock::new();
 
-/// The window, from now on that of `print!` too. `None`: there is none, and
-/// everything stays as it was.
+/// The window, kept for the program's life. `None`: there is none, and what
+/// is printed goes to the system's log.
 pub fn open() -> Option<&'static Pad> {
-    if let Some(pad) = Pad::open() {
-        let _ = WINDOW.set(pad);
-        static CONSOLE: stdio::Console = stdio::Console { show, finish };
-        stdio::set_console(&CONSOLE);
-    }
-    WINDOW.get()
-}
-
-fn write(line: &mut Vec<u8>) {
-    if let Some(pad) = WINDOW.get() {
-        pad.text(Style::Normal, &String::from_utf8_lossy(line));
-    }
-    line.clear();
-}
-
-fn show(bytes: &[u8]) {
-    let mut line = LINE.lock().unwrap();
-    for &byte in bytes {
-        match byte {
-            b'\n' => write(&mut line),
-            b'\t' => {
-                let stop = (line.len() / 8 + 1) * 8;
-                line.resize(stop, b' ');
-            }
-            b'\r' => {}
-            _ => line.push(byte),
-        }
-    }
-}
-
-fn finish() {
-    let mut line = LINE.lock().unwrap();
-    if !line.is_empty() {
-        write(&mut line);
-    }
+    WINDOW.get_or_init(Pad::open).as_ref()
 }

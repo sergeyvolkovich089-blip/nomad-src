@@ -101,7 +101,7 @@ pub use signal::{SigHandler, Sigaction, SignalBroker, Sigset};
 // re-exports, musl's UTIME/XATTR sentinels, the mode bits row.
 pub use stat::{XATTR_CREATE, XATTR_REPLACE, UTIME_NOW, UTIME_OMIT};
 pub use vfs::{AttrRow, AttrSet, TimeSet};
-pub use stdio::{Console, LogConsole};
+pub use stdio::{Console, LogConsole, Native, set_native};
 pub use table::{FD_MAX, OpenFile};
 pub use task::{
     FdRow, PLANE_CONSOLE, PLANE_FS, PLANE_NULL, PLANE_RANDOM, PLANE_ZERO, SpawnAction,

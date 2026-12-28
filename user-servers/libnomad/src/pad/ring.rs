@@ -25,7 +25,8 @@ pub enum Put {
 /// What the console did with a question.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Taken {
-    Line(String),
+    /// So many bytes of the caller's buffer.
+    Line(usize),
     /// Escape.
     None,
 }
@@ -141,14 +142,13 @@ impl Ring {
         fence(Ordering::Release);
     }
 
-    /// The answer, wiped from the shared page.
-    pub fn take_answer(&self) -> Option<Taken> {
+    /// The answer, moved out of the shared page.
+    pub fn take_answer(&self, line: &mut [u8; PAD_ANSWER_MAX]) -> Option<Taken> {
         let word = self.word32(ANSWER).load(Ordering::Acquire);
         if word == 0 {
             return None;
         }
         let len = word as usize - 1;
-        let mut line = [0u8; PAD_ANSWER_MAX];
         let area = unsafe { self.base.add(PAD_ANSWER_OFFSET) };
         for (i, byte) in line.iter_mut().enumerate().take(len.min(PAD_ANSWER_MAX)) {
             *byte = unsafe { area.add(i).read_volatile() };
@@ -159,52 +159,13 @@ impl Ring {
         fence(Ordering::Release);
         self.word32(ANSWER).store(0, Ordering::Release);
         let given = word as u64 != PAD_ANSWER_NONE && len <= PAD_ANSWER_MAX;
-        let taken = match given {
-            true => Taken::Line(String::from_utf8_lossy(&line[..len]).into_owned()),
-            false => Taken::None,
-        };
-        line.fill(0);
-        core::hint::black_box(&line);
-        Some(taken)
+        Some(if given { Taken::Line(len) } else { Taken::None })
     }
 }
 
 /// The longest start of `s` that is at most `max` bytes of whole characters.
 pub fn cut(s: &str, max: usize) -> usize {
     if s.len() <= max { s.len() } else { s.floor_char_boundary(max) }
-}
-
-/// The payloads of one line of text: control characters read as spaces,
-/// a long line travels in several records.
-pub fn lines(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.split('\n') {
-        let clean: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        let mut rest = clean.as_str();
-        loop {
-            let (now, later) = rest.split_at(cut(rest, PAYLOAD));
-            out.push(now.to_owned());
-            rest = later;
-            if rest.is_empty() {
-                break;
-            }
-        }
-    }
-    out
-}
-
-/// A table row's payload: every cell closed by a NUL, cut to fit after
-/// `prefix` bytes.
-pub fn row(cells: &[&str], prefix: &[u8]) -> Vec<u8> {
-    let room = PAYLOAD - prefix.len();
-    let whole: usize = cells.iter().map(|c| c.len() + 1).sum();
-    let limit = if whole <= room { usize::MAX } else { room / cells.len() - 1 };
-    let mut out = prefix.to_vec();
-    for cell in cells {
-        out.extend(cell[..cut(cell, limit)].bytes().map(|b| if b < 0x20 || b == 0x7f { b' ' } else { b }));
-        out.push(0);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -286,18 +247,20 @@ mod tests {
 
     #[test]
     fn answers_are_taken_once_and_wiped() {
+        let mut line = [0; PAD_ANSWER_MAX];
         let c = Console::new(PAD_RECORD_MAX as u32);
-        assert_eq!(c.ring.take_answer(), None);
+        assert_eq!(c.ring.take_answer(&mut line), None);
         let text = "ключ";
         let area = unsafe { c.ring.base.add(PAD_ANSWER_OFFSET) };
         unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), area, text.len()) };
         c.ring.word32(ANSWER).store(text.len() as u32 + 1, Ordering::Release);
-        assert_eq!(c.ring.take_answer(), Some(Taken::Line(text.into())));
-        assert_eq!(c.ring.take_answer(), None);
+        assert_eq!(c.ring.take_answer(&mut line), Some(Taken::Line(text.len())));
+        assert_eq!(&line[..text.len()], text.as_bytes());
+        assert_eq!(c.ring.take_answer(&mut line), None);
         assert!((0..PAD_ANSWER_MAX).all(|i| unsafe { area.add(i).read() } == 0));
         for word in [PAD_ANSWER_NONE as u32, PAD_ANSWER_MAX as u32 + 2] {
             c.ring.word32(ANSWER).store(word, Ordering::Release);
-            assert_eq!(c.ring.take_answer(), Some(Taken::None));
+            assert_eq!(c.ring.take_answer(&mut line), Some(Taken::None));
         }
     }
 
@@ -309,25 +272,5 @@ mod tests {
         assert_eq!((area(PAD_NAME_MAX - 2), area(PAD_NAME_MAX - 1), area(PAD_NAME_MAX)), ("ї".as_bytes()[1], 0, 0));
         c.ring.name("dyn");
         assert_eq!([area(0), area(1), area(2), area(3)], *b"dyn\0");
-    }
-
-    #[test]
-    fn long_lines_are_cut_on_characters() {
-        let text = format!("a\u{7}b\n{}", "ї".repeat(PAYLOAD));
-        let got = lines(&text);
-        assert_eq!(got[0], "a b");
-        assert_eq!(got[1..].concat(), "ї".repeat(PAYLOAD));
-        assert!(got.iter().all(|l| l.len() <= PAYLOAD));
-        assert_eq!(lines(""), [""]);
-    }
-
-    #[test]
-    fn a_wide_row_fits_one_record() {
-        let wide = "щ".repeat(PAYLOAD);
-        let packed = row(&["a\nb", &wide, "c"], &[0, 1, 0]);
-        assert!(packed.len() <= PAYLOAD);
-        assert_eq!(packed[..7], *b"\0\x01\0a b\0");
-        assert_eq!(packed.iter().skip(3).filter(|b| **b == 0).count(), 3);
-        assert!(core::str::from_utf8(&packed).is_ok());
     }
 }

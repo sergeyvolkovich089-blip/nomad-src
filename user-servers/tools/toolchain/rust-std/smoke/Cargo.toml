@@ -17,6 +17,10 @@ path = "net.rs"
 name = "rust-scope-smoke"
 path = "scope.rs"
 
+[[bin]]
+name = "say-rust"
+path = "say.rs"
+
 [profile.dev]
 panic = "abort"
 

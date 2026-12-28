@@ -83,6 +83,8 @@ impl Pipe {
     }
     pub fn id(&self) -> u64 { self.0.map.id }
     pub fn is_reader(&self) -> bool { self.0.direction == w::PM_PIPE_READ }
+    /// How many bytes were written into it since it was made.
+    pub(crate) fn written(&self) -> u64 { self.0.map.ring().written() }
 
     /// Adopt the exact, launcher-conveyed endpoint. A pipe ID in the
     /// context alone conveys no authority. Reuse an existing local

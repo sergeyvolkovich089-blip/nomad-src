@@ -895,6 +895,7 @@ name = "libnomad"
 version = "0.1.0"
 dependencies = [
  "libuserspace",
+ "mimoza-padabi",
  "rustc-std-workspace-core",
 ]
 
@@ -1106,6 +1107,9 @@ version = "0.1.0"
 [[package]]
 name = "mimoza-padabi"
 version = "0.1.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "mimoza-pci"

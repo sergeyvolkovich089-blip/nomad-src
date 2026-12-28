@@ -1,6 +1,6 @@
-/* A native program: ISO C, and libpad for the shell's window. Without a
- * shell that shows records the text goes to stdout, and stdout of a
- * native program is the system log. */
+/* A native program: ISO C, and libpad for tables and styles in the shell's
+ * window. Without a window the text goes to stdout, and stdout is then the
+ * system log. */
 #include <nomad/pad.h>
 #include <nomad/padconsole.h>
 #include <stdio.h>

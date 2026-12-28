@@ -1,5 +1,5 @@
 //! std on Nomad: files, processes and the network as anywhere else, and
-//! the shell's window by nomad-pad. `println!` goes to the system log.
+//! the shell's window: `println!` writes lines there, nomad-pad the rest.
 use nomad_pad::{Answer, Pad, Style};
 
 fn main() -> std::io::Result<()> {

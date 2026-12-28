@@ -176,6 +176,25 @@ rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--b
 grants = ["fs", "net"]
 rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-net-smoke"]
 
+# What programs print, seen from the shell (profile `output`).
+[program.say-c]
+grants = []
+parts = [{ flavor = "smoke", sources = ["libc/tests/say.c"] }]
+
+[program.say-posix]
+link = ["--posix"]
+grants = ["fs"]
+parts = [{ flavor = "smoke-posix", sources = ["libc/tests/say.c"], define = ["SAY_POSIX"] }]
+
+[program.say-cxx]
+link = ["--cxx"]
+grants = []
+parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/say.cpp"] }]
+
+[program.say-rust]
+grants = ["fs"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "say-rust"]
+
 # A program that holds the ones it starts to one directory.
 [program.rust-scope-smoke]
 grants = ["fs"]

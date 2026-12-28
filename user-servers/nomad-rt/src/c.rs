@@ -281,6 +281,13 @@ pub unsafe extern "C" fn __nomad_native_stdio_write(slot: i32, buf: *const u8, l
     stdio_result(crate::stdio::get(slot as usize).write(unsafe { core::slice::from_raw_parts(buf, len) }), err)
 }
 
+/// libpad opened the window (`put` takes one line for it) or, with null,
+/// closes it: what the program prints goes there too.
+#[unsafe(no_mangle)]
+pub extern "C" fn __nomad_window_attach(put: Option<crate::window::Client>) {
+    crate::window::attach(put);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn __nomad_native_stdio_close(slot: i32) {
     if (0..=2).contains(&slot) { crate::stdio::close(slot as usize); }

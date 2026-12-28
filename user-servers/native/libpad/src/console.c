@@ -5,6 +5,7 @@
 #include <nomad/padwire.h>
 #include <nomad/proto/pad.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #define RING_BYTES ((size_t)4096 << NM_PAD_RING_ORDER)
@@ -19,6 +20,27 @@ struct console {
 };
 
 static struct console console;
+
+/* What the program prints by itself (printf, the messages of a library)
+ * belongs into the window too: the runtime (nomad-rt), which every native
+ * program has, gives us each line of it. */
+void __nomad_window_attach(void (*put)(const char *line, size_t n));
+/* The pad of these lines: they come from any thread. */
+static struct pad printed;
+
+static void put_printed(const char *line, size_t n) {
+    pad__wire_text(&printed, PAD_NORMAL, line, n);
+}
+
+static void lock(void *, bool on) {
+    static int held;
+    if (!on) {
+        __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE))
+        nm_sleep_ms(1);
+}
 
 static void kick(void *ctx) {
     struct console *c = ctx;
@@ -108,7 +130,9 @@ int pad_console_open(struct pad *p, uint64_t ring_va) {
         nm_unmap(ring_va, RING_BYTES);
         goto out;
     }
-    pad_open_wire(p, ring, (struct pad_wire_io){kick, wait_room, &console});
+    pad_open_wire(p, ring, (struct pad_wire_io){.kick = kick, .wait = wait_room, .ctx = &console, .lock = lock});
+    printed = *p;
+    __nomad_window_attach(put_printed);
     /* The reply channel stays: it is the room lane. */
     return 0;
 out:
@@ -127,8 +151,10 @@ int pad_console_ask(struct pad *p, const char *prompt, bool secret, char *buf, s
     size_t len = strlen(prompt);
     for (;;) {
         bool want_kick;
+        lock(c, true);
         enum pad_put st = pad_ring_put(&c->ring, NM_PAD_KIND_ASK, secret ? NM_PAD_ASK_SECRET : NM_PAD_ASK_LINE,
                                        prompt, len, &want_kick);
+        lock(c, false);
         if (want_kick)
             kick(c);
         if (st == PAD_PUT_OK)
@@ -230,6 +256,9 @@ uint64_t pad_console_wake(const struct pad *p) {
 void pad_console_close(struct pad *p) {
     if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
         return;
+    /* What stdio still holds is of the window. */
+    (void)fflush(nullptr);
+    __nomad_window_attach(nullptr);
     (void)nomad_ipc_try_send(console.door, NOMAD_CAP_REF, NM_PAD_OP_CLOSE);
     /* This side's own resources go back: the waiter's sleep handle,
      * the room lane and the ring mapping (the door is the tranche's

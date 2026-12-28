@@ -1,5 +1,5 @@
 //! Small process-runtime mutex, independent of std or libc.
-use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}};
+use core::{cell::UnsafeCell, sync::atomic::{AtomicU32, Ordering}, time::Duration};
 use crate::futex::{futex_wait, futex_wake};
 
 pub(crate) struct Lock<T> {
@@ -16,6 +16,18 @@ impl<T> Lock<T> {
         while self.word.swap(1, Ordering::Acquire) != 0 {
             futex_wait(&self.word, 1, None);
         }
+        self.locked(f)
+    }
+    /// [`Lock::with`], or `None` if nobody lets go of it for so long.
+    pub(crate) fn with_for<R>(&self, wait: Duration, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        while self.word.swap(1, Ordering::Acquire) != 0 {
+            if !futex_wait(&self.word, 1, Some(wait)) {
+                return None;
+            }
+        }
+        Some(self.locked(f))
+    }
+    fn locked<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         struct Guard<'a>(&'a AtomicU32);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
