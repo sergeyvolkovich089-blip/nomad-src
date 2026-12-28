@@ -9,7 +9,9 @@ boot = [
     { name = "srv-net", role = "net", priority = 90, image = "srv-net" },
     # Before exec: Init hands the manager its door.
     { name = "srv-auth", role = "auth", priority = 74, image = "srv-auth", facts = "auth" },
-    { name = "perm", role = "perm", priority = 82, image = "srv-perm", facts = "perm" },
+    { name = "keys", role = "keys", priority = 83, image = "srv-keys", facts = "perm" },
+    # The programs in /apps. A program of std: its priority is that of std's threads.
+    { name = "pkg", role = "pkg", priority = 100, image = "srv-pkg" },
     { name = "exec", role = "exec", priority = 80, image = "srv-exec" },
     { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
     { name = "srv-log", role = "log", priority = 20, image = "srv-log" },
@@ -21,7 +23,7 @@ commands = [
     "ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr",
     "chpass", "salvol", "invol", "devtree", "visuedit", "vistaskmgr", "policyedit", "netcfg", "nsh",
     "term-smoke", "pipe-smoke",
-    "dlt", "vers", "keepv", "trash", "undel", "purge", "hist",
+    "dlt", "vers", "keepv", "trash", "undel", "purge", "hist", "npkg",
 ]
 
 # ports/<name>/recipe.toml

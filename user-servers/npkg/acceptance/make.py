@@ -19,6 +19,8 @@ MIB = 1 << 20
 def main():
     for words in (("programs", "dyn-smoke", "libsmoke.so"), ("port", "jove")):
         subprocess.run([sys.executable, "scripts/build.py", *words], cwd=ROOT, check=True)
+    smoke = "out/common/cargo/user/x86_64-unknown-nomad/release/pkg-smoke"
+    subprocess.run(["ninja", "-f", "out/build.ninja", smoke], cwd=ROOT, check=True)
     tool = ["cargo", "run", "--locked", "-q", "-p", "npkg-cli", "--"]
     work = OUT.with_name("pkg-test-work")
     for folder in (OUT, work):
@@ -55,18 +57,20 @@ exe:bin/dyn = "{PROGRAMS / 'dyn-smoke'}"
 asset:res/version = "{work / f'version-{version}'}"
 """)
         npkg("build", spec, "--key", HERE / "test.key", "--lib-dir", PROGRAMS, "--out", OUT / f"dyn-{version}.npk")
-    # A program for the whole screen: `npkg run !edit`.
-    spec = work / "edit.spec"
-    spec.write_text(f"""[package]
-name = "edit"
+    # A program for the whole screen, `npkg run !edit`, and one that goes on
+    # until Ctrl+C, `npkg run sleeper wait`.
+    for name, program in (("edit", "out/common/ports/jove/files/jove"), ("sleeper", smoke)):
+        spec = work / f"{name}.spec"
+        spec.write_text(f"""[package]
+name = "{name}"
 version = "1.0"
 kind = "app"
 [capabilities]
 grants = ["fs"]
 [files]
-exe:bin/edit = "{ROOT / 'out/common/ports/jove/files/jove'}"
+exe:bin/{name} = "{ROOT / program}"
 """)
-    npkg("build", spec, "--key", HERE / "test.key", "--out", OUT / "edit-1.0.npk")
+        npkg("build", spec, "--key", HERE / "test.key", "--out", OUT / f"{name}-1.0.npk")
     # What must be refused: another's signature, and a byte that changed.
     pack("stranger", "1.0", "theme", [f"asset:version={work / 'version-1.0'}"], key="stranger.key")
     good = bytearray((OUT / "dyn-2.0.npk").read_bytes())

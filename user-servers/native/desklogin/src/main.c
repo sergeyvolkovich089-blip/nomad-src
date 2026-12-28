@@ -49,7 +49,7 @@
 #define DESKTOP_PATH "/system/giraffa/giraffa-desktop"
 
 /* What the desktop's manifest asks for: the ceiling of its programs. */
-#define DESKTOP_SERVICES (NM_USERS_RIGHT_FS | NM_USERS_RIGHT_DEVICES | NM_USERS_RIGHT_WAYLAND)
+#define DESKTOP_SERVICES (NM_USERS_RIGHT_FS | NM_USERS_RIGHT_DEVICES | NM_USERS_RIGHT_WAYLAND | NM_USERS_RIGHT_PKG)
 /* Without these there is no desktop at all. */
 #define DESKTOP_NEEDS (NM_USERS_RIGHT_FS | NM_USERS_RIGHT_WAYLAND)
 

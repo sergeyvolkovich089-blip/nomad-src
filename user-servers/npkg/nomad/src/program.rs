@@ -1,5 +1,6 @@
 //! What a program does with `srv-pkg`, over std: the command `npkg`, a store.
 
+use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::nomad::rt;
 use std::os::nomad::rt::exec::{self, Console};
@@ -103,13 +104,14 @@ pub fn run(pkg: &mut NomadPkg, window: Option<&'static Pad>, program: &str, args
 }
 
 fn on_console(pad: &'static Pad, console: Console, path: &str, args: &[&str]) -> io::Result<u8> {
-    let mut env = std::env::vars().filter(|(key, _)| key != "PWD").collect::<Vec<_>>();
-    env.push(("PWD".into(), std::env::current_dir()?.to_string_lossy().into_owned()));
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().filter(|(key, _)| key != "PWD").collect();
+    env.push(("PWD".into(), std::env::current_dir()?.into()));
     if console == Console::Terminal && env.iter().all(|(key, _)| key != "TERM") {
         env.push(("TERM".into(), "linux".into()));
     }
-    let env: Vec<String> = env.iter().map(|(key, value)| format!("{key}={value}")).collect();
-    let env: Vec<&[u8]> = env.iter().map(|row| row.as_bytes()).collect();
+    let row = |(key, value): &(OsString, OsString)| [key.as_encoded_bytes(), b"=", value.as_encoded_bytes()].concat();
+    let env: Vec<Vec<u8>> = env.iter().map(row).collect();
+    let env: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
     let argv: Vec<&[u8]> = [path].iter().chain(args).map(|arg| arg.as_bytes()).collect();
 
     let seen = pad.cancels();

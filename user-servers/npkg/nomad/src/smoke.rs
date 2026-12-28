@@ -1,5 +1,6 @@
-//! `pkg-smoke <directory>`: `srv-pkg` under a client that does more than one
-//! thing at a time, on the packages of `npkg/acceptance/make.py`.
+//! `pkg-smoke [directory]`: `srv-pkg` under a client that does more than one
+//! thing at a time, on the packages of `npkg/acceptance/make.py`. In one of
+//! them it lies itself: `npkg run sleeper wait` goes on until Ctrl+C.
 
 #![feature(nomad_ext, rustc_private)]
 
@@ -164,6 +165,12 @@ impl Smoke {
 fn main() -> ExitCode {
     output::open();
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/home/sergey/pkg".into());
+    if dir == "wait" {
+        println!("Ctrl+C ends this");
+        loop {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
     let result = match program::connect() {
         Some(pkg) => Smoke { pkg, dir }.all(),
         None => Err("srv-pkg cannot be reached".into()),
