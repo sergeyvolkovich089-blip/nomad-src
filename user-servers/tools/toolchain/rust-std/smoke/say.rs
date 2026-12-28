@@ -1,6 +1,8 @@
 //! say.c in Rust (libc/tests/say.c).
+use std::io::{Write, stdin, stdout};
 use std::process::Command;
 use std::thread;
+use std::time::Duration;
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -17,6 +19,25 @@ fn main() {
         ["dies"] => {
             println!("say-rust: the last words");
             panic!("as asked");
+        }
+        // Two threads: one prints while the other waits for the user.
+        ["asks"] => {
+            thread::spawn(|| {
+                for i in 1.. {
+                    thread::sleep(Duration::from_secs(2));
+                    println!("say-rust: second {}", 2 * i);
+                }
+            });
+            loop {
+                print!("say-rust: a line? ");
+                let _ = stdout().flush();
+                let mut line = String::new();
+                match stdin().read_line(&mut line) {
+                    Ok(0) => break,
+                    read => println!("say-rust: {read:?} {:?}", line.trim_end()),
+                }
+            }
+            println!("say-rust: the end of the input");
         }
         ["starts", program, ref arguments @ ..] => {
             println!("say-rust: before");

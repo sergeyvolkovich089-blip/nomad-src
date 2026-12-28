@@ -5,6 +5,8 @@
  *   say-c many         more than the window's ring holds
  *   say-c dies         a line, then abort()
  *   say-c reads        its stdin, line by line
+ *   say-c asks         questions to the user, by fgets, scanf and fread
+ *   say-posix polls    the same by poll() and read()
  *   say-c pad          printf among the records of libpad (native only)
  *   say-c late         the same, but the window is stdio's already
  *   say-posix starts PROGRAM [ARGUMENT]
@@ -13,8 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef SAY_POSIX
+#include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #define NAME "say-posix"
 extern char **environ;
 #else
@@ -52,6 +56,21 @@ static int beside_records(bool late) {
 }
 #endif
 
+static int asks(void) {
+    char name[64], rest[32];
+    printf(NAME ": your name? ");
+    if (!fgets(name, sizeof name, stdin))
+        strcpy(name, "nobody");
+    name[strcspn(name, "\n")] = 0;
+    printf(NAME ": hello, %s\n" NAME ": two numbers? ", name);
+    int a = 0, b = 0, got = scanf("%d %d", &a, &b);
+    printf(NAME ": %d numbers, the sum is %d\n", got, a + b);
+    /* The newline scanf left, then lines until Escape or 32 bytes. */
+    size_t n = fread(rest, 1, sizeof rest, stdin);
+    printf(NAME ": then %zu bytes, end=%d\n", n, feof(stdin) != 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     if (!strcmp(mode, "many")) {
@@ -69,6 +88,8 @@ int main(int argc, char **argv) {
         printf(NAME ": %d lines\n", lines);
         return fflush(NULL);
     }
+    if (!strcmp(mode, "asks"))
+        return asks();
     if (!strcmp(mode, "dies")) {
         printf(NAME ": the last words\n");
         fflush(stdout);
@@ -78,6 +99,21 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pad") || !strcmp(mode, "late"))
         return beside_records(mode[0] == 'l');
 #else
+    if (!strcmp(mode, "polls")) {
+        char line[64];
+        ssize_t n;
+        do {
+            struct pollfd in = {.fd = 0, .events = POLLIN};
+            int looked = 1;
+            printf(NAME ": a line? ");
+            fflush(stdout);
+            while (poll(&in, 1, 300) == 0)
+                looked++;
+            n = read(0, line, sizeof line);
+            printf(NAME ": %zd bytes, waited: %s\n", n, looked > 1 ? "yes" : "no");
+        } while (n > 0);
+        return 0;
+    }
     if (!strcmp(mode, "starts") && argc > 2) {
         printf(NAME ": before\n");
         fflush(stdout);

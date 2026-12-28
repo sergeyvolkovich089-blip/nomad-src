@@ -41,15 +41,11 @@ impl Pad {
 
     /// Asks for a line on the shell's input panel and waits for it.
     /// `secret`: what is typed is not shown. Other threads may write
-    /// meanwhile, but only one may ask.
+    /// meanwhile; one that asks, or reads `stdin`, waits for its turn.
     pub fn ask(&self, prompt: &str, secret: bool) -> Answer {
-        let kind = if secret { PAD_ASK_SECRET } else { PAD_ASK_LINE };
         let prompt = text::lines(prompt).swap_remove(0);
-        if window::records(|w| w.put(PAD_KIND_ASK, kind, prompt.as_bytes())) != Some(true) {
-            return Answer::Gone;
-        }
         let mut line = [0; PAD_ANSWER_MAX];
-        let answer = match self.0.answer(&mut line) {
+        let answer = match window::ask(prompt.as_bytes(), secret, &mut line) {
             Some(Taken::Line(len)) => Answer::Line(String::from_utf8_lossy(&line[..len]).into_owned()),
             Some(Taken::None) => Answer::Escape,
             None => Answer::Gone,

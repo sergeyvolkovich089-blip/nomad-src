@@ -26,6 +26,9 @@ Local changes (keep this list exact):
    `__fpending` etc. are in `user-servers/libc/nomad/.../file.cpp`).
    `read_pointer`/`advance_read_pointer` take no lock: the caller
    serializes, as `__freadptr` documents.
+4. `src/__support/File/file.cpp`, `read_unlocked_fbf` and
+   `read_unlocked_nbf`: a read that gives less than was asked for is
+   not the end of the stream (a pipe, a console); a read of nothing is.
 
 Everything else nomad needs lives outside this tree, in
 `user-servers/libc/nomad/`. Two of those files shadow vendor files of

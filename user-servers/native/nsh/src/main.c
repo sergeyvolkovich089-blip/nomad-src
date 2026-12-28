@@ -183,7 +183,9 @@ static bool blob_put(char *blob, size_t *at, const char *word) {
 /* argv, then envp, then the fd section (each closed by an empty row).
  * A terminal child's three standard descriptors are its console
  * (libposix's console plane, read-write). In a pipeline stdin and stdout
- * may be pipe ends instead (`in`/`out`: id << 2 | end, 0 = the console). */
+ * may be pipe ends instead (`in`/`out`: id << 2 | end, 0 = the console).
+ * The first stage has no input: the last one's console is the one shown,
+ * and nobody could answer it. */
 static size_t birth_blob(char *blob, char *const argv[], const char *const envp[], bool terminal, uint64_t in,
                          uint64_t out) {
     size_t at = 0;
@@ -202,7 +204,7 @@ static size_t birth_blob(char *blob, char *const argv[], const char *const envp[
         if (in)
             snprintf(r0, sizeof r0, "0:%llu:0:0:%d:0", (unsigned long long)in, NM_PM_PLANE_PIPE);
         else
-            snprintf(r0, sizeof r0, "0:0:2:0:1:0");
+            snprintf(r0, sizeof r0, terminal ? "0:0:2:0:1:0" : "0:0:0:0:2:0");
         if (out)
             snprintf(r1, sizeof r1, "1:%llu:1:0:%d:0", (unsigned long long)out, NM_PM_PLANE_PIPE);
         else

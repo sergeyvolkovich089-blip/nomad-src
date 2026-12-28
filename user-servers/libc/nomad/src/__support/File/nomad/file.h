@@ -22,7 +22,7 @@ public:
     FS,      // a file of the FS service
     LOG,     // the kernel log console (stdout, stderr)
     FD,      // a descriptor of libposix (its fdopen)
-    EMPTY,   // always at end of file (stdin until a console exists)
+    EMPTY,   // stdin of a native program: the runtime reads
   };
 
   Kind kind;

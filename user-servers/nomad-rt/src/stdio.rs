@@ -11,7 +11,11 @@ impl Stream {
         match self { Self::Default => Stdio::Default, Self::Null => Stdio::Null, Self::Pipe(p) => Stdio::Pipe(p.id()) }
     }
     pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> {
-        match self { Self::Pipe(p) => p.read(out), _ => Ok(0) }
+        match self {
+            Self::Pipe(p) => p.read(out),
+            Self::Null => Ok(0),
+            Self::Default => Ok(crate::window::read(out)),
+        }
     }
     pub fn write(&self, bytes: &[u8]) -> Result<usize, Error> {
         match self {

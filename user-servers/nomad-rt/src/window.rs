@@ -1,13 +1,16 @@
 //! Where the program's words go when its launcher named no place for them:
 //! into its window in the shell, or into the system's log if it has none.
+//! Its input comes from there too, a line at a time.
 extern crate alloc as heap;
 use self::heap::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::Poll;
 use core::time::Duration;
 
 pub use nomad::pad::{Window, ring, wire};
 use nomad::birth::Stdio;
-use nomad::pad::Line;
+use nomad::cap::CapHandle;
+use nomad::pad::{Line, QUESTION_MAX, ring::Taken};
 
 use crate::{futex, lock::Lock, pipe::{self, Pipe}, thread::NativeThread};
 
@@ -102,6 +105,154 @@ pub fn attach(client: Option<Client>) {
 
 pub(crate) fn finish() {
     OUT.with_for(AT_THE_END, Out::finish);
+}
+
+// What the user types. The console has no input to read ahead: a read that
+// finds nothing asks for a line, and the unfinished line of the output is the
+// question. Escape is the end of the input, for that one read.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Typed {
+    Nothing,
+    Asked,
+    Line,
+    End,
+}
+
+struct In {
+    typed: Typed,
+    /// The answer rings a handle that is not the window's ([`ring`]).
+    lent: bool,
+    line: [u8; wire::PAD_ANSWER_MAX + 1],
+    at: usize,
+    len: usize,
+}
+
+/// Before [`OUT`], never inside it. Held while a thread waits for the user, so
+/// there is one question at a time.
+static IN: Lock<In> = Lock::new(In {
+    typed: Typed::Nothing,
+    lent: false,
+    line: [0; wire::PAD_ANSWER_MAX + 1],
+    at: 0,
+    len: 0,
+});
+
+/// `prompt`: `None` is the unfinished line. `false`: there is nobody to ask.
+fn question(kind: u64, prompt: Option<&[u8]>) -> bool {
+    OUT.with(|out| {
+        out.place();
+        let Out { place: Place::Own(window), line } = out else { return false };
+        let mut unfinished = [0; QUESTION_MAX];
+        let prompt = match prompt {
+            Some(prompt) => {
+                line.finish(|l| text(window, l));
+                prompt
+            }
+            None => {
+                let len = line.question(&mut unfinished, |l| text(window, l));
+                &unfinished[..len]
+            }
+        };
+        window.put(wire::PAD_KIND_ASK, kind, prompt)
+    })
+}
+
+impl In {
+    /// Takes the answer, if there is one and somebody asked.
+    fn look(&mut self) {
+        if self.typed != Typed::Asked {
+            return;
+        }
+        let Some(window) = window() else {
+            self.typed = Typed::End;
+            return;
+        };
+        let line = self.line.first_chunk_mut().expect("longer by the newline");
+        self.typed = match window.poll_answer(line) {
+            Poll::Pending => return,
+            Poll::Ready(Some(Taken::Line(len))) => {
+                self.line[len] = b'\n';
+                (self.at, self.len) = (0, len + 1);
+                Typed::Line
+            }
+            Poll::Ready(_) => Typed::End,
+        };
+        if core::mem::take(&mut self.lent) {
+            window.ring(None);
+        }
+    }
+
+    /// Asks if nobody did; whether a read has its answer.
+    fn ready(&mut self) -> bool {
+        if self.typed == Typed::Nothing {
+            self.typed = if question(wire::PAD_ASK_LINE, None) { Typed::Asked } else { Typed::End };
+        }
+        self.look();
+        self.typed != Typed::Asked
+    }
+
+    fn give(&mut self, out: &mut [u8]) -> usize {
+        let n = if self.typed == Typed::Line { out.len().min(self.len - self.at) } else { 0 };
+        out[..n].copy_from_slice(&self.line[self.at..self.at + n]);
+        self.at += n;
+        if self.typed != Typed::Line || self.at == self.len {
+            self.typed = Typed::Nothing;
+        }
+        n
+    }
+}
+
+fn wait() {
+    if let Some(window) = window() {
+        window.wait_answer();
+    }
+}
+
+/// Reads what the user types, waiting for it. 0: the input ended, or the
+/// program has no window.
+pub fn read(out: &mut [u8]) -> usize {
+    IN.with(|input| {
+        while !input.ready() {
+            wait();
+        }
+        input.give(out)
+    })
+}
+
+/// [`read`] for who must not wait here; `None`: the user is asked and did not
+/// answer yet.
+pub fn try_read(out: &mut [u8]) -> Option<usize> {
+    IN.with_for(Duration::ZERO, |input| input.ready().then(|| input.give(out))).flatten()
+}
+
+/// Whether [`try_read`] has something to say. Asks the user too.
+pub fn ready() -> bool {
+    IN.with_for(Duration::ZERO, In::ready) == Some(true)
+}
+
+/// The answer [`try_read`] did not have will ring `handle` with `badge`;
+/// `false`: look again now and then.
+pub fn ring(handle: CapHandle, badge: usize) -> bool {
+    IN.with_for(Duration::ZERO, |input| {
+        if input.typed == Typed::Asked && !input.lent {
+            input.lent = window().is_some_and(|window| window.ring(Some((handle, badge))));
+        }
+        input.lent
+    }) == Some(true)
+}
+
+/// Asks a question of the program's own and waits for the answer; `None`:
+/// there is nobody to ask. A line some reader asked for stays for the readers.
+pub fn ask(prompt: &[u8], secret: bool, line: &mut [u8; wire::PAD_ANSWER_MAX]) -> Option<Taken> {
+    IN.with(|input| {
+        while input.typed == Typed::Asked {
+            wait();
+            input.look();
+        }
+        let kind = if secret { wire::PAD_ASK_SECRET } else { wire::PAD_ASK_LINE };
+        if question(kind, Some(prompt)) { window()?.answer(line) } else { None }
+    })
 }
 
 // A program started from this one has no window of its own. What it prints

@@ -58,6 +58,11 @@ pub trait Console {
     /// point, the next round's item).
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::Errno>;
 
+    /// Whether [`Console::read`] has an answer (the end counts).
+    fn ready(&mut self) -> bool {
+        true
+    }
+
     /// Whether the plane is a real tty (`isatty`'s own word: the
     /// claimed STREAM session answers true, the log console false).
     fn is_tty(&self) -> bool {
@@ -102,6 +107,9 @@ impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
     }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::Errno> {
         (**self).read(buf)
+    }
+    fn ready(&mut self) -> bool {
+        (**self).ready()
     }
     fn is_tty(&self) -> bool {
         (**self).is_tty()
@@ -394,9 +402,8 @@ impl FileOps for Tty {
     }
 
     fn poll(&self, _file: &OpenFile, cx: &mut Cx) -> Ready {
-        // A console that is no terminal reads as the end of the file.
         if !cx.console.is_tty() {
-            return Ready { read: true, write: true, ..Ready::default() };
+            return Ready { read: cx.console.ready(), write: true, ..Ready::default() };
         }
         let r = line_poll(&ConsoleLine, cx);
         Ready { hup: false, ..r }
@@ -428,6 +435,13 @@ pub struct Native {
     pub children: fn() -> Option<u64>,
     /// Waits until what the children wrote is shown.
     pub drain: fn(),
+    /// Reads what the user types in the window; `None` — not yet. Without
+    /// a window that is the end.
+    pub read: fn(&mut [u8]) -> Option<usize>,
+    /// Whether `read` has an answer.
+    pub ready: fn() -> bool,
+    /// What `read` still waits for rings this handle with this badge.
+    pub rings: fn(nomad::cap::CapHandle, usize) -> bool,
 }
 
 static NATIVE: AtomicPtr<Native> = AtomicPtr::new(core::ptr::null_mut());
@@ -468,9 +482,18 @@ impl Console for LogConsole {
         Ok(data.len())
     }
 
-    fn read(&mut self, _buf: &mut [u8]) -> Result<usize, crate::Errno> {
-        // No console input plane: EOF, the `/dev/null`-like word.
-        Ok(0)
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::Errno> {
+        // The kernel's log has no input: EOF, the `/dev/null`-like word.
+        native().map_or(Ok(0), |native| (native.read)(buf).ok_or(crate::Errno::Again))
+    }
+
+    fn ready(&mut self) -> bool {
+        native().is_none_or(|native| (native.ready)())
+    }
+
+    fn rings(&mut self) -> bool {
+        let (Some(native), Some(wake)) = (native(), crate::real::process_wake()) else { return false };
+        (native.rings)(wake, crate::real::WAKE_TERMINAL)
     }
 }
 

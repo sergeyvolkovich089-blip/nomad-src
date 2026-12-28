@@ -2,6 +2,7 @@
 //! the session with the console, and the lines a stream is made into. No
 //! allocation. The runtime (nomad-rt) keeps the one session a program has.
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::Poll;
 
 use padabi::*;
 
@@ -20,6 +21,8 @@ const STALL_MS: usize = 5000;
 /// Two threads may wait on the one bell, which wakes one of them: a wait
 /// looks again by itself after this long.
 const LOOK_MS: usize = 100;
+/// The bytes of a question the console shows (native/libpad's padwire.h).
+pub const QUESTION_MAX: usize = 95;
 
 fn ok(r: SysResult) -> Option<usize> {
     match r {
@@ -165,12 +168,33 @@ impl Window {
     /// gone. One thread at a time.
     pub fn answer(&self, line: &mut [u8; PAD_ANSWER_MAX]) -> Option<Taken> {
         loop {
-            match self.ring.take_answer(line) {
-                None if self.gone() => return None,
-                None => self.wait(usize::MAX),
-                taken => return taken,
+            match self.poll_answer(line) {
+                Poll::Ready(taken) => return taken,
+                Poll::Pending => self.wait_answer(),
             }
         }
+    }
+
+    /// [`Window::answer`], without the wait.
+    pub fn poll_answer(&self, line: &mut [u8; PAD_ANSWER_MAX]) -> Poll<Option<Taken>> {
+        match self.ring.take_answer(line) {
+            None if self.gone() => Poll::Ready(None),
+            None => Poll::Pending,
+            taken => Poll::Ready(taken),
+        }
+    }
+
+    /// Sleeps until the console says something, or it is time to look.
+    pub fn wait_answer(&self) {
+        self.wait(usize::MAX);
+    }
+
+    /// The console's words ring `other` (a sleep handle and its badge) from
+    /// now on, and at once; `None`: this window's own bell again. Who waits
+    /// for room meanwhile looks by itself.
+    pub fn ring(&self, other: Option<(CapHandle, usize)>) -> bool {
+        let (handle, badge) = other.unwrap_or((self.bell, 1));
+        ok(ipc::ipc_channel_notify(self.reply, CapKind::Owned, handle, CapKind::Owned, badge)).is_some()
     }
 
     /// A place on the console for a program this one starts: the sender for
@@ -274,6 +298,18 @@ impl Line {
         }
     }
 
+    /// Moves the unfinished line out, to ask a question with it. One that is
+    /// too long for that is shown, and the question is empty.
+    pub fn question(&mut self, out: &mut [u8; QUESTION_MAX], mut show: impl FnMut(&[u8])) -> usize {
+        if self.len > QUESTION_MAX {
+            self.end(&mut show);
+        }
+        let len = core::mem::take(&mut self.len);
+        out[..len].copy_from_slice(&self.text[..len]);
+        self.returned = false;
+        len
+    }
+
     fn end(&mut self, show: &mut impl FnMut(&[u8])) {
         let len = core::mem::take(&mut self.len);
         show(&self.text[..len]);
@@ -339,6 +375,22 @@ mod tests {
     fn a_line_written_anew_is_shown_as_it_ends() {
         assert_eq!(shown(&[b"10%\r", b"20%\r100%\r\n", b"next\r\n"]), ["100%", "next"]);
         assert_eq!(shown(&["- ї\x08/\n\x08".as_bytes()]), ["- /"]);
+    }
+
+    #[test]
+    fn an_unfinished_line_is_a_question() {
+        let (mut line, mut out, mut asked) = (Line::new(), Vec::new(), [0; QUESTION_MAX]);
+        let mut show = |l: &[u8]| out.push(l.to_vec());
+        line.feed(b"hello\nname? ", &mut show);
+        assert_eq!(line.question(&mut asked, &mut show), 6);
+        assert_eq!(&asked[..6], b"name? ");
+        assert_eq!(line.question(&mut asked, &mut show), 0);
+        line.feed(&[b'x'; QUESTION_MAX], &mut show);
+        assert_eq!(line.question(&mut asked, &mut show), QUESTION_MAX);
+        line.feed(&[b'y'; QUESTION_MAX + 1], &mut show);
+        assert_eq!(line.question(&mut asked, &mut show), 0);
+        line.finish(&mut show);
+        assert_eq!(out, [b"hello".to_vec(), vec![b'y'; QUESTION_MAX + 1]]);
     }
 
     #[test]
