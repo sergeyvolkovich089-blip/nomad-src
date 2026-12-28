@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use fs::{FS_AUTH_BRAND, FS_E_NOT_FOUND, FS_E_PERM, FS_KIND_DIR, FS_KIND_FILE};
+use fs::{FS_AUTH_BRAND, FS_PKG_BRAND, FS_E_NOT_FOUND, FS_E_PERM, FS_KIND_DIR, FS_KIND_FILE};
 use hlfs::mkfs::{MkfsOpts, mkfs};
 use hlfs::volume::Volume;
 
@@ -83,6 +83,7 @@ fn world() -> (Vfs, usize) {
     vfs.register_session(SYSTEM, "root", R_ALL);
     vfs.register_session(FS_AUTH_BRAND, "srv-auth", R_USER);
     vfs.grant_labels(FS_AUTH_BRAND, &[fs::FS_LABEL_ALL]).unwrap();
+    vfs.register_session(FS_PKG_BRAND, "srv-pkg", R_ALL);
     vfs.user_session(USER, 1000, 1).unwrap();
     vfs.clone_view(USER, CLONE, 0, false, false, R_USER).unwrap();
     vfs.clone_view(USER, SCOPED, 0, false, false, R_USER).unwrap();
@@ -106,7 +107,7 @@ fn tree(vfs: &mut Vfs, root: usize) -> Tree {
         if b.stat(node).unwrap().kind == Kind::Dir {
             for (name, _) in b.readdir(node).unwrap() {
                 let child = b.lookup(node, &name).unwrap();
-                if path != "/" || name == "releases" || name == "state" {
+                if path != "/" || ["releases", "state", "apps"].contains(&name.as_str()) {
                     work.push((format!("{path}{name}/"), child));
                 }
             }
@@ -178,7 +179,7 @@ fn nobody_writes_to_the_running_system() {
     let (mut vfs, root) = world();
     let before = tree(&mut vfs, root);
     let mut tried = 0;
-    for who in [SYSTEM, USER, CLONE, SCOPED, POSIX, FS_AUTH_BRAND] {
+    for who in [SYSTEM, USER, CLONE, SCOPED, POSIX, FS_AUTH_BRAND, FS_PKG_BRAND] {
         for (dir, name) in [
             ("/system", "binaries"),
             ("/system/binaries", "ld"),
@@ -195,7 +196,12 @@ fn nobody_writes_to_the_running_system() {
             tried += attack(&mut vfs, who, dir, name);
         }
     }
-    for who in [SYSTEM, USER, CLONE, SCOPED, POSIX] {
+    for who in [SYSTEM, USER, CLONE, SCOPED, POSIX, FS_AUTH_BRAND] {
+        for (dir, name) in [("/apps", "jove"), ("/apps/jove", "jove"), ("/disk/apps/jove", "jove")] {
+            tried += attack(&mut vfs, who, dir, name);
+        }
+    }
+    for who in [SYSTEM, USER, CLONE, SCOPED, POSIX, FS_PKG_BRAND] {
         for dir in ["/state", "/state/auth", "/disk/state/auth"] {
             assert_eq!(vfs.open(who, dir), Err(FS_E_NOT_FOUND), "{who} opens {dir}");
             tried += attack(&mut vfs, who, dir, "users.db");
@@ -209,11 +215,11 @@ fn nobody_writes_to_the_running_system() {
 fn the_names_of_the_places_are_fixed() {
     let (mut vfs, root) = world();
     let before = tree(&mut vfs, root);
-    for who in [SYSTEM, USER, CLONE, FS_AUTH_BRAND] {
+    for who in [SYSTEM, USER, CLONE, FS_AUTH_BRAND, FS_PKG_BRAND] {
         for top in ["/", "/disk"] {
             let h = vfs.open(who, top).unwrap().0;
             let home = vfs.open(who, "/home/me").unwrap().0;
-            for name in ["releases", "state"] {
+            for name in ["releases", "state", "apps"] {
                 assert_eq!(vfs.rename(who, h, h, name, "old", 1), Err(FS_E_PERM), "{who} moves {name} away");
                 assert!(vfs.rename(who, home, h, "dir", name, 1).is_err(), "{who} puts a folder in its place");
                 assert!(vfs.create(who, h, name, FS_KIND_DIR as u64, 1).is_err());
@@ -231,7 +237,7 @@ fn the_names_of_the_places_are_fixed() {
     vfs.mount_root("disk", Box::new(volume()));
     vfs.register_session(SYSTEM, "root", R_ALL);
     let h = vfs.open(SYSTEM, "/").unwrap().0;
-    for name in ["releases", "state"] {
+    for name in ["releases", "state", "apps"] {
         assert_eq!(vfs.create(SYSTEM, h, name, FS_KIND_DIR as u64, 1), Err(FS_E_PERM));
     }
     vfs.create(SYSTEM, h, "statement", FS_KIND_DIR as u64, 1).unwrap();
@@ -281,7 +287,10 @@ fn nothing_is_restored_into_a_protected_place() {
     assert_eq!(gone.len(), 1);
     let before = tree(&mut vfs, root);
     let binaries = vfs.open(USER, "/system/binaries").unwrap().0;
-    for (dir, name) in [(top, "state"), (top, "releases"), (binaries, "ld"), (binaries, "new")] {
+    let apps = vfs.open(USER, "/apps").unwrap().0;
+    for (dir, name) in
+        [(top, "state"), (top, "releases"), (top, "apps"), (binaries, "ld"), (binaries, "new"), (apps, "new")]
+    {
         assert_eq!(vfs.restore(USER, home, gone[0].id, Some((dir, name)), 3), Err(FS_E_PERM), "{name}");
     }
     assert!(tree(&mut vfs, root) == before);
@@ -349,10 +358,34 @@ fn srv_auth_keeps_its_store() {
 }
 
 #[test]
+fn srv_pkg_alone_changes_the_programs() {
+    let (mut vfs, _) = world();
+    let apps = vfs.open(FS_PKG_BRAND, "/apps").unwrap().0;
+    let (staged, _) = vfs.create(FS_PKG_BRAND, apps, ".staging-calc", FS_KIND_DIR as u64, 1).unwrap();
+    let (exe, _) = vfs.create(FS_PKG_BRAND, staged, "calc", FS_KIND_FILE as u64, 1).unwrap();
+    vfs.write(FS_PKG_BRAND, exe, 0, b"calc", 1).unwrap();
+    vfs.xattr_set(FS_PKG_BRAND, exe, "nomad.manifest", b"signed", 0, 1).unwrap();
+    vfs.close(FS_PKG_BRAND, exe).unwrap();
+    vfs.close(FS_PKG_BRAND, staged).unwrap();
+    vfs.rename(FS_PKG_BRAND, apps, apps, ".staging-calc", "calc", 1).unwrap();
+
+    // Everybody else reads it and starts it, manifest and all.
+    for who in [SYSTEM, USER, CLONE] {
+        let h = vfs.open(who, "/apps/calc/calc").unwrap().0;
+        assert_eq!(vfs.xattr_get(who, h, "nomad.manifest").unwrap(), b"signed");
+        assert!(vfs.write(who, h, 0, b"mine", 1).is_err(), "{who}");
+        assert!(names(&vfs, who, 0).contains(&"apps".into()));
+    }
+    let old = vfs.open(FS_PKG_BRAND, "/apps/calc").unwrap().0;
+    vfs.remove_tree(FS_PKG_BRAND, old, 1).unwrap();
+    assert_eq!(vfs.open(USER, "/apps/calc"), Err(FS_E_NOT_FOUND));
+}
+
+#[test]
 fn everything_else_is_as_before() {
     let (mut vfs, _) = world();
     for who in [SYSTEM, USER, CLONE] {
-        for dir in ["/", "/home/me", "/apps", "/apps/jove", "/tmp"] {
+        for dir in ["/", "/home/me", "/home/me/dir", "/tmp"] {
             let h = vfs.open(who, dir).unwrap().0;
             let (made, _) = vfs.create(who, h, "new", FS_KIND_FILE as u64, 1).unwrap();
             vfs.write(who, made, 0, b"text", 1).unwrap();

@@ -4,6 +4,8 @@
 //! boot pack names the one it belongs to: `/system` is that folder. An update
 //! puts a new release beside it, so nobody ever writes to the running one.
 //! What the system's servers keep between boots lies apart, in `/state`.
+//! Installed programs are in `/apps`: everybody reads them, srv-pkg alone
+//! changes them.
 //!
 //! The rules hold for every session, whatever its rights, and go by the place
 //! in the volume, never by a path: the volume's media name, a MOUNT and the
@@ -19,6 +21,7 @@ use crate::server::{R_READ, within};
 pub(crate) const SYSTEM: &str = "/system";
 const RELEASES: &str = "/releases";
 const STATE: &str = "/state";
+const APPS: &str = "/apps";
 
 /// The folder of a release in the root volume.
 pub(crate) fn release_dir(release: u64) -> String {
@@ -47,6 +50,7 @@ impl Guards {
             row(RELEASES, 0, None),
             row(STATE, 0, None),
             row("/state/auth", 0, Some(fs::FS_AUTH_BRAND)),
+            row(APPS, R_READ, Some(fs::FS_PKG_BRAND)),
         ];
         rows.extend(release.map(|n| row(&release_dir(n), R_READ, None)));
         Guards { backend: Some(backend), rows }
