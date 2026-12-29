@@ -177,6 +177,7 @@ int resolve(char *abs, bool follow, uint64_t *handle, uint8_t *kind,
 }
 
 int set_mode(uint64_t h, uint64_t mode);
+int mode_of_new(uint64_t h, uint64_t mode);
 
 int open_follow(char *abs, uint64_t *handle, uint8_t *kind, uint64_t *size) {
   return resolve(abs, true, handle, kind, size);
@@ -243,7 +244,7 @@ int fs_open(const char *path, OpenHow how, uint64_t *handle, uint64_t *size) {
         return err;
       *handle = r.result0;
       *size = 0;
-      if (how.mode != UINT64_MAX && (err = set_mode(*handle, how.mode))) {
+      if ((err = mode_of_new(*handle, how.mode))) {
         close_handle(*handle);
         return err;
       }
@@ -427,6 +428,13 @@ int set_mode(uint64_t h, uint64_t mode) {
   uint64_t row[] = {mode & 07777, UINT64_MAX, UINT64_MAX};
   return record(NM_FS_OP_SETATTR, h, row, sizeof(row), true);
 }
+// The mode of what was made just now. A volume that took the file and says
+// "read-only" to its mode keeps no modes (HLFS, FAT): the file is there, and
+// its maker did not fail.
+int mode_of_new(uint64_t h, uint64_t mode) {
+  int err = mode == UINT64_MAX ? 0 : set_mode(h, mode);
+  return err == EROFS ? 0 : err;
+}
 int parent(const char *p, uint64_t *h) {
   int err = absolute_path(p, path_b);
   if (!err)
@@ -554,8 +562,8 @@ extern "C" [[gnu::visibility("default")]] int __nomad_fs_create(const char *p, u
     err = dialogue(NM_FS_OP_CREATE, dir, kind, true, &r);
   close_handle(dir);
   if (!err) {
-    if (kind != NM_FS_KIND_SYMLINK && mode != UINT64_MAX)
-      err = set_mode(r.result0, mode);
+    if (kind != NM_FS_KIND_SYMLINK)
+      err = mode_of_new(r.result0, mode);
     close_handle(r.result0);
   }
   return err;

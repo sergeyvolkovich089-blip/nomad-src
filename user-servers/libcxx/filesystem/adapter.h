@@ -71,7 +71,13 @@ static inline int open(const char *p, int flags, mode_t mode = 0666) {
   return static_cast<int>(h);
 }
 static inline int close(int h) { return nm_result(__nomad_fs_close(h)); }
-static inline int fchmod(int h, mode_t m) { return nm_result(__nomad_fs_mode(h,m)); }
+// Used only by copy_file over a file that is there, right before it cuts that
+// file: a volume that keeps no modes (HLFS) refuses here with EROFS, one that
+// is read-only does so there too.
+static inline int fchmod(int h, mode_t m) {
+  int e = __nomad_fs_mode(h,m);
+  return nm_result(e == EROFS ? 0 : e);
+}
 static inline int ftruncate(int h, off_t n) {
   return nm_result(n < 0 ? EINVAL : __nomad_fs_resize(h,n));
 }
