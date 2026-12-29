@@ -20,6 +20,7 @@ enum class SettingFieldKind : std::uint8_t {
   Int,
   String,
   Color, ///< one of `choices` or any other "#RRGGBB"; "": nothing chosen
+  List,  ///< some of `choices` in the user's order, with commas; one at least
 };
 
 /// Single configurable option declared on a `SettingsPage`.
@@ -114,10 +115,18 @@ inline constexpr std::string_view kSettingsClassSystem = "System";
 /// most 2048 bytes). Returns false and leaves `doc` unchanged if invalid.
 bool set_field_value(ConfigDocument &doc, const SettingField &f, std::string_view value);
 
+/// A `List` value taken apart; what is empty or there twice is left out.
+[[nodiscard]] std::vector<std::string> list_items(std::string_view value);
+
+/// What the shell's pages offer to choose from.
+struct ShellChoices {
+  std::vector<ThemeInfo> themes;
+  std::vector<std::pair<std::string, std::string>> layouts; // id, name
+};
+
 /// The shell's own pages (theme, windows, keyboard, session), one or more per
 /// task class; fields map onto session.conf sections / keys.
-[[nodiscard]] std::vector<SettingsPage>
-shell_settings_pages(const std::vector<ThemeInfo> &themes);
+[[nodiscard]] std::vector<SettingsPage> shell_settings_pages(const ShellChoices &choices);
 
 /// Pluggable settings provider seam (mirrors `IVfsBackend`, `IActionRegistry`).
 /// Implementations may supply built-in desktop pages, scan `.giraffa-settings`

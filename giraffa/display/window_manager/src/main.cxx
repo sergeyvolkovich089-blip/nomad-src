@@ -562,13 +562,11 @@ int main(int argc, char **argv) {
 
   // The system keyboard layout: one state for every input source and app
   // (native apps get translated text, Wayland apps the same XKB keymap).
-  std::shared_ptr<input::IKeymapService> keymap_service = input::create_xkb_keymap_service(
-      {session.config().keyboard_layout, session.config().keyboard_variant,
-       session.config().keyboard_options});
-  if (!keymap_service) {
-    keymap_service = std::make_shared<input::BasicKeymap>();
-    std::cout << "[WM] Keyboard: built-in US layout (xkbcommon unavailable)\n";
-  } else {
+  const auto keyboard_setup = [](const config::KeyboardConfig &kb) {
+    return input::KeyboardSetup{kb.layouts, kb.switch_by};
+  };
+  const auto keymap_service = std::make_shared<input::TableKeymap>(keyboard_setup(session.config().keyboard));
+  {
     std::string names;
     for (const auto &n : keymap_service->layout_names()) {
       names += (names.empty() ? "" : ", ") + n;
@@ -833,6 +831,7 @@ int main(int argc, char **argv) {
   // 5) Session orchestration & POSIX AF_UNIX IPC server
   std::atomic<bool> stop_ipc{false};
   std::mutex state_mutex;
+  std::atomic<bool> keyboard_changed = true; // its settings, since the loop last looked
   std::unordered_map<std::uint64_t, std::unique_ptr<ClientSession>> clients;
   std::unordered_map<raster::SurfaceId, std::uint64_t> surface_owner;
   std::unordered_map<std::uint64_t, ipc::SharedMemoryRegion> drop_shms;
@@ -962,6 +961,9 @@ int main(int argc, char **argv) {
     for (auto &act : actions) {
       if (auto *sv = std::get_if<wm::SessionActionSaveProject>(&act)) {
         saves.push_back(std::move(*sv));
+      } else if (std::holds_alternative<wm::SessionActionNextLayout>(act)) {
+        const auto n = static_cast<std::uint32_t>(keymap_service->layouts().size());
+        keymap_service->choose_layout((keymap_service->layout_group() + 1) % n);
       } else if (auto *op =
                      std::get_if<wm::SessionActionOpenProjectFile>(&act)) {
         opens.push_back(std::move(op->filename));
@@ -1141,6 +1143,8 @@ int main(int argc, char **argv) {
                                                 shell_overrides, next)) {
           dispatch_actions_locked(session.apply_settings(next));
           (void)wallpaper_ctl.configure(wm::wallpaper_source_from(next), wallpaper_seed());
+          keymap_service->configure(keyboard_setup(next.keyboard));
+          keyboard_changed = true;
           wm_thread.post_command(
               [policy = next.window_grouping_policy](raster::RasterEngine &,
                                                      wm::WindowManager &wm) {
@@ -1849,6 +1853,9 @@ int main(int argc, char **argv) {
   input::InputQueue host_input(static_cast<float>(session.viewport_width()),
                                static_cast<float>(session.viewport_height()));
   input::KeyRepeat key_repeat;
+  // Which layout each window was left with ([keyboard] per_window).
+  std::map<raster::SurfaceId, std::uint32_t> window_layouts;
+  raster::SurfaceId keyboard_window = 0;
   auto last_time = std::chrono::steady_clock::now();
   int frames = 0;
 
@@ -1919,6 +1926,32 @@ int main(int argc, char **argv) {
       key_repeat.note(ev, now);
     }
     key_repeat.tick(now, *keymap_service, input_events);
+    {
+      std::lock_guard lock(state_mutex);
+      const auto &kb = session.config().keyboard;
+      if (keyboard_changed.exchange(false)) {
+        key_repeat.set(std::chrono::milliseconds(kb.repeat_delay_ms), kb.repeat_rate);
+        window_layouts.clear();
+#if defined(GIRAFFA_HAS_WAYLAND_SERVER)
+        if (wl_frontend) wl_frontend->post(wayland::KeymapChanged{keymap_service->keymap_text()});
+#endif
+      }
+      const auto front = session.focused_window();
+      if (front != keyboard_window) {
+        if (kb.per_window && front != 0) {
+          window_layouts[keyboard_window] = keymap_service->layout_group();
+          const auto it = window_layouts.find(front);
+          keymap_service->choose_layout(it != window_layouts.end() ? it->second : 0);
+        }
+        keyboard_window = front != 0 || !kb.per_window ? front : keyboard_window;
+      }
+      const auto layouts = keymap_service->layouts();
+      const auto &active = layouts[std::min<std::size_t>(keymap_service->layout_group(), layouts.size() - 1)];
+      if (layouts.size() > 1 ? session.set_keyboard_layout(active.label, active.name)
+                             : session.set_keyboard_layout({}, {})) {
+        refresh_shell_locked();
+      }
+    }
     bool keys_kept = false; // by the shell: no app saw them
     for (auto &ev : input_events) {
       bool consumed = false;

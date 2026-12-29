@@ -20,7 +20,7 @@ files = [
 # Its client side, for programs with windows: a part of the full SDK.
 toolkit = "toolkit.tar"
 tools = ["git", "cmake", "ninja", "c++", "tar"]
-sdk = ["libc++.a", "libnomad.a", "libconsole.a"]
+sdk = ["libc++.a", "libnomad.a", "libkeymap.a", "libconsole.a"]
 prepare = []
 # The desktop's own code (giraffa/README.md).
 tree = "giraffa"

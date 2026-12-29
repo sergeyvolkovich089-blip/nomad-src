@@ -554,7 +554,7 @@ static void look_after_seat(void) {
     if (!insist(take_attention))
         return; /* the next look tries again */
     memset(&me.seats.attention, 0, sizeof me.seats.attention);
-    lw_keys_init(&me.seats.keys);
+    lw_keys_release(&me.seats.keys);
     if (me.at != AT_DESKTOP) {
         if (!insist(take_seat))
             nm_seat_close(&me.seats.sas); /* reads as not alive: the next look starts over */

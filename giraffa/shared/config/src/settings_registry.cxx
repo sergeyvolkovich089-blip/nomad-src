@@ -27,6 +27,9 @@ SettingFieldKind parse_kind(std::string_view s) {
   if (low == "color" || low == "colour") {
     return SettingFieldKind::Color;
   }
+  if (low == "list") {
+    return SettingFieldKind::List;
+  }
   if (low == "int" || low == "integer" || low == "number") {
     return SettingFieldKind::Int;
   }
@@ -342,11 +345,35 @@ bool set_field_value(ConfigDocument &doc, const SettingField &f, std::string_vie
     if (!value.empty() && !parse_color(value)) return false;
     doc.set_string(f.section, f.key, value.empty() ? std::string() : to_hex(*parse_color(value)));
     return true;
+  case SettingFieldKind::List: {
+    std::string joined;
+    for (const auto &item : list_items(value)) {
+      if (std::find(f.choices.begin(), f.choices.end(), item) == f.choices.end()) return false;
+      joined += (joined.empty() ? "" : ",") + item;
+    }
+    if (joined.empty()) return false;
+    doc.set_string(f.section, f.key, joined);
+    return true;
+  }
   }
   return false;
 }
 
-std::vector<SettingsPage> shell_settings_pages(const std::vector<ThemeInfo> &themes) {
+std::vector<std::string> list_items(std::string_view value) {
+  std::vector<std::string> out;
+  while (!value.empty()) {
+    const auto comma = value.find(',');
+    std::string_view item = value.substr(0, comma);
+    value = comma == std::string_view::npos ? std::string_view{} : value.substr(comma + 1);
+    while (item.starts_with(' ')) item.remove_prefix(1);
+    while (item.ends_with(' ')) item.remove_suffix(1);
+    if (!item.empty() && std::find(out.begin(), out.end(), item) == out.end()) out.emplace_back(item);
+  }
+  return out;
+}
+
+std::vector<SettingsPage> shell_settings_pages(const ShellChoices &offered) {
+  const auto &themes = offered.themes;
   using K = SettingFieldKind;
   std::vector<SettingsPage> pages;
 
@@ -501,16 +528,34 @@ std::vector<SettingsPage> shell_settings_pages(const std::vector<ThemeInfo> &the
   kb.id = "shell.keyboard";
   kb.title = "Keyboard";
   kb.category = std::string(kSettingsClassInput);
-  kb.description = "Layouts for every app: native and Wayland.";
-  kb.fields.push_back(make_field("keyboard", "layout", "Layouts",
-                                 "XKB layouts, comma separated, e.g. us,ua.", K::String,
-                                 "", {}, true));
-  kb.fields.push_back(make_field("keyboard", "variant", "Variants",
-                                 "Per layout, comma separated; empty for default.",
-                                 K::String, "", {}, true));
-  kb.fields.push_back(make_field("keyboard", "options", "Switching",
-                                 "XKB options, e.g. grp:alt_shift_toggle.", K::String, "",
-                                 {}, true));
+  kb.description = "Layouts, and how keys behave.";
+  SettingField layouts = make_field("keyboard", "layouts", "Layouts",
+                                    "In the order the switch goes through them. The first one is there when the "
+                                    "desktop starts, and shortcuts are read in the first Latin one.",
+                                    K::List, "us");
+  for (const auto &[id, name] : offered.layouts) {
+    layouts.choices.push_back(id);
+    layouts.choice_labels.push_back(name);
+  }
+  kb.fields.push_back(std::move(layouts));
+  SettingField next = make_field("keyboard", "switch", "Next layout",
+                                 "Two keys together count when you let go of them, so shortcuts with them still work.",
+                                 K::Choice, "alt_shift", {"alt_shift", "ctrl_shift", "super_space", "caps", "none"});
+  next.choice_labels = {"Alt + Shift", "Ctrl + Shift", "Super + Space", "Caps Lock", "Only the panel"};
+  kb.fields.push_back(std::move(next));
+  kb.fields.push_back(make_field("keyboard", "per_window", "A layout for each window",
+                                 "A window comes back with the layout you left it with.", K::Bool, "false"));
+  SettingField delay = make_field("keyboard", "repeat_delay", "Repeat a held key after, ms",
+                                  "0: a held key does not repeat.", K::Int, "600");
+  delay.min_val = 0;
+  delay.max_val = 2000;
+  delay.step = 100;
+  kb.fields.push_back(std::move(delay));
+  SettingField rate = make_field("keyboard", "repeat_rate", "Then times a second", "", K::Int, "25");
+  rate.min_val = 1;
+  rate.max_val = 60;
+  rate.step = 5;
+  kb.fields.push_back(std::move(rate));
   pages.push_back(std::move(kb));
 
   SettingsPage sys;

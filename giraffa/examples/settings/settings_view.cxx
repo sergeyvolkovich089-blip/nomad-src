@@ -79,6 +79,10 @@ constexpr std::string_view kCss = R"(
 .set-pic-win { display: flex; flex-direction: column; gap: 5px; height: 56px; padding: 7px 8px 0 8px; border-radius: 5px 5px 0 0; }
 .set-pic-line { height: 3px; border-radius: 2px; opacity: 0.75; }
 .set-pic-btn { width: 22px; height: 8px; border-radius: 3px; }
+.set-list { display: flex; flex-direction: column; gap: 6px; flex-grow: 1; }
+.set-item { display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 5px 6px 5px 10px; background: var(--giraffa-surface-low); border-radius: var(--giraffa-radius-control, 5px); }
+.set-item-name { flex-grow: 1; font-size: var(--giraffa-text-body, 12.5px); color: var(--giraffa-fg); }
+.set-item-n { font-size: var(--giraffa-text-small, 11px); color: var(--giraffa-muted); width: 12px; }
 .set-dot { width: 22px; height: 22px; border-radius: 11px; border: 2px solid transparent; }
 .set-dot-ring { padding: 2px; border-radius: 15px; border: 2px solid transparent; }
 .set-dot-ring:hover { border-color: var(--giraffa-border-strong); }
@@ -201,6 +205,35 @@ void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &s
     }
     h << "</div>";
     break;
+  case SettingFieldKind::List: {
+    const auto items = config::list_items(v);
+    const auto label_of = [&](const std::string &item) {
+      const auto at = static_cast<std::size_t>(std::find(f.choices.begin(), f.choices.end(), item) - f.choices.begin());
+      return at < f.choice_labels.size() ? f.choice_labels[at] : item;
+    };
+    h << "<div class=\"set-list\">";
+    for (std::size_t k = 0; k < items.size(); ++k) {
+      h << "<div class=\"set-item\"><span class=\"set-item-n\">" << k + 1 << "</span><span class=\"set-item-name\">"
+        << escape_html(label_of(items[k])) << "</span>";
+      if (k > 0) h << "<div id=\"" << id << "-up-" << k << "\" class=\"g-btn g-btn-sm g-btn-ghost\">Move up</div>";
+      if (items.size() > 1) h << "<div id=\"" << id << "-del-" << k << "\" class=\"g-btn g-btn-sm g-btn-ghost\">Remove</div>";
+      h << "</div>";
+    }
+    const bool open = st.open_choice == i;
+    h << "<div class=\"set-dd-wrap\"><div id=\"" << id << "-dd\" class=\"set-dd" << (open ? " open" : "")
+      << "\"><span>Add...</span><span class=\"set-dd-arrow\">" << (open ? "&#9652;" : "&#9662;") << "</span></div>";
+    if (open) {
+      h << "<div class=\"set-dd-list\">";
+      for (std::size_t k = 0; k < f.choices.size(); ++k) {
+        if (std::find(items.begin(), items.end(), f.choices[k]) != items.end()) continue;
+        h << "<div id=\"" << id << "-opt-" << k << "\" class=\"set-dd-item\">"
+          << escape_html(label_of(f.choices[k])) << "</div>";
+      }
+      h << "</div>";
+    }
+    h << "</div></div>";
+    break;
+  }
   case SettingFieldKind::Int:
     h << "<div id=\"" << id << "-dec\" class=\"g-btn g-btn-sm\">-</div><span class=\"set-num\">"
       << escape_html(v) << "</span><div id=\"" << id << "-inc\" class=\"g-btn g-btn-sm\">+</div>";
@@ -333,7 +366,7 @@ std::string build_settings_html(const SettingsModel &model, const ViewState &st)
     for (std::size_t i = 0; i < ps.page.fields.size(); ++i) {
       const auto &f = ps.page.fields[i];
       if (!is_visible(ps, f)) continue;
-      h << "<div class=\"set-row" << (i == last_visible ? " last" : "") << (f.choice_pictures.empty() ? "" : " tall")
+      h << "<div class=\"set-row" << (i == last_visible ? " last" : "") << (f.choice_pictures.empty() && f.kind != SettingFieldKind::List ? "" : " tall")
         << "\"><div class=\"set-text\"><div class=\"set-label\">" << escape_html(f.label);
       if (f.restart_required) h << "<span class=\"set-badge\">After restart</span>";
       h << "</div>";
@@ -398,7 +431,25 @@ Command handle_click_inner(SettingsModel &model, ViewState &st, std::string_view
     st.editing.reset();
     return change(model, st, f, v == "true" ? "false" : "true");
   }
-  if (verb == "dd" && f.kind == SettingFieldKind::Choice) {
+  if (f.kind == SettingFieldKind::List && !verb.starts_with("dd")) {
+    st.editing.reset();
+    auto items = config::list_items(v);
+    const auto k = parse_index(verb.substr(verb.find_last_of('-') + 1));
+    if (!k) return {};
+    if (verb.starts_with("opt-") && *k < f.choices.size()) {
+      items.push_back(f.choices[*k]);
+    } else if (verb.starts_with("del-") && *k < items.size() && items.size() > 1) {
+      items.erase(items.begin() + static_cast<std::ptrdiff_t>(*k));
+    } else if (verb.starts_with("up-") && *k > 0 && *k < items.size()) {
+      std::swap(items[*k - 1], items[*k]);
+    } else {
+      return {};
+    }
+    std::string joined;
+    for (const auto &item : items) joined += (joined.empty() ? "" : ",") + item;
+    return change(model, st, f, joined);
+  }
+  if (verb == "dd" && (f.kind == SettingFieldKind::Choice || f.kind == SettingFieldKind::List)) {
     st.open_choice = *idx;
     st.editing.reset();
     return {CommandKind::Redraw, st.page};

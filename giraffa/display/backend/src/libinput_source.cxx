@@ -55,7 +55,7 @@ LibinputSource::LibinputSource(std::shared_ptr<input::IKeymap> keymap,
                                float output_width, float output_height)
     : m_Impl(std::make_unique<Impl>()) {
   m_Impl->keymap = keymap ? std::move(keymap)
-                          : std::make_shared<input::BasicKeymap>();
+                          : std::make_shared<input::TableKeymap>();
   m_Impl->output_width = std::max(1.0f, output_width);
   m_Impl->output_height = std::max(1.0f, output_height);
 }
@@ -266,6 +266,9 @@ void LibinputSource::poll_events(std::vector<input::InputEvent> &out_events) {
       // with every app (native and Wayland).
       const auto translated = m_Impl->keymap->process_key(kc, scancode, action);
       m_Impl->modifiers = translated.modifiers;
+      if (translated.consumed) {
+        break;
+      }
       out_events.emplace_back(input::KeyInputEvent{kc, scancode, translated.keysym, action,
                                                    m_Impl->modifiers, ts_ns,
                                                    translated.layout_group,

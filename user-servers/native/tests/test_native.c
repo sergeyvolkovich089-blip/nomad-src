@@ -1052,6 +1052,102 @@ static void test_keymap(void) {
     CHECK(lw_keys_feed(&k, 0x700E0, 1, &cp) == LW_K_NONE);
     CHECK(lw_keys_feed(&k, 0x70006, 1, &cp) == LW_K_CANCEL);
     CHECK(lw_keys_feed(&k, 0x90001, 1, &cp) == LW_K_NONE); /* a button page */
+    CHECK(lw_keys_layout(&k, 0x70006, 1) == 'c' && lw_keys_layout(&k, 0x70006, 0) == 0);
+    lw_keys_release(&k);
+    CHECK(lw_keys_layout(&k, 0x70006, 1) == 'c' && lw_keys_modifiers(&k) == 0);
+}
+
+/* What the keys of `script` type: "+shift q -shift", a layout's worth. */
+static struct nk_typed press(struct nk_keyboard *k, uint32_t key) {
+    const struct nk_typed t = nk_feed(k, key, 1);
+    (void)nk_feed(k, key, 0);
+    return t;
+}
+
+static bool types(struct nk_keyboard *k, uint32_t key, uint32_t want) {
+    const struct nk_typed t = press(k, key);
+    return t.length == 1 && t.text[0] == want;
+}
+
+static void test_layouts(void) {
+    enum { A = 0x04, C = 0x06, E = 0x08, Q = 0x14, X = 0x1B, SPACE = 0x2C, QUOTE = 0x34, EQUAL = 0x2E, CAPS = 0x39,
+           NUM = 0x53, PAD1 = 0x59, CTRL = 0xE0, SHIFT = 0xE1, ALT = 0xE2, SUPER = 0xE3, ALTGR = 0xE6 };
+    CHECK(nk_layout_count() > 40 && nk_layout_find("ua", 2) && !nk_layout_find("ua", 1) && !nk_layout_find("xx", 2));
+    for (size_t i = 0; i < nk_layout_count(); i++) {
+        const struct nk_layout *l = nk_layout_at(i);
+        CHECK(nk_layout_find(nk_layout_id(l), strlen(nk_layout_id(l))) == l);
+        CHECK(strlen(nk_layout_label(l)) == 2 && nk_layout_character(l, SPACE, 0) == ' ');
+    }
+    struct nk_keyboard k;
+    nk_keyboard_init(&k);
+    CHECK(k.count == 1 && types(&k, Q, 'q'));
+    CHECK(!press(&k, SPACE).switched);
+    nk_keyboard_setup(&k, "us, ua,zz,us,de", NK_SWITCH_ALT_SHIFT);
+    CHECK(k.count == 3 && k.active == 0);
+
+    /* Alt+Shift: when let go, and not when it was part of a shortcut. */
+    nk_feed(&k, ALT, 1);
+    CHECK(!nk_feed(&k, SHIFT, 1).switched && k.active == 0);
+    CHECK(nk_feed(&k, SHIFT, 0).switched && k.active == 1);
+    CHECK(!nk_feed(&k, ALT, 0).switched && k.active == 1);
+    CHECK(types(&k, Q, 0x439));
+    nk_feed(&k, SHIFT, 1);
+    CHECK(types(&k, Q, 0x419));
+    nk_feed(&k, ALT, 1);
+    CHECK(press(&k, 0x2B).length == 0);
+    CHECK(!nk_feed(&k, ALT, 0).switched && !nk_feed(&k, SHIFT, 0).switched && k.active == 1);
+    press(&k, CAPS);
+    CHECK(types(&k, Q, 0x419) && types(&k, 0x1E, '1'));
+    press(&k, CAPS);
+
+    /* A shortcut is the Latin letter in any layout; AltGr is no Alt here. */
+    nk_feed(&k, CTRL, 1);
+    const struct nk_typed copy = nk_feed(&k, C, 1);
+    CHECK(copy.length == 0 && copy.symbol == 'c' && nk_modifiers(&k) == (NK_MOD_CONTROL | NK_MOD_NUM));
+    nk_keyboard_release(&k);
+    CHECK(k.active == 1);
+    nk_feed(&k, ALTGR, 1);
+    CHECK(types(&k, 0x18, 0x491) && !(nk_modifiers(&k) & NK_MOD_ALT)); /* the Ukrainian letter with an upturn */
+    nk_feed(&k, ALTGR, 0);
+
+    /* Dead keys. */
+    nk_choose(&k, 2);
+    CHECK(press(&k, EQUAL).length == 0 && types(&k, E, 0xE9));                    /* acute, e */
+    CHECK(press(&k, EQUAL).length == 0 && types(&k, SPACE, 0xB4));                 /* alone */
+    CHECK(press(&k, EQUAL).length == 0 && types(&k, EQUAL, 0xB4) && k.dead == 0);  /* twice */
+    CHECK(press(&k, EQUAL).length == 0);
+    const struct nk_typed both = press(&k, X);
+    CHECK(both.length == 2 && both.text[0] == 0xB4 && both.text[1] == 'x');
+    CHECK(press(&k, EQUAL).length == 0 && press(&k, 0x2B).length == 0 && k.dead); /* Tab in between: still waits */
+    nk_choose(&k, 0);
+    CHECK(k.dead == 0);
+
+    /* The other ways to switch. */
+    nk_keyboard_setup(&k, "us,ua", NK_SWITCH_SUPER_SPACE);
+    nk_feed(&k, SUPER, 1);
+    const struct nk_typed space = press(&k, SPACE);
+    CHECK(space.switched && space.consumed && space.length == 0 && k.active == 1);
+    nk_feed(&k, SUPER, 0);
+    CHECK(types(&k, SPACE, ' '));
+    nk_keyboard_setup(&k, "us,ua", NK_SWITCH_CAPS);
+    CHECK(k.active == 1); /* the layout in front stays in front */
+    CHECK(press(&k, CAPS).switched && k.active == 0 && !k.caps);
+    nk_feed(&k, SHIFT, 1);
+    CHECK(!press(&k, CAPS).switched && k.caps);
+    nk_feed(&k, SHIFT, 0);
+    nk_keyboard_setup(&k, "ua,de", NK_SWITCH_CTRL_SHIFT);
+    CHECK(k.active == 0 && nk_symbol(&k, 0x1C) == 'z'); /* the user's own Latin layout: Z where US has Y */
+    nk_feed(&k, CTRL, 1);
+    nk_feed(&k, SHIFT, 1);
+    CHECK(nk_feed(&k, CTRL, 0).switched && k.active == 1);
+    nk_keyboard_setup(&k, "", nk_switch_named("none"));
+    CHECK(k.count == 1 && k.layouts[0] == nk_layout_at(0) && k.switch_by == NK_SWITCH_NONE);
+    CHECK(nk_switch_named("caps") == NK_SWITCH_CAPS && nk_switch_named("what") == NK_SWITCH_ALT_SHIFT);
+
+    nk_keyboard_init(&k);
+    CHECK(types(&k, PAD1, '1') && types(&k, 0x57, '+'));
+    press(&k, NUM);
+    CHECK(press(&k, PAD1).length == 0);
 }
 
 static void test_term(void) {
@@ -1091,6 +1187,7 @@ int main(void) {
     test_nsh_mount();
     test_gfx();
     test_keymap();
+    test_layouts();
     test_term();
     test_pad_text();
     test_pad_wire();

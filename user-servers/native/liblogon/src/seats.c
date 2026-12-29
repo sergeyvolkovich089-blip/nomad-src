@@ -30,7 +30,7 @@ bool lw_seats_attention(struct lw_seats *s, const struct nm_input_event *ev) {
 }
 
 void lw_seats_release(struct lw_seats *s) {
-    lw_keys_init(&s->keys);
+    lw_keys_release(&s->keys);
     memset(&s->attention, 0, sizeof s->attention);
 }
 

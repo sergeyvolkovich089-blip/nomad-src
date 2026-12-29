@@ -585,6 +585,12 @@ struct ShellSurfaceContent::Painter {
       text(rx, cy, date_buf, 12.0f, st.muted_fg, 400);
       rx -= 10.0f;
     }
+    if (!m.keyboard_label.empty()) {
+      rx -= bar;
+      const RectF r{rx, 0.0f, bar, bar};
+      bar_button(r, "btn-keyboard-layout", "Keyboard: " + m.keyboard_name, false);
+      text_centered(r, m.keyboard_label, 11.5f, st.fg, 700);
+    }
 
     // A maximized window's buttons on the right keep one place: titles, tabs
     // and tray items come and go to the left of them.
@@ -1662,6 +1668,11 @@ struct ShellSurfaceContent::Painter {
     column_button(nr, "qs-night-light",
                   m.quick.night_light ? "Night Light: On" : "Night Light: Off");
     icon_sun(icon_box(nr), m.quick.night_light ? st.accent : st.muted_fg);
+    if (g.keyboard) {
+      const RectF kr = place(3);
+      column_button(kr, "btn-keyboard-layout", "Keyboard: " + m.keyboard_name);
+      text_centered(kr, m.keyboard_label, 12.0f, st.fg, 700);
+    }
 
     const auto [clock, date] = clock_and_date();
     if (g.collapsed) {

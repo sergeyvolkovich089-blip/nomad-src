@@ -239,6 +239,9 @@ struct ShellModel {
   std::vector<ShellExternalItem> tray_items;
   std::vector<ShellExternalItem> quick_items;
   std::vector<ShellNotification> notifications;
+  /// The keyboard's layout, "UA" and "Ukrainian". Empty: there is one only.
+  std::string keyboard_label;
+  std::string keyboard_name;
 
   // Desktop stage widgets (Clock, Filer Sync, Pinned Desktop shortcuts)
   /// Built-in desktop widgets to paint, in order ("shell.filer-sync").

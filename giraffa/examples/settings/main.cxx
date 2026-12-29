@@ -11,6 +11,7 @@
 #include <giraffa/display/connection.hxx>
 #include <giraffa/display/surface.hxx>
 #include <giraffa/input/events.hxx>
+#include <giraffa/input/input_source.hxx>
 #include <giraffa/vfs/vfs_backend.hxx>
 
 #if defined(GIRAFFA_HAS_SESSION_IPC)
@@ -76,12 +77,15 @@ int main(int argc, char **argv) {
   std::string socket_path = env_or("GIRAFFA_DISPLAY", "/tmp/giraffa-display.sock");
   std::string config_path = env_or("GIRAFFA_CONFIG", "config/session.conf");
   bool run_once = false;
+  std::string first_page; // an id, as "shell.keyboard"
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--socket" && i + 1 < argc) {
       socket_path = argv[++i];
     } else if (arg == "--config" && i + 1 < argc) {
       config_path = argv[++i];
+    } else if (arg == "--page" && i + 1 < argc) {
+      first_page = argv[++i];
     } else if (arg == "--once") {
       run_once = true;
     }
@@ -108,7 +112,9 @@ int main(int argc, char **argv) {
   settings::SettingsModel model;
   const std::string tdir = cfg.themes_dir.empty() ? "themes" : cfg.themes_dir;
   const auto themes = config::ThemeLibrary::of_session(resolve_project_path(tdir).string(), state_dir).list();
-  for (auto &page : config::shell_settings_pages(themes)) {
+  config::ShellChoices offered{themes, {}};
+  for (auto &l : input::all_layouts()) offered.layouts.emplace_back(std::move(l.id), std::move(l.name));
+  for (auto &page : config::shell_settings_pages(offered)) {
     settings::PageStore ps;
     ps.base = session_doc;
     ps.path = overrides_path;
@@ -187,6 +193,9 @@ int main(int argc, char **argv) {
 
   settings::ViewState view;
   if (!model.pages.empty()) view.page = settings::sidebar_order(model).front();
+  for (std::size_t i = 0; i < model.pages.size(); ++i) {
+    if (model.pages[i].page.id == first_page) view.page = i;
+  }
   std::uint64_t frame_token = 1;
   bool running = true;
   bool got_frame_done = false;

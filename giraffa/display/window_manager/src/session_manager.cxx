@@ -183,7 +183,22 @@ raster::RailLayout SessionManager::expanded_rail_layout() const noexcept {
   g.bar = bar;
   g.active = m_ActiveBoardIndex;
   g.hidden = hidden_spaces();
+  g.keyboard = !m_KeyboardLabel.empty();
   return g;
+}
+
+bool SessionManager::set_keyboard_layout(std::string label, std::string name) {
+  if (label == m_KeyboardLabel && name == m_KeyboardName) return false;
+  m_KeyboardLabel = std::move(label);
+  m_KeyboardName = std::move(name);
+  return true;
+}
+
+raster::SurfaceId SessionManager::focused_window() const noexcept {
+  for (const auto &w : m_Windows) {
+    if (w.focused) return w.id;
+  }
+  return 0;
 }
 
 bool SessionManager::is_space_empty(std::size_t index) const noexcept {
@@ -323,6 +338,8 @@ SessionManager::build_shell_model() const {
   m->wallpaper_fit = m_Config.wallpaper_fit;
   m->has_wallpaper_picker = !m_AvailableWallpapers.empty();
   m->has_theme_picker = m_AvailableThemes.size() > 1;
+  m->keyboard_label = m_KeyboardLabel;
+  m->keyboard_name = m_KeyboardName;
   m->overview_active = m_OverviewActive;
   m->tiling_active = m_TilingActive;
   m->top_height = static_cast<float>(m_Config.panel_top_height);
@@ -951,6 +968,10 @@ SessionManager::handle_shell_click(std::string_view tid,
     return actions;
   }
 
+  if (tid == "btn-keyboard-layout") {
+    actions.push_back(SessionActionNextLayout{});
+    return actions;
+  }
   if (tid == "qs-focus") {
     m_Quick.focus_mode = !m_Quick.focus_mode;
     return actions;
@@ -2056,6 +2077,7 @@ SessionManager::apply_settings(const config::SessionConfig &next) {
   m_Config.merge_maximized_header = next.merge_maximized_header;
   m_Config.merged_header_align = next.merged_header_align;
   m_Config.auto_collapse_widgets_on_max = next.auto_collapse_widgets_on_max;
+  m_Config.keyboard = next.keyboard;
   if (m_Themes.load(next.theme, next.look, m_Theme, m_Night)) {
     m_Config.theme = next.theme;
     m_Config.look = next.look;

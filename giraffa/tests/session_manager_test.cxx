@@ -2055,16 +2055,15 @@ void test_settings_reload_and_notify() {
   // Live apply: buttons side and theme change, keyboard / paths do not.
   auto next = sm.config();
   next.window_buttons_position = "right";
-  next.keyboard_layout = "us,ua";
+  next.keyboard.layouts = "us,ua";
   const auto themes = config::ThemeLibrary({{std::string(GIRAFFA_PROJECT_ROOT) + "/" + sm.config().themes_dir,
                                              config::ThemeOrigin::System}}).list();
   for (const auto &t : themes) {
     if (t.id != sm.config().theme) { next.theme = t.id; break; }
   }
-  const std::string old_layout = sm.config().keyboard_layout;
   const auto applied = sm.apply_settings(next);
   CHECK_W(sm.config().window_buttons_position == "right");
-  CHECK_W(sm.config().keyboard_layout == old_layout); // after restart only
+  CHECK_W(sm.config().keyboard.layouts == "us,ua");
   CHECK_W(themes.size() < 2 || sm.config().theme == next.theme);
   bool theme_action = false;
   for (const auto &a : applied) {

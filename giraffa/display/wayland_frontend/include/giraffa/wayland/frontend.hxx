@@ -150,8 +150,13 @@ struct PointerPressed {
 /// focused one must still learn that Alt or Shift is up again.
 struct RefreshModifiers {};
 
+/// The keyboard has other layouts now: every app gets the new keymap.
+struct KeymapChanged {
+  std::string keymap_text;
+};
+
 using HostRequest =
-    std::variant<ConfigureToplevel, CloseToplevel, DisconnectClient,
+    std::variant<KeymapChanged, ConfigureToplevel, CloseToplevel, DisconnectClient,
                  InputToToplevel, PointerPressed, RefreshModifiers>;
 
 struct FrontendOptions {

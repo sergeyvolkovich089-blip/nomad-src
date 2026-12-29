@@ -137,7 +137,7 @@ def sdk(args):
     tree(USER / "native/libnomad-c/include", "include")
     # A console for nsh and what it starts (lib/libconsole.a), with the
     # drawing and the pad protocol it is made of.
-    for part in ("libconsole", "libgfx", "libpad"):
+    for part in ("libconsole", "libgfx", "libkeymap", "libpad"):
         tree(USER / f"native/{part}/include", "include")
     tree(USER / "libwayland/c/include", "include")
     tree(USER / "libposix/include", "posix/include", skip=("README",))
@@ -158,7 +158,7 @@ def sdk(args):
     files["lib/libc.exports"] = contents.shared_exports().encode()
     # Owned by the graph: kept.
     for name in ("crt1.o", "crt1-shared.o", "libc.a", "libc.so", "libmalloc.a", "libposix.a", "libposix.so", "libc++.a", "libc++.so",
-                 "libnomad.a", "libpad.a", "libconsole.a"):
+                 "libnomad.a", "libpad.a", "libkeymap.a", "libconsole.a"):
         if (lib := args.out / "lib" / name).is_file():
             files[f"lib/{name}"] = lib
     changed = sync_tree(args.out, files)

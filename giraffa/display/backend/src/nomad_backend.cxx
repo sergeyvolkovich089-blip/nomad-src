@@ -114,7 +114,7 @@ struct NomadBackend::Impl {
   std::unordered_map<std::uint32_t, Axes> devices;
 
   SoftwareRenderer renderer;
-  std::shared_ptr<input::IKeymapService> keymap = std::make_shared<input::BasicKeymap>();
+  std::shared_ptr<input::IKeymapService> keymap = std::make_shared<input::TableKeymap>();
   input::HeldKeys held_keys;
   std::uint32_t held_buttons = 0;
   float pointer_x = 0.0f;
@@ -343,6 +343,9 @@ struct NomadBackend::Impl {
     const auto action = e.value != 0 ? input::KeyAction::Pressed : input::KeyAction::Released;
     const input::KeyTranslation t = keymap->process_key(key, native, action);
     modifiers = t.modifiers;
+    if (t.consumed) {
+      return;
+    }
     const input::KeyInputEvent event{key,       native,        t.keysym,      action,
                                      modifiers, e.time_ns, t.layout_group, t.raw_modifiers};
     held_keys.note(event);

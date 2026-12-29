@@ -95,6 +95,16 @@ struct ThemeTokens {
   colors_for_app(std::string_view app_id) const noexcept;
 };
 
+/// [keyboard] of the session.
+struct KeyboardConfig {
+  std::string layouts = "us";          // ids of nomad/keymap.h with commas, the first at login
+  std::string switch_by = "alt_shift"; // alt_shift, ctrl_shift, super_space, caps, none
+  bool per_window = false;             // each window keeps the layout it was left with
+  int repeat_delay_ms = 600;           // until a held key repeats; 0: it does not
+  int repeat_rate = 25;                // then so many a second
+  bool operator==(const KeyboardConfig &) const = default;
+};
+
 /// Fully data-driven GiraffaOS desktop session configuration (`session.conf`).
 struct SessionConfig {
   // [paths]
@@ -172,11 +182,8 @@ struct SessionConfig {
   std::string window_buttons_position = "left"; // left | right
   std::string window_grouping_policy = "none";   // all | same_app | none
 
-  // [keyboard] XKB names for apps that bring their own keymap handling
-  // (Wayland apps). Empty = libxkbcommon defaults / XKB_DEFAULT_* env.
-  std::string keyboard_layout;  // e.g. "us,ua"
-  std::string keyboard_variant;
-  std::string keyboard_options; // e.g. "grp:alt_shift_toggle"
+  // [keyboard]
+  KeyboardConfig keyboard;
 
   // [fs.trash]
   std::string trash_policy; // suffix | xattr | vault

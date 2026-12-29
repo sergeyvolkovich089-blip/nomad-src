@@ -102,6 +102,7 @@ struct RailLayout {
   // Column only
   bool column = false;
   float bar = 40.0f;        // thickness of the collapsed panel
+  bool keyboard = false;    // the letters of the keyboard's layout, with the switches
   std::size_t active = 0;   // workspace whose windows are listed
   std::size_t rows = 0;     // of that list
   std::uint32_t hidden = 0; // bit per workspace that is not shown
@@ -171,7 +172,7 @@ struct RailLayout {
   /// The column also has the panel's own switch and the clock there.
   [[nodiscard]] float system_top() const noexcept {
     if (column) {
-      return bottom - (collapsed ? 3.0f * bar + kClockH : kSystemH + kSliderH);
+      return bottom - (collapsed ? (keyboard ? 4.0f : 3.0f) * bar + kClockH : kSystemH + kSliderH);
     }
     return bottom - (collapsed ? 2.0f : 1.0f) * top;
   }
@@ -220,6 +221,7 @@ struct RailLayout {
   g.widgets = widgets;
   g.bar = m.top_height;
   g.column = m.column;
+  g.keyboard = !m.keyboard_label.empty();
   if (m.column) {
     for (std::size_t i = 0; i < m.boards.size() && i < 32; ++i) {
       if (m.boards[i].active) g.active = i;

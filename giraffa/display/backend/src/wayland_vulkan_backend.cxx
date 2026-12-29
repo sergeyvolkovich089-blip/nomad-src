@@ -88,7 +88,7 @@ struct WaylandVulkanBackend::Impl {
   xkb_context *xkb_ctx = nullptr;
   xkb_keymap *xkb_km = nullptr;
   xkb_state *xkb_st = nullptr;
-  input::BasicKeymap fallback_keymap;
+  input::TableKeymap fallback_keymap;
   /// System keymap service; when set, the host's keymap is only a fallback.
   std::shared_ptr<input::IKeymapService> keymap_service;
 
@@ -336,7 +336,8 @@ struct WaylandVulkanBackend::Impl {
         }
       }
     } else {
-      const auto tr = self->fallback_keymap.translate(kc, act, self->modifiers);
+      const auto tr = self->fallback_keymap.process_key(kc, key, act);
+      self->modifiers = tr.modifiers;
       sym = tr.keysym;
       utf8 = tr.utf8;
     }

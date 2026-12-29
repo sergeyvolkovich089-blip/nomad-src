@@ -13,7 +13,7 @@ from common import PORTS, ROOT, BuildError, clean_env
 KEYS = {"version": str, "prefix": str, "grants": list, "files": list, "tools": list, "source": list,
         "prepare": list, "build": list}
 # What `sdk` may ask for: every port gets the C library anyway.
-SDK_LIBS = ("libc++.a", "libnomad.a", "libpad.a", "libconsole.a")
+SDK_LIBS = ("libc++.a", "libnomad.a", "libpad.a", "libkeymap.a", "libconsole.a")
 
 
 def names():

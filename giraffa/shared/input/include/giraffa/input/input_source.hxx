@@ -2,6 +2,7 @@
 
 #include <giraffa/input/events.hxx>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -26,6 +27,8 @@ public:
 
 /// Result of one physical key going through the keymap service.
 struct KeyTranslation {
+  /// X keysym. With Ctrl, Alt or Super held it is the Latin letter of the
+  /// key whatever layout is active: what a shortcut is known by.
   std::uint32_t keysym = 0;
   /// Text the key types (press only; empty for modifiers / shortcuts).
   std::string utf8;
@@ -34,18 +37,32 @@ struct KeyTranslation {
   /// Active layout (0 = first) after this key.
   std::uint32_t layout_group = 0;
   KeymapModifiers raw_modifiers;
+  /// The key was the switch between layouts: nobody else gets it.
+  bool consumed = false;
 };
+
+/// Which layouts the keyboard has and how one goes from one to the next.
+struct KeyboardSetup {
+  std::string layouts = "us";         // ids with commas: "us,ua,de:nodeadkeys"
+  std::string switch_by = "alt_shift"; // alt_shift, ctrl_shift, super_space, caps, none
+  bool operator==(const KeyboardSetup &) const = default;
+};
+
+/// One keyboard layout there is.
+struct LayoutInfo {
+  std::string id;    // "de:nodeadkeys"
+  std::string name;  // "German (no dead keys)"
+  std::string label; // "DE"
+};
+
+/// Every layout of the system (nomad/keymap.h), in the order of a list.
+[[nodiscard]] std::vector<LayoutInfo> all_layouts();
 
 /// The system's single keyboard layout state (one per seat). Every key from
 /// every input source goes through it, so layouts, held modifiers and the
 /// active layout group are the same for native Giraffa apps (which get
 /// TextInputEvent from the shell) and Wayland apps (which get the same XKB
-/// keymap plus modifiers / group from here).
-///
-/// Implementations: BasicKeymap (built-in US table, any OS) and xkbcommon on
-/// Linux (create_xkb_keymap_service). The second OS can port xkbcommon (plain
-/// C; only needs XKB data, which can be compiled in) or use table layouts.
-/// Thread-safe.
+/// keymap plus modifiers / group from here). Thread-safe.
 class IKeymapService {
 public:
   virtual ~IKeymapService() = default;
@@ -73,26 +90,33 @@ public:
 /// Back-compat name.
 using IKeymap = IKeymapService;
 
-/// Pure C++ built-in US-QWERTY keymap (zero OS dependencies).
-class BasicKeymap final : public IKeymapService {
+/// The keyboard of the desktop, on every system: the layouts of
+/// nomad/keymap.h, which the console and the login screens use as well.
+class TableKeymap final : public IKeymapService {
 public:
-  /// Stateless translation with an explicit modifier mask (tests, tools).
-  KeyTranslation translate(KeyCode key, KeyAction action,
-                           std::uint32_t &in_out_modifiers);
+  explicit TableKeymap(const KeyboardSetup &setup = {});
+  ~TableKeymap() override;
 
-  KeyTranslation process_key(KeyCode key, std::uint32_t native_code,
-                             KeyAction action) override;
+  /// Other layouts or another switch, from the next key on.
+  void configure(const KeyboardSetup &setup);
+
+  KeyTranslation process_key(KeyCode key, std::uint32_t native_code, KeyAction action) override;
   void release_all_keys() override;
   [[nodiscard]] std::uint32_t modifiers() const override;
-  [[nodiscard]] std::uint32_t layout_group() const override { return 0; }
-  [[nodiscard]] std::vector<std::string> layout_names() const override {
-    return {"English (US)"};
-  }
+  [[nodiscard]] std::uint32_t layout_group() const override;
+  [[nodiscard]] KeymapModifiers raw_modifiers() const override;
+  [[nodiscard]] std::vector<std::string> layout_names() const override;
+  /// The same layouts as XKB text; empty where there is no xkbcommon.
+  [[nodiscard]] std::string keymap_text() const override;
+
+  void choose_layout(std::uint32_t index);
+  /// The layouts chosen, in order.
+  [[nodiscard]] std::vector<LayoutInfo> layouts() const;
 
 private:
+  struct State;
   mutable std::mutex m_Mutex;
-  std::uint32_t m_Modifiers = 0;
-  std::uint8_t m_HeldModKeys = 0;
+  std::unique_ptr<State> m_State;
 };
 
 /// XKB layout names (RMLVO). Empty fields take libxkbcommon defaults.
@@ -103,7 +127,8 @@ struct XkbNames {
 };
 
 /// xkbcommon-backed keymap service; nullptr where xkbcommon is not available
-/// or the names do not compile.
+/// or the names do not compile. The reference TableKeymap is tested against,
+/// and the source of the text Wayland apps get.
 [[nodiscard]] std::shared_ptr<IKeymapService> create_xkb_keymap_service(const XkbNames &names);
 
 /// Shift, Ctrl, Alt, Super and the locks: they change what other keys mean.
@@ -130,12 +155,20 @@ public:
   static constexpr std::chrono::milliseconds kDelay{600};
   static constexpr std::chrono::milliseconds kInterval{40}; // 25 a second
 
+  /// Zero `delay`: held keys do not repeat.
+  void set(std::chrono::milliseconds delay, int per_second) {
+    m_Delay = delay;
+    m_Interval = std::chrono::milliseconds(1000 / std::max(1, per_second));
+  }
+
   /// Takes every event on its way to the shell.
   void note(const InputEvent &ev, Clock::time_point now);
   /// Appends what is due by `now`, one repeat at most (no bursts after a stall).
   void tick(Clock::time_point now, IKeymapService &keymap, std::vector<InputEvent> &out);
 
 private:
+  std::chrono::milliseconds m_Delay = kDelay;
+  std::chrono::milliseconds m_Interval = kInterval;
   std::optional<KeyInputEvent> m_Key;
   Clock::time_point m_Due{};
 };

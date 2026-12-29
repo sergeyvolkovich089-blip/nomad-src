@@ -247,7 +247,7 @@ private:
         m_Held = e; // its character comes next
         return;
       }
-      e.codepoint = con_us_character(key.key(), (mods & kShift) != 0);
+      e.codepoint = down ? letter_of(key) : 0;
       con_terminal_key(m_Console, &e);
       return;
     }
@@ -269,7 +269,7 @@ private:
       break;
     }
     if ((mods & kControl) != 0) {
-      switch (con_us_character(key.key(), false)) {
+      switch (letter_of(key)) {
       case 'c':
         con_key(m_Console, CON_K_CANCEL, 0);
         break;
@@ -286,6 +286,14 @@ private:
         break;
       }
     }
+  }
+
+  /// What a shortcut is known by: the desktop names the key's Latin letter,
+  /// whatever layout is active.
+  static std::uint32_t letter_of(const protocol::KeyEvent &key) {
+    const std::uint32_t c = key.keysym();
+    if (c < 0x20 || c > 0x7E) return con_us_character(key.key(), (key.modifiers() & kShift) != 0);
+    return (key.modifiers() & kShift) != 0 && c >= 'a' && c <= 'z' ? c - 0x20 : c;
   }
 
   /// A character of the user's own layout.

@@ -387,12 +387,13 @@ private:
   /// state is kept here: held modifiers and the group come with each key.
   void setup_keymap() {
     if (m_Opts.keymap_text.empty()) return;
-    m_Xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (m_Xkb == nullptr) m_Xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (m_Xkb == nullptr) return;
-    m_Keymap = xkb_keymap_new_from_string(m_Xkb, m_Opts.keymap_text.c_str(),
-                                          XKB_KEYMAP_FORMAT_TEXT_V1,
-                                          XKB_KEYMAP_COMPILE_NO_FLAGS);
-    if (m_Keymap == nullptr) return;
+    xkb_keymap *const compiled = xkb_keymap_new_from_string(
+        m_Xkb, m_Opts.keymap_text.c_str(), XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (compiled == nullptr) return;
+    if (m_Keymap != nullptr) xkb_keymap_unref(m_Keymap);
+    m_Keymap = compiled;
     m_KeymapString = m_Opts.keymap_text;
     m_ModShift = xkb_keymap_mod_get_index(m_Keymap, XKB_MOD_NAME_SHIFT);
     m_ModCtrl = xkb_keymap_mod_get_index(m_Keymap, XKB_MOD_NAME_CTRL);
@@ -495,6 +496,14 @@ private:
       wl_array_release(&keys);
       send_modifiers(surface, mods_now(), /*force=*/true);
     }
+  }
+
+  void handle(const KeymapChanged &rq) {
+    if (rq.keymap_text.empty() || rq.keymap_text == m_KeymapString) return;
+    m_Opts.keymap_text = rq.keymap_text;
+    setup_keymap();
+    for (wl_resource *kb : m_Keyboards) send_keymap(kb);
+    handle(RefreshModifiers{});
   }
 
   void handle(const RefreshModifiers &) {

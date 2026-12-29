@@ -219,6 +219,9 @@ struct SessionActionToggleOverview {};
 
 struct SessionActionToggleTiling {};
 
+/// The keyboard goes to its next layout.
+struct SessionActionNextLayout {};
+
 struct SessionActionTriggerFilerSync {
   std::uint64_t epoch = 0;
 };
@@ -233,7 +236,7 @@ using SessionAction = std::variant<
     SessionActionResizeDesktop, SessionActionSaveProject,
     SessionActionOpenProjectFile, SessionActionFocusWindow,
     SessionActionLaunchApp, SessionActionOpenUri, SessionActionConfigureBoards,
-    SessionActionToggleOverview, SessionActionToggleTiling,
+    SessionActionToggleOverview, SessionActionToggleTiling, SessionActionNextLayout,
     SessionActionTriggerFilerSync, SessionActionNotifyAppStatus,
     SessionActionActivateShellItem, SessionActionNotifySettingsChanged,
     SessionActionFilePicked, SessionActionMoveWindow>;
@@ -261,6 +264,11 @@ public:
   /// Tells the hour of the local time: with `scheme = "auto"` the desktop
   /// turns dark in the evening. Cheap to call often.
   [[nodiscard]] std::vector<SessionAction> set_hour(int hour);
+  /// The layout in front, for the panel; empty when there is only one. True
+  /// when the panel has to be drawn anew.
+  bool set_keyboard_layout(std::string label, std::string name);
+  /// The window that has the keyboard, 0: none.
+  [[nodiscard]] raster::SurfaceId focused_window() const noexcept;
   [[nodiscard]] std::uint32_t viewport_width() const noexcept {
     return m_ViewportW;
   }
@@ -613,6 +621,8 @@ private:
   std::optional<std::size_t> m_RenamingBoardIndex;
   std::string m_RenameBuffer;
   std::string m_SourceWallpaper;
+  std::string m_KeyboardLabel;
+  std::string m_KeyboardName;
   std::map<std::string, std::string> m_SavedWallpapers;
   struct TabGroupInfo {
     std::vector<raster::SurfaceId> members;

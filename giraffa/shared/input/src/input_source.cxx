@@ -5,240 +5,8 @@
 namespace giraffa::input {
 
 // ============================================================================
-// BasicKeymap (pure C++ US-QWERTY fallback, zero OS dependencies)
-// ============================================================================
-
-KeyTranslation BasicKeymap::translate(KeyCode key, KeyAction action,
-                                      std::uint32_t &mods) {
-  const bool pressed = (action != KeyAction::Released);
-
-  auto set_mod = [&](std::uint32_t bit) {
-    if (pressed) {
-      mods |= bit;
-    } else {
-      mods &= ~bit;
-    }
-  };
-
-  switch (key) {
-  case KeyCode::LeftShift:
-  case KeyCode::RightShift:
-    set_mod(ModShift);
-    return {};
-  case KeyCode::LeftControl:
-  case KeyCode::RightControl:
-    set_mod(ModControl);
-    return {};
-  case KeyCode::LeftAlt:
-  case KeyCode::RightAlt:
-    set_mod(ModAlt);
-    return {};
-  case KeyCode::LeftSuper:
-  case KeyCode::RightSuper:
-    set_mod(ModSuper);
-    return {};
-  case KeyCode::CapsLock:
-    if (action == KeyAction::Pressed) {
-      mods ^= ModCapsLock;
-    }
-    return {};
-  default:
-    break;
-  }
-
-  KeyTranslation out;
-  const bool shift = (mods & ModShift) != 0;
-  const bool caps = (mods & ModCapsLock) != 0;
-  const bool upper = shift ^ caps;
-
-  const auto code = static_cast<std::uint16_t>(key);
-  if (code >= static_cast<std::uint16_t>(KeyCode::A) &&
-      code <= static_cast<std::uint16_t>(KeyCode::Z)) {
-    const char ch =
-        static_cast<char>((upper ? 'A' : 'a') +
-                          (code - static_cast<std::uint16_t>(KeyCode::A)));
-    out.keysym = static_cast<std::uint32_t>(ch);
-    if (pressed && (mods & (ModControl | ModAlt | ModSuper)) == 0) {
-      out.utf8.push_back(ch);
-    }
-    return out;
-  }
-
-  static constexpr const char kDigitsLower[] = "1234567890";
-  static constexpr const char kDigitsUpper[] = "!@#$%^&*()";
-  if (code >= static_cast<std::uint16_t>(KeyCode::Digit1) &&
-      code <= static_cast<std::uint16_t>(KeyCode::Digit0)) {
-    const std::size_t idx =
-        static_cast<std::size_t>(code - static_cast<std::uint16_t>(KeyCode::Digit1));
-    const char ch = shift ? kDigitsUpper[idx] : kDigitsLower[idx];
-    out.keysym = static_cast<std::uint32_t>(ch);
-    if (pressed && (mods & (ModControl | ModAlt | ModSuper)) == 0) {
-      out.utf8.push_back(ch);
-    }
-    return out;
-  }
-
-  auto emit_char = [&](char lo, char hi) -> KeyTranslation {
-    const char ch = shift ? hi : lo;
-    out.keysym = static_cast<std::uint32_t>(ch);
-    if (pressed && (mods & (ModControl | ModAlt | ModSuper)) == 0) {
-      out.utf8.push_back(ch);
-    }
-    return out;
-  };
-
-  switch (key) {
-  case KeyCode::Space:
-    return emit_char(' ', ' ');
-  case KeyCode::Minus:
-    return emit_char('-', '_');
-  case KeyCode::Equal:
-    return emit_char('=', '+');
-  case KeyCode::LeftBracket:
-    return emit_char('[', '{');
-  case KeyCode::RightBracket:
-    return emit_char(']', '}');
-  case KeyCode::Backslash:
-    return emit_char('\\', '|');
-  case KeyCode::Semicolon:
-    return emit_char(';', ':');
-  case KeyCode::Apostrophe:
-    return emit_char('\'', '"');
-  case KeyCode::Grave:
-    return emit_char('`', '~');
-  case KeyCode::Comma:
-    return emit_char(',', '<');
-  case KeyCode::Period:
-    return emit_char('.', '>');
-  case KeyCode::Slash:
-    return emit_char('/', '?');
-  case KeyCode::Enter:
-    out.keysym = 0xFF0DU;
-    return out;
-  case KeyCode::Escape:
-    out.keysym = 0xFF1BU;
-    return out;
-  case KeyCode::Backspace:
-    out.keysym = 0xFF08U;
-    return out;
-  case KeyCode::Tab:
-    out.keysym = 0xFF09U;
-    return out;
-  case KeyCode::Insert:
-    out.keysym = 0xFF63U;
-    return out;
-  case KeyCode::Delete:
-    out.keysym = 0xFFFFU;
-    return out;
-  case KeyCode::Home:
-    out.keysym = 0xFF50U;
-    return out;
-  case KeyCode::Left:
-    out.keysym = 0xFF51U;
-    return out;
-  case KeyCode::Up:
-    out.keysym = 0xFF52U;
-    return out;
-  case KeyCode::Right:
-    out.keysym = 0xFF53U;
-    return out;
-  case KeyCode::Down:
-    out.keysym = 0xFF54U;
-    return out;
-  case KeyCode::PageUp:
-    out.keysym = 0xFF55U;
-    return out;
-  case KeyCode::PageDown:
-    out.keysym = 0xFF56U;
-    return out;
-  case KeyCode::End:
-    out.keysym = 0xFF57U;
-    return out;
-  case KeyCode::F1:
-  case KeyCode::F2:
-  case KeyCode::F3:
-  case KeyCode::F4:
-  case KeyCode::F5:
-  case KeyCode::F6:
-  case KeyCode::F7:
-  case KeyCode::F8:
-  case KeyCode::F9:
-  case KeyCode::F10:
-  case KeyCode::F11:
-  case KeyCode::F12:
-    out.keysym =
-        0xFFBEU + static_cast<std::uint32_t>(code - static_cast<std::uint16_t>(KeyCode::F1));
-    return out;
-  default:
-    out.keysym = static_cast<std::uint32_t>(key);
-    return out;
-  }
-}
-
-// ============================================================================
 // InputQueue (coalescing + relative pointer clamping)
 // ============================================================================
-
-KeyTranslation BasicKeymap::process_key(KeyCode key, std::uint32_t /*native_code*/,
-                                        KeyAction action) {
-  std::lock_guard lock(m_Mutex);
-  const bool pressed = (action != KeyAction::Released);
-  auto update_lr = [&](std::uint8_t key_bit, std::uint8_t pair_mask,
-                       std::uint32_t mod_bit) {
-    if (pressed) {
-      m_HeldModKeys |= key_bit;
-    } else {
-      m_HeldModKeys &= static_cast<std::uint8_t>(~key_bit);
-    }
-    if ((m_HeldModKeys & pair_mask) != 0) {
-      m_Modifiers |= mod_bit;
-    } else {
-      m_Modifiers &= ~mod_bit;
-    }
-  };
-  switch (key) {
-  case KeyCode::LeftShift:
-    update_lr(1U << 0, (1U << 0) | (1U << 1), ModShift);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  case KeyCode::RightShift:
-    update_lr(1U << 1, (1U << 0) | (1U << 1), ModShift);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  case KeyCode::LeftControl:
-    update_lr(1U << 2, (1U << 2) | (1U << 3), ModControl);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  case KeyCode::RightControl:
-    update_lr(1U << 3, (1U << 2) | (1U << 3), ModControl);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  case KeyCode::LeftAlt:
-    update_lr(1U << 4, (1U << 4) | (1U << 5), ModAlt);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  case KeyCode::RightAlt:
-    update_lr(1U << 5, (1U << 4) | (1U << 5), ModAlt);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  case KeyCode::LeftSuper:
-    update_lr(1U << 6, (1U << 6) | (1U << 7), ModSuper);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  case KeyCode::RightSuper:
-    update_lr(1U << 7, (1U << 6) | (1U << 7), ModSuper);
-    return KeyTranslation{0, {}, m_Modifiers, 0};
-  default:
-    break;
-  }
-  KeyTranslation out = translate(key, action, m_Modifiers);
-  out.modifiers = m_Modifiers;
-  return out;
-}
-
-void BasicKeymap::release_all_keys() {
-  std::lock_guard lock(m_Mutex);
-  m_HeldModKeys = 0;
-  m_Modifiers &= (ModCapsLock | ModNumLock);
-}
-
-std::uint32_t BasicKeymap::modifiers() const {
-  std::lock_guard lock(m_Mutex);
-  return m_Modifiers;
-}
 
 #if !defined(GIRAFFA_HAS_XKBCOMMON)
 std::shared_ptr<IKeymapService> create_xkb_keymap_service(const XkbNames &) {
@@ -301,9 +69,9 @@ void KeyRepeat::note(const InputEvent &ev, Clock::time_point now) {
     if (m_Key && same_key(*m_Key, *key)) {
       m_Key.reset();
     }
-  } else if (!is_modifier_key(key->key)) { // the last key pressed repeats
+  } else if (!is_modifier_key(key->key) && m_Delay.count() > 0) { // the last key pressed repeats
     m_Key = *key;
-    m_Due = now + kDelay;
+    m_Due = now + m_Delay;
   }
 }
 
@@ -312,7 +80,7 @@ void KeyRepeat::tick(Clock::time_point now, IKeymapService &keymap,
   if (!m_Key || now < m_Due) {
     return;
   }
-  m_Due = std::max(m_Due + kInterval, now);
+  m_Due = std::max(m_Due + m_Interval, now);
   const auto tr = keymap.process_key(m_Key->key, m_Key->scancode, KeyAction::Repeat);
   KeyInputEvent ev = *m_Key;
   ev.action = KeyAction::Repeat;

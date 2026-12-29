@@ -150,7 +150,7 @@ std::vector<config::ThemeInfo> themes(std::initializer_list<const char *> names)
 
 settings::SettingsModel make_model() {
   settings::SettingsModel m;
-  for (auto &page : config::shell_settings_pages(themes({"giraffa-dark", "giraffa-light"}))) {
+  for (auto &page : config::shell_settings_pages({themes({"giraffa-dark", "giraffa-light"}), {{"us", "English (US)"}, {"ua", "Ukrainian"}, {"de", "German"}}})) {
     settings::PageStore ps;
     ps.page = std::move(page);
     ps.path = "/st/settings/shell.conf";
@@ -237,8 +237,43 @@ void test_view_and_editing() {
   CHECK(m.pages[win].doc.get_string_or("window.chrome", "focus_accent_active_only", "") == "false");
   CHECK(settings::handle_click(m, st, "f0-toggle").kind == CommandKind::None); // not a bool
 
-  // Text field on the Keyboard page: edit, type, backspace (UTF-8), save.
+  // The layouts: a list in the user's order, one at least.
   (void)settings::handle_click(m, st, nav(kb));
+  CHECK(settings::handle_click(m, st, "f0-dd").kind == CommandKind::Redraw && st.open_choice == 0u);
+  html = settings::build_settings_html(m, st);
+  CHECK(html.find("f0-opt-1") != std::string::npos && html.find("f0-opt-0") == std::string::npos); // US is there already
+  CHECK(html.find("f0-del-0") == std::string::npos);
+  CHECK(settings::handle_click(m, st, "f0-opt-1").kind == CommandKind::Save && !st.open_choice);
+  (void)settings::handle_click(m, st, "f0-dd");
+  CHECK(settings::handle_click(m, st, "f0-opt-2").kind == CommandKind::Save);
+  const auto layouts = [&] { return m.pages[kb].doc.get_string_or("keyboard", "layouts", ""); };
+  CHECK(layouts() == "us,ua,de");
+  CHECK(settings::handle_click(m, st, "f0-up-1").kind == CommandKind::Save && layouts() == "ua,us,de");
+  CHECK(settings::handle_click(m, st, "f0-del-1").kind == CommandKind::Save && layouts() == "ua,de");
+  CHECK(settings::handle_click(m, st, "f0-up-0").kind == CommandKind::None);
+  CHECK(settings::handle_click(m, st, "f0-del-7").kind == CommandKind::None);
+  (void)settings::handle_click(m, st, "f0-del-1");
+  CHECK(layouts() == "ua" && settings::handle_click(m, st, "f0-del-0").kind == CommandKind::None);
+  config::ConfigDocument strict;
+  CHECK(!config::set_field_value(strict, m.pages[kb].page.fields[0], "ua,xx") &&
+        !config::set_field_value(strict, m.pages[kb].page.fields[0], " , ") &&
+        config::set_field_value(strict, m.pages[kb].page.fields[0], " ua, us,ua"));
+  CHECK(strict.get_string_or("keyboard", "layouts", "") == "ua,us");
+
+  // Text field: edit, type, backspace (UTF-8), save.
+  {
+    config::SettingsPage page;
+    page.id = "shell.words";
+    page.title = "Words";
+    page.fields.resize(1);
+    page.fields[0].id = page.fields[0].key = "word";
+    page.fields[0].section = "words";
+    page.fields[0].label = "Word";
+    page.fields[0].restart_required = true;
+    m.pages.push_back(settings::PageStore{std::move(page), {}, {}, "/st/settings/shell.conf", {}});
+  }
+  const std::size_t words = m.pages.size() - 1;
+  (void)settings::handle_click(m, st, nav(words));
   CHECK(settings::handle_click(m, st, "f0-edit").kind == CommandKind::Redraw && st.editing == 0u);
   (void)settings::handle_text(m, st, "us,ua");
   (void)settings::handle_text(m, st, "\xD0\xB9"); // й
@@ -249,17 +284,19 @@ void test_view_and_editing() {
   CHECK(html.find("After restart") != std::string::npos);
   cmd = settings::handle_key(m, st, settings::Key::Enter);
   CHECK(cmd.kind == CommandKind::Save && !st.editing);
-  CHECK(m.pages[kb].doc.get_string_or("keyboard", "layout", "") == "us,ua");
+  CHECK(m.pages[words].doc.get_string_or("words", "word", "") == "us,ua");
   CHECK(st.note.find("restart") != std::string::npos);
   // Escape discards; a quote is refused with a note.
-  (void)settings::handle_click(m, st, "f2-edit");
-  (void)settings::handle_text(m, st, "grp:x");
+  (void)settings::handle_click(m, st, "f0-edit");
+  (void)settings::handle_text(m, st, "x");
   CHECK(settings::handle_key(m, st, settings::Key::Escape).kind == CommandKind::Redraw);
-  CHECK(!m.pages[kb].doc.has("keyboard", "options"));
-  (void)settings::handle_click(m, st, "f2-edit");
+  CHECK(m.pages[words].doc.get_string_or("words", "word", "") == "us,ua");
+  (void)settings::handle_click(m, st, "f0-edit");
   (void)settings::handle_text(m, st, "a\"b");
   CHECK(settings::handle_key(m, st, settings::Key::Enter).kind == CommandKind::Redraw);
-  CHECK(!m.pages[kb].doc.has("keyboard", "options") && !st.note.empty());
+  CHECK(m.pages[words].doc.get_string_or("words", "word", "") == "us,ua" && !st.note.empty());
+  m.pages.pop_back();
+  st = {};
 
   // Int stepper clamps at the bounds (System page: shredder passes 1..7).
   (void)settings::handle_click(m, st, nav(sys));
@@ -351,8 +388,8 @@ void test_dropdown_and_picker() {
   std::cout << "4) Long choices as a drop-down; Choose... uses the file picker...\n";
   settings::SettingsModel m;
   for (auto &page : config::shell_settings_pages(
-           themes({"aqua", "amiga-slate", "haiku-classic", "material-dark", "material-light",
-                   "obsidian-noir", "giraffa"}))) {
+           {themes({"aqua", "amiga-slate", "haiku-classic", "material-dark", "material-light",
+                    "obsidian-noir", "giraffa"}), {}})) {
     m.pages.push_back(settings::PageStore{std::move(page), {}, {}, "/st/settings/shell.conf"});
   }
   settings::ViewState st;

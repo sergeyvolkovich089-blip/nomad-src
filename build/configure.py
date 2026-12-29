@@ -241,7 +241,7 @@ class Build:
              "--protocols", protocols, "--protocols-version", pin["version"], "--zig-lib", self.lib_dir], "SDK",
             implicit=[headers, protocols, USER / "libc/contents.py", USER / "libc/iso-c.txt", USER / "libcxx/libcxx.py", *files_in(USER / "libcxx/include"), *files_in(USER / "libcxx/platform"), KERNEL / "userspace/libuserspace/include/nomad.h",
                       *files_in(USER / "include/nomad"), *files_in(USER / "native/libnomad-c/include"),
-                      *(p for n in ("libconsole", "libgfx", "libpad") for p in files_in(USER / f"native/{n}/include")),
+                      *(p for n in ("libconsole", "libgfx", "libkeymap", "libpad") for p in files_in(USER / f"native/{n}/include")),
                       *files_in(USER / "libwayland/c/include"),
                       *files_in(USER / "libposix/include"), USER / "sdk/nomad.cmake", USER / "sdk/Platform/Nomad.cmake",
                       USER / "tools/toolchain",
@@ -287,10 +287,14 @@ class Build:
         self.pad = g.build(lib / "libpad.a", "ar", [*self.flavored(
             {"flavor": "utility", "sources": [*(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "console")),
                                               "native/libgfx/src/gfx.c"]})], order_only=[stamp])
+        # Keyboard layouts, for whoever turns keys into text.
+        self.keymap = g.build(lib / "libkeymap.a", "ar", [*self.flavored(
+            {"flavor": "keymap", "sources": [f"native/libkeymap/src/{n}.c" for n in ("keymap", "layouts")]})], order_only=[stamp])
         # The console of nsh and its children, for a terminal window.
         self.console = g.build(lib / "libconsole.a", "ar", [*self.flavored(
             {"flavor": "login", "sources": [
                 *(f"native/libconsole/src/{n}.c" for n in ("console", "keymap", "padhost", "panel", "term", "terminal")),
+                *(f"native/libkeymap/src/{n}.c" for n in ("keymap", "layouts")),
                 *(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "draw")),
                 *(f"native/libgfx/src/{n}.c" for n in ("gfx", "font8x16"))]})], order_only=[stamp])
         # C++'s runtime: one archive, outside self.libc so that a C

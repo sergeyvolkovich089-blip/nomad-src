@@ -1,65 +1,48 @@
-/* The US keyboard layout over HID keyboard usages (page 7). */
+/* See keymap.h. */
 #include "keymap.h"
 
 #include <nomad/console.h>
 
 #include <nomad/proto/term.h>
 
-static const char plain[0x39] = {
-    [0x04] = 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
-    'u', 'v', 'w', 'x', 'y', 'z', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
-    [0x2C] = ' ', '-', '=', '[', ']', '\\', [0x33] = ';', '\'', '`', ',', '.', '/',
-};
-
-static const char shifted[0x39] = {
-    [0x04] = 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T',
-    'U', 'V', 'W', 'X', 'Y', 'Z', '!', '@', '#', '$', '%', '^', '&', '*', '(', ')',
-    [0x2C] = ' ', '_', '+', '{', '}', '|', [0x33] = ':', '"', '~', '<', '>', '?',
-};
-
 uint32_t con_us_character(uint32_t key, bool shift) {
-    return key < sizeof plain ? (uint32_t)(unsigned char)(shift ? shifted[key] : plain[key]) : 0;
+    return nk_layout_character(nk_layout_at(0), key, shift);
 }
 
-void lw_keys_init(struct lw_keys *k) { *k = (struct lw_keys){0}; }
+void lw_keys_init(struct lw_keys *k) { nk_keyboard_init(&k->board); }
+
+void lw_keys_release(struct lw_keys *k) {
+    if (!k->board.count)
+        nk_keyboard_init(&k->board);
+    nk_keyboard_release(&k->board);
+    k->board.caps = false;
+}
 
 uint32_t lw_keys_modifiers(const struct lw_keys *k) {
-    return (k->lshift || k->rshift ? NM_TERM_MOD_SHIFT : 0) |
-           (k->lctrl || k->rctrl ? NM_TERM_MOD_CTRL : 0) |
-           (k->lalt || k->ralt ? NM_TERM_MOD_ALT : 0) |
-           (k->lmeta || k->rmeta ? NM_TERM_MOD_META : 0) |
-           (k->caps ? NM_TERM_MOD_CAPS : 0);
+    const uint32_t m = nk_modifiers(&k->board);
+    return (m & NK_MOD_SHIFT ? NM_TERM_MOD_SHIFT : 0) | (m & NK_MOD_CONTROL ? NM_TERM_MOD_CTRL : 0) |
+           (m & NK_MOD_ALT ? NM_TERM_MOD_ALT : 0) | (m & NK_MOD_SUPER ? NM_TERM_MOD_META : 0) |
+           (m & NK_MOD_CAPS ? NM_TERM_MOD_CAPS : 0);
+}
+
+static struct nk_typed feed(struct lw_keys *k, uint32_t usage, int32_t value) {
+    return (usage >> 16) == 7 ? nk_feed(&k->board, usage & 0xffff, value) : (struct nk_typed){};
 }
 
 uint32_t lw_keys_layout(struct lw_keys *k, uint32_t usage, int32_t value) {
-    if ((usage >> 16) != 7)
+    const struct nk_typed t = feed(k, usage, value);
+    if (t.length)
+        return t.text[t.length - 1];
+    /* A terminal is told of Ctrl+C by the letter and the modifier. */
+    const uint32_t mods = nk_modifiers(&k->board);
+    if (!value || !(mods & (NK_MOD_CONTROL | NK_MOD_ALT)))
         return 0;
-    uint32_t id = usage & 0xffff;
-    bool down = value != 0;
-    switch (id) {
-    case 0xe0: k->lctrl = down; break;
-    case 0xe1: k->lshift = down; break;
-    case 0xe2: k->lalt = down; break;
-    case 0xe3: k->lmeta = down; break;
-    case 0xe4: k->rctrl = down; break;
-    case 0xe5: k->rshift = down; break;
-    case 0xe6: k->ralt = down; break;
-    case 0xe7: k->rmeta = down; break;
-    case 0x39:
-        if (value == 1)
-            k->caps = !k->caps;
-        break;
-    default:
-        break;
-    }
-    bool shift = k->lshift || k->rshift;
-    if (k->caps && id >= 0x04 && id <= 0x1d)
-        shift = !shift;
-    return con_us_character(id, shift);
+    return (mods & NK_MOD_SHIFT) && t.symbol >= 'a' && t.symbol <= 'z' ? t.symbol - 0x20 : t.symbol;
 }
 
 enum lw_keycode lw_keys_feed(struct lw_keys *k, uint32_t usage, int32_t value, uint32_t *cp) {
-    *cp = lw_keys_layout(k, usage, value);
+    const struct nk_typed t = feed(k, usage, value);
+    *cp = t.length ? t.text[t.length - 1] : 0;
     if ((usage >> 16) != 7 || value != 1)
         return LW_K_NONE;
     switch (usage & 0xffff) {
@@ -71,16 +54,14 @@ enum lw_keycode lw_keys_feed(struct lw_keys *k, uint32_t usage, int32_t value, u
     case 0x2a:
         return LW_K_BACKSPACE;
     }
-    if (*cp == 0)
-        return LW_K_NONE;
-    if (k->lctrl || k->rctrl) {
-        switch (plain[usage & 0xffff]) {
+    if (nk_modifiers(&k->board) & NK_MOD_CONTROL) {
+        switch (t.symbol) {
         case 'c': return LW_K_CANCEL;
         case 'z': return LW_K_SUSPEND;
         case 'u': return LW_K_KILL_LINE;
         case 'l': return LW_K_CLEAR;
-        default: return LW_K_NONE;
         }
+        return LW_K_NONE;
     }
-    return LW_K_CHAR;
+    return *cp ? LW_K_CHAR : LW_K_NONE;
 }

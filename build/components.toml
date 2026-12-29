@@ -55,9 +55,13 @@ include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
 include = ["native/libnomad-c/include", "include"]
 
+[flavor.keymap]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-ffunction-sections", "-fdata-sections"]
+include = ["native/libkeymap/include"]
+
 [flavor.login]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/liblogon/src", "native/libconsole/include", "native/libconsole/src", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["native/liblogon/src", "native/libconsole/include", "native/libconsole/src", "native/libkeymap/include", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
 
 [flavor.utility]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
@@ -254,6 +258,8 @@ parts = [{ flavor = "login", sources = [
     "native/libnomad-c/src/launch.c",
     "native/libconsole/src/console.c",
     "native/libconsole/src/keymap.c",
+    "native/libkeymap/src/keymap.c",
+    "native/libkeymap/src/layouts.c",
     "native/libconsole/src/padhost.c",
     "native/libconsole/src/panel.c",
     "native/libconsole/src/term.c",
@@ -277,6 +283,8 @@ parts = [{ flavor = "login", sources = [
     "native/libnomad-c/src/launch.c",
     "native/libnomad-c/src/screen.c",
     "native/libconsole/src/keymap.c",
+    "native/libkeymap/src/keymap.c",
+    "native/libkeymap/src/layouts.c",
     "native/libconsole/src/panel.c",
     "native/liblogon/src/account.c",
     "native/liblogon/src/clock.c",

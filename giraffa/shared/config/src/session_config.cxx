@@ -116,9 +116,13 @@ SessionConfig SessionConfig::from_document(const ConfigDocument &doc) {
   cfg.window_grouping_policy =
       doc.get_string_or("window.chrome", "grouping_policy", "none");
 
-  cfg.keyboard_layout = doc.get_string_or("keyboard", "layout", "");
-  cfg.keyboard_variant = doc.get_string_or("keyboard", "variant", "");
-  cfg.keyboard_options = doc.get_string_or("keyboard", "options", "");
+  auto &kb = cfg.keyboard;
+  kb.layouts = doc.get_string_or("keyboard", "layouts", doc.get_string_or("keyboard", "layout", kb.layouts));
+  if (kb.layouts.empty()) kb.layouts = "us";
+  kb.switch_by = doc.get_string_or("keyboard", "switch", kb.switch_by);
+  kb.per_window = doc.get_bool_or("keyboard", "per_window", kb.per_window);
+  kb.repeat_delay_ms = static_cast<int>(std::clamp<std::int64_t>(doc.get_int_or("keyboard", "repeat_delay", kb.repeat_delay_ms), 0, 2000));
+  kb.repeat_rate = static_cast<int>(std::clamp<std::int64_t>(doc.get_int_or("keyboard", "repeat_rate", kb.repeat_rate), 1, 60));
 
   cfg.trash_policy = doc.get_string_or("fs.trash", "policy", "suffix");
   cfg.shredder_hold_ms = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
@@ -193,9 +197,11 @@ ConfigDocument SessionConfig::to_document() const {
                focus_accent_active_only);
   doc.set_string("window.chrome", "buttons_position", window_buttons_position);
   doc.set_string("window.chrome", "grouping_policy", window_grouping_policy);
-  if (!keyboard_layout.empty()) doc.set_string("keyboard", "layout", keyboard_layout);
-  if (!keyboard_variant.empty()) doc.set_string("keyboard", "variant", keyboard_variant);
-  if (!keyboard_options.empty()) doc.set_string("keyboard", "options", keyboard_options);
+  doc.set_string("keyboard", "layouts", keyboard.layouts);
+  doc.set_string("keyboard", "switch", keyboard.switch_by);
+  doc.set_bool("keyboard", "per_window", keyboard.per_window);
+  doc.set_int("keyboard", "repeat_delay", keyboard.repeat_delay_ms);
+  doc.set_int("keyboard", "repeat_rate", keyboard.repeat_rate);
 
   doc.set_string("fs.trash", "policy", trash_policy);
   doc.set_int("fs.trash", "shredder_hold_ms", shredder_hold_ms);

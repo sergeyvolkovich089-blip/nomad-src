@@ -18,8 +18,8 @@ else
     flags="$flags -fsanitize=undefined -fsanitize-undefined-trap-on-error"
     echo "host-test: no ASan runtime; UBSan in trap mode" >&2
 fi
-inc="-I$here/liblogon/src -I$here/libconsole/src -I$here/libconsole/include -I$here/libnomad-c/include -I$here/libgfx/include -I$here/libpad/include -I$here/../include"
-src="$here/libgfx/src/gfx.c $here/libgfx/src/font8x16.c $here/libpad/src/pad.c $here/libpad/src/wire.c $here/libpad/src/draw.c $here/liblogon/src/form.c $here/liblogon/src/clock.c $here/lwsyslogin/src/login.c $here/desklogin/src/view.c $here/desklogin/src/font.c $here/libconsole/src/panel.c $here/libconsole/src/keymap.c $here/libconsole/src/term.c $here/nsh/src/nsh.c"
+inc="-I$here/libkeymap/include -I$here/liblogon/src -I$here/libconsole/src -I$here/libconsole/include -I$here/libnomad-c/include -I$here/libgfx/include -I$here/libpad/include -I$here/../include"
+src="$here/libgfx/src/gfx.c $here/libgfx/src/font8x16.c $here/libpad/src/pad.c $here/libpad/src/wire.c $here/libpad/src/draw.c $here/liblogon/src/form.c $here/liblogon/src/clock.c $here/lwsyslogin/src/login.c $here/desklogin/src/view.c $here/desklogin/src/font.c $here/libconsole/src/panel.c $here/libconsole/src/keymap.c $here/libkeymap/src/keymap.c $here/libkeymap/src/layouts.c $here/libconsole/src/term.c $here/nsh/src/nsh.c"
 
 # shellcheck disable=SC2086
 $CC $flags $inc $src "$here/tests/test_native.c" -o "$out/test_native"

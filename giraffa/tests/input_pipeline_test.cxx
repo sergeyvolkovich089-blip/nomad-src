@@ -67,24 +67,7 @@ void test_input_queue_and_keymap() {
   CHECK(m3 != nullptr && std::abs(m3->x - 799.0f) < 0.01f &&
         std::abs(m3->y - 599.0f) < 0.01f);
 
-  // Pure C++ BasicKeymap test (zero xkbcommon)
-  input::BasicKeymap keymap;
-  std::uint32_t mods = 0;
-  auto k1 = keymap.translate(input::KeyCode::A, input::KeyAction::Pressed, mods);
-  CHECK(k1.utf8 == "a");
-  (void)keymap.translate(input::KeyCode::LeftShift, input::KeyAction::Pressed,
-                         mods);
-  CHECK((mods & input::ModShift) != 0);
-  auto k2 = keymap.translate(input::KeyCode::A, input::KeyAction::Pressed, mods);
-  CHECK(k2.utf8 == "A");
-  auto k3 =
-      keymap.translate(input::KeyCode::Digit1, input::KeyAction::Pressed, mods);
-  CHECK(k3.utf8 == "!");
-  (void)keymap.translate(input::KeyCode::LeftShift, input::KeyAction::Released,
-                         mods);
-  CHECK((mods & input::ModShift) == 0);
-
-  std::cout << "   [PASS] InputQueue coalescing/clamping & BasicKeymap\n";
+  std::cout << "   [PASS] InputQueue coalescing/clamping\n";
 }
 
 void test_click_vs_drag_move_resize_and_wayland_grab() {
@@ -292,7 +275,7 @@ void test_held_and_repeated_keys() {
   using namespace std::chrono_literals;
   using input::KeyAction;
   using input::KeyCode;
-  input::BasicKeymap keymap;
+  input::TableKeymap keymap;
   input::KeyRepeat repeat;
   const auto t0 = input::KeyRepeat::Clock::now();
   std::vector<input::InputEvent> out;
@@ -337,10 +320,10 @@ void test_held_and_repeated_keys() {
   held.note(key(KeyCode::B, KeyAction::Pressed));
   held.note(key(KeyCode::B, KeyAction::Released));
   const auto ups = held.release_all(&keymap);
-  CHECK(ups.size() == 2 && keymap.modifiers() == 0);
+  CHECK(ups.size() == 2 && (keymap.modifiers() & ~input::ModNumLock) == 0);
   for (const auto &e : ups) {
     const auto &k = std::get<input::KeyInputEvent>(e);
-    CHECK(k.action == KeyAction::Released && k.modifiers == 0);
+    CHECK(k.action == KeyAction::Released && (k.modifiers & ~input::ModNumLock) == 0);
   }
   CHECK(held.release_all(&keymap).empty());
   std::cout << "   [PASS] repeat with delay, releases for every held key\n";
@@ -356,13 +339,63 @@ void test_keymap_service() {
   CHECK(input::evdev_key_to_keycode(input::keycode_to_evdev(KeyCode::Down)) == KeyCode::Down);
 
   // Built-in table service (any OS): state lives in the service.
-  input::BasicKeymap basic;
-  CHECK(basic.process_key(KeyCode::LeftShift, 0, KeyAction::Pressed).modifiers ==
+  input::TableKeymap basic;
+  CHECK((basic.process_key(KeyCode::LeftShift, 0, KeyAction::Pressed).modifiers & ~input::ModNumLock) ==
         input::ModShift);
   CHECK(basic.process_key(KeyCode::A, 0, KeyAction::Pressed).utf8 == "A");
   basic.release_all_keys();
-  CHECK(basic.modifiers() == 0);
+  CHECK((basic.modifiers() & ~input::ModNumLock) == 0);
   CHECK(basic.process_key(KeyCode::A, 0, KeyAction::Pressed).utf8 == "a");
+
+  // Several layouts: the switch, shortcuts by the Latin letter, live changes.
+  input::TableKeymap two({"us,ua", "super_space"});
+  CHECK(input::all_layouts().size() > 40 && two.layouts().size() == 2 && two.layouts()[1].label == "UA");
+  (void)two.process_key(KeyCode::LeftSuper, 0, KeyAction::Pressed);
+  const auto space = two.process_key(KeyCode::Space, 0, KeyAction::Pressed);
+  CHECK(space.consumed && space.layout_group == 1 && space.utf8.empty());
+  (void)two.process_key(KeyCode::Space, 0, KeyAction::Released);
+  (void)two.process_key(KeyCode::LeftSuper, 0, KeyAction::Released);
+  CHECK(two.process_key(KeyCode::Q, 0, KeyAction::Pressed).utf8 == "\xD0\xB9"); // й
+  (void)two.process_key(KeyCode::LeftControl, 0, KeyAction::Pressed);
+  const auto copy = two.process_key(KeyCode::C, 0, KeyAction::Pressed);
+  CHECK(copy.utf8.empty() && copy.keysym == 'c' && copy.raw_modifiers.depressed == 1U << 2);
+  two.release_all_keys();
+  two.configure({"de,ua", "none"}); // Ukrainian stays in front
+  CHECK(two.layout_group() == 1);
+  two.choose_layout(0);
+  CHECK(two.process_key(KeyCode::Y, 0, KeyAction::Pressed).utf8 == "z");
+  CHECK(two.process_key(KeyCode::Up, 0, KeyAction::Pressed).keysym == 0xFF52);
+
+  CHECK(input::TableKeymap({"ua,us", "none"}).layout_group() == 0);
+
+  // Every layout types what X's own library says, alone and with Shift.
+  std::size_t compared = 0;
+  for (const auto &l : input::all_layouts()) {
+    const auto colon = l.id.find(':');
+    const auto reference = input::create_xkb_keymap_service(
+        {l.id.substr(0, colon), colon == std::string::npos ? "" : l.id.substr(colon + 1), ""});
+    if (!reference) break;
+    input::TableKeymap ours({l.id, "none"});
+    for (int shift = 0; shift < 2; ++shift) {
+      if (shift != 0) {
+        (void)ours.process_key(KeyCode::LeftShift, 42, KeyAction::Pressed);
+        (void)reference->process_key(KeyCode::LeftShift, 42, KeyAction::Pressed);
+      }
+      for (auto k = static_cast<std::uint16_t>(KeyCode::A); k <= static_cast<std::uint16_t>(KeyCode::Slash); ++k) {
+        const auto key = static_cast<KeyCode>(k);
+        if ((key >= KeyCode::Enter && key <= KeyCode::Tab) || k == 0x32) continue;
+        const auto want = reference->process_key(key, 0, KeyAction::Pressed).utf8;
+        const auto have = ours.process_key(key, 0, KeyAction::Pressed);
+        ours.choose_layout(0);
+        ours.configure({"us", "none"}); // no dead key left over
+        ours.configure({l.id, "none"});
+        if (want != have.utf8) std::cerr << l.id << " key " << k << " shift " << shift << ": '" << want << "', ours '" << have.utf8 << "'\n";
+        CHECK(want == have.utf8);
+        ++compared;
+      }
+    }
+  }
+  std::cout << "   " << compared << " keys compared with xkbcommon\n";
 
   const auto xkb = input::create_xkb_keymap_service({"us,ua", "", "grp:alt_shift_toggle"});
   if (!xkb) {
