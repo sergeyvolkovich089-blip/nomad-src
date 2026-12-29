@@ -2580,6 +2580,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         blocking::pause(self)
     }
 
+    /// `sigsuspend(2)` for a caller that owns the state.
+    pub fn sigsuspend(&mut self, mask: crate::signal::Sigset) -> Result<(), Errno> {
+        blocking::under_mask(self, mask, blocking::pause)
+    }
+
     // -- the spawn/waitpid plane (v9) ---------------------------------------
 
     /// Whether an fd is open in this process's table (the spawn
@@ -4845,6 +4850,24 @@ pub mod blocking {
             Err::<(), _>(Errno::Again)
         })
         .map(|_| ())
+    }
+
+    /// `sigsuspend(2)` ([`pause`]) and `ppoll(2)` ([`poll_wait`]): `mask`
+    /// blocks and the wait begins in one step, so a signal the caller held
+    /// back until now cannot slip in between and leave it waiting. The
+    /// former mask is back at the end.
+    pub fn under_mask<V: Vfs, C: Console, P: Planes, H: Held<V, C, P> + ?Sized, T>(
+        h: &mut H,
+        mask: crate::signal::Sigset,
+        wait: impl FnOnce(&mut H) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        use crate::signal::{SIG_SETMASK, Sigset};
+        let signals = h.posix().signals;
+        let mut was = Sigset::empty();
+        signals.with(|b| b.set_mask(SIG_SETMASK, Some(&mask), Some(&mut was)))?;
+        let waited = wait(h);
+        signals.with(|b| b.set_mask(SIG_SETMASK, Some(&was), None))?;
+        waited
     }
 
     /// [`Posix::waitpid`]: the blocking form waits for the child's

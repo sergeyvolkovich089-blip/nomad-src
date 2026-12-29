@@ -265,12 +265,14 @@ class Build:
         # Rust half is already in them: libwayland/c).
         wayland = self.object(USER / "libwayland/c/wayland-c.c",
                               ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"])
-        posix = [self.object(USER / f"libposix/c/{name}.c",
-                             ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]) for name in ("names", "net", "exec")]
-        posix_pic = [self.object(USER / f"libposix/c/{name}.c",
-                                 ["--posix", "--pic", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror",
-                                  "-D__llvm_libc_errno=__nomad_posix_errno_slot"])
-                     for name in ("names", "net", "exec")]
+        musl = USER / "vendor/musl"
+        ours = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+        theirs = ["-std=gnu17", "-O2", "-w", "-I", rel(musl / "shim"), "-include", rel(musl / "shim/nomad.h")]
+        sources = [*((USER / f"libposix/c/{name}.c", ours) for name in ("names", "net", "exec", "unix")),
+                   *((source, theirs) for source in sorted((musl / "src").glob("*.c")))]
+        posix = [self.object(source, ["--posix", *flags]) for source, flags in sources]
+        posix_pic = [self.object(source, ["--posix", "--pic", *flags, "-D__llvm_libc_errno=__nomad_posix_errno_slot"])
+                     for source, flags in sources]
         self.libc.append(g.build(lib / "libposix.so", "link", posix_pic,
                                  mode="shared --soname libposix.so", implicit=[stamp]))
         for name, package, extra in (("libmalloc", "mimoza-libmalloc-c", [wayland]),
@@ -436,7 +438,7 @@ class Build:
         libs = [self.app("libposix.so")[0]] if scoped else []
         return (
             recipe["prefix"], binary, self.trimmed(binary, built[binary]),
-            self.app_manifest(binary, recipe["grants"], libs, scoped, recipe.get("plugin_dirs", ())),
+            self.app_manifest(binary, recipe["grants"], libs, scoped, recipe.get("plugin_dirs", ()), recipe.get("memory")),
             libs,
         )
 
@@ -523,9 +525,14 @@ class Build:
             path = ports.tree(recipe) / source
             if path.is_dir():
                 self.sources += [path, *(p for p in sorted(path.rglob("*")) if p.is_dir())]
+        # `#!/its/path`: whoever starts programs starts the port's own and says
+        # by which name it was asked for.
+        program = f"{recipe['prefix']}/{recipe['files'][0]}"
+        script = self.written(COMMON / "files" / f"{name}.name", f"#!/{program}\n") if recipe.get("names") else None
         beside = [*recipe["files"][1:], *(f for a in ports.apps(recipe, doors).values() for f in a.get("files", ()))]
         return {f"{recipe['prefix']}/{f}": built[f] for f in beside} | {
-            f"{recipe['prefix']}/{dest}": str(path) for dest, path in ports.data(recipe).items()}
+            f"{recipe['prefix']}/{dest}": str(path) for dest, path in ports.data(recipe).items()} | {
+            f"{recipe['prefix']}/{n}": script for n in recipe.get("names", ())}
 
     # --- profiles ----------------------------------------------------------------
 

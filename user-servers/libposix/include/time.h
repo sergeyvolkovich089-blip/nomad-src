@@ -13,7 +13,10 @@
 extern "C" {
 #endif
 
+char *strptime(const char *__restrict text, const char *__restrict format, struct tm *__restrict out);
 int clock_gettime(clockid_t clock, struct timespec *ts);
+/* Refused: the clock is the system's. */
+int clock_settime(clockid_t clock, const struct timespec *ts);
 int clock_getres(clockid_t clock, struct timespec *ts);
 int nanosleep(const struct timespec *req, struct timespec *rem);
 

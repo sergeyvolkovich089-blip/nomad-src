@@ -2,6 +2,7 @@
 #define _NOMAD_POSIX_STDLIB_H
 /* llvm-libc's ISO stdlib, then POSIX's environment calls. */
 #include_next <stdlib.h>
+#include <alloca.h>
 
 char ***__nomad_environ_slot(void);
 #define environ (*__nomad_environ_slot())
@@ -11,6 +12,18 @@ int putenv(char *word);
 char *realpath(const char *path, char *resolved);
 int posix_memalign(void **out, size_t alignment, size_t size);
 const char *getprogname(void);
+int clearenv(void);
+int mblen(const char *text, size_t n);
+int system(const char *command);
+int mkstemp(char *name);
+int mkostemp(char *name, int flags);
+int mkstemps(char *name, int suffix);
+int mkostemps(char *name, int suffix, int flags);
+char *mkdtemp(char *name);
+char *mktemp(char *name);
+long random(void);
+void srandom(unsigned seed);
+int rand_r(unsigned *seed);
 /* Pseudo-terminals (libposix's pty.rs). */
 int posix_openpt(int flags);
 int grantpt(int fd);

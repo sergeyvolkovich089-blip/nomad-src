@@ -16,7 +16,7 @@ use mimoza_libposix::fnmatch::{
     fnmatch, FNM_CASEFOLD, FNM_NOMATCH, FNM_PATHNAME, FNM_PERIOD,
 };
 use mimoza_libposix::netsock::SockaddrIn;
-use mimoza_libposix::signal::{
+use mimoza_libposix::signal::{SIG_SETMASK, 
     SigHandler, Sigaction, Sigset, SIGALRM, SIGCHLD, SIGHUP, SIGINT, SIGKILL, SIGPIPE,
     SIGUSR1, SIGUSR2,
 };
@@ -559,6 +559,30 @@ fn pause_answers_eintr() {
     assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGALRM);
     // The sleeps go to the alarm, not in small steps.
     assert!(*r.asked.borrow() <= 20);
+}
+
+/// `sigsuspend`: a signal held back until now ends the wait at once, and
+/// is held back again after it; one that `sigsuspend` holds itself waits.
+#[test]
+fn sigsuspend_lets_in_what_was_held_back() {
+    let mut r = rig();
+    CAUGHT.store(0, Ordering::Relaxed);
+    r.p.sigaction(SIGUSR1, Some(catch())).unwrap();
+    r.p.sigaction(SIGALRM, Some(catch())).unwrap();
+    let mut held = Sigset::empty();
+    held.add(SIGUSR1);
+    r.p.sigprocmask(SIG_SETMASK, Some(&held), None).unwrap();
+    r.p.kill(4242, SIGUSR1).unwrap();
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), 0);
+    assert_eq!(r.p.sigsuspend(Sigset::empty()), Err(Errno::Intr));
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGUSR1);
+    let mut now = Sigset::empty();
+    r.p.sigprocmask(SIG_SETMASK, None, Some(&mut now)).unwrap();
+    assert_eq!(now, held);
+    r.p.kill(4242, SIGUSR1).unwrap();
+    r.p.alarm(1);
+    assert_eq!(r.p.sigsuspend(held), Err(Errno::Intr));
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), SIGALRM);
 }
 
 /// A signal ends `nanosleep` early, and it says so: `EINTR` and the time

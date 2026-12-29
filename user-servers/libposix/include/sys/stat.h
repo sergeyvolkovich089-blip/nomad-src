@@ -72,4 +72,6 @@ int fchmodat(int dir, const char *path, mode_t mode, int flags);
 int utimensat(int dir, const char *path, const struct timespec times[2], int flags);
 int futimens(int fd, const struct timespec times[2]);
 mode_t umask(mode_t mask);
+int mknod(const char *path, mode_t mode, dev_t device);
+int mkfifo(const char *path, mode_t mode);
 #endif

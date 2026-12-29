@@ -115,10 +115,6 @@ static int fail(void) {
         long r_ = (long)(expr);                                                                                        \
         return r_ < 0 ? fail() : r_;                                                                                   \
     } while (0)
-static int nosys(void) {
-    errno = ENOSYS;
-    return -1;
-}
 
 /* --- The standard streams' seam (libc's std streams call these) ------- */
 
@@ -186,16 +182,6 @@ int fseeko(FILE *stream, off_t offset, int whence) {
 }
 off_t ftello(FILE *stream) { return (off_t)ftell(stream); }
 
-FILE *popen(const char *command, const char *mode) {
-    (void)command;
-    (void)mode;
-    errno = ENOSYS;
-    return nullptr;
-}
-int pclose(FILE *stream) {
-    (void)stream;
-    return nosys();
-}
 
 /* --- <stdlib.h>, <strings.h> ------------------------------------------ */
 
@@ -395,6 +381,20 @@ long sysconf(int name) {
     }
     return value;
 }
+size_t confstr(int name, char *buf, size_t len) {
+    static const char path[] = "/system/posix/bin";
+    if (name != _CS_PATH) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (len) {
+        size_t n = len < sizeof path ? len - 1 : sizeof path - 1;
+        memcpy(buf, path, n);
+        buf[n] = 0;
+    }
+    return sizeof path;
+}
+
 int getpagesize(void) { return (int)sysconf(_SC_PAGESIZE); }
 int getdtablesize(void) { return (int)sysconf(_SC_OPEN_MAX); }
 const char *getprogname(void) { return __nomad_getprogname(); }
@@ -879,6 +879,24 @@ struct passwd *getpwnam(const char *name) {
     return strcmp(name, pw.pw_name) == 0 ? &pw : nullptr;
 }
 
+/* The strings live as long as the environment's; `text` is not needed. */
+static int entry_of(const struct passwd *pw, struct passwd *entry, struct passwd **found) {
+    if (pw)
+        *entry = *pw;
+    *found = pw ? entry : nullptr;
+    return 0;
+}
+int getpwuid_r(uid_t uid, struct passwd *entry, char *text, size_t size, struct passwd **found) {
+    (void)text, (void)size;
+    struct passwd pw = session_user();
+    return entry_of(uid == SESSION_ID ? &pw : nullptr, entry, found);
+}
+int getpwnam_r(const char *name, struct passwd *entry, char *text, size_t size, struct passwd **found) {
+    (void)text, (void)size;
+    struct passwd pw = session_user();
+    return entry_of(strcmp(name, pw.pw_name) == 0 ? &pw : nullptr, entry, found);
+}
+
 /* --- <wchar.h> ---------------------------------------------------------- */
 
 /* Columns on our terminal: East Asian wide 2, combining marks 0. */
@@ -915,18 +933,33 @@ struct __nomad_dir {
     struct dirent out;
     alignas(struct dirent) char buf[4096];
 };
-DIR *opendir(const char *path) {
-    int fd = open(path, O_RDONLY | O_DIRECTORY);
-    if (fd < 0)
+DIR *fdopendir(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) < 0)
         return nullptr;
+    if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return nullptr;
+    }
     DIR *dir = malloc(sizeof *dir);
     if (!dir) {
-        close(fd);
         errno = ENOMEM;
         return nullptr;
     }
     dir->fd = fd;
     dir->at = dir->end = 0;
+    return dir;
+}
+DIR *opendir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0)
+        return nullptr;
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        int error = errno;
+        close(fd);
+        errno = error;
+    }
     return dir;
 }
 struct dirent *readdir(DIR *dir) {
@@ -950,6 +983,7 @@ void rewinddir(DIR *dir) {
     posix_lseek(dir->fd, 0, SEEK_SET);
     dir->at = dir->end = 0;
 }
+int dirfd(DIR *dir) { return dir->fd; }
 int closedir(DIR *dir) {
     int fd = dir->fd;
     free(dir);

@@ -31,7 +31,7 @@ def load(name):
     for key, kind in KEYS.items():
         if not isinstance(recipe.get(key), kind):
             raise BuildError(f"{path}: нужен ключ «{key}» ({kind.__name__})")
-    if wrong := recipe.keys() - KEYS.keys() - {"posix_root", "plugin_dirs", "tree", "data", "sdk", "apps", "toolkit"}:
+    if wrong := recipe.keys() - KEYS.keys() - {"posix_root", "plugin_dirs", "tree", "data", "sdk", "apps", "toolkit", "names", "memory"}:
         raise BuildError(f"{path}: неизвестный ключ «{wrong.pop()}»")
     if "posix_root" in recipe and not isinstance(recipe["posix_root"], bool):
         raise BuildError(f"{path}: posix_root должен быть true или false")
@@ -40,6 +40,11 @@ def load(name):
         raise BuildError(f"{path}: plugin_dirs — список абсолютных каталогов")
     if recipe.get("posix_root") and ("fs" not in recipe["grants"] or recipe["prefix"] != "system/posix/bin"):
         raise BuildError(f"{path}: POSIX-порту нужны grant fs и prefix system/posix/bin")
+    if type(recipe.get("memory", 1)) is not int or recipe.get("memory", 1) < 1:
+        raise BuildError(f"{path}: memory — это число МиБ")
+    names = recipe.get("names", [])
+    if not isinstance(names, list) or not all(isinstance(n, str) and n and "/" not in n for n in names):
+        raise BuildError(f"{path}: names — это список имён, которыми ещё зовётся программа")
     if not set(recipe.get("sdk", [])) <= set(SDK_LIBS):
         raise BuildError(f"{path}: sdk — это список из {', '.join(SDK_LIBS)}")
     if "tree" in recipe and not (ROOT / str(recipe["tree"])).is_dir():

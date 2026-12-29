@@ -5446,6 +5446,31 @@ pub mod c {
         call(|st| crate::api::blocking::poll_wait(st, rows, timeout)).map_or(-1, |n| n as i32)
     }
 
+    /// `ppoll(2)`, its time in ms: [`posix_poll`] with the signals in `set`
+    /// blocked instead of the caller's.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_ppoll(fds: *mut PollFd, nfds: usize, timeout: i32, set: *const u32) -> i32 {
+        if set.is_null() {
+            return posix_poll(fds, nfds, timeout);
+        }
+        if fds.is_null() && nfds > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let rows = if nfds == 0 {
+            &mut []
+        } else {
+            // SAFETY: the caller's pollfd array, `nfds` rows of it.
+            unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
+        };
+        // SAFETY: the caller's set word.
+        let mask = crate::signal::Sigset::from_bits(unsafe { core::ptr::read(set) });
+        call(|st| {
+            crate::api::blocking::under_mask(st, mask, |st| crate::api::blocking::poll_wait(st, rows, timeout))
+        })
+        .map_or(-1, |n| n as i32)
+    }
+
     /// `clock_gettime(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_clock_gettime(
@@ -6031,6 +6056,27 @@ pub mod c {
     pub extern "C" fn posix_pause() -> i32 {
         match state() {
             Ok(mut st) => match answer(crate::api::blocking::pause(&mut st)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `sigsuspend(2)`: `-1`/`EINTR` once a handler ran.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sigsuspend(set: *const u32) -> i32 {
+        if set.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's set word.
+        let mask = crate::signal::Sigset::from_bits(unsafe { core::ptr::read(set) });
+        match state() {
+            Ok(mut st) => match answer(crate::api::blocking::under_mask(&mut st, mask, crate::api::blocking::pause)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },
