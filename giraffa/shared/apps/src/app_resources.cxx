@@ -379,16 +379,22 @@ std::unique_ptr<IAppResources> create_session_resources(const vfs::IVfsBackend &
 // app:// URIs
 // ============================================================================
 
-std::optional<std::vector<std::uint8_t>>
-resolve_app_uri(std::string_view uri, const AppRegistry &registry,
-                const IAppResources &resources) {
+namespace {
+
+struct AppUri {
+  std::string_view app_id;
+  std::string_view rest; // after "<app_id>/"
+  std::uint32_t size_px = 0;
+};
+
+std::optional<AppUri> parse_app_uri(std::string_view uri) {
   constexpr std::string_view kScheme = "app://";
   if (!uri.starts_with(kScheme)) {
     return std::nullopt;
   }
   uri.remove_prefix(kScheme.size());
 
-  std::uint32_t size_px = 0;
+  AppUri out;
   if (const auto q = uri.find('?'); q != std::string_view::npos) {
     const auto query = uri.substr(q + 1);
     if (query.starts_with("size=")) {
@@ -396,7 +402,7 @@ resolve_app_uri(std::string_view uri, const AppRegistry &registry,
         if (c < '0' || c > '9') {
           break;
         }
-        size_px = size_px * 10 + static_cast<std::uint32_t>(c - '0');
+        out.size_px = out.size_px * 10 + static_cast<std::uint32_t>(c - '0');
       }
     }
     uri = uri.substr(0, q);
@@ -406,17 +412,30 @@ resolve_app_uri(std::string_view uri, const AppRegistry &registry,
   if (slash == std::string_view::npos) {
     return std::nullopt;
   }
-  const AppManifest *app = registry.find(uri.substr(0, slash));
+  out.app_id = uri.substr(0, slash);
+  out.rest = uri.substr(slash + 1);
+  return out;
+}
+
+constexpr std::string_view kIconPart = "icon/";
+
+} // namespace
+
+std::optional<std::vector<std::uint8_t>>
+resolve_app_uri(std::string_view uri, const AppRegistry &registry,
+                const IAppResources &resources) {
+  const auto parsed = parse_app_uri(uri);
+  const AppManifest *app = parsed ? registry.find(parsed->app_id) : nullptr;
   if (app == nullptr) {
     return std::nullopt;
   }
-  const auto rest = uri.substr(slash + 1);
-  if (rest.starts_with("icon/")) {
-    const auto state = icon_state_from_name(rest.substr(5));
+  const auto rest = parsed->rest;
+  if (rest.starts_with(kIconPart)) {
+    const auto state = icon_state_from_name(rest.substr(kIconPart.size()));
     if (!state) {
       return std::nullopt;
     }
-    if (auto ic = resources.icon(*app, *state, size_px)) {
+    if (auto ic = resources.icon(*app, *state, parsed->size_px)) {
       return std::move(ic->bytes);
     }
     return std::nullopt;
@@ -425,6 +444,32 @@ resolve_app_uri(std::string_view uri, const AppRegistry &registry,
     return resources.resource(*app, rest.substr(4));
   }
   return std::nullopt;
+}
+
+AppIcons::AppIcons(const AppRegistry &registry, const IAppResources &resources) {
+  for (const auto &app : registry.all()) {
+    for (const IconState state : {IconState::Idle, IconState::Active}) {
+      auto largest = resources.icon(app, state, 0);
+      if (largest) {
+        // One of several raster sizes is chosen when the size is known.
+        if (const auto smallest = resources.icon(app, state, 1); !smallest || smallest->source != largest->source) {
+          continue;
+        }
+      }
+      m_Icons.emplace(std::pair(app.id, state),
+                      largest ? std::optional(std::move(largest->bytes)) : std::nullopt);
+    }
+  }
+}
+
+const std::optional<std::vector<std::uint8_t>> *AppIcons::find(std::string_view uri) const {
+  const auto parsed = parse_app_uri(uri);
+  if (!parsed || !parsed->rest.starts_with(kIconPart)) {
+    return nullptr;
+  }
+  const auto state = icon_state_from_name(parsed->rest.substr(kIconPart.size()));
+  const auto it = state ? m_Icons.find(std::pair(std::string(parsed->app_id), *state)) : m_Icons.end();
+  return it == m_Icons.end() ? nullptr : &it->second;
 }
 
 } // namespace giraffa::apps

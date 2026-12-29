@@ -1,5 +1,6 @@
 // `.giraffa-app` manifests, AppRegistry, project relaunch plan and launchers.
 #include <giraffa/apps/app_registry.hxx>
+#include <giraffa/apps/app_resources.hxx>
 #include <giraffa/apps/launcher.hxx>
 #include <giraffa/vfs/launch_memory.hxx>
 #include <giraffa/vfs/vfs_backend.hxx>
@@ -277,7 +278,51 @@ void test_session_env_launcher() {
   std::cout << "   [PASS] env added per launch, request overrides\n";
 }
 
+/// The shell's icons are in memory: no file is read when they are shown.
+void test_icons_read_beforehand() {
+  struct Resources final : apps::IAppResources {
+    mutable int asked = 0;
+    std::vector<apps::AppManifest> discover() const override {
+      std::vector<apps::AppManifest> out(3);
+      out[0].id = "svg", out[1].id = "raster", out[2].id = "bare";
+      for (auto &app : out) app.name = app.id, app.exec = {app.id};
+      return out;
+    }
+    std::optional<apps::IconData> icon(const apps::AppManifest &app, apps::IconState state,
+                                       std::uint32_t size) const override {
+      ++asked;
+      if (app.id == "bare") return std::nullopt;
+      const auto which = static_cast<std::uint8_t>(state);
+      if (app.id == "svg") return apps::IconData{{which}, "a.svg"};
+      return size == 0 || size > 16 ? apps::IconData{{48}, "48.png"} : apps::IconData{{16}, "16.png"};
+    }
+    std::optional<std::vector<std::uint8_t>> resource(const apps::AppManifest &, std::string_view) const override {
+      return std::nullopt;
+    }
+  } resources;
+  apps::AppRegistry registry;
+  (void)registry.load_from(resources);
+  CHECK(registry.all().size() == 3);
+  const apps::AppIcons icons(registry, resources);
+  resources.asked = 0;
+  using Bytes = std::vector<std::uint8_t>;
+  CHECK(icons.find("app://svg/icon/idle?size=16") != nullptr);
+  CHECK(*icons.find("app://svg/icon/idle?size=16") == Bytes{0});
+  CHECK(*icons.find("app://svg/icon/active") == Bytes{1});
+  CHECK(icons.find("app://bare/icon/idle?size=20") != nullptr && !*icons.find("app://bare/icon/idle?size=20"));
+  // Which of the sizes it is, or another state, is for resolve_app_uri().
+  for (const char *uri : {"app://raster/icon/idle?size=16", "app://svg/icon/on_drag", "app://new/icon/idle",
+                          "app://svg/res/a.css", "app://svg", "file:///icon/idle"}) {
+    CHECK(icons.find(uri) == nullptr);
+  }
+  CHECK(resources.asked == 0);
+  CHECK(apps::resolve_app_uri("app://raster/icon/idle?size=16", registry, resources) == Bytes{16});
+  CHECK(apps::resolve_app_uri("app://raster/icon/idle?size=64", registry, resources) == Bytes{48});
+  CHECK(!apps::resolve_app_uri("app://svg/icon/none", registry, resources));
+}
+
 int main() {
+  test_icons_read_beforehand();
   test_manifest_parse_and_registry();
   test_project_plan_ignores_untrusted_commands();
   test_posix_launcher();

@@ -6,9 +6,11 @@
 #include <giraffa/vfs/vfs_backend.hxx>
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace giraffa::apps {
@@ -145,5 +147,21 @@ create_session_resources(const vfs::IVfsBackend &vfs, std::vector<std::string> m
 [[nodiscard]] std::optional<std::vector<std::uint8_t>>
 resolve_app_uri(std::string_view uri, const AppRegistry &registry,
                 const IAppResources &resources);
+
+/// The idle and active icons of every app, read beforehand. The shell shows
+/// them all when its launcher opens, and the thread that paints cannot wait for
+/// a disk that is busy.
+class AppIcons {
+public:
+  AppIcons() = default;
+  AppIcons(const AppRegistry &registry, const IAppResources &resources);
+
+  /// What `app://<app_id>/icon/<state>[?size=N]` shows; an empty optional: the
+  /// app has no icon. nullptr: not known here, ask resolve_app_uri().
+  [[nodiscard]] const std::optional<std::vector<std::uint8_t>> *find(std::string_view uri) const;
+
+private:
+  std::map<std::pair<std::string, IconState>, std::optional<std::vector<std::uint8_t>>> m_Icons;
+};
 
 } // namespace giraffa::apps

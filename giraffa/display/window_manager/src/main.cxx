@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
 #include <cstdlib>
 #include <filesystem>
@@ -367,8 +368,9 @@ int main(int argc, char **argv) {
   }
   apps::AppRegistry app_registry;
   (void)app_registry.load_from(*app_resources);
-  // The WM thread's own copy, for the icons; its state's number goes with it.
+  // The WM thread's own copies, for the icons; their state's number goes with them.
   apps::AppRegistry icon_apps = app_registry;
+  apps::AppIcons app_icons;
   std::atomic<std::uint64_t> icon_epoch{1};
   // Apps learn where the session keeps state (their settings files) and
   // which config the shell runs with (the Settings app edits both).
@@ -766,6 +768,7 @@ int main(int argc, char **argv) {
                 }
                 return std::nullopt;
               }
+              if (const auto *icon = app_icons.find(uri)) return *icon;
               return apps::resolve_app_uri(uri, icon_apps, *app_resources);
             },
             [&icon_epoch](std::string_view uri) -> std::uint64_t {
@@ -880,21 +883,41 @@ int main(int argc, char **argv) {
   bool saved_rail_collapsed = session.rail_collapsed_choice();
   std::vector<std::string> saved_space_names = session.space_names();
   std::uint32_t sent_hidden_spaces = 0;
-  // Programs come and go with the package manager. True: the list is another.
-  auto rescan_apps_locked = [&]() {
-    apps::AppRegistry now;
-    (void)now.load_from(*app_resources);
-    const bool same = std::equal(now.all().begin(), now.all().end(), app_registry.all().begin(),
-                                 app_registry.all().end(), [](const auto &a, const auto &b) {
-                                   return a.id == b.id && a.name == b.name && a.category == b.category &&
-                                          a.exec == b.exec && a.icon == b.icon && a.slots == b.slots;
-                                 });
-    // The program may be another version with another picture.
-    wm_thread.post_command([&icon_apps, &icon_epoch, now](raster::RasterEngine &, wm::WindowManager &) {
-      icon_apps = now;
-      ++icon_epoch;
-    });
-    if (same) return false;
+  // Programs come and go with the package manager. Their list is read on a
+  // thread of its own, without the lock: the files may be as slow as a disk
+  // that is busy, and neither the pointer nor the picture waits for them.
+  using ObjectOpens = decltype(wm_thread.drain_object_open_requests());
+  ObjectOpens unknown_opens; // for programs that may be new, until the list is read
+  ObjectOpens looked_up;     // the same after that
+  std::mutex apps_mutex;
+  std::condition_variable apps_wake;
+  bool apps_wanted = true; // for the icons
+  bool apps_stop = false;
+  auto ask_for_apps = [&]() {
+    {
+      std::lock_guard lock(apps_mutex);
+      apps_wanted = true;
+    }
+    apps_wake.notify_one();
+  };
+  // When each program's entry was written: another version may have another picture.
+  auto written = [](const apps::AppRegistry &registry) {
+    std::vector<std::filesystem::file_time_type> out;
+    for (const auto &app : registry.all()) {
+      std::error_code ec;
+      const auto time = std::filesystem::last_write_time(app.source_path, ec);
+      out.push_back(ec ? std::filesystem::file_time_type{} : time);
+    }
+    return out;
+  };
+  auto same_apps = [&](const apps::AppRegistry &now) {
+    return std::equal(now.all().begin(), now.all().end(), app_registry.all().begin(),
+                      app_registry.all().end(), [](const auto &a, const auto &b) {
+                        return a.id == b.id && a.name == b.name && a.category == b.category &&
+                               a.exec == b.exec && a.icon == b.icon && a.slots == b.slots;
+                      });
+  };
+  auto take_apps_locked = [&](apps::AppRegistry now) {
     // A pin of a program that is gone would do nothing.
     auto pins = session.launchers();
     const auto gone = [&](const raster::ShellAppLauncher &pin) {
@@ -906,7 +929,6 @@ int main(int argc, char **argv) {
     }
     app_registry = std::move(now);
     offer_apps();
-    return true;
   };
 
   auto refresh_shell_locked = [&]() {
@@ -1155,8 +1177,12 @@ int main(int argc, char **argv) {
       }
       dirty = true;
     }
-    const auto opens = wm_thread.drain_object_open_requests();
-    for (const auto &req : opens) {
+    auto opens = wm_thread.drain_object_open_requests();
+    const auto fresh = opens.size();
+    opens.insert(opens.end(), std::make_move_iterator(looked_up.begin()), std::make_move_iterator(looked_up.end()));
+    looked_up.clear();
+    for (std::size_t i = 0; i < opens.size(); ++i) {
+      const auto &req = opens[i];
       std::string_view uri = req.target_uri;
       if (uri.starts_with("wallpaper://")) {
         uri.remove_prefix(12);
@@ -1172,11 +1198,13 @@ int main(int argc, char **argv) {
         continue;
       }
       if (uri == "shell://apps/changed") {
-        dirty = rescan_apps_locked() || dirty;
+        ask_for_apps();
         continue;
       }
-      if (uri.starts_with("app://") && app_registry.find(uri.substr(6)) == nullptr) {
-        (void)rescan_apps_locked(); // it may be new
+      if (i < fresh && uri.starts_with("app://") && app_registry.find(uri.substr(6)) == nullptr) {
+        unknown_opens.push_back(req); // it may be new
+        ask_for_apps();
+        continue;
       }
       if (uri == "shell://settings/reload") {
         config::SessionConfig next;
@@ -1325,6 +1353,42 @@ int main(int argc, char **argv) {
     });
   }
 #endif
+
+  // Only this thread changes `app_registry` from here on.
+  std::thread apps_thread([&]() {
+    std::optional<std::vector<std::filesystem::file_time_type>> apps_written;
+    for (;;) {
+      ObjectOpens asked;
+      {
+        std::unique_lock lock(apps_mutex);
+        apps_wake.wait(lock, [&] { return apps_wanted || apps_stop; });
+        if (apps_stop) return;
+        apps_wanted = false;
+      }
+      {
+        std::lock_guard lock(state_mutex);
+        asked = std::exchange(unknown_opens, {});
+      }
+      apps::AppRegistry now;
+      (void)now.load_from(*app_resources);
+      const bool same = same_apps(now);
+      if (auto now_written = written(now); !same || now_written != apps_written) {
+        apps_written = std::move(now_written);
+        wm_thread.post_command([&icon_apps, &app_icons, &icon_epoch, now, icons = apps::AppIcons(now, *app_resources)](
+                                   raster::RasterEngine &, wm::WindowManager &) mutable {
+          icon_apps = std::move(now);
+          app_icons = std::move(icons);
+          ++icon_epoch;
+        });
+      }
+      std::lock_guard lock(state_mutex);
+      if (!same) {
+        take_apps_locked(std::move(now));
+        refresh_shell_locked();
+      }
+      looked_up.insert(looked_up.end(), std::make_move_iterator(asked.begin()), std::make_move_iterator(asked.end()));
+    }
+  });
 
   std::thread ipc_thread;
   std::unique_ptr<ipc::ITransportServer> ipc_server; // none: no apps can come
@@ -1983,7 +2047,7 @@ int main(int argc, char **argv) {
       if (const bool open = session.is_search_open(); open != search_was_open) {
         search_was_open = open;
         // Whoever installs an app does not have to tell the desktop.
-        if (open && rescan_apps_locked()) refresh_shell_locked();
+        if (open) ask_for_apps();
       }
       const auto &kb = session.config().keyboard;
       if (keyboard_changed.exchange(false)) {
@@ -2124,6 +2188,12 @@ int main(int argc, char **argv) {
     }
   }
 
+  {
+    std::lock_guard lock(apps_mutex);
+    apps_stop = true;
+  }
+  apps_wake.notify_one();
+  apps_thread.join();
   stop_ipc.store(true);
   if (ipc_thread.joinable()) {
     ipc_thread.join();
