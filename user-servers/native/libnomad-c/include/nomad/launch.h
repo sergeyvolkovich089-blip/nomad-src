@@ -36,12 +36,19 @@ struct nm_launch_request {
 int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const struct nm_launch_request *what);
 
 /* A script: a text file whose first line is `#!INTERPRETER [ARGUMENT]`. The
- * interpreter is the program to start, with ARGUMENT, the script's path and
- * the script's own arguments. nm_launch does so by itself. */
+ * interpreter is started with ARGUMENT, the script's path and the script's
+ * own arguments; it may be a script itself. /bin and /usr/bin are
+ * /system/posix/bin. nm_launch does so by itself. */
+enum { NM_SCRIPTS_MAX = 4, NM_SCRIPT_WORDS = 2 * NM_SCRIPTS_MAX + 1 };
 struct nm_script {
-    char line[256];
-    char interpreter[256]; /* its path; /bin and /usr/bin are /system/posix/bin */
-    const char *argument;  /* or a null pointer */
+    const char *program; /* the path of what to start */
+    /* Its argv in the place of the script's argv[0]; `path` is one of them. */
+    const char *const *words;
+    size_t count;
+    const char *room[NM_SCRIPT_WORDS];
+    struct {
+        char line[256], interpreter[256];
+    } level[NM_SCRIPTS_MAX];
 };
 bool nm_script(struct nm_fs *fs, const char *path, struct nm_script *script);
 

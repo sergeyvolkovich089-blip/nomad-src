@@ -222,19 +222,31 @@ fn script_line(head: &[u8]) -> Option<(&str, Option<&str>)> {
     interpreter.starts_with('/').then_some((interpreter, (!argument.is_empty()).then_some(argument)))
 }
 
-/// What to start instead of a script: its interpreter and the words that go
-/// before the script's own arguments. /bin and /usr/bin are /system/posix/bin
-/// (libnomad-c's nm_script, libposix's exec.c).
-fn interpreter(image: &str) -> Option<(heap::string::String, heap::vec::Vec<heap::string::String>)> {
-    use heap::string::{String, ToString};
+/// The interpreter a script names and the argument there. /bin and /usr/bin
+/// are /system/posix/bin (libnomad-c's nm_script, libposix's exec.c).
+fn interpreter(image: &str) -> Option<(heap::string::String, Option<heap::string::String>)> {
+    use heap::string::ToString;
     let mut head = [0; 256];
     let file = open(image).ok()?;
     let n = fs::with(|c| c.read(file.0, 0, &mut head)).ok()?;
     let (name, argument) = script_line(&head[..n])?;
     let posix = name.strip_prefix("/usr/bin/").or(name.strip_prefix("/bin/")).filter(|_| open(name).is_err());
     let path = posix.map_or(name.to_string(), |base| ["/system/posix/bin/", base].concat());
-    let words: [Option<String>; 3] = [Some(path.clone()), argument.map(String::from), Some(image.to_string())];
-    Some((path, words.into_iter().flatten().collect()))
+    Some((path, argument.map(ToString::to_string)))
+}
+
+/// An interpreter may be a script itself, so deep.
+const SCRIPTS_MAX: usize = 4;
+
+/// The words of a script's command, the program first: what goes before the
+/// script's own arguments. One word: `image` is a program.
+fn script_words(image: &str) -> heap::vec::Vec<heap::string::String> {
+    let mut words = heap::vec![heap::string::String::from(image)];
+    for _ in 0..SCRIPTS_MAX {
+        let Some((path, argument)) = interpreter(&words[0]) else { break };
+        words.splice(0..0, core::iter::once(path).chain(argument));
+    }
+    words
 }
 
 /// Spawn using absolute paths and a native birth context. Resolve all
@@ -244,10 +256,11 @@ pub fn spawn(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], 
     spawn_with_stdio(image, sidecar, args, env, cwd, [Stdio::Default; 3])
 }
 pub fn spawn_with_stdio(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], cwd: &str, streams: [Stdio; 3]) -> Result<u32, Error> {
-    if let Some((path, words)) = interpreter(image) {
+    let words = script_words(image);
+    if words.len() > 1 {
         let mut all: heap::vec::Vec<&[u8]> = words.iter().map(|w| w.as_bytes()).collect();
         all.extend(args.iter().skip(1));
-        return spawn_program(&path, None, &all, env, cwd, streams);
+        return spawn_program(&words[0], None, &all, env, cwd, streams);
     }
     spawn_program(image, sidecar, args, env, cwd, streams)
 }

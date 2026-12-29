@@ -43,12 +43,23 @@ int posix_spawn_ex(int64_t *pid, const char *path, char *const argv[], char *con
 enum kind { PROGRAM, SCRIPT, NOT_EXECUTABLE, UNREADABLE };
 
 /* A script's interpreter line: the interpreter and its one optional
- * argument, in `line`. */
+ * argument, which is in `line`. */
 struct script {
     char line[256];
-    char *interp;
+    char interp[256 + sizeof POSIX_BIN];
     char *arg;
 };
+
+/* Where `path` really is, in `buf` if elsewhere. /bin and /usr/bin are
+ * /system/posix/bin: such a directory exists for a program with the POSIX
+ * root alone, but `#!/bin/sh` and execl("/bin/sh") are written for every one. */
+static const char *program_path(const char *path, char *buf, size_t size) {
+    const char *name = strncmp(path, "/bin/", 5) == 0 ? path + 5 : strncmp(path, "/usr/bin/", 9) == 0 ? path + 9 : 0;
+    if (!name || strlen(name) + sizeof POSIX_BIN > size || access(path, F_OK) == 0)
+        return path;
+    strcpy(stpcpy(buf, POSIX_BIN), name);
+    return access(buf, F_OK) == 0 ? buf : path;
+}
 
 static enum kind image_kind(const char *path, struct script *s) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -69,25 +80,21 @@ static enum kind image_kind(const char *path, struct script *s) {
     if (!end)
         return NOT_EXECUTABLE; /* the line does not fit */
     *end = 0;
-    char *p = s->line + 2;
-    while (*p == ' ' || *p == '\t')
-        p++;
-    if (!*p)
+    char *name = s->line + 2 + strspn(s->line + 2, " \t"), *p = name + strcspn(name, " \t\r");
+    if (p == name)
         return NOT_EXECUTABLE;
-    s->interp = p;
-    while (*p && *p != ' ' && *p != '\t')
-        p++;
     s->arg = 0;
     if (*p) {
         *p++ = 0;
-        while (*p == ' ' || *p == '\t')
-            p++;
+        p += strspn(p, " \t\r");
         char *tail = p + strlen(p);
-        while (tail > p && (tail[-1] == ' ' || tail[-1] == '\t' || tail[-1] == '\r'))
+        while (tail > p && strchr(" \t\r", tail[-1]))
             *--tail = 0;
         if (*p)
             s->arg = p;
     }
+    if (program_path(name, s->interp, sizeof s->interp) == name)
+        strcpy(s->interp, name);
     return SCRIPT;
 }
 
@@ -98,32 +105,46 @@ static size_t count(char *const v[]) {
     return n;
 }
 
-/* Where `path` really is. /bin and /usr/bin are /system/posix/bin: such a
- * directory exists for a program with the POSIX root alone, but `#!/bin/sh`
- * and execl("/bin/sh") are written for every one. */
-static const char *program_path(const char *path, char buf[static PATH_MAX]) {
-    const char *name = strncmp(path, "/bin/", 5) == 0 ? path + 5 : strncmp(path, "/usr/bin/", 9) == 0 ? path + 9 : 0;
-    if (!name || strlen(name) >= PATH_MAX - sizeof POSIX_BIN || access(path, F_OK) == 0)
-        return path;
-    strcpy(stpcpy(buf, POSIX_BIN), name);
-    return access(buf, F_OK) == 0 ? buf : path;
-}
+/* An interpreter may be a script itself (/bin/sh is one here), so deep. */
+#define SCRIPTS_MAX 4
 
-/* argv for running `path` with `first` (and `second`): first, second,
- * path, then the caller's argv past its argv[0]. */
-static char **wrap_argv(const char *first, const char *second, const char *path, char *const argv[]) {
-    size_t n = count(argv), at = 0;
-    char **out = malloc((n + 4) * sizeof *out);
-    if (!out)
-        return 0;
-    out[at++] = (char *)first;
-    if (second)
-        out[at++] = (char *)second;
-    out[at++] = (char *)path;
-    for (size_t i = 1; i < n; i++)
-        out[at++] = argv[i];
-    out[at] = 0;
-    return out;
+/* What really runs for a path: a program and its arguments. */
+struct program {
+    const char *path;
+    char **argv;
+    char where[PATH_MAX];
+    struct script lines[SCRIPTS_MAX + 1];
+    char *words[];
+};
+
+/* 0 and a `program` to free, or an errno. */
+static int find_program(const char *path, char *const argv[], struct program **out) {
+    size_t n = count(argv);
+    struct program *p = malloc(sizeof *p + (2 * SCRIPTS_MAX + n + 2) * sizeof *p->words);
+    if (!p)
+        return ENOMEM;
+    p->path = program_path(path, p->where, sizeof p->where);
+    p->argv = p->words + 2 * SCRIPTS_MAX; /* room for an interpreter and its argument each time */
+    p->argv[0] = p->argv[n] = p->argv[n + 1] = 0;
+    for (size_t i = 0; i < n; i++)
+        p->argv[i] = argv[i];
+    for (int deep = 0;; deep++) {
+        struct script *s = &p->lines[deep];
+        enum kind kind = image_kind(p->path, s);
+        if (kind == PROGRAM || kind == UNREADABLE) {
+            *out = p;
+            return 0;
+        }
+        if (kind == NOT_EXECUTABLE || deep == SCRIPTS_MAX) {
+            free(p);
+            return kind == SCRIPT ? ELOOP : ENOEXEC;
+        }
+        p->argv[0] = (char *)p->path;
+        if (s->arg)
+            *--p->argv = s->arg;
+        *--p->argv = s->interp;
+        p->path = s->interp;
+    }
 }
 
 /* Runs `path`: a program directly, a script through its interpreter.
@@ -133,44 +154,32 @@ static int exec_image(const char *path, char *const argv[], char *const envp[]) 
         errno = ENOENT;
         return -1;
     }
-    struct script s;
-    char where[PATH_MAX], interp_where[PATH_MAX];
-    path = program_path(path, where);
-    switch (image_kind(path, &s)) {
-    case NOT_EXECUTABLE:
-        errno = ENOEXEC;
-        return -1;
-    case SCRIPT: {
-        const char *interp = program_path(s.interp, interp_where);
-        char **wrapped = wrap_argv(s.interp, s.arg, path, argv);
-        if (!wrapped) {
-            errno = ENOMEM;
-            return -1;
-        }
-        /* The interpreter must be a program: a script interpreter is
-         * ENOEXEC, as on Linux without binfmt chains. */
-        struct script inner;
-        enum kind k = image_kind(interp, &inner);
-        if (k == SCRIPT || k == NOT_EXECUTABLE) {
-            free(wrapped);
-            errno = ENOEXEC;
-            return -1;
-        }
-        if (posix_execve(interp, wrapped, envp) < 0)
-            errno = posix_errno();
-        free(wrapped);
-        return -1;
+    struct program *program;
+    int e = find_program(path, argv, &program);
+    if (!e) {
+        if (posix_execve(program->path, program->argv, envp) < 0)
+            e = posix_errno();
+        free(program);
     }
-    case PROGRAM:
-    case UNREADABLE:
-        break;
-    }
-    if (posix_execve(path, argv, envp) < 0)
-        errno = posix_errno();
+    errno = e;
     return -1;
 }
 
 /* -- the exec family ----------------------------------------------------- */
+
+/* argv for the shell to run the file `path` that says nothing about itself. */
+static char **shell_argv(const char *path, char *const argv[]) {
+    size_t n = count(argv);
+    char **out = malloc((n + 3) * sizeof *out);
+    if (!out)
+        return 0;
+    out[0] = (char *)"sh";
+    out[1] = (char *)path;
+    out[2] = 0;
+    for (size_t i = 1; i <= n; i++)
+        out[i + 1] = argv[i];
+    return out;
+}
 
 int execve(const char *path, char *const argv[], char *const envp[]) { return exec_image(path, argv, envp); }
 
@@ -186,7 +195,7 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
     if (strchr(file, '/')) {
         exec_image(file, argv, envp);
         if (errno == ENOEXEC) {
-            char **sh = wrap_argv("sh", 0, file, argv);
+            char **sh = shell_argv(file, argv);
             if (sh) {
                 exec_image(SHELL, sh, envp);
                 free(sh);
@@ -227,7 +236,7 @@ int execvpe(const char *file, char *const argv[], char *const envp[]) {
             case ENAMETOOLONG:
                 break;
             case ENOEXEC: {
-                char **sh = wrap_argv("sh", 0, buf, argv);
+                char **sh = shell_argv(buf, argv);
                 if (sh) {
                     exec_image(SHELL, sh, envp);
                     free(sh);
@@ -462,34 +471,22 @@ static int spawn_image(pid_t *pid, const char *path, const posix_spawn_file_acti
         mask = (unsigned)attr->__mask;
         def = (unsigned)attr->__def;
     }
-    struct script s;
-    char **wrapped = 0;
-    char where[PATH_MAX], interp_where[PATH_MAX];
-    path = program_path(path, where);
-    switch (image_kind(path, &s)) {
-    case NOT_EXECUTABLE:
-        return ENOEXEC;
-    case SCRIPT:
-        wrapped = wrap_argv(s.interp, s.arg, path, argv);
-        if (!wrapped)
-            return ENOMEM;
-        path = program_path(s.interp, interp_where);
-        argv = wrapped;
-        break;
-    case PROGRAM:
-    case UNREADABLE:
-        break;
+    int saved = errno;
+    struct program *program;
+    int e = find_program(path, argv, &program);
+    if (e) {
+        errno = saved;
+        return e;
     }
     int64_t kid = 0;
-    int saved = errno;
-    int r = posix_spawn_ex(&kid, path, argv, envp ? envp : environ, fa ? fa->__actions : 0,
-                           fa ? (size_t)fa->__n : 0, flags, mask, def, pgroup);
-    int e = r < 0 ? posix_errno() : 0;
-    errno = saved;
-    free(wrapped);
-    if (!e && pid)
+    if (posix_spawn_ex(&kid, program->path, program->argv, envp ? envp : environ, fa ? fa->__actions : 0,
+                       fa ? (size_t)fa->__n : 0, flags, mask, def, pgroup) < 0)
+        e = (e = posix_errno()) ? e : EINVAL;
+    else if (pid)
         *pid = (pid_t)kid;
-    return r < 0 ? (e ? e : EINVAL) : 0;
+    errno = saved;
+    free(program);
+    return e;
 }
 
 int posix_spawn(pid_t *restrict pid, const char *restrict path, const posix_spawn_file_actions_t *fa,
@@ -524,7 +521,7 @@ int posix_spawnp(pid_t *restrict pid, const char *restrict file, const posix_spa
             }
             int e = spawn_image(pid, buf, fa, attr, argv, envp);
             if (e == ENOEXEC) {
-                char **sh = wrap_argv("sh", 0, buf, argv);
+                char **sh = shell_argv(buf, argv);
                 if (!sh)
                     return ENOMEM;
                 e = spawn_image(pid, SHELL, fa, attr, sh, envp);

@@ -50,7 +50,10 @@ static bool is_file(struct nm_fs *fs, const char *path) {
     return true;
 }
 
-bool nm_script(struct nm_fs *fs, const char *path, struct nm_script *script) {
+/* The first line of the script `path`: its interpreter, and the argument in
+ * `line` or a null pointer. */
+static bool script_line(struct nm_fs *fs, const char *path, char line[static 256], char interpreter[static 256],
+                        const char **argument) {
     uint64_t file;
     size_t n = 0;
     if (nm_fs_open(fs, nullptr, path, strlen(path), &file) != NM_FS_OK)
@@ -61,30 +64,46 @@ bool nm_script(struct nm_fs *fs, const char *path, struct nm_script *script) {
         return false;
     const char *text = (const char *)fs->page + 2;
     const char *end = memchr(text, '\n', n - 2);
-    if (!end || (size_t)(end - text) >= sizeof script->line)
+    if (!end || (size_t)(end - text) >= 256)
         return false;
-    memcpy(script->line, text, (size_t)(end - text));
-    script->line[end - text] = '\0';
-    char *name = script->line + strspn(script->line, " \t"), *rest = name + strcspn(name, " \t\r");
+    memcpy(line, text, (size_t)(end - text));
+    line[end - text] = '\0';
+    char *name = line + strspn(line, " \t"), *rest = name + strcspn(name, " \t\r");
     if (*rest)
         *rest++ = '\0';
     rest += strspn(rest, " \t\r");
     for (size_t k = strlen(rest); k && strchr(" \t\r", rest[k - 1]);)
         rest[--k] = '\0';
-    script->argument = *rest ? rest : nullptr;
+    *argument = *rest ? rest : nullptr;
     static const char posix[] = "/system/posix/bin/";
     const char *base = strncmp(name, "/bin/", 5) == 0       ? name + 5
                        : strncmp(name, "/usr/bin/", 9) == 0 ? name + 9
                                                             : nullptr;
-    if (*name != '/' || strlen(name) + sizeof posix > sizeof script->interpreter)
+    if (*name != '/' || strlen(name) + sizeof posix > 256)
         return false;
-    script->interpreter[0] = '\0';
+    interpreter[0] = '\0';
     if (base && !is_file(fs, name)) {
-        strcpy(script->interpreter, posix);
+        strcpy(interpreter, posix);
         name = (char *)base;
     }
-    strcat(script->interpreter, name);
+    strcat(interpreter, name);
     return true;
+}
+
+bool nm_script(struct nm_fs *fs, const char *path, struct nm_script *script) {
+    const char **first = script->room + NM_SCRIPT_WORDS - 1, *argument;
+    *first = script->program = path;
+    for (size_t i = 0; i < NM_SCRIPTS_MAX; i++) {
+        char *interpreter = script->level[i].interpreter;
+        if (!script_line(fs, script->program, script->level[i].line, interpreter, &argument))
+            break;
+        if (argument)
+            *--first = argument;
+        *--first = script->program = interpreter;
+    }
+    script->words = first;
+    script->count = (size_t)(script->room + NM_SCRIPT_WORDS - first);
+    return script->count > 1;
 }
 
 int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const struct nm_launch_request *what) {
@@ -96,7 +115,7 @@ int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const st
     const char *const *argv = what->argv, *path = what->image;
     const bool scripted = nm_script(fs, path, &script);
     if (scripted)
-        path = script.interpreter;
+        path = script.program;
     if (nm_fs_open(fs, nullptr, path, strlen(path), &image) != NM_FS_OK) {
         result = -3; /* PM_E_BAD_HANDLE */
         goto spend;
@@ -123,10 +142,8 @@ int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const st
     }
     struct blob b = {.pm = pm};
     if (scripted) {
-        blob_put(&b, path);
-        if (script.argument)
-            blob_put(&b, script.argument);
-        blob_put(&b, what->image);
+        for (size_t i = 0; i < script.count; i++)
+            blob_put(&b, script.words[i]);
         argv += *argv != nullptr;
     }
     for (const char *const *a = argv; *a; a++)

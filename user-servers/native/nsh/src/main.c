@@ -562,7 +562,7 @@ struct stage {
     char path[NSH_PATH_MAX];
     char script[NSH_PATH_MAX]; /* what `interpreter` reads, if anything */
     struct nm_script interpreter;
-    char *argv[NSH_MAX_ARGS + 3];
+    char *argv[NSH_MAX_ARGS + NM_SCRIPT_WORDS];
     char *typed;
     bool terminal;
 };
@@ -582,15 +582,12 @@ static int resolve_stage(struct nsh *sh, const struct nsh_cmd *cmd, struct stage
         return -1;
     st->terminal = st->terminal || wants_terminal(st->path, cmd->argc);
     st->argv[0] = st->typed;
-    if (nm_script(&S.fs, st->path, &st->interpreter)) {
-        int extra = st->interpreter.argument ? 2 : 1;
-        memmove(st->argv + 1 + extra, st->argv + 1, (size_t)cmd->argc * sizeof *st->argv);
-        strcpy(st->script, st->path);
-        strcpy(st->path, st->interpreter.interpreter);
-        st->argv[0] = st->path;
-        if (st->interpreter.argument)
-            st->argv[1] = (char *)st->interpreter.argument;
-        st->argv[extra] = st->script;
+    strcpy(st->script, st->path);
+    const struct nm_script *script = &st->interpreter;
+    if (nm_script(&S.fs, st->script, &st->interpreter)) {
+        memmove(st->argv + script->count, st->argv + 1, (size_t)cmd->argc * sizeof *st->argv);
+        memcpy(st->argv, script->words, script->count * sizeof *st->argv);
+        strcpy(st->path, script->program);
     }
     return 0;
 }
