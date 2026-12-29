@@ -246,6 +246,15 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(w)
 }
 
+/// The kernel starts a thread only at an address divisible by 16: a program
+/// that breaks this would be refused on the machine, not here.
+fn aligned_entry(elf: &[u8]) -> Result<(), String> {
+    match rd_u64(elf, 24) {
+        entry if entry % 16 == 0 => Ok(()),
+        entry => Err(format!("the entry {entry:#x} is not aligned to 16")),
+    }
+}
+
 /// Turns cargo's static-PIE ELF into the loader's flat memory image:
 /// every `PT_LOAD`'s file bytes land at its link-time `p_vaddr`, the
 /// `.bss` tails and the inter-segment gaps are zero, the length is
@@ -284,6 +293,7 @@ fn flatten_memory_image(raw: &[u8]) -> Result<Vec<u8>, String> {
     if phentsize != 56 || phnum == 0 || phnum > 64 {
         return Err(format!("bad phdr table (entsize={phentsize}, num={phnum})"));
     }
+    aligned_entry(raw)?;
     let mut loads: Vec<Phdr64> = Vec::new();
     for i in 0..phnum {
         let p = phoff + i * phentsize;
@@ -365,6 +375,7 @@ fn trim_elf(raw: &[u8]) -> Result<Vec<u8>, String> {
     if phentsize != 56 || phoff + phnum * 56 > raw.len() {
         return Err("program headers outside the file".into());
     }
+    aligned_entry(raw)?;
     let mut end = phoff + phnum * 56;
     for i in 0..phnum {
         let p = phoff + i * 56;
@@ -574,6 +585,17 @@ mod tests {
         assert!(boot_pack("x x 1\n", &given).is_err());
         assert!(boot_pack("x x 1 srv-x fact=facts-x.bin\n", &given).is_err());
         let _ = (fs::remove_file(image), fs::remove_file(page));
+    }
+
+    #[test]
+    fn a_program_starts_at_an_aligned_address() {
+        let mut elf = [0u8; 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        (elf[32], elf[54]) = (64, 56); // e_phoff, e_phentsize
+        elf[24..26].copy_from_slice(&0x70e8u16.to_le_bytes());
+        assert!(trim_elf(&elf).unwrap_err().contains("0x70e8"));
+        elf[24] = 0xf0;
+        assert!(trim_elf(&elf).is_ok());
     }
 
     #[test]
