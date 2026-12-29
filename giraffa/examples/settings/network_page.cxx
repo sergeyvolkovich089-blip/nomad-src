@@ -225,8 +225,8 @@ bool NetworkPage::type(std::string_view utf8) {
 
 std::string NetworkPage::html() const {
   if (!m_State) {
-    return "<div class=\"set-group\"><div class=\"set-empty\">This computer has no network the system can use: "
-           "no card, or no driver for it.</div></div>";
+    return "<div class=\"set-group\"><div class=\"set-empty\">No network here: this computer has no card "
+           "the system can drive, or this account may not use it.</div></div>";
   }
   const auto &s = *m_State;
   std::string out = "<div class=\"set-group\">";

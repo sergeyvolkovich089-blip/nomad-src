@@ -156,9 +156,9 @@ void network() {
   // The network goes away and comes back.
   const auto kept = server.state;
   server.state.reset();
-  CHECK(guest.refresh() && guest.html().find("no network") != std::string::npos && !guest.refresh());
+  CHECK(guest.refresh() && guest.html().find("No network here") != std::string::npos && !guest.refresh());
   server.state = kept;
-  CHECK(guest.refresh() && guest.html().find("no network") == std::string::npos);
+  CHECK(guest.refresh() && guest.html().find("No network here") == std::string::npos);
 }
 
 nm_users_user_info user(std::uint32_t uid, std::string_view name, std::string_view display, std::uint32_t rights,
