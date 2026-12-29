@@ -47,6 +47,10 @@ impl PackageKind {
         }
     }
 
+    pub fn parse(word: &str) -> Option<Self> {
+        [Self::App, Self::Library, Self::Widget, Self::Datatype, Self::Theme].into_iter().find(|k| k.as_str() == word)
+    }
+
     pub const fn is_profile_kind(self) -> bool {
         matches!(self, Self::App | Self::Widget)
     }

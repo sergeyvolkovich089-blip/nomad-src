@@ -40,6 +40,7 @@ impl std::fmt::Display for PkgError {
                 PKG_E_TXN_BUSY => "another change is being prepared",
                 PKG_E_FULL => "too much at once",
                 PKG_E_IO => "a file could not be read or written",
+                PKG_E_CONFLICT => "it does not go with what is here already",
                 PKG_E_DEV_REQUIRED => "signed for developers only",
                 PKG_E_NEEDED => "other packages need it",
                 PKG_E_BUSY => "programs are being replaced at this moment",
@@ -156,6 +157,27 @@ impl<W: PkgWire> PkgClient<W> {
             let _ = self.call(PKG_OP_TXN_ABORT, txn, 0, false);
         }
         job.map(|(job, _)| job)
+    }
+
+    /// The lines of SOURCES.
+    pub fn sources(&mut self) -> Result<String, PkgError> {
+        self.text(PKG_OP_SOURCES, 0, "")
+    }
+
+    /// The index of the repository with this key.
+    pub fn index(&mut self, key: &str) -> Result<String, PkgError> {
+        self.text(PKG_OP_INDEX, 0, key)
+    }
+
+    /// Hands over an index found at `url`, an open file, of the repository `key`.
+    pub fn set_source(&mut self, handle: u64, url: &str, key: &str) -> Result<u64, PkgError> {
+        self.put(&format!("{url}\n{key}"))?;
+        self.call(PKG_OP_SOURCE_SET, handle, 0, true).map(|(job, _)| job)
+    }
+
+    pub fn remove_source(&mut self, key: &str) -> Result<u64, PkgError> {
+        self.put(key)?;
+        self.call(PKG_OP_SOURCE_REMOVE, 0, 0, true).map(|(job, _)| job)
     }
 
     pub fn rollback(&mut self, generation: u64) -> Result<u64, PkgError> {

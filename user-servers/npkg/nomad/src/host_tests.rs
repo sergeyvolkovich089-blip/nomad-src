@@ -468,7 +468,7 @@ fn server(vfs: &SharedVfs, keys: &SharedKeys) -> SharedSrv {
     engine.recover().unwrap();
     let store = StoreReader::new(session(vfs, FRONT_BRAND), oracle(keys), StoreState::default());
     let (progress, slots) = (Arc::new(Progress::default()), Slots::default());
-    slots.0.borrow_mut().1 = Some(Outcome::opened(Ok(engine.state().clone())));
+    slots.0.borrow_mut().1 = Some(Outcome::opened(Ok((engine.state().clone(), Vec::new()))));
     let worker = Worker::new(engine, ClientFiles(vfs.clone()), progress.clone(), || {});
     let mut front = PkgHandler { server: PkgServer::new(store, Io::default(), slots.clone(), progress, 1) };
     front.irq(WORKER_LINE);

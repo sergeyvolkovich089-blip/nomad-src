@@ -17,12 +17,12 @@ mod jobs;
 mod worker;
 
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use npkg_format::hex_encode;
-use npkg_store::{InstallOptions, PkgFs, StoreError, StoreReader, StoreRecord, TxnOptions};
+use npkg_format::{hex_decode_32_lower, hex_encode};
+use npkg_store::{InstallOptions, PkgFs, Source, StoreError, StoreReader, StoreRecord, TxnOptions};
 use npkg_trust::{TrustError, TrustOracle};
 use pkgabi::*;
 
@@ -116,6 +116,7 @@ pub struct PkgServer<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> {
     /// PKG_OK, or why the store is not open.
     closed: u64,
     progress: Arc<Progress>,
+    sources: Vec<Source>,
     /// Counts the states: a text that goes over pages is of one state.
     revision: u32,
     jobs: Jobs,
@@ -138,6 +139,7 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
             lane,
             closed: PKG_E_NO_STORE,
             progress,
+            sources: Vec::new(),
             revision: 1,
             jobs: Jobs::new(epoch),
             txns: Vec::new(),
@@ -182,9 +184,14 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
             }
             PKG_OP_TXN_COMMIT => self.txn_commit(badge, a),
             PKG_OP_TXN_ABORT => self.take_txn(badge, a).map(|_| (0, 0)),
-            PKG_OP_ROLLBACK | PKG_OP_GC if !is_admin(badge) => Err(PKG_E_DENIED),
+            PKG_OP_ROLLBACK | PKG_OP_GC | PKG_OP_SOURCE_SET | PKG_OP_SOURCE_REMOVE if !is_admin(badge) => Err(PKG_E_DENIED),
             PKG_OP_ROLLBACK => self.add_job(badge, Work::Rollback(a), VOID_CAP),
             PKG_OP_GC => self.add_job(badge, Work::Gc(a as usize), VOID_CAP),
+            PKG_OP_SOURCE_SET => self.set_source(badge, a, caps[0]),
+            PKG_OP_SOURCE_REMOVE => self.read_query(caps[0]).and_then(|key| {
+                let key = hex_decode_32_lower(&key).ok_or(PKG_E_BAD_FRAME)?;
+                self.add_job(badge, Work::RemoveSource(key), VOID_CAP)
+            }),
             PKG_OP_JOB_STATUS => self.job_status(badge, a, caps[0]),
             PKG_OP_JOB_TEXT => match self.jobs.get(a) {
                 None => Err(PKG_E_NOT_FOUND),
@@ -282,8 +289,13 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
     }
 
     fn finish(&mut self, outcome: Outcome) {
-        if let Some(state) = outcome.state {
-            self.store.adopt(state);
+        if outcome.state.is_some() || outcome.sources.is_some() {
+            if let Some(state) = outcome.state {
+                self.store.adopt(state);
+            }
+            if let Some(sources) = outcome.sources {
+                self.sources = sources;
+            }
             self.revision = self.revision.wrapping_add(1).max(1);
         }
         if outcome.job == OPENING {
@@ -470,6 +482,14 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
         self.add_job(badge, Work::Txn { steps: txn.steps, options }, fs)
     }
 
+    fn set_source(&mut self, badge: u64, handle: u64, cap: u64) -> Reply {
+        let fs = self.fs_of(badge)?;
+        let query = self.read_query(cap)?;
+        let (url, key) = query.split_once('\n').ok_or(PKG_E_BAD_FRAME)?;
+        let key = hex_decode_32_lower(key).ok_or(PKG_E_BAD_FRAME)?;
+        self.add_job(badge, Work::SetSource { handle, url: url.into(), key }, fs)
+    }
+
     // -- questions -------------------------------------------------------------
 
     fn read_query(&mut self, cap: u64) -> Result<String, u64> {
@@ -495,6 +515,12 @@ impl<F: PkgFs, T: TrustOracle, IO: ServerIo, L: Lane, W> PkgServer<F, T, IO, L, 
             PKG_OP_LIST if a == 0 => return Ok(lines(self.store.list_active().into_iter().map(list_line))),
             PKG_OP_LIST => return Ok(lines(self.store.list_store().into_iter().map(list_line))),
             PKG_OP_GENERATIONS => return self.generations(),
+            PKG_OP_SOURCES => return Ok(lines(self.sources.iter().map(source_line))),
+            PKG_OP_INDEX => {
+                let key = self.read_query(cap)?;
+                let source = self.sources.iter().find(|s| hex_encode(&s.key) == key).ok_or(PKG_E_NOT_FOUND)?;
+                return Ok(String::from(&*source.body));
+            }
             PKG_OP_INFO | PKG_OP_FILES | PKG_OP_OWNER | PKG_OP_PROVIDES | PKG_OP_REQUIRES | PKG_OP_WHATREQUIRES
             | PKG_OP_RECEIPT | PKG_OP_PREPARE_RUN => {}
             _ => return Err(PKG_E_BAD_OPCODE),
@@ -587,6 +613,12 @@ fn write_page(io: &mut impl ServerIo, cap: u64, text: &str, revision: u32, at: u
 
 fn list_line(rec: &StoreRecord) -> String {
     format!("{}\t{}\t{}\t{}", rec.name, rec.version, rec.kind.as_str(), rec.store_id)
+}
+
+fn source_line(s: &Source) -> String {
+    let words = [hex_encode(&s.key), s.serial.to_string(), s.time.to_string(), s.seen_ns.to_string()];
+    let rest = [s.packages.to_string(), s.url.clone(), plain(&s.name), plain(&s.about)];
+    words.into_iter().chain(rest).collect::<Vec<_>>().join("\t")
 }
 
 fn info_text(rec: &StoreRecord) -> String {

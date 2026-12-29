@@ -225,7 +225,7 @@ rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "srv-pkg"]
 [program.npkg]
 rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "npkg"]
 # What `npkg run` starts has no more services and memory than this.
-grants = ["fs", "pkg"]
+grants = ["fs", "net", "pkg"]
 memory = 1024
 
 [program.pkg-smoke]

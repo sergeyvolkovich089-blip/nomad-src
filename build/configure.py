@@ -282,7 +282,7 @@ class Build:
         # The system's own client layer for native programs built outside
         # this graph (ports). Programs of the tree compile it themselves.
         self.native = g.build(lib / "libnomad.a", "ar", [*self.flavored(
-            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "accounts", "net", "netconf", "stream")]})], order_only=[stamp])
+            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "accounts", "net", "netconf", "pkg", "stream")]})], order_only=[stamp])
         # Text and tables in the shell's window.
         self.pad = g.build(lib / "libpad.a", "ar", [*self.flavored(
             {"flavor": "utility", "sources": [*(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "console")),

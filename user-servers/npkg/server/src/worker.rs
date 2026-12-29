@@ -13,9 +13,10 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use npkg_format::FormatError;
+use npkg_format::index::INDEX_MAX;
 use npkg_format::receipt::InstallReceipt;
 use npkg_store::{
-    AuditState, FsError, Monitor, Phase, PkgFs, StoreEngine, StoreError, StoreState, TxnAction, TxnOptions,
+    AuditState, FsError, Monitor, Phase, PkgFs, Source, StoreEngine, StoreError, StoreState, TxnAction, TxnOptions,
 };
 use npkg_trust::TrustOracle;
 use pkgabi::*;
@@ -39,6 +40,9 @@ pub enum Work {
     Audit,
     /// An archive, by the client's file handle.
     Inspect(u64),
+    /// An index, by the client's file handle: where it is from and whose it is.
+    SetSource { handle: u64, url: String, key: [u8; 32] },
+    RemoveSource([u8; 32]),
 }
 
 impl Work {
@@ -51,6 +55,7 @@ impl Work {
             Self::Verify(_) => PKG_KIND_VERIFY,
             Self::Audit => PKG_KIND_AUDIT,
             Self::Inspect(_) => PKG_KIND_INSPECT,
+            Self::SetSource { .. } | Self::RemoveSource(_) => PKG_KIND_SOURCE,
         }
     }
 }
@@ -79,6 +84,8 @@ pub struct Outcome {
     pub result: Result<Done, StoreError>,
     /// The state after a job that may have changed it, done or not.
     pub state: Option<StoreState>,
+    /// The repositories, after a job about them.
+    pub sources: Option<Vec<Source>>,
 }
 
 /// No job has this number: the outcome of opening the store.
@@ -86,10 +93,12 @@ pub(crate) const OPENING: u64 = 0;
 
 impl Outcome {
     /// The first thing the front hears of the worker.
-    pub fn opened(state: Result<StoreState, StoreError>) -> Self {
+    pub fn opened(state: Result<(StoreState, Vec<Source>), StoreError>) -> Self {
         match state {
-            Ok(state) => Self { job: OPENING, result: Ok(Done::default()), state: Some(state) },
-            Err(e) => Self { job: OPENING, result: Err(e), state: None },
+            Ok((state, sources)) => {
+                Self { job: OPENING, result: Ok(Done::default()), state: Some(state), sources: Some(sources) }
+            }
+            Err(e) => Self { job: OPENING, result: Err(e), state: None, sources: None },
         }
     }
 }
@@ -186,10 +195,24 @@ impl<F: PkgFs, T: TrustOracle, IO: WorkerIo> Worker<F, T, IO> {
     }
 
     pub fn run(&mut self, order: Order) -> Outcome {
-        let changes = changes(order.work.kind());
+        let kind = order.work.kind();
         let result = self.work(order.work, order.fs);
-        let state = changes.then(|| self.engine.state().clone());
-        Outcome { job: order.job, result, state }
+        if kind == PKG_KIND_SOURCE {
+            return self.with_sources(order.job, result);
+        }
+        let state = changes(kind).then(|| self.engine.state().clone());
+        Outcome { job: order.job, result, state, sources: None }
+    }
+
+    fn with_sources(&mut self, job: u64, result: Result<Done, StoreError>) -> Outcome {
+        let sources = result.is_ok().then(|| self.engine.sources()).transpose().map(|s| s.map(|(list, _)| list));
+        let result = result.and_then(|mut done| {
+            let count = sources.as_ref().map_err(Clone::clone)?.as_ref().map_or(0, Vec::len) as u64;
+            done.value = count;
+            done.events.push(event_word(PKG_EVENT_SOURCES, count));
+            Ok(done)
+        });
+        Outcome { job, result, state: None, sources: sources.unwrap_or(None) }
     }
 
     fn work(&mut self, work: Work, fs: u64) -> Result<Done, StoreError> {
@@ -246,6 +269,15 @@ impl<F: PkgFs, T: TrustOracle, IO: WorkerIo> Worker<F, T, IO> {
                 );
                 Ok(Done { value: u64::from(info.via_dev), text, ..Done::default() })
             }
+            Work::SetSource { handle, url, key } => {
+                if self.io.client_file_size(fs, handle)? > INDEX_MAX as u64 {
+                    return Err(FormatError::TooLarge.into());
+                }
+                let index = self.read(fs, &[handle])?.pop().unwrap_or_default();
+                self.engine.set_source(&url, &key, &index, now.unwrap_or(0))?;
+                Ok(Done::default())
+            }
+            Work::RemoveSource(key) => self.engine.remove_source(&key).map(|()| Done::default()),
         }
     }
 
@@ -319,7 +351,7 @@ impl<F: PkgFs, T: TrustOracle, IO: WorkerIo> Worker<F, T, IO> {
 }
 
 pub(crate) const fn changes(kind: u64) -> bool {
-    matches!(kind, PKG_KIND_TXN | PKG_KIND_ROLLBACK | PKG_KIND_GC)
+    matches!(kind, PKG_KIND_TXN | PKG_KIND_ROLLBACK | PKG_KIND_GC | PKG_KIND_SOURCE)
 }
 
 /// The items as lines of text.

@@ -83,6 +83,15 @@ impl DesktopMeta {
         Some(out)
     }
 
+    /// The desktop's own file about an app in `/apps`: the same, and what to
+    /// start, which a package has no say in.
+    pub fn to_entry(&self, exec: &str) -> String {
+        let mut out = String::from("[app]\n");
+        push_kv_list(&mut out, "exec", &[String::from(exec)]);
+        out.push_str(self.to_ini().trim_start_matches("[app]\n"));
+        out
+    }
+
     /// Serializes `DesktopMeta` back to canonical GiraffaDesktop `file.mf` INI text.
     pub fn to_ini(&self) -> String {
         let mut s = String::from("[app]\n");
@@ -122,11 +131,18 @@ impl DesktopMeta {
     }
 }
 
+/// The format has no way to write a quote inside a string.
+fn push_quoted(out: &mut String, val: &str) {
+    out.push('"');
+    out.push_str(&val.replace('"', "'"));
+    out.push('"');
+}
+
 fn push_kv_str(out: &mut String, key: &str, val: &str) {
     out.push_str(key);
-    out.push_str(" = \"");
-    out.push_str(val);
-    out.push_str("\"\n");
+    out.push_str(" = ");
+    push_quoted(out, val);
+    out.push('\n');
 }
 
 fn push_kv_list(out: &mut String, key: &str, items: &[String]) {
@@ -136,9 +152,7 @@ fn push_kv_list(out: &mut String, key: &str, items: &[String]) {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push('"');
-        out.push_str(item);
-        out.push('"');
+        push_quoted(out, item);
     }
     out.push_str("]\n");
 }
@@ -217,6 +231,10 @@ title = "Filer"
         assert_eq!(rt.id, app.id);
         assert_eq!(rt.accepts, app.accepts);
         assert!(rt.has_settings);
+
+        let entry = app.to_entry("/apps/a/bin/\"a");
+        assert!(entry.starts_with("[app]\nexec = [\"/apps/a/bin/'a\"]\nid = \"giraffa-filer\"\n"), "{entry}");
+        assert_eq!(DesktopMeta::parse(&entry), Some(rt));
 
         let widget_ini = r#"
 [app]

@@ -2,6 +2,7 @@
 
 mod host_fs;
 mod host_launcher;
+mod repo;
 
 use std::env;
 use std::ffi::OsString;
@@ -182,6 +183,25 @@ fn strip_quotes(s: &str) -> &str {
         .strip_prefix('"')
         .and_then(|x| x.strip_suffix('"'))
         .unwrap_or_else(|| s.trim())
+}
+
+fn cmd_repo(rest: &[String]) -> Result<(), String> {
+    let dir = rest.first().ok_or("usage: repo <dir> --key <key> [--name <name>] [--about <text>]")?;
+    let (mut key, mut name, mut about) = (None, None, None);
+    let mut j = 1;
+    while j < rest.len() {
+        let to = match rest[j].as_str() {
+            "--key" => &mut key,
+            "--name" => &mut name,
+            "--about" => &mut about,
+            other => return Err(format!("unknown option '{other}'")),
+        };
+        *to = Some(take_opt(rest, &mut j)?.to_string());
+        j += 1;
+    }
+    let seed = read_seed(&key.ok_or("missing --key")?)?;
+    println!("{}", repo::build(Path::new(dir), &seed, name, about)?);
+    Ok(())
 }
 
 fn cmd_build(rest: &[String]) -> Result<(), String> {
@@ -545,6 +565,7 @@ fn run(os_args: &[OsString]) -> Result<(), String> {
             Ok(())
         }
         "build" => cmd_build(rest),
+        "repo" => cmd_repo(rest),
         "pack" => {
             let (mut kind_s, mut name, mut ver, mut desc, mut key, mut out) =
                 (None, None, None, String::new(), None, None);

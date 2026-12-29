@@ -8,6 +8,7 @@ use core::cell::{Cell, RefCell};
 
 use npkg_format::archive::{ArchiveFile, FileKind, PackageArchive, PackageKind, PackageMeta, PackageSignature};
 use npkg_format::elf::build_test_elf;
+use npkg_format::index::{Entry, Index};
 use npkg_format::manifest::{Manifest, RIGHT_FS, sign_sidecar};
 use npkg_format::{ALG_ED25519, sha256};
 use npkg_store::{FsError, MemFs, Phase, StoreEngine, StoreState};
@@ -149,7 +150,7 @@ impl Bench {
         let mut engine = StoreEngine::new(disk.clone(), oracle.clone());
         engine.recover().unwrap();
         let store = StoreReader::new(disk.clone(), oracle, StoreState::default());
-        lane.0.borrow_mut().1.push_back(Outcome::opened(Ok(engine.state().clone())));
+        lane.0.borrow_mut().1.push_back(Outcome::opened(Ok((engine.state().clone(), Vec::new()))));
         let ring = || RINGS.with(|n| n.set(n.get() + 1));
         let worker = Worker::new(engine, files.clone(), progress.clone(), ring);
         let mut io = Io::default();
@@ -275,7 +276,7 @@ fn app(name: &str) -> Vec<u8> {
 #[test]
 fn only_an_administrator_changes_anything() {
     let mut b = Bench::new();
-    for op in [PKG_OP_TXN_BEGIN, PKG_OP_ROLLBACK, PKG_OP_GC] {
+    for op in [PKG_OP_TXN_BEGIN, PKG_OP_ROLLBACK, PKG_OP_GC, PKG_OP_SOURCE_SET, PKG_OP_SOURCE_REMOVE] {
         assert_eq!(b.ask(VIEWER, op, 0, 0)[0], PKG_E_DENIED, "op {op}");
     }
     // The badges of other services are no better.
@@ -535,7 +536,7 @@ fn the_protocol_and_the_engine_count_phases_alike() {
 #[test]
 fn until_the_volume_is_there_nobody_waits_and_nobody_is_lied_to() {
     for (opened, status) in [
-        (Ok(StoreState::default()), PKG_OK),
+        (Ok((StoreState::default(), Vec::new())), PKG_OK),
         (Err(StoreError::CorruptState("state.db".into())), PKG_E_BAD_STORE),
     ] {
         let mut b = Bench::new();
@@ -557,4 +558,75 @@ fn until_the_volume_is_there_nobody_waits_and_nobody_is_lied_to() {
         assert_eq!(b.page(VIEWER, PKG_OP_LIST, 0, 0, "").0, status);
         assert_eq!(b.ask(ADMIN, PKG_OP_TXN_BEGIN, 0, 0)[0], status);
     }
+}
+
+/// An index with many packages, signed; and its key.
+fn index(serial: u64) -> (Vec<u8>, String) {
+    let entry = |n| {
+        let mut entry = Entry::new(&format!("app{n}"), "1", PackageKind::App);
+        entry.file = format!("app{n}.npk");
+        entry
+    };
+    let mut index = Index {
+        name: "Test\u{444}".into(),
+        about: "what there is".into(),
+        key: [0; 32],
+        serial,
+        time: 5,
+        entries: (0..100).map(entry).collect(),
+    };
+    let text = index.sign(&SEED).unwrap();
+    (text.into_bytes(), hex_encode(&index.key))
+}
+
+#[test]
+fn repositories_are_added_read_and_removed() {
+    let mut b = Bench::new();
+    let set = |b: &mut Bench, text: &[u8], query: &str| {
+        b.files.0.borrow_mut().insert(1, text.to_vec());
+        b.put(query);
+        let [status, job, _] = b.ask_to(ADMIN, PKG_OP_SOURCE_SET, [1, 0], FRAME, None).unwrap();
+        if status != PKG_OK {
+            return Err(status);
+        }
+        b.work();
+        let info = b.info(ADMIN, job);
+        assert_eq!(info.kind, PKG_KIND_SOURCE);
+        if info.state == PKG_STATE_DONE { Ok(info.value) } else { Err(info.status) }
+    };
+    let (text, key) = index(3);
+    let query = format!("http://host/repo\n{key}");
+    assert_eq!(set(&mut b, &text, &query), Err(PKG_E_NO_FS));
+    b.ask_to(ADMIN, PKG_OP_ATTACH_FS, [0, 0], FS, None);
+    assert_eq!(b.ask_to(VIEWER, PKG_OP_WATCH, [0, 0], NOTIFY, None).unwrap()[0], PKG_OK);
+    for bad in ["http://host/repo", "http://host/repo\nabc", ""] {
+        assert_eq!(set(&mut b, &text, bad), Err(PKG_E_BAD_FRAME), "{bad}");
+    }
+    assert_eq!(set(&mut b, &text, &query), Ok(1));
+    assert!(b.front.io.words.contains(&event_word(PKG_EVENT_SOURCES, 1)));
+
+    // Everybody may look, and nobody sees two editions in one text.
+    let line = format!("{key}\t3\t5\t{NOW}\t100\thttp://host/repo\tTest\u{444}\twhat there is\n");
+    assert_eq!(b.page(VIEWER, PKG_OP_SOURCES, 0, 0, "").2, line);
+    let (status, mark, first) = b.page(VIEWER, PKG_OP_INDEX, 0, 0, &key);
+    assert_eq!((status, first.len()), (PKG_OK, PKG_FRAME_MAX_PAYLOAD));
+    let at = mark >> 32 << 32 | first.len() as u64;
+    let rest = b.page(VIEWER, PKG_OP_INDEX, 0, at, &key);
+    assert!(rest.0 == PKG_OK && text.starts_with((first + &rest.2).as_bytes()));
+    assert_eq!(b.page(VIEWER, PKG_OP_INDEX, 0, 0, "0").0, PKG_E_NOT_FOUND);
+
+    assert_eq!(set(&mut b, &index(4).0, &query), Ok(1));
+    assert_eq!(b.page(VIEWER, PKG_OP_INDEX, 0, at, &key).0, PKG_E_STALE);
+    // What was here stays when something worse comes.
+    assert_eq!(set(&mut b, &text, &query), Err(PKG_E_CONFLICT));
+    assert_eq!(set(&mut b, &text[..200], &query), Err(PKG_E_BAD_ARCHIVE));
+    let forged = String::from_utf8(index(9).0).unwrap().replace("app7.npk", "app8.npk");
+    assert_eq!(set(&mut b, forged.as_bytes(), &query), Err(PKG_E_BAD_SIG));
+    assert_eq!(set(&mut b, &vec![0; (1 << 20) + 1], &query), Err(PKG_E_BAD_ARCHIVE));
+    assert!(b.page(VIEWER, PKG_OP_SOURCES, 0, 0, "").2.contains("\t4\t5\t"));
+
+    b.put(&key);
+    let [_, job, _] = b.ask_to(ADMIN, PKG_OP_SOURCE_REMOVE, [0, 0], FRAME, None).unwrap();
+    b.work();
+    assert_eq!((b.state(job), b.page(VIEWER, PKG_OP_SOURCES, 0, 0, "").2.as_str()), (PKG_STATE_DONE, ""));
 }

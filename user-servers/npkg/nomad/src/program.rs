@@ -37,6 +37,18 @@ fn open(path: &str) -> Result<u64, u64> {
 /// Opens the archives with this program's rights and begins their installation:
 /// the number of the job.
 pub fn install(pkg: &mut NomadPkg, files: &[&str]) -> Result<u64, String> {
+    let handles = hand_over(pkg, files)?;
+    pkg.change(0, &handles, &[]).map_err(|e| e.to_string())
+}
+
+/// Begins to take the index in `file`, found at `url`, of the repository `key`.
+pub fn set_source(pkg: &mut NomadPkg, file: &str, url: &str, key: &str) -> Result<u64, String> {
+    let handle = hand_over(pkg, &[file])?[0];
+    pkg.set_source(handle, url, key).map_err(|e| e.to_string())
+}
+
+/// Opens files for the server to read.
+fn hand_over(pkg: &mut NomadPkg, files: &[&str]) -> Result<Vec<u64>, String> {
     // The server reads the files later, so nobody closes the handles.
     let mut handles = Vec::new();
     for file in files {
@@ -50,7 +62,7 @@ pub fn install(pkg: &mut NomadPkg, files: &[&str]) -> Result<u64, String> {
         let door = rt::tranche().and_then(|t| service(&t, wire::FS_SERVICE_BRAND)).ok_or("no fs service")?;
         pkg.attach_fs(door).map_err(|e| e.to_string())?;
     }
-    pkg.change(0, &handles, &[]).map_err(|e| e.to_string())
+    Ok(handles)
 }
 
 /// Puts the directory `dir` in the place of `/lib`, for this program and those

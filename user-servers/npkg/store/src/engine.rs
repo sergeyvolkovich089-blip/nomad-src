@@ -18,7 +18,7 @@ use npkg_format::elf::{inspect_elf64, is_elf};
 use npkg_format::manifest::{LibPin, parse_manifest, split_sidecar};
 use npkg_format::receipt::{ExeSignatureAudit, InstallReceipt, InstallVerdict};
 use npkg_format::{
-    APPS_ROOT, DATATYPES_DIR, DB_DIR, GENERATIONS_DIR, GIRAFFA_MANIFEST_FORK, MANIFEST_FORK,
+    APPS_ROOT, DATATYPES_DIR, DB_DIR, DESKTOP_ENTRY, GENERATIONS_DIR, GIRAFFA_MANIFEST_FORK, MANIFEST_FORK,
     RECEIPT_FORK, RECEIPTS_DIR, STATE_DB_PATH, STORE_DIR, THEMES_DIR, ensure_apps_scoped_path,
     hex_encode, sha256,
 };
@@ -258,7 +258,7 @@ pub struct StoreEngine<F: PkgFs, T: TrustOracle> {
     state: StoreState,
     /// `/apps` is known to follow `state`: no change goes ahead before this.
     settled: bool,
-    course: Course,
+    pub(crate) course: Course,
 }
 
 impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
@@ -1977,13 +1977,19 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         for folder in folders {
             self.fs.mkdir_p(&format!("{staging}{folder}"))?;
         }
-        for part in parts(view, state)? {
+        let parts = parts(view, state)?;
+        for part in &parts {
             let dst = format!("{staging}{}", part.dst);
             let (manifest, size) = self.copy_checked(&part.src, &dst, &part.sha256)?;
             if let Some(manifest) = manifest.filter(|_| compat_mf && part.own) {
                 self.fs.write_file(&format!("{dst}.mf"), &manifest)?;
             }
             self.course.step(size)?;
+        }
+        if let View::App(_) = view
+            && let Some(entry) = self.desktop_entry(path, &parts)
+        {
+            self.fs.write_file(&format!("{staging}/{DESKTOP_ENTRY}"), entry.as_bytes())?;
         }
         // Last, so that a folder with the right profile is a whole one.
         if let Some(profile) = view.profile()? {
@@ -1992,6 +1998,16 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
             self.fs.fsync(&path)?;
         }
         Ok(())
+    }
+
+    /// What the desktop is told of the app at `path`; `None` for one that has
+    /// no window.
+    fn desktop_entry(&self, path: &str, parts: &[Part]) -> Option<String> {
+        parts.iter().filter(|part| part.own).find_map(|part| {
+            let fork = self.fs.xget(&part.src, GIRAFFA_MANIFEST_FORK).ok()?;
+            let meta = DesktopMeta::parse(core::str::from_utf8(&fork).ok()?)?;
+            Some(meta.to_entry(&format!("{path}{}", part.dst)))
+        })
     }
 
     /// Copies a file of the store with its forks, but not one that has changed
@@ -2133,7 +2149,7 @@ impl<F: PkgFs, T: TrustOracle> StoreEngine<F, T> {
         waste.iter().try_for_each(|path| self.clear(path))
     }
 
-    fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), StoreError> {
+    pub(crate) fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), StoreError> {
         ensure_apps_scoped_path(path)?;
         let tmp = format!("{path}.tmp");
         self.fs.write_file(&tmp, data)?;

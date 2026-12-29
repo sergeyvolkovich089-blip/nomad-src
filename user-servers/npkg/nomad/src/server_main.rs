@@ -121,17 +121,21 @@ fn work(doors: Doors, progress: Arc<Progress>, orders: Receiver<Order>, outcomes
     wait_for_volume(&fs);
     let mut engine = StoreEngine::new(fs, KeysClient::new(keys));
     // The one to finish what a power cut left.
-    let state = engine.recover().map(|report| {
+    let state = engine.recover().and_then(|report| {
         for path in report.rebuilt.iter().chain(&report.removed) {
             println!("srv-pkg: put right: {path}");
         }
         for failure in &report.failures {
             println!("srv-pkg: cannot put right: {failure}");
         }
-        engine.state().clone()
+        let (sources, faults) = engine.sources()?;
+        for fault in &faults {
+            println!("srv-pkg: a repository is lost: {fault}");
+        }
+        Ok((engine.state().clone(), sources))
     });
     match &state {
-        Ok(state) => println!("srv-pkg: {} packages", state.store.len()),
+        Ok((state, sources)) => println!("srv-pkg: {} packages, {} repositories", state.store.len(), sources.len()),
         Err(e) => println!("srv-pkg: the store does not open: {e}"),
     }
     let usable = state.is_ok();

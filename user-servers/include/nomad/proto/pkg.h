@@ -4,6 +4,12 @@
  * SRV.Pkg: the packages under `/apps` (programs, libraries, widgets, datatypes
  * and themes). The system itself is updated by other means.
  *
+ * It keeps the list of repositories too, but gets nothing from them: a client
+ * downloads an index or an archive and hands the file over. A repository is a
+ * key: what is signed with the key it was added with, and is no older than
+ * what was here, is its index. That says nothing about the packages, which
+ * carry signatures of their own, by keys this system trusts.
+ *
  * Its clients are the `npkg` command and any number of stores at a time: who
  * asks for nothing but reading never waits for an installation, and what takes
  * long is a job with a number, a state and an end.
@@ -37,7 +43,7 @@
 extern "C" {
 #endif
 
-#define NM_PKG_VERSION UINT64_C(2)
+#define NM_PKG_VERSION UINT64_C(3)
 #define NM_PKG_SERVICE_BRAND UINT64_C(0x73676b70) /* tag("pkgs") */
 /*
  * The top 16 bits of a program's own badge.
@@ -71,6 +77,10 @@ extern "C" {
  */
 #define NM_PKG_EVENT_STORE UINT64_C(0x7)
 /*
+ * A repository came, went, or has a new index. The detail: how many there are.
+ */
+#define NM_PKG_EVENT_SOURCES UINT64_C(0x8)
+/*
  * JobInfo.kind.
  */
 #define NM_PKG_KIND_TXN UINT64_C(0x1)
@@ -83,6 +93,10 @@ extern "C" {
 #define NM_PKG_KIND_VERIFY UINT64_C(0x5)
 #define NM_PKG_KIND_AUDIT UINT64_C(0x6)
 #define NM_PKG_KIND_INSPECT UINT64_C(0x7)
+/*
+ * SOURCE_SET and SOURCE_REMOVE.
+ */
+#define NM_PKG_KIND_SOURCE UINT64_C(0x8)
 /*
  * JobInfo.state. From DONE on it is final.
  */
@@ -226,6 +240,17 @@ extern "C" {
  */
 #define NM_PKG_OP_ATTACH_FS UINT64_C(14)
 /*
+ * The repositories: `key TAB edition TAB made (s since 1970) TAB seen (ns since
+ * 1601) TAB packages TAB url TAB name TAB about LF`.
+ */
+#define NM_PKG_OP_SOURCES UINT64_C(15)
+/*
+ * The index of the repository with this key (hexadecimal), as it is written
+ * in npkg/format/src/index.rs, without the signature: the server has checked
+ * it.
+ */
+#define NM_PKG_OP_INDEX UINT64_C(16)
+/*
  * What to start: the query is `<app>` (its first executable) or `<app>/<exe>`,
  * the answer `store_id LF bin_path LF lib_dir`, the last empty for a program
  * without libraries of its own. A revoked signer is refused here.
@@ -251,6 +276,16 @@ extern "C" {
  * A job: deletes what none of the last generations uses.
  */
 #define NM_PKG_OP_GC UINT64_C(38)
+/*
+ * A job: takes a downloaded index, a file handle as in TXN_ADD. The query is
+ * `url LF key`: where it came from and whose it must be. A key that is not
+ * known yet adds the repository, so the user should have seen it.
+ */
+#define NM_PKG_OP_SOURCE_SET UINT64_C(39)
+/*
+ * A job: forgets the repository with this key. Its packages stay.
+ */
+#define NM_PKG_OP_SOURCE_REMOVE UINT64_C(40)
 #define NM_PKG_OP_JOB_STATUS UINT64_C(48)
 /*
  * What a finished job has to say; for one that failed, why. For the client
@@ -289,6 +324,8 @@ static inline bool nm_pkg_known_opcode(uint64_t opcode) {
     case NM_PKG_OP_INSPECT:
     case NM_PKG_OP_WATCH:
     case NM_PKG_OP_ATTACH_FS:
+    case NM_PKG_OP_SOURCES:
+    case NM_PKG_OP_INDEX:
     case NM_PKG_OP_PREPARE_RUN:
     case NM_PKG_OP_TXN_BEGIN:
     case NM_PKG_OP_TXN_ADD:
@@ -297,6 +334,8 @@ static inline bool nm_pkg_known_opcode(uint64_t opcode) {
     case NM_PKG_OP_TXN_ABORT:
     case NM_PKG_OP_ROLLBACK:
     case NM_PKG_OP_GC:
+    case NM_PKG_OP_SOURCE_SET:
+    case NM_PKG_OP_SOURCE_REMOVE:
     case NM_PKG_OP_JOB_STATUS:
     case NM_PKG_OP_JOB_TEXT:
     case NM_PKG_OP_JOB_WAIT:
@@ -383,6 +422,7 @@ struct nm_pkg_job_info {
     /*
      * TXN, ROLLBACK: the new generation (0: libraries only). GC: the packages
      * deleted. VERIFY, AUDIT: what is wrong. INSPECT: 1 for a DEV signature.
+     * SOURCE: how many repositories there are.
      */
     uint64_t value;
     /*
@@ -1222,6 +1262,123 @@ static inline void nm_pkg_attach_fs_reply_decode(struct nm_pkg_attach_fs_reply *
 }
 
 /*
+ * The repositories: `key TAB edition TAB made (s since 1970) TAB seen (ns since
+ * 1601) TAB packages TAB url TAB name TAB about LF`.
+ */
+struct nm_pkg_sources_request {
+    uint64_t tag;
+    uint64_t at;
+    /*
+     * A frame capability carrying QueryFrame.
+     */
+    uint64_t out;
+};
+
+static inline void nm_pkg_sources_request_encode(const struct nm_pkg_sources_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_PKG_OP_SOURCES;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = m->at;
+    caps[0] = m->out;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_pkg_sources_request_decode(struct nm_pkg_sources_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_PKG_OP_SOURCES) return false;
+    m->tag = data[1];
+    m->at = data[3];
+    m->out = caps[0];
+    return true;
+}
+
+struct nm_pkg_sources_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t bytes;
+    uint64_t mark;
+};
+
+static inline void nm_pkg_sources_reply_encode(const struct nm_pkg_sources_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->bytes;
+    data[3] = m->mark;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_pkg_sources_reply_decode(struct nm_pkg_sources_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->bytes = data[2];
+    m->mark = data[3];
+    (void)caps;
+}
+
+/*
+ * The index of the repository with this key (hexadecimal), as it is written
+ * in npkg/format/src/index.rs, without the signature: the server has checked
+ * it.
+ */
+struct nm_pkg_index_request {
+    uint64_t tag;
+    uint64_t at;
+    /*
+     * A frame capability carrying QueryFrame.
+     */
+    uint64_t query_and_out;
+};
+
+static inline void nm_pkg_index_request_encode(const struct nm_pkg_index_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_PKG_OP_INDEX;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = m->at;
+    caps[0] = m->query_and_out;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_pkg_index_request_decode(struct nm_pkg_index_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_PKG_OP_INDEX) return false;
+    m->tag = data[1];
+    m->at = data[3];
+    m->query_and_out = caps[0];
+    return true;
+}
+
+struct nm_pkg_index_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t bytes;
+    uint64_t mark;
+};
+
+static inline void nm_pkg_index_reply_encode(const struct nm_pkg_index_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->bytes;
+    data[3] = m->mark;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_pkg_index_reply_decode(struct nm_pkg_index_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->bytes = data[2];
+    m->mark = data[3];
+    (void)caps;
+}
+
+/*
  * What to start: the query is `<app>` (its first executable) or `<app>/<exe>`,
  * the answer `store_id LF bin_path LF lib_dir`, the last empty for a program
  * without libraries of its own. A revoked signer is refused here.
@@ -1627,6 +1784,116 @@ static inline void nm_pkg_gc_reply_encode(const struct nm_pkg_gc_reply *m, uint6
 }
 
 static inline void nm_pkg_gc_reply_decode(struct nm_pkg_gc_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->job = data[2];
+    (void)caps;
+}
+
+/*
+ * A job: takes a downloaded index, a file handle as in TXN_ADD. The query is
+ * `url LF key`: where it came from and whose it must be. A key that is not
+ * known yet adds the repository, so the user should have seen it.
+ */
+struct nm_pkg_source_set_request {
+    uint64_t tag;
+    uint64_t file_handle;
+    /*
+     * A frame capability carrying QueryFrame.
+     */
+    uint64_t query;
+};
+
+static inline void nm_pkg_source_set_request_encode(const struct nm_pkg_source_set_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_PKG_OP_SOURCE_SET;
+    data[1] = m->tag;
+    data[2] = m->file_handle;
+    data[3] = 0;
+    caps[0] = m->query;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_pkg_source_set_request_decode(struct nm_pkg_source_set_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_PKG_OP_SOURCE_SET) return false;
+    m->tag = data[1];
+    m->file_handle = data[2];
+    m->query = caps[0];
+    return true;
+}
+
+struct nm_pkg_source_set_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t job;
+};
+
+static inline void nm_pkg_source_set_reply_encode(const struct nm_pkg_source_set_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->job;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_pkg_source_set_reply_decode(struct nm_pkg_source_set_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->job = data[2];
+    (void)caps;
+}
+
+/*
+ * A job: forgets the repository with this key. Its packages stay.
+ */
+struct nm_pkg_source_remove_request {
+    uint64_t tag;
+    /*
+     * A frame capability carrying QueryFrame.
+     */
+    uint64_t key;
+};
+
+static inline void nm_pkg_source_remove_request_encode(const struct nm_pkg_source_remove_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_PKG_OP_SOURCE_REMOVE;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = m->key;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_pkg_source_remove_request_decode(struct nm_pkg_source_remove_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_PKG_OP_SOURCE_REMOVE) return false;
+    m->tag = data[1];
+    m->key = caps[0];
+    return true;
+}
+
+struct nm_pkg_source_remove_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t job;
+};
+
+static inline void nm_pkg_source_remove_reply_encode(const struct nm_pkg_source_remove_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->job;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_pkg_source_remove_reply_decode(struct nm_pkg_source_remove_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     m->job = data[2];

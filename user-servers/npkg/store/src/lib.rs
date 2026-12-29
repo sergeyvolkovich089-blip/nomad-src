@@ -16,6 +16,7 @@ pub mod fs;
 pub mod launcher;
 pub mod progress;
 mod reader;
+mod sources;
 pub mod state;
 
 use alloc::string::String;
@@ -31,6 +32,7 @@ pub use fs::{FsError, MemFs, PkgFs};
 pub use launcher::{LaunchSpec, MockLauncher, PkgLauncher};
 pub use progress::{Monitor, Phase};
 pub use reader::StoreReader;
+pub use sources::{SOURCES_MAX, Source};
 pub use state::{ActiveApp, DesktopRecord, GenerationSnapshot, ProvidedLib, StoreRecord, StoreState};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

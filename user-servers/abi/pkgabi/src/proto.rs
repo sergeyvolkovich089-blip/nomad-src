@@ -4,6 +4,12 @@
 //! SRV.Pkg: the packages under `/apps` (programs, libraries, widgets, datatypes
 //! and themes). The system itself is updated by other means.
 //!
+//! It keeps the list of repositories too, but gets nothing from them: a client
+//! downloads an index or an archive and hands the file over. A repository is a
+//! key: what is signed with the key it was added with, and is no older than
+//! what was here, is its index. That says nothing about the packages, which
+//! carry signatures of their own, by keys this system trusts.
+//!
 //! Its clients are the `npkg` command and any number of stores at a time: who
 //! asks for nothing but reading never waits for an installation, and what takes
 //! long is a job with a number, a state and an end.
@@ -29,7 +35,7 @@
 //! JOB_STATUS is the truth about a job; a word of WATCH may be lost.
 
 /// The protocol version this schema describes.
-pub const PKG_VERSION: u64 = 2;
+pub const PKG_VERSION: u64 = 3;
 /// The empty capability slot.
 pub const VOID_CAP: u64 = u64::MAX;
 
@@ -53,6 +59,8 @@ pub const PKG_EVENT_REVOKED: u64 = 5;
 pub const PKG_EVENT_JOB: u64 = 6;
 /// The packages are there (or cannot be read: ask and see).
 pub const PKG_EVENT_STORE: u64 = 7;
+/// A repository came, went, or has a new index. The detail: how many there are.
+pub const PKG_EVENT_SOURCES: u64 = 8;
 /// JobInfo.kind.
 pub const PKG_KIND_TXN: u64 = 1;
 pub const PKG_KIND_ROLLBACK: u64 = 2;
@@ -62,6 +70,8 @@ pub const PKG_KIND_TEST: u64 = 4;
 pub const PKG_KIND_VERIFY: u64 = 5;
 pub const PKG_KIND_AUDIT: u64 = 6;
 pub const PKG_KIND_INSPECT: u64 = 7;
+/// SOURCE_SET and SOURCE_REMOVE.
+pub const PKG_KIND_SOURCE: u64 = 8;
 /// JobInfo.state. From DONE on it is final.
 pub const PKG_STATE_QUEUED: u64 = 1;
 pub const PKG_STATE_RUNNING: u64 = 2;
@@ -154,6 +164,13 @@ pub const PKG_OP_WATCH: u64 = 13;
 /// only once, so the server keeps it for as long as the client is there. A
 /// handle stays open until the job is past PHASE_READ.
 pub const PKG_OP_ATTACH_FS: u64 = 14;
+/// The repositories: `key TAB edition TAB made (s since 1970) TAB seen (ns since
+/// 1601) TAB packages TAB url TAB name TAB about LF`.
+pub const PKG_OP_SOURCES: u64 = 15;
+/// The index of the repository with this key (hexadecimal), as it is written
+/// in npkg/format/src/index.rs, without the signature: the server has checked
+/// it.
+pub const PKG_OP_INDEX: u64 = 16;
 /// What to start: the query is `<app>` (its first executable) or `<app>/<exe>`,
 /// the answer `store_id LF bin_path LF lib_dir`, the last empty for a program
 /// without libraries of its own. A revoked signer is refused here.
@@ -170,6 +187,12 @@ pub const PKG_OP_TXN_ABORT: u64 = 36;
 pub const PKG_OP_ROLLBACK: u64 = 37;
 /// A job: deletes what none of the last generations uses.
 pub const PKG_OP_GC: u64 = 38;
+/// A job: takes a downloaded index, a file handle as in TXN_ADD. The query is
+/// `url LF key`: where it came from and whose it must be. A key that is not
+/// known yet adds the repository, so the user should have seen it.
+pub const PKG_OP_SOURCE_SET: u64 = 39;
+/// A job: forgets the repository with this key. Its packages stay.
+pub const PKG_OP_SOURCE_REMOVE: u64 = 40;
 pub const PKG_OP_JOB_STATUS: u64 = 48;
 /// What a finished job has to say; for one that failed, why. For the client
 /// whose job it is.
@@ -185,10 +208,10 @@ pub const PKG_OP_JOB_LIST: u64 = 52;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 27] = [super::PKG_OP_LIST, super::PKG_OP_INFO, super::PKG_OP_FILES, super::PKG_OP_OWNER, super::PKG_OP_PROVIDES, super::PKG_OP_REQUIRES, super::PKG_OP_WHATREQUIRES, super::PKG_OP_RECEIPT, super::PKG_OP_VERIFY, super::PKG_OP_AUDIT, super::PKG_OP_GENERATIONS, super::PKG_OP_INSPECT, super::PKG_OP_WATCH, super::PKG_OP_ATTACH_FS, super::PKG_OP_PREPARE_RUN, super::PKG_OP_TXN_BEGIN, super::PKG_OP_TXN_ADD, super::PKG_OP_TXN_REMOVE, super::PKG_OP_TXN_COMMIT, super::PKG_OP_TXN_ABORT, super::PKG_OP_ROLLBACK, super::PKG_OP_GC, super::PKG_OP_JOB_STATUS, super::PKG_OP_JOB_TEXT, super::PKG_OP_JOB_WAIT, super::PKG_OP_JOB_CANCEL, super::PKG_OP_JOB_LIST];
+    pub const ALL: [u64; 31] = [super::PKG_OP_LIST, super::PKG_OP_INFO, super::PKG_OP_FILES, super::PKG_OP_OWNER, super::PKG_OP_PROVIDES, super::PKG_OP_REQUIRES, super::PKG_OP_WHATREQUIRES, super::PKG_OP_RECEIPT, super::PKG_OP_VERIFY, super::PKG_OP_AUDIT, super::PKG_OP_GENERATIONS, super::PKG_OP_INSPECT, super::PKG_OP_WATCH, super::PKG_OP_ATTACH_FS, super::PKG_OP_SOURCES, super::PKG_OP_INDEX, super::PKG_OP_PREPARE_RUN, super::PKG_OP_TXN_BEGIN, super::PKG_OP_TXN_ADD, super::PKG_OP_TXN_REMOVE, super::PKG_OP_TXN_COMMIT, super::PKG_OP_TXN_ABORT, super::PKG_OP_ROLLBACK, super::PKG_OP_GC, super::PKG_OP_SOURCE_SET, super::PKG_OP_SOURCE_REMOVE, super::PKG_OP_JOB_STATUS, super::PKG_OP_JOB_TEXT, super::PKG_OP_JOB_WAIT, super::PKG_OP_JOB_CANCEL, super::PKG_OP_JOB_LIST];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::PKG_OP_LIST | super::PKG_OP_INFO | super::PKG_OP_FILES | super::PKG_OP_OWNER | super::PKG_OP_PROVIDES | super::PKG_OP_REQUIRES | super::PKG_OP_WHATREQUIRES | super::PKG_OP_RECEIPT | super::PKG_OP_VERIFY | super::PKG_OP_AUDIT | super::PKG_OP_GENERATIONS | super::PKG_OP_INSPECT | super::PKG_OP_WATCH | super::PKG_OP_ATTACH_FS | super::PKG_OP_PREPARE_RUN | super::PKG_OP_TXN_BEGIN | super::PKG_OP_TXN_ADD | super::PKG_OP_TXN_REMOVE | super::PKG_OP_TXN_COMMIT | super::PKG_OP_TXN_ABORT | super::PKG_OP_ROLLBACK | super::PKG_OP_GC | super::PKG_OP_JOB_STATUS | super::PKG_OP_JOB_TEXT | super::PKG_OP_JOB_WAIT | super::PKG_OP_JOB_CANCEL | super::PKG_OP_JOB_LIST)
+        matches!(opcode, super::PKG_OP_LIST | super::PKG_OP_INFO | super::PKG_OP_FILES | super::PKG_OP_OWNER | super::PKG_OP_PROVIDES | super::PKG_OP_REQUIRES | super::PKG_OP_WHATREQUIRES | super::PKG_OP_RECEIPT | super::PKG_OP_VERIFY | super::PKG_OP_AUDIT | super::PKG_OP_GENERATIONS | super::PKG_OP_INSPECT | super::PKG_OP_WATCH | super::PKG_OP_ATTACH_FS | super::PKG_OP_SOURCES | super::PKG_OP_INDEX | super::PKG_OP_PREPARE_RUN | super::PKG_OP_TXN_BEGIN | super::PKG_OP_TXN_ADD | super::PKG_OP_TXN_REMOVE | super::PKG_OP_TXN_COMMIT | super::PKG_OP_TXN_ABORT | super::PKG_OP_ROLLBACK | super::PKG_OP_GC | super::PKG_OP_SOURCE_SET | super::PKG_OP_SOURCE_REMOVE | super::PKG_OP_JOB_STATUS | super::PKG_OP_JOB_TEXT | super::PKG_OP_JOB_WAIT | super::PKG_OP_JOB_CANCEL | super::PKG_OP_JOB_LIST)
     }
 }
 
@@ -268,6 +291,7 @@ pub struct JobInfo {
     pub status: u64,
     /// TXN, ROLLBACK: the new generation (0: libraries only). GC: the packages
     /// deleted. VERIFY, AUDIT: what is wrong. INSPECT: 1 for a DEV signature.
+    /// SOURCE: how many repositories there are.
     pub value: u64,
     /// JOB_MINE.
     pub flags: u64,
@@ -914,6 +938,93 @@ pub mod msg {
         }
     }
 
+    /// The repositories: `key TAB edition TAB made (s since 1970) TAB seen (ns since
+    /// 1601) TAB packages TAB url TAB name TAB about LF`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SourcesRequest {
+        pub tag: u64,
+        pub at: u64,
+        /// A frame capability carrying [`QueryFrame`].
+        pub out: u64,
+    }
+
+    impl SourcesRequest {
+        pub const OPCODE: u64 = PKG_OP_SOURCES;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, self.at];
+            *caps = [self.out, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], at: data[3], out: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SourcesReply {
+        pub tag: u64,
+        pub status: u64,
+        pub bytes: u64,
+        pub mark: u64,
+    }
+
+    impl SourcesReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.bytes, self.mark];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], bytes: data[2], mark: data[3] }
+        }
+    }
+
+    /// The index of the repository with this key (hexadecimal), as it is written
+    /// in npkg/format/src/index.rs, without the signature: the server has checked
+    /// it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct IndexRequest {
+        pub tag: u64,
+        pub at: u64,
+        /// A frame capability carrying [`QueryFrame`].
+        pub query_and_out: u64,
+    }
+
+    impl IndexRequest {
+        pub const OPCODE: u64 = PKG_OP_INDEX;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, self.at];
+            *caps = [self.query_and_out, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], at: data[3], query_and_out: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct IndexReply {
+        pub tag: u64,
+        pub status: u64,
+        pub bytes: u64,
+        pub mark: u64,
+    }
+
+    impl IndexReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.bytes, self.mark];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], bytes: data[2], mark: data[3] }
+        }
+    }
+
     /// What to start: the query is `<app>` (its first executable) or `<app>/<exe>`,
     /// the answer `store_id LF bin_path LF lib_dir`, the last empty for a program
     /// without libraries of its own. A revoked signer is refused here.
@@ -1221,6 +1332,89 @@ pub mod msg {
     }
 
     impl GcReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.job, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], job: data[2] }
+        }
+    }
+
+    /// A job: takes a downloaded index, a file handle as in TXN_ADD. The query is
+    /// `url LF key`: where it came from and whose it must be. A key that is not
+    /// known yet adds the repository, so the user should have seen it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SourceSetRequest {
+        pub tag: u64,
+        pub file_handle: u64,
+        /// A frame capability carrying [`QueryFrame`].
+        pub query: u64,
+    }
+
+    impl SourceSetRequest {
+        pub const OPCODE: u64 = PKG_OP_SOURCE_SET;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.file_handle, 0];
+            *caps = [self.query, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], file_handle: data[2], query: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SourceSetReply {
+        pub tag: u64,
+        pub status: u64,
+        pub job: u64,
+    }
+
+    impl SourceSetReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.job, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], job: data[2] }
+        }
+    }
+
+    /// A job: forgets the repository with this key. Its packages stay.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SourceRemoveRequest {
+        pub tag: u64,
+        /// A frame capability carrying [`QueryFrame`].
+        pub key: u64,
+    }
+
+    impl SourceRemoveRequest {
+        pub const OPCODE: u64 = PKG_OP_SOURCE_REMOVE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [self.key, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], key: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SourceRemoveReply {
+        pub tag: u64,
+        pub status: u64,
+        pub job: u64,
+    }
+
+    impl SourceRemoveReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, self.job, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

@@ -4,7 +4,7 @@
 //! - Optional prolog: `<?xml version="1.0"?>`
 //! - Root: `<app name="[a-z0-9._-]{1,31}" [fs-root="posix"]>`
 //! - Children (any order):
-//!   - `<grant service="fs|net|timer|auth|media|devices|wayland" [handles="1..=65536"]/>`
+//!   - `<grant service="fs|net|timer|auth|media|devices|wayland|..." [handles="1..=65536"]/>`
 //!   - `<lib name="[a-z0-9._-]{1,31}" pin="<64 lowercase hex>"/>`
 //!   - `<plugin dir="/..."/>` (max 8 dirs, max 63 bytes, requires `fs` grant)
 //! - `libs.len() + plugin_dirs.len() <= 63` (`LIB_PINS_MAX`)
@@ -30,6 +30,9 @@ pub const SERVICE_MEDIA: &str = "media";
 pub const SERVICE_DEVICES: &str = "devices";
 pub const SERVICE_WAYLAND: &str = "wayland";
 pub const SERVICE_PKG: &str = "pkg";
+pub const SERVICE_INSTALL: &str = "install";
+pub const SERVICE_NETCONF: &str = "netconf";
+pub const SERVICE_ACCOUNTS: &str = "accounts";
 
 pub const RIGHT_FS: u64 = 1;
 pub const RIGHT_NET: u64 = 2;
@@ -39,6 +42,9 @@ pub const RIGHT_MEDIA: u64 = 16;
 pub const RIGHT_DEVICES: u64 = 32;
 pub const RIGHT_WAYLAND: u64 = 64;
 pub const RIGHT_PKG: u64 = 128;
+pub const RIGHT_INSTALL: u64 = 256;
+pub const RIGHT_NETCONF: u64 = 512;
+pub const RIGHT_ACCOUNTS: u64 = 1024;
 
 pub fn service_right(word: &str) -> Option<u64> {
     match word {
@@ -50,6 +56,9 @@ pub fn service_right(word: &str) -> Option<u64> {
         SERVICE_DEVICES => Some(RIGHT_DEVICES),
         SERVICE_WAYLAND => Some(RIGHT_WAYLAND),
         SERVICE_PKG => Some(RIGHT_PKG),
+        SERVICE_INSTALL => Some(RIGHT_INSTALL),
+        SERVICE_NETCONF => Some(RIGHT_NETCONF),
+        SERVICE_ACCOUNTS => Some(RIGHT_ACCOUNTS),
         _ => None,
     }
 }
@@ -66,6 +75,9 @@ pub fn service_names(rights: u64) -> Vec<&'static str> {
         (SERVICE_DEVICES, RIGHT_DEVICES),
         (SERVICE_WAYLAND, RIGHT_WAYLAND),
         (SERVICE_PKG, RIGHT_PKG),
+        (SERVICE_INSTALL, RIGHT_INSTALL),
+        (SERVICE_NETCONF, RIGHT_NETCONF),
+        (SERVICE_ACCOUNTS, RIGHT_ACCOUNTS),
     ] {
         if rights & bit != 0 {
             out.push(name);

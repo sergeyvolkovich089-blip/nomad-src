@@ -98,6 +98,12 @@ fn giraffa_widget_datatype_theme_and_rpm_queries() {
     assert_eq!(engine.fs.xget("/apps/giraffa-clock/bin/giraffa-clock", "file.mf").unwrap(), widget_mf);
     assert_eq!(engine.fs.xget("/apps/giraffa-clock/bin/giraffa-clock", "idle.svg").unwrap(), b"<svg id=\"idle\"/>");
 
+    // The desktop reads a plain file, with a command that is the store's word.
+    let entry = engine.fs.read_file("/apps/giraffa-clock/desktop.giraffa-app").unwrap();
+    let entry = String::from_utf8(entry).unwrap();
+    assert!(entry.contains("exec = [\"/apps/giraffa-clock/bin/giraffa-clock\"]\nid = \"giraffa-clock\""), "{entry}");
+    assert!(entry.contains("slots = [\"rail\", \"desktop\"]"), "{entry}");
+
     // 2. Datatype plugin materialized into /apps/.datatypes/.
     let dt_so = build_test_elf(Some("ppm.datatype"), &[], b"ppm-v1");
     let mut dt_pkg = PackageArchive {

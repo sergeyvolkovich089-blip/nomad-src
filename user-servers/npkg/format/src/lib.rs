@@ -11,6 +11,7 @@ extern crate alloc;
 pub mod archive;
 pub mod desktop;
 pub mod elf;
+pub mod index;
 pub mod manifest;
 pub mod receipt;
 
@@ -28,6 +29,8 @@ pub const DB_DIR: &str = "/apps/.db";
 pub const STATE_DB_PATH: &str = "/apps/.db/state.db";
 pub const RECEIPTS_DIR: &str = "/apps/.db/receipts";
 pub const GENERATIONS_DIR: &str = "/apps/.db/generations";
+/// The repositories, a file each.
+pub const SOURCES_DIR: &str = "/apps/.db/sources";
 pub const DATATYPES_DIR: &str = "/apps/.datatypes";
 pub const THEMES_DIR: &str = "/apps/.themes";
 
@@ -37,6 +40,10 @@ pub const MANIFEST_FORK: &str = "nomad.manifest";
 pub const RECEIPT_FORK: &str = "nomad.pkg.receipt";
 /// Extended attribute / fork name read by GiraffaDesktop `ForkAppResources`.
 pub const GIRAFFA_MANIFEST_FORK: &str = "file.mf";
+
+/// What the desktop reads about an app, in its folder under `/apps`. Written by
+/// the store: a file of this name in a package is not looked at.
+pub const DESKTOP_ENTRY: &str = "desktop.giraffa-app";
 
 /// Package archive magic and domain separator for Ed25519 signatures.
 pub const NPK_MAGIC: [u8; 4] = *b"NPK1";

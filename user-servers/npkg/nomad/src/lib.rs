@@ -23,6 +23,7 @@ pub mod pkg_client;
 #[cfg(target_os = "nomad")]
 pub mod program;
 pub mod real;
+pub mod repos;
 
 #[cfg(test)]
 mod host_tests;

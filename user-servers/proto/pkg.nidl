@@ -1,6 +1,12 @@
 /// SRV.Pkg: the packages under `/apps` (programs, libraries, widgets, datatypes
 /// and themes). The system itself is updated by other means.
 ///
+/// It keeps the list of repositories too, but gets nothing from them: a client
+/// downloads an index or an archive and hands the file over. A repository is a
+/// key: what is signed with the key it was added with, and is no older than
+/// what was here, is its index. That says nothing about the packages, which
+/// carry signatures of their own, by keys this system trusts.
+///
 /// Its clients are the `npkg` command and any number of stores at a time: who
 /// asks for nothing but reading never waits for an installation, and what takes
 /// long is a job with a number, a state and an end.
@@ -24,7 +30,7 @@
 /// **Jobs.** They run one at a time, those that change something first. A job
 /// that changes something outlives its client, one that only reads does not.
 /// JOB_STATUS is the truth about a job; a word of WATCH may be lost.
-protocol pkg version 2;
+protocol pkg version 3;
 prefix PKG;
 out rust "abi/pkgabi/src/proto.rs";
 out c "include/nomad/proto/pkg.h";
@@ -51,6 +57,8 @@ const EVENT_REVOKED: u64 = 5;
 const EVENT_JOB: u64 = 6;
 /// The packages are there (or cannot be read: ask and see).
 const EVENT_STORE: u64 = 7;
+/// A repository came, went, or has a new index. The detail: how many there are.
+const EVENT_SOURCES: u64 = 8;
 
 /// JobInfo.kind.
 const KIND_TXN: u64 = 1;
@@ -61,6 +69,8 @@ const KIND_TEST: u64 = 4;
 const KIND_VERIFY: u64 = 5;
 const KIND_AUDIT: u64 = 6;
 const KIND_INSPECT: u64 = 7;
+/// SOURCE_SET and SOURCE_REMOVE.
+const KIND_SOURCE: u64 = 8;
 
 /// JobInfo.state. From DONE on it is final.
 const STATE_QUEUED: u64 = 1;
@@ -137,6 +147,7 @@ struct JobInfo size 80 {
     @56 status: u64;
     /// TXN, ROLLBACK: the new generation (0: libraries only). GC: the packages
     /// deleted. VERIFY, AUDIT: what is wrong. INSPECT: 1 for a DEV signature.
+    /// SOURCE: how many repositories there are.
     @64 value: u64;
     /// JOB_MINE.
     @72 flags: u64;
@@ -231,6 +242,21 @@ op ATTACH_FS = 14 {
     request { cap0 fs: cap; }
 }
 
+/// The repositories: `key TAB edition TAB made (s since 1970) TAB seen (ns since
+/// 1601) TAB packages TAB url TAB name TAB about LF`.
+op SOURCES = 15 {
+    request { b at: u64; cap0 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// The index of the repository with this key (hexadecimal), as it is written
+/// in npkg/format/src/index.rs, without the signature: the server has checked
+/// it.
+op INDEX = 16 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
 /// What to start: the query is `<app>` (its first executable) or `<app>/<exe>`,
 /// the answer `store_id LF bin_path LF lib_dir`, the last empty for a program
 /// without libraries of its own. A revoked signer is refused here.
@@ -275,6 +301,20 @@ op ROLLBACK = 37 {
 /// A job: deletes what none of the last generations uses.
 op GC = 38 {
     request { a keep_generations: u64; }
+    reply { r0 job: u64; }
+}
+
+/// A job: takes a downloaded index, a file handle as in TXN_ADD. The query is
+/// `url LF key`: where it came from and whose it must be. A key that is not
+/// known yet adds the repository, so the user should have seen it.
+op SOURCE_SET = 39 {
+    request { a file_handle: u64; cap0 query: frame<QueryFrame>; }
+    reply { r0 job: u64; }
+}
+
+/// A job: forgets the repository with this key. Its packages stay.
+op SOURCE_REMOVE = 40 {
+    request { cap0 key: frame<QueryFrame>; }
     reply { r0 job: u64; }
 }
 
