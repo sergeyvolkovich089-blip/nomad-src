@@ -23,8 +23,9 @@ PLACE = OUT / "llvm"
 SOURCE = PLACE / "src"
 SDK = COMMON / "sdk"
 TRIPLE = "x86_64-unknown-none-elf"
-# The most a compiler may take, MiB: half of what its launcher has, at most.
-MEMORY = 2048
+# The most a compiler and all it starts may hold, MiB: cargo has several
+# rustc under it, clang itself and the linker. Unused, it costs nothing.
+MEMORY = 32768
 # Of the archive's src/llvm-project; tests and what nobody builds stay there.
 PARTS = ("llvm", "clang", "lld", "cmake", "third-party", "libunwind/include", "libc")
 WITHOUT = ("llvm/test", "llvm/unittests", "clang/test", "clang/unittests", "lld/test", "libc/test")
@@ -117,18 +118,21 @@ def outdated(*programs, objects=()):
 
 
 # What the SDK's programs are made of; the rest of its lib/ is for a port.
-LIBRARIES = ("crt1.o", "libc++.a", "libc.a", "libmalloc.a", "libnomad.a", "libpad.a")
-HEADERS = ("c++/include", "c++/platform", "include")
+LIBRARIES = ("crt1.o", "libc++.a", "libc.a", "libmalloc.a", "libnomad.a", "libpad.a", "libposix.a")
+HEADERS = ("c++/include", "c++/platform", "include", "posix/include")
+# What Unix's makefiles name and libposix has already.
+EMPTY = ("libm.a", "libpthread.a", "libdl.a", "librt.a", "libutil.a", "libcrypt.a")
 # The words of `nomad-clang` that clang decides itself: by the file's name,
 # by its own triple, by its own headers.
 OWN_WORDS = {"-c", "-x", "c++", "-nostdinc", f"--target={TRIPLE}"}
 
 
-def options_file(zig):
+def options_file(zig, language="--cxx"):
     """clang.cfg: `nomad-clang`'s command lines, for a system without it.
-    One file for C and C++: libc++'s headers step aside for C."""
+    One file for C and C++: libc++'s headers step aside for C. With
+    `--posix`, posix.cfg: Unix's programs, C only."""
     def words(kind):
-        done = subprocess.run([SDK / "bin/nomad-clang", "--print", kind, "--cxx", "--"], capture_output=True, text=True,
+        done = subprocess.run([SDK / "bin/nomad-clang", "--print", kind, language, "--"], capture_output=True, text=True,
                               env=clean_env(ZIG=zig, NOMAD_SDK=SDK))
         if done.returncode:
             raise BuildError(f"nomad-clang --print {kind}: {done.stderr.strip()}")
@@ -165,12 +169,18 @@ def stage(zig):
         manifest.parent.mkdir(parents=True)
         run(bundle, "manifest", manifest, name, "--grant", "fs", "--memory", MEMORY)
     (out / "bin/clang.cfg").write_text(options_file(zig))
+    (out / "bin/posix.cfg").write_text(options_file(zig, "--posix") + "-L<CFGDIR>/../posix/lib\n")
+    for part in ("bin", "share"):
+        shutil.copytree(HERE / "system" / part, out / part, dirs_exist_ok=True)
     for name in HEADERS:
         shutil.copytree(SDK / name, out / name)
     resources = next((built / "lib/clang").iterdir())
     shutil.copytree(resources / "include", out / "lib/clang" / resources.name / "include")
     for name in LIBRARIES:
         shutil.copy2(SDK / "lib" / name, out / "lib" / name)
+    (out / "posix/lib").mkdir()
+    for name in EMPTY:
+        (out / "posix/lib" / name).write_bytes(b"!<arch>\n")
 
 
 def main():

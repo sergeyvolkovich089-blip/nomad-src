@@ -152,7 +152,6 @@ def stage(programs):
     shutil.copytree(LLVM / "stage", out, copy_function=os.link)
     for name, file in programs.items():
         run(bundle, "trim", file, out / "bin" / name)
-        # cargo's memory too: a rustc gets half of what its cargo has left.
         manifest = out / "bin/.forks" / name / "nomad.manifest"
         manifest.parent.mkdir(parents=True)
         run(bundle, "manifest", manifest, name, "--grant", "fs", "--memory", MEMORY)

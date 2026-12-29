@@ -68,13 +68,23 @@ compiled std in `lib/rustlib`:
 * An incremental build takes `File::lock`: a lock of one open handle in srv-fs
   (`FS_LOCK_OWNER_HANDLE`).
 
+## The folder on a user's system
+
+`out/rustc/stage` is copied to `~/sdk` (`cpt /usb.N/sdk ~/sdk`): the shell and
+the agent look there. The manifests travel as they are, in `.forks`.
+
+* `cc` is clang for a Unix program in C (`bin/posix.cfg`: libposix and its
+  headers), `clang++` for one of Nomad's own in C++. Both are scripts of `sh`
+  (the port `busybox`) and write the manifest of what they link.
+* `clang` alone writes none: `nomad-bundle manifest NAME.mf NAME --grant fs`.
+
 ## What they need from the system
 
-An image of over 100 MiB and more than 64 MiB of memory. Their manifests say
-`memory="2048"` (MiB, the most a program may get; srv-exec gives half of what
-the launcher has left at the very most), and so does the shell's.
+An image of over 100 MiB and more than 64 MiB of memory. `memory="32768"` in
+their manifests (MiB) is a ceiling for the program and all it starts, not a
+share put aside: cargo's rustc, their linkers and the driver's own second half
+draw on the same free pages.
 
 ## Not there yet
 
-`clang++` as a name, `nomad-bundle` for the manifests, procedural macros,
-cargo's registry.
+Procedural macros, cargo's registry, Unix programs in C++.
