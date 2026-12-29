@@ -56,8 +56,12 @@ fn sector(whole: &Slice) -> u64 {
     u64::from(whole.sector_size())
 }
 
-pub(crate) fn read_table(whole: &Slice) -> Option<Table> {
-    hadris_part::sync::read(&mut Ahead::new(whole.clone())).ok()
+/// The partition table of a disk, and whether all that was asked of the disk
+/// could be read: without that, no table does not mean an empty disk.
+pub(crate) fn read_table(whole: &Slice) -> (Option<Table>, bool) {
+    let mut ahead = Ahead::new(whole.clone());
+    let table = hadris_part::sync::read(&mut ahead).ok();
+    (table, !ahead.failed)
 }
 
 fn disk_guid(table: Option<&Table>) -> Option<[u8; 16]> {
@@ -181,6 +185,9 @@ fn write_table(whole: &Slice, flags: u64, plan: &Plan) -> Result<(), u64> {
     Ok(())
 }
 
+/// So many times a disk that cannot be read is asked for its table.
+const MISREADS: u8 = 3;
+
 /// What a disk says of itself: its table and what its partitions hold. An
 /// installer's window asks for the disks every other second, and reading both
 /// ends of a rotating disk and every partition anew would keep it, and all
@@ -191,20 +198,23 @@ pub(crate) struct Listing {
     table: Option<Table>,
     /// By the first sector of a partition; 0: of a disk without a table.
     contents: Vec<(u64, u64)>,
+    /// The table is what the disk holds. If not, nothing is offered there.
+    sound: bool,
 }
 
 impl Listing {
     fn read(whole: &Slice) -> Self {
-        let table = read_table(whole);
+        let (table, sound) = read_table(whole);
         let contents = match &table {
             // The disk of a table holds partitions, not a file system.
             Some(table) => table
                 .partitions()
                 .filter_map(|p| Some((p.start(), content(&whole.sub(p.start(), p.len())?))))
                 .collect(),
+            None if !sound => Vec::new(),
             None => [(0, content(whole))].into(),
         };
-        Self { table, contents }
+        Self { table, contents, sound }
     }
 
     fn content(&self, start: u64) -> u64 {
@@ -256,11 +266,23 @@ impl Medium {
     /// The disk is about to change: what was read of it no longer counts.
     pub(crate) fn changed(&mut self) {
         self.listing = None;
+        self.misread = 0;
     }
 
-    fn listing(&mut self) -> &Listing {
-        let whole = &self.whole;
-        self.listing.get_or_insert_with(|| Listing::read(whole))
+    /// What the disk holds. A disk that cannot be read is asked again, but not
+    /// for ever: a bad sector costs seconds each time.
+    fn listing(&mut self) -> Listing {
+        self.listing.take().unwrap_or_else(|| {
+            let listing = Listing::read(&self.whole);
+            self.misread += u8::from(!listing.sound);
+            listing
+        })
+    }
+
+    fn keep(&mut self, listing: Listing) {
+        if listing.sound || self.misread >= MISREADS {
+            self.listing = Some(listing);
+        }
     }
 
     /// The rows of one disk.
@@ -282,7 +304,8 @@ impl Medium {
         let mut parts = Vec::new();
         let mut flags = 0;
         for (bit, on) in [
-            (fs::FS_DISK_READ_ONLY, self.media_ro),
+            (fs::FS_DISK_READ_ONLY, self.media_ro || !listing.sound),
+            (fs::FS_DISK_UNREAD, !listing.sound),
             (fs::FS_DISK_BUILT_IN, self.protected),
             (fs::FS_DISK_IN_USE, in_use),
             (fs::FS_DISK_TABLE, table.is_some()),
@@ -398,9 +421,9 @@ impl Media {
         let started_from = self.started_from;
         let mut rows = Vec::new();
         for (&id, medium) in &mut self.entries {
-            medium.listing();
-            let Some(listing) = &medium.listing else { continue };
-            rows.extend(medium.rows(listing, id, Self::in_use(started_from, vfs, id, medium, listing.table.as_ref())));
+            let listing = medium.listing();
+            rows.extend(medium.rows(&listing, id, Self::in_use(started_from, vfs, id, medium, listing.table.as_ref())));
+            medium.keep(listing);
         }
         let from = usize::try_from(cursor).unwrap_or(usize::MAX).min(rows.len());
         let to = from.saturating_add(room).min(rows.len());
@@ -416,8 +439,8 @@ impl Media {
         }
         let medium = self.entries.get(&id).ok_or(fs::FS_E_NOT_FOUND)?;
         // As the disk is now, not as it was listed.
-        let table = read_table(&medium.whole);
-        if medium.media_ro || Self::in_use(self.started_from, vfs, id, medium, table.as_ref()) {
+        let (table, sound) = read_table(&medium.whole);
+        if medium.media_ro || !sound || Self::in_use(self.started_from, vfs, id, medium, table.as_ref()) {
             return Err(fs::FS_E_READ_ONLY);
         }
         // Two root volumes with one GUID, and the system takes the first.
@@ -443,6 +466,13 @@ impl Media {
                 Err(status)
             }
         }
+    }
+
+    /// The volumes an installation on disk `id` unmounts first: there, and
+    /// where an installer that ended left its own.
+    pub fn in_the_way(&self, id: u64) -> Vec<usize> {
+        let claimed = self.entries.iter().filter(|&(&at, m)| at == id || m.claim.is_some());
+        claimed.flat_map(|(&at, _)| self.backends(at)).collect()
     }
 
     /// Ends the installation `badge` began on disk `id`.

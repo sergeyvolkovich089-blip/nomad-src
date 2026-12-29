@@ -75,13 +75,16 @@ pub const FS_DISK_FREE: u64 = 2;
 /// system's own (its root volume, the medium it was started from), no place
 /// for another. DISK_TABLE: there is a partition table. DISK_DIVIDES: a
 /// sound GPT, so a place inside it can be had; other disks are taken whole.
-/// DISK_MOUNTED: a partition whose volume is mounted.
+/// DISK_MOUNTED: a partition whose volume is mounted. DISK_UNREAD: the
+/// partition table could not be read, which is not the same as none: such a
+/// disk is DISK_READ_ONLY too, and nothing is said of what it holds.
 pub const FS_DISK_READ_ONLY: u64 = 1;
 pub const FS_DISK_BUILT_IN: u64 = 2;
 pub const FS_DISK_IN_USE: u64 = 4;
 pub const FS_DISK_TABLE: u64 = 8;
 pub const FS_DISK_DIVIDES: u64 = 16;
 pub const FS_DISK_MOUNTED: u64 = 32;
+pub const FS_DISK_UNREAD: u64 = 64;
 /// DiskRow.content: what the start of a partition says it holds; 0 when
 /// nothing is recognized. HLFS and the FAT family use the FORMAT words.
 pub const FS_CONTENT_NTFS: u64 = 0x5346_544e; // tag("NTFS")

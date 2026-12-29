@@ -338,7 +338,9 @@ void InstallerView::choice(Drawing &d) const {
     const bool marked = on && disks.places[*on].disk == i;
     d.map(i, marked ? &disks.places[*on] : nullptr, false);
     if (here.empty()) {
-      d.soft((disk.flags & NM_FS_DISK_READ_ONLY) != 0 ? "It cannot be written to." : "It is too small.");
+      d.soft((disk.flags & NM_FS_DISK_UNREAD) != 0      ? "It could not be read, so nothing is offered on it."
+             : (disk.flags & NM_FS_DISK_READ_ONLY) != 0 ? "It cannot be written to."
+                                                        : "It is too small.");
     } else {
       if ((disk.flags & NM_FS_DISK_TABLE) != 0 && (disk.flags & NM_FS_DISK_DIVIDES) == 0) {
         d.soft("Its partition table is of the old kind or damaged, so a place beside the others cannot be made.");

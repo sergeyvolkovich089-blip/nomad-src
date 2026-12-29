@@ -851,10 +851,18 @@ impl<K: KernelSeam> FsServer<K> {
             }
             fs::FS_OP_INSTALL => {
                 let place = self.frame_record(frame, fs::InstallFrame::decode)?;
+                // An installer whose window was closed may have left a piece
+                // of a copy on the disk's worker.
+                for backend in self.media.in_the_way(id) {
+                    self.quiesce(backend);
+                }
                 let (boot, root) = self.media.install(&mut self.vfs, inv.brand, id, req.offset, &place, now_ms)?;
                 (boot.into(), root.into())
             }
             _ => {
+                for backend in self.media.backends(id) {
+                    self.quiesce(backend);
+                }
                 self.media.installed(&mut self.vfs, inv.brand, id)?;
                 (0, 0)
             }

@@ -44,6 +44,8 @@ struct Model {
     trips: usize,
     /// The power goes after so many writes.
     power: Option<usize>,
+    /// Bytes that cannot be read, and how many times more.
+    bad: Option<(Range<u64>, usize)>,
 }
 
 #[derive(Clone)]
@@ -127,7 +129,14 @@ impl Sectors for Sata {
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
         let mut model = self.0.lock().unwrap();
         model.trips += 1;
-        model.load(lba * u64::from(model.sector), buf);
+        let at = lba * u64::from(model.sector);
+        if let Some((bad, times)) = &mut model.bad
+            && *times > 0 && at < bad.end && bad.start < at + buf.len() as u64
+        {
+            *times -= 1;
+            return Err(DiskError::Io);
+        }
+        model.load(at, buf);
         Ok(())
     }
     fn max_transfer(&self) -> usize {
@@ -575,6 +584,82 @@ fn the_next_installer_takes_over() {
     assert!(srv.vfs.open(USER, &alloc::format!("/sata.{root}/still-mine")).is_err(), "a new volume");
     installed(&mut srv, INSTALLER + 5).unwrap();
     assert_eq!(disks(&mut srv).iter().filter(|r| u64::from(r.kind) == fs::FS_DISK_PART).count(), PARTS.len() + 2);
+}
+
+/// A window closed in the middle of a copy: the next installation waits for
+/// the piece on the worker, and nothing of it lands in the new volume.
+#[test]
+fn a_copy_left_behind_ends_before_the_disk_changes_hands() {
+    let disk = theirs(512);
+    let mut srv = world(&disk, 0);
+    let lanes = crate::lanes::QueueLanes::default();
+    srv.set_lanes(lanes.boxed());
+    let (_, root) = install(&mut srv, INSTALLER, 0, &place(GAP, &[], 0x60)).unwrap();
+    let dir = srv.vfs.open(USER, "/").unwrap().0;
+    let from = srv.vfs.create(USER, dir, "system", Kind::File.as_byte().into(), 1).unwrap().0;
+    srv.vfs.write(USER, from, 0, &[0x5a; 300_000], 1).unwrap();
+    let dir = srv.vfs.open(USER, &alloc::format!("/sata.{root}")).unwrap().0;
+    let to = srv.vfs.create(USER, dir, "system", Kind::File.as_byte().into(), 1).unwrap().0;
+    let copy = [fs::FS_OP_COPY, 1, fs::copy_arg(from, to).unwrap(), 0];
+    let token = nomad::server::ReplyToken::for_test(USER, 1);
+    let reply = nomad::server::Handler::request_token(&mut srv, token, USER, copy, [VOID_CAP; 4]);
+    assert!(matches!(reply, nomad::server::Reply::Deferred));
+    nomad::server::Handler::disconnected(&mut srv, USER);
+    assert_eq!((lanes.queued(), srv.pending_jobs()), (1, 1), "the copy is under way");
+
+    let mut frame = place(GAP, &[], 0x40);
+    frame.count = 2;
+    frame.replaced[0] = ReplacedPart { guid: [0x60; 16], start: GAP.start, bytes: 64 * MIB };
+    frame.replaced[1] = ReplacedPart { guid: [0x61; 16], start: GAP.start + 64 * MIB, bytes: 436 * MIB };
+    let (_, root) = install(&mut srv, INSTALLER + 5, 0, &frame).unwrap();
+    assert_eq!((lanes.queued(), srv.pending_jobs()), (0, 0));
+    let writes = disk.0.lock().unwrap().writes;
+    lanes.run_all();
+    assert_eq!(disk.0.lock().unwrap().writes, writes);
+    srv.vfs.register_session(USER, "u", R_ALL);
+    save(&mut srv, &alloc::format!("/sata.{root}"), "whole").unwrap();
+    installed(&mut srv, INSTALLER + 5).unwrap();
+}
+
+/// A table that cannot be read is not an empty disk.
+#[test]
+fn a_disk_that_cannot_be_read_is_not_offered() {
+    let whole = || InstallFrame { disk: [0; 16], new_disk: [0x77; 16], ..place(0..DISK, &[], 0x60) };
+    let fail = |disk: &Sata, bad: Range<u64>, times| disk.0.lock().unwrap().bad = Some((bad, times));
+    let flags = |srv: &mut Srv| {
+        let rows = disks(srv);
+        (u64::from(rows[0].flags) & (fs::FS_DISK_UNREAD | fs::FS_DISK_READ_ONLY | fs::FS_DISK_TABLE | fs::FS_DISK_DIVIDES), rows.len())
+    };
+    let unread = fs::FS_DISK_UNREAD | fs::FS_DISK_READ_ONLY;
+    let good = fs::FS_DISK_TABLE | fs::FS_DISK_DIVIDES;
+    // Sector 0, once: both the run and the sector alone.
+    let disk = theirs(512);
+    let mut srv = world(&disk, 0);
+    fail(&disk, 0..512, 2);
+    assert_eq!(flags(&mut srv), (unread, 1));
+    assert_eq!(flags(&mut srv).0, good, "asked again");
+    // The same at the installation: nothing is written.
+    let writes = disk.0.lock().unwrap().writes;
+    fail(&disk, 0..512, 2);
+    assert_eq!(install(&mut srv, INSTALLER, fs::FS_INSTALL_WHOLE, &whole()), Err(fs::FS_E_READ_ONLY));
+    // One copy of the GPT is not enough to change the table by.
+    fail(&disk, 512..1024, 2);
+    assert_eq!(install(&mut srv, INSTALLER, 0, &place(GAP, &[], 0x60)), Err(fs::FS_E_READ_ONLY));
+    assert_eq!(disk.0.lock().unwrap().writes, writes);
+
+    // A sector beside the table is nobody's concern.
+    let mut srv = world(&disk, 0);
+    fail(&disk, 20 * 1024..20 * 1024 + 512, usize::MAX);
+    assert_eq!(flags(&mut srv).0, good);
+    // One that stays bad is not asked for ever.
+    let mut srv = world(&disk, 0);
+    fail(&disk, 0..512, usize::MAX);
+    for _ in 0..3 {
+        assert_eq!(flags(&mut srv).0, unread);
+    }
+    disk.0.lock().unwrap().trips = 0;
+    assert_eq!(flags(&mut srv).0, unread);
+    assert_eq!(disk.0.lock().unwrap().trips, 0);
 }
 
 /// Whenever the power goes, the others' partitions are still in the table.

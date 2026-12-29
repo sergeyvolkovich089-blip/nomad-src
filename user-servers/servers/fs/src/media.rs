@@ -90,6 +90,8 @@ pub(crate) struct Medium {
     pub(crate) claim: Option<Claim>,
     /// For the installer's plane; `None`: to be read.
     pub(crate) listing: Option<Listing>,
+    /// How many times in a row it could not be read.
+    pub(crate) misread: u8,
 }
 
 #[derive(Default)]
@@ -184,7 +186,8 @@ fn layout(whole: &Slice) -> Vec<(u32, Option<[u8; 16]>, Slice, Option<Backing>)>
     if let Some(backend) = open_hlfs(whole) {
         return vec![(0, None, whole.clone(), Some(backend))];
     }
-    let table = crate::install::read_table(whole);
+    // Of a table with an unreadable copy the other one is enough to mount.
+    let (table, _) = crate::install::read_table(whole);
     let gpt = table.as_ref().is_some_and(|disk| !matches!(disk.table(), PartitionTable::Mbr(_)));
     if !gpt && let Some(backend) = open_fat(whole) {
         return vec![(0, None, whole.clone(), Some(backend))];
@@ -422,6 +425,7 @@ impl Media {
             volumes: Vec::new(),
             claim: None,
             listing: None,
+            misread: 0,
         };
         let status = medium.rescan(vfs).map(|()| medium.volumes.iter().find_map(|v| v.backend).unwrap_or(0));
         self.entries.insert(id, medium);

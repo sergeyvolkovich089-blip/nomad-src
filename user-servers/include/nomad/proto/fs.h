@@ -101,7 +101,9 @@ extern "C" {
  * system's own (its root volume, the medium it was started from), no place
  * for another. DISK_TABLE: there is a partition table. DISK_DIVIDES: a
  * sound GPT, so a place inside it can be had; other disks are taken whole.
- * DISK_MOUNTED: a partition whose volume is mounted.
+ * DISK_MOUNTED: a partition whose volume is mounted. DISK_UNREAD: the
+ * partition table could not be read, which is not the same as none: such a
+ * disk is DISK_READ_ONLY too, and nothing is said of what it holds.
  */
 #define NM_FS_DISK_READ_ONLY UINT64_C(0x1)
 #define NM_FS_DISK_BUILT_IN UINT64_C(0x2)
@@ -109,6 +111,7 @@ extern "C" {
 #define NM_FS_DISK_TABLE UINT64_C(0x8)
 #define NM_FS_DISK_DIVIDES UINT64_C(0x10)
 #define NM_FS_DISK_MOUNTED UINT64_C(0x20)
+#define NM_FS_DISK_UNREAD UINT64_C(0x40)
 /*
  * DiskRow.content: what the start of a partition says it holds; 0 when
  * nothing is recognized. HLFS and the FAT family use the FORMAT words.

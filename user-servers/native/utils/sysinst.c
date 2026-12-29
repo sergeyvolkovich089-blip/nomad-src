@@ -50,6 +50,7 @@ static void list(struct pad *out, unsigned count, unsigned n) {
         nm_install_size(size, sizeof size, disk->bytes);
         pad_text(out, PAD_STRONG, "%.*s  %s%s", (int)sizeof disk->name, (const char *)disk->name, size,
                  disk->flags & NM_FS_DISK_IN_USE      ? "  (this system runs from it)"
+                 : disk->flags & NM_FS_DISK_UNREAD    ? "  (could not be read)"
                  : disk->flags & NM_FS_DISK_READ_ONLY ? "  (read-only)"
                                                       : "");
         for (; at < n && places[at].disk == i; at++)

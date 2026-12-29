@@ -429,13 +429,17 @@ pub(crate) struct Ahead {
     slice: Slice,
     at: u64,
     run: Vec<u8>,
+    /// The run that cannot be had whole: its sectors are read one by one.
+    broken: Option<u64>,
+    /// Something asked for could not be read.
+    pub(crate) failed: bool,
 }
 
 impl Ahead {
     const RUN: usize = 32 * 1024;
 
     pub(crate) fn new(slice: Slice) -> Self {
-        Self { slice, at: 0, run: Vec::new() }
+        Self { slice, at: 0, run: Vec::new(), broken: None, failed: false }
     }
 }
 
@@ -469,12 +473,19 @@ impl hadris_storage::sync::BlockDevice for Ahead {
             let per = (Self::RUN / sector) as u64;
             let at = first / per * per;
             let len = per.min(self.slice.sectors().saturating_sub(at));
-            if first + count > at + len {
-                return self.slice.read_sectors(first, buf).map_err(hadris_error);
+            let mut run = Vec::new();
+            if first + count <= at + len && self.broken != Some(at) {
+                run.resize(len as usize * sector, 0);
+                if self.slice.read_sectors(at, &mut run).is_err() {
+                    self.broken = Some(at);
+                    run.clear();
+                }
             }
-            self.run.clear();
-            let mut run = vec![0; len as usize * sector];
-            self.slice.read_sectors(at, &mut run).map_err(hadris_error)?;
+            if run.is_empty() {
+                let read = self.slice.read_sectors(first, buf);
+                self.failed |= read.is_err();
+                return read.map_err(hadris_error);
+            }
             (self.at, self.run) = (at, run);
         }
         let run = held(self).ok_or_else(|| hadris_error(DiskError::Bounds))?;
