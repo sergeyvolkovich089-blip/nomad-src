@@ -4,7 +4,8 @@
 //! overruns).
 //!
 //! The `auth.*` namespace: `auth.mode` (the closed dictionary —
-//! `auto` is the BETA shape, `logon` the interactive one) and the
+//! `auto` is the BETA shape, `logon` the interactive one, `setup` the
+//! interactive one of a system without accounts) and the
 //! users' records `auth.user.<i>.name` / `.uid` / `.gid` / `.rights` /
 //! `.cred` for `i` in `0..USERS_MAX`. **There is no admin role**: the
 //! machine has users with defined access, and the access *is* the
@@ -22,7 +23,7 @@ use boot_protocol::vars::VarWindow;
 use boot_protocol::VarError;
 use authabi::{
     DEFAULT_USER_GID, DEFAULT_USER_NAME, DEFAULT_USER_UID, USERS_MAX, VAR_USERS, Mode,
-    AUTH_RIGHTS_ALL, VAR_MODE, AUTHR_PORT_DEFAULT, HOSTKEY_BYTES, HOSTKEY_HEX_LEN, Source,
+    AUTH_RIGHTS_ALL, MODE_SETUP, VAR_MODE, AUTHR_PORT_DEFAULT, HOSTKEY_BYTES, HOSTKEY_HEX_LEN, Source,
     VAR_AUTHR_IP, VAR_AUTHR_PORT, VAR_HOSTKEY, VAR_KDC_IP, VAR_REALM, VAR_SOURCE,
     PQEK_BYTES, PQEK_HEX_LEN, PQSEED_BYTES, PQSEED_HEX_LEN, VAR_PQEK, VAR_PQSEED,
 };
@@ -52,15 +53,14 @@ pub struct UserSpec<'a> {
 pub struct AuthVars<'a> {
     /// The logon policy (the closed dictionary's world).
     pub mode: Mode,
-    /// The users' records (at least one — the walk's default fills
-    /// index 0 when no facts name any).
+    /// The users' records: none in the `setup` world, else at least
+    /// one (the walk's default fills index 0 when no facts name any).
     pub users: [Option<UserSpec<'a>>; USERS_MAX],
     pub users_count: usize,
 }
 
 impl<'a> AuthVars<'a> {
-    /// The records as the store constructor's slice (at least one —
-    /// the walk's default guarantees it).
+    /// The records as the store constructor's slice.
     pub fn specs(&self) -> [Option<&UserSpec<'a>>; USERS_MAX] {
         let mut out: [Option<&UserSpec<'a>>; USERS_MAX] = [None; USERS_MAX];
         for (at, spec) in self.users.iter().take(self.users_count).enumerate() {
@@ -141,17 +141,23 @@ fn user_at<'a>(
 /// The facts lookup: the mode and the users' records, as one
 /// validated set. Missing `auth.mode` defaults to `auto` (the BETA
 /// shape is the shipped behavior); an unknown mode name is a refusal.
-/// The users' walk stops at the first absent name and always yields
-/// at least one record (the default fills index 0).
+/// The users' walk stops at the first absent name and yields at least
+/// one record (the default fills index 0), but for `setup`: there the
+/// first account is made at the screen, and a named one is a refusal.
 pub fn auth_vars<'a>(window: &'a VarWindow<'a>) -> Result<AuthVars<'a>, VarError> {
-    let mode = match window.str_var(boot_protocol::var_id(VAR_MODE)) {
-        // Absent: the BETA default.
-        Err(VarError::NotFound) => Mode::Auto,
+    let word = match window.str_var(boot_protocol::var_id(VAR_MODE)) {
+        Err(VarError::NotFound) => None,
         Err(e) => return Err(e),
+        Ok(name) => Some(name),
+    };
+    let mode = match word {
+        // Absent: the BETA default.
+        None => Mode::Auto,
         // The closed dictionary: an unknown world is a refusal (the
         // timer's `timer.backend` discipline).
-        Ok(name) => Mode::from_name(name).ok_or(VarError::NotFound)?,
+        Some(name) => Mode::from_name(name).ok_or(VarError::NotFound)?,
     };
+    let setup = word == Some(MODE_SETUP);
     let mut users: [Option<UserSpec<'a>>; USERS_MAX] = [None; USERS_MAX];
     let mut count = 0usize;
     for index in 0..USERS_MAX {
@@ -163,7 +169,10 @@ pub fn auth_vars<'a>(window: &'a VarWindow<'a>) -> Result<AuthVars<'a>, VarError
             }
         }
     }
-    if count == 0 {
+    if setup && count != 0 {
+        return Err(VarError::NotFound);
+    }
+    if count == 0 && !setup {
         // No facts name any user: the documented default record.
         users[0] = Some(UserSpec {
             name: DEFAULT_USER_NAME,
@@ -331,6 +340,22 @@ mod tests {
         let facts = auth_vars(&w).unwrap();
         assert_eq!(facts.users_count, 1, "the default record, not user 1");
         assert_eq!(facts.users[0].as_ref().unwrap().name, authabi::DEFAULT_USER_NAME);
+    }
+
+    #[test]
+    fn setup_names_nobody() {
+        let word = (boot_protocol::var_id(VAR_MODE), boot_protocol::VAR_KIND_STRING, None, Some("setup"));
+        let window = window_of(&[word]);
+        let w = VarWindow::open(&window).unwrap();
+        let facts = auth_vars(&w).unwrap();
+        assert_eq!((facts.mode, facts.users_count), (Mode::Logon, 0));
+        assert_eq!(facts.users[0], None, "no default owner without a password");
+        // An account in the facts would be there before the owner.
+        let window = window_of(&[
+            word,
+            (user_fact_id(0, "name"), boot_protocol::VAR_KIND_STRING, None, Some("sergey")),
+        ]);
+        assert!(auth_vars(&VarWindow::open(&window).unwrap()).is_err());
     }
 
     #[test]
@@ -841,7 +866,7 @@ pub const CONFIG_WINDOW: u64 = 0x0000_0002_1000_0000;
 pub fn store_from_config(
     tranche: &nomad::tranche::Tranche<'_>,
     as_cap: nomad::cap::CapHandle,
-) -> Result<(Mode, authcore::FixedStore, alloc::vec::Vec<crate::userdb::Seed>), FactsError> {
+) -> Result<(Mode, Option<authcore::FixedStore>, alloc::vec::Vec<crate::userdb::Seed>), FactsError> {
     use nomad::cap::{CapKind, Rights};
     use nomad::SysResult;
 
@@ -897,10 +922,11 @@ pub fn store_from_config(
         recs_len += 1;
     }
     // The store copies the borrowed specs; a past-budget shape is the
-    // window's own refusal (the reader's walk always yields at least
-    // one record — the default fills index 0).
-    let store = authcore::FixedStore::new(&recs[..recs_len], 0)
-        .map_err(|_| FactsError::Window)?;
+    // window's own refusal. No record (`setup`): no store of the facts.
+    let store = match recs_len {
+        0 => None,
+        n => Some(authcore::FixedStore::new(&recs[..n], 0).map_err(|_| FactsError::Window)?),
+    };
     // The window goes away; the store stays.
     let _ = nomad::mem::mem_unmap_kind(
         as_cap,

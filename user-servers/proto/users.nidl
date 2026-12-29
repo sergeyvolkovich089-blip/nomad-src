@@ -72,6 +72,10 @@ const FLAG_MUST_CHANGE: u64 = 2;
 /// The account is locked out after failed proofs (read-only: the
 /// server sets and clears it).
 const FLAG_LOCKED_OUT: u64 = 4;
+/// The account has no password (read-only): only the boot facts make one,
+/// for a system that lives in memory. An empty password opens it at the
+/// login program's screen.
+const FLAG_NO_PASSWORD: u64 = 8;
 
 /// USER_UPDATE's field mask.
 const FIELD_DISPLAY: u64 = 1;
@@ -250,6 +254,8 @@ struct LogRecord size 64 {
 
 /// One user's public record, by cursor (0 first). Fills the frame;
 /// the reply's `next` is the cursor of the next user, 0 at the end.
+/// E_NO_USER at 0: there is no account yet (USER_ADD makes the owner);
+/// E_NO_STORE: the store is not open and the facts name nobody.
 op USER_LIST = 32 {
     request {
         a cursor: u64;
@@ -262,6 +268,11 @@ op USER_LIST = 32 {
 }
 
 /// Create an account (RIGHT_USERS).
+///
+/// The first account of a system whose facts say `auth.mode setup` has no
+/// administrator to prove: while the store is empty, the login program sends
+/// `name` and `password` with no actor, and the server makes the machine's
+/// owner of them.
 op USER_ADD = 33 {
     request {
         cap0 edit: frame<UserEdit>;

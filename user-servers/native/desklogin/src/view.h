@@ -11,6 +11,7 @@
 
 enum dl_page {
     DL_LOGIN,    /* the form: name and password, or a new password */
+    DL_SETUP,    /* a system without accounts: its owner's name and password */
     DL_MENU,     /* Ctrl+Alt+Delete over a running session */
     DL_LOCKED,   /* the password of the session's user */
     DL_PASSWORD, /* the user changes the password */
@@ -18,7 +19,7 @@ enum dl_page {
     DL_WAIT,     /* one line: something is going on */
 };
 
-enum dl_choice { DL_RETURN, DL_LOCK, DL_CHANGE, DL_LOGOFF, DL_CHOICES };
+enum dl_choice { DL_RETURN, DL_LOCK, DL_CHANGE, DL_LOGOFF, DL_RESTART, DL_OFF, DL_CHOICES };
 
 struct dl_view {
     enum dl_page page;

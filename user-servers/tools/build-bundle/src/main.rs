@@ -183,7 +183,19 @@ fn collect_facts(args: &[&str]) -> Result<Vec<Fact>, String> {
             text => facts.extend(parse_facts(&read_text(text)?).map_err(|e| format!("{text}: {e}"))?),
         }
     }
+    agreeing(&facts)?;
     Ok(facts)
+}
+
+/// A profile adds its facts to those of the one it inherits from, and a
+/// reader takes the first of a name: two values are somebody's mistake.
+fn agreeing(facts: &[Fact]) -> Result<(), String> {
+    for (i, fact) in facts.iter().enumerate() {
+        if facts[..i].iter().any(|f| name_of(f) == name_of(fact) && f != fact) {
+            return Err(format!("{} has two values", name_of(fact)));
+        }
+    }
+    Ok(())
 }
 
 /// The driver signing key: 32 bytes in hex (`sign/driver.key`, kept
@@ -401,6 +413,7 @@ fn trim_elf(raw: &[u8]) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------
 
 /// One manifest fact.
+#[derive(PartialEq)]
 enum Fact {
     U64(String, u64),
     Str(String, String),
@@ -544,6 +557,14 @@ mod tests {
                     "static 10.0.2.20/24 10.0.2.2", "static 10.0.2.20/24 - x"] {
             assert!(parse_net_profile(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_fact_has_one_value() {
+        let facts = |text| parse_facts(text).unwrap();
+        assert!(agreeing(&facts("u64 a 1\nstr b x\nu64 a 1\n")).is_ok());
+        assert!(agreeing(&facts("u64 a 1\nu64 a 2\n")).is_err());
+        assert!(agreeing(&facts("u64 a 1\nstr a 1\n")).is_err());
     }
 
     #[test]

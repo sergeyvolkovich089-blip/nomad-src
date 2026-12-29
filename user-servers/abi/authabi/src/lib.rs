@@ -172,6 +172,10 @@ pub const DEFAULT_USER_GID: u32 = 1000;
 /// `LOGON` (the session manager's world).
 pub const MODE_AUTO: &str = "auto";
 pub const MODE_LOGON: &str = "logon";
+/// `setup` — `logon` for a system nobody has an account on yet: the facts
+/// name no user, the store starts empty and the login program asks for the
+/// owner's name and password (`USER_ADD` without an actor).
+pub const MODE_SETUP: &str = "setup";
 
 // ---------------------------------------------------------------------------
 // The remote-source facts (AUTH-REMOTE-DESIGN §4, iter5's round)
@@ -295,7 +299,7 @@ impl Mode {
     pub fn from_name(name: &str) -> Option<Mode> {
         match name {
             MODE_AUTO => Some(Mode::Auto),
-            MODE_LOGON => Some(Mode::Logon),
+            MODE_LOGON | MODE_SETUP => Some(Mode::Logon),
             _ => None,
         }
     }

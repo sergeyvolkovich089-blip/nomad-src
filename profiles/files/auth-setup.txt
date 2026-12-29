@@ -1,0 +1,4 @@
+# srv-auth's facts for an installed system: nobody has an account yet, the
+# login program asks for the owner's name and password at the first start.
+str auth.source local
+str auth.mode setup

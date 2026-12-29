@@ -1326,6 +1326,10 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             push(&mut grants, &mut n, service_grant(exec, permabi::PM_SERVICE_BRAND, 0));
             let auth = door_of(world, BootRole::SrvAuth)?;
             push(&mut grants, &mut n, service_grant(auth, authabi::AUTH_SERVICE_BRAND, 0));
+            // Restarting and turning off are choices of its menu.
+            if let Some(power) = door_of(world, BootRole::Platform { hid: boot::plat::ACPI_POWER }) {
+                push(&mut grants, &mut n, service_grant(power, platabi::POWER_SERVICE_BRAND, 0));
+            }
         }
         BootRole::CSmoke => {
             // The C runtime's one door: SRV.FS (`fses`) for stdio's

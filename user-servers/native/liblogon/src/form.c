@@ -40,6 +40,21 @@ void lw_login_for(struct lw_login *l, const char *login) {
     l->field = LW_FIELD_PASSWORD;
 }
 
+void lw_login_first(struct lw_login *l) {
+    lw_login_init(l);
+    l->first = true;
+}
+
+/* A character of a new account's name: a letter first, then digits, - and
+ * _ too. 0: it has no place there. */
+static uint32_t name_char(const struct lw_login *l, uint32_t cp) {
+    if (cp >= 'A' && cp <= 'Z')
+        cp += 'a' - 'A';
+    const bool letter = cp >= 'a' && cp <= 'z';
+    const bool other = (cp >= '0' && cp <= '9') || cp == '-' || cp == '_';
+    return l->login_len < LW_NAME_MAX && (letter || (other && l->login_len > 0)) ? cp : 0;
+}
+
 void lw_login_again(struct lw_login *l, const char *why) {
     wipe_pass(l);
     l->field = LW_FIELD_PASSWORD;
@@ -67,6 +82,12 @@ static enum lw_action change_key(struct lw_login *l, enum lw_key key, uint32_t c
     case LW_KEY_BACKSPACE:
         if (repeat && !*len) {
             lw_login_ask_new(l, "");
+            return LW_REDRAW;
+        }
+        if (l->first && !*len) {
+            l->field = LW_FIELD_LOGIN;
+            l->msg[0] = 0;
+            l->last = LW_EV_TO_LOGIN;
             return LW_REDRAW;
         }
         lw_text_erase(buf, len);
@@ -117,6 +138,8 @@ enum lw_action lw_login_key(struct lw_login *l, enum lw_key key, uint32_t cp) {
     case LW_FIELD_LOGIN:
         switch (key) {
         case LW_KEY_CHAR:
+            if (l->first)
+                cp = name_char(l, cp);
             if (cp == ' ' || !lw_text_append(l->login, &l->login_len, LW_LOGIN_MAX, cp))
                 return LW_NONE;
             l->msg[0] = 0;
@@ -131,6 +154,10 @@ enum lw_action lw_login_key(struct lw_login *l, enum lw_key key, uint32_t cp) {
         case LW_KEY_ENTER:
             if (!l->login_len)
                 return LW_NONE;
+            if (l->first) {
+                lw_login_ask_new(l, "");
+                return LW_REDRAW;
+            }
             l->field = LW_FIELD_PASSWORD;
             l->msg[0] = 0;
             l->last = LW_EV_TO_PASSWORD;

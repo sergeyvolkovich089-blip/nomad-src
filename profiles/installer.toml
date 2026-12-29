@@ -1,5 +1,5 @@
 description = "установщик: живой рабочий стол в памяти, который ставит desktop-disk"
-inherits = "desktop"
+inherits = "desktop-common"
 
 drivers = ["ahci"]
 commands = ["sysinst"]
@@ -7,6 +7,11 @@ commands = ["sysinst"]
 # srv-exec hands out the file server's installer plane (abi/permabi).
 doors = ["install"]
 
+# `user`, without a password: the desktop opens by itself.
+[facts]
+auth = ["profiles/files/auth-live.txt"]
+
 [root]
+in_memory = true
 size_mib = 128
 installs = "desktop-disk"

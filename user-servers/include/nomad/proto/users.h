@@ -105,6 +105,12 @@ extern "C" {
  */
 #define NM_USERS_FLAG_LOCKED_OUT UINT64_C(0x4)
 /*
+ * The account has no password (read-only): only the boot facts make one,
+ * for a system that lives in memory. An empty password opens it at the
+ * login program's screen.
+ */
+#define NM_USERS_FLAG_NO_PASSWORD UINT64_C(0x8)
+/*
  * USER_UPDATE's field mask.
  */
 #define NM_USERS_FIELD_DISPLAY UINT64_C(0x1)
@@ -259,10 +265,17 @@ extern "C" {
 /*
  * One user's public record, by cursor (0 first). Fills the frame;
  * the reply's `next` is the cursor of the next user, 0 at the end.
+ * E_NO_USER at 0: there is no account yet (USER_ADD makes the owner);
+ * E_NO_STORE: the store is not open and the facts name nobody.
  */
 #define NM_USERS_OP_USER_LIST UINT64_C(32)
 /*
  * Create an account (RIGHT_USERS).
+ *
+ * The first account of a system whose facts say `auth.mode setup` has no
+ * administrator to prove: while the store is empty, the login program sends
+ * `name` and `password` with no actor, and the server makes the machine's
+ * owner of them.
  */
 #define NM_USERS_OP_USER_ADD UINT64_C(33)
 /*
@@ -791,6 +804,8 @@ static inline bool nm_users_log_record_decode(struct nm_users_log_record *v, con
 /*
  * One user's public record, by cursor (0 first). Fills the frame;
  * the reply's `next` is the cursor of the next user, 0 at the end.
+ * E_NO_USER at 0: there is no account yet (USER_ADD makes the owner);
+ * E_NO_STORE: the store is not open and the facts name nobody.
  */
 struct nm_users_user_list_request {
     uint64_t tag;
@@ -848,6 +863,11 @@ static inline void nm_users_user_list_reply_decode(struct nm_users_user_list_rep
 
 /*
  * Create an account (RIGHT_USERS).
+ *
+ * The first account of a system whose facts say `auth.mode setup` has no
+ * administrator to prove: while the store is empty, the login program sends
+ * `name` and `password` with no actor, and the server makes the machine's
+ * owner of them.
  */
 struct nm_users_user_add_request {
     uint64_t tag;

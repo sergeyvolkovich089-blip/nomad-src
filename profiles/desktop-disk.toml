@@ -3,8 +3,9 @@ inherits = "desktop-common"
 
 drivers = ["ahci"]
 
+# No account: the first start asks for the owner's name and password.
 [facts]
-auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+auth = ["profiles/files/auth-setup.txt"]
 
 # The size of the image to rehearse on; an installation has the size of
 # the place it was given.

@@ -16,6 +16,7 @@
 #define LW_LOGIN_MAX 64
 #define LW_PASS_MAX 64 /* srv-auth CRED_MAX */
 #define LW_NEW_PASS_MAX 63 /* the user plane's field less its NUL */
+#define LW_NAME_MAX 15 /* the user plane's NAME_MAX: a new account's name */
 #define LW_MSG_MAX 80
 
 enum lw_field {
@@ -54,6 +55,9 @@ struct lw_login {
     /* The account is given (a locked screen, a password change): the login
      * is not asked for and cannot be left. */
     bool fixed;
+    /* The first account of a system: a name and a new password, typed
+     * twice. `pass` stays empty. */
+    bool first;
 };
 
 enum lw_key {
@@ -71,7 +75,7 @@ enum lw_action {
     LW_REDRAW, /* the screen changed */
     LW_ECHO,   /* plain mode: one visible character was added */
     LW_SUBMIT, /* login and pass are complete: call LOGON */
-    LW_CHANGE, /* fresh is complete: USER_PASSWORD, then LOGON with it */
+    LW_CHANGE, /* fresh is complete: USER_PASSWORD (`first`: lw_make_owner), then LOGON with it */
     LW_CANCEL, /* Escape where the account is given: all fields are empty */
 };
 
@@ -79,6 +83,10 @@ void lw_login_init(struct lw_login *l);
 
 /* The form for one given account: it asks for the password alone. */
 void lw_login_for(struct lw_login *l, const char *login);
+
+/* The form for the first account of a system. The name takes only what a
+ * name may have; capitals become small letters. */
+void lw_login_first(struct lw_login *l);
 
 /* The password was refused: asks for it again under `why`, the login
  * stays. */

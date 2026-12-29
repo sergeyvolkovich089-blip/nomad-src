@@ -40,12 +40,17 @@
 #define ADMIN_VA (SEAT_VA + 0x20000)
 #define AUTH_VA (SEAT_VA + 0x30000)
 #define PM_VA (SEAT_VA + 0x40000)
+#define POWER_VA (SEAT_VA + 0x50000)
 #define KEYS_VA UINT64_C(0x621000000000)
 #define SAS_KEYS_VA (KEYS_VA + 0x100000)
 #define SCRATCH_VA UINT64_C(0x622000000000)
 #define FILES_VA UINT64_C(0x626000000000) /* the user's file session (64 KiB windows) */
 
 #define AUTH_BRAND NM_TAG('a', 's', 'r', 'v')
+/* The power role (abi/platabi/src/lib.rs). */
+#define POWER_BRAND NM_TAG('p', 'w', 'r', 's')
+#define POWER_OFF UINT64_C(1)
+#define POWER_REBOOT UINT64_C(2)
 #define DESKTOP_PATH "/system/giraffa/giraffa-desktop"
 
 /* What the desktop's manifest asks for: the ceiling of its programs. */
@@ -58,8 +63,12 @@
 enum : uint64_t { WAKE_KEYS = 1, WAKE_SAS = 2, WAKE_SCREEN = 4, WAKE_ACCOUNT = 8 };
 /* Nothing is polled; a lost wake costs at most this long. */
 enum { LOOK_MS = 1000, LOOK_BEHIND_MS = 5000 };
+/* The accounts are on a volume that may still be on its way. */
+enum { LOOK_START_MS = 100, START_MS = 15000 };
 
 enum place {
+    AT_START, /* until the accounts are known */
+    AT_SETUP, /* there are none: the owner makes theirs */
     AT_LOGIN,
     AT_DESKTOP, /* the screen and the seat are lent */
     AT_MENU,
@@ -91,6 +100,10 @@ static struct {
     uint64_t desktop;
     bool death_watched;
 
+    /* Who may log in here is not known yet; AT_START gives up then. */
+    bool unsettled;
+    uint64_t start_ends;
+
     /* The change on the screen (AT_CONFIRM). */
     struct {
         uint64_t id, what; /* PROPOSAL_NEXT's words */
@@ -121,7 +134,7 @@ static uint64_t door(uint64_t badge) {
 
 static void draw(enum dl_part part, bool waiting) {
     static const enum dl_page pages[] = {
-        [AT_LOGIN] = DL_LOGIN, [AT_DESKTOP] = DL_WAIT, [AT_MENU] = DL_MENU,
+        [AT_START] = DL_WAIT, [AT_SETUP] = DL_SETUP, [AT_LOGIN] = DL_LOGIN, [AT_DESKTOP] = DL_WAIT, [AT_MENU] = DL_MENU,
         [AT_LOCK] = DL_LOCKED, [AT_PASSWORD] = DL_PASSWORD, [AT_CONFIRM] = DL_CONFIRM,
     };
     for (int attempt = 0; attempt < 4; attempt++) {
@@ -237,7 +250,12 @@ static bool hand_over(void) {
 /* --- The session ----------------------------------------------------------- */
 
 static void show_login(const char *why) {
+    char name[LW_NAME_MAX + 1];
     lw_login_init(&me.form);
+    if (!me.unsettled && lw_accounts_look(&me.auth, SCRATCH_VA, name) == LW_ACCOUNTS_OPEN) {
+        lw_login_for(&me.form, name);
+        why = why ? why : "There is no password: press Enter.";
+    }
     if (why)
         snprintf(me.form.msg, sizeof me.form.msg, "%s", why);
     me.line = nullptr;
@@ -269,10 +287,9 @@ static bool desktop_gone(void) {
     return status > 0 || (status == 0 && out[0] != 0);
 }
 
-/* Closes the session and everything it runs, then shows the login. The
- * screen and the seat are here already. */
-static void end_session(const char *why) {
-    draw_wait("Logging off\u2026");
+/* Closes the session and everything it runs. The screen and the seat are
+ * here already. */
+static void close_session(void) {
     /* srv-exec stops the programs of a session srv-auth has closed. */
     (void)lw_auth_call(&me.auth, NM_AUTH_OP_LOGOFF, me.account.session, NM_VOID_CAP, nullptr);
     me.account.session = 0;
@@ -286,7 +303,30 @@ static void end_session(const char *why) {
     me.death_watched = false;
     memset(me.user, 0, sizeof me.user);
     say("logged off");
+}
+
+static void end_session(const char *why) {
+    draw_wait("Logging off\u2026");
+    close_session();
     show_login(why);
+}
+
+/* The session ends first, so that its programs write nothing more; the
+ * power role puts the volumes on their media. Answers only when the machine
+ * stays on. */
+static void leave(uint64_t op) {
+    draw_wait(op == POWER_REBOOT ? "Restarting\u2026" : "Turning off\u2026");
+    close_session();
+    const struct nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, POWER_BRAND, 0);
+    struct nm_session power;
+    if (e && nm_session_open(&power, e->handle, POWER_VA) == 0) {
+        const uint64_t data[4] = {op, 1, 0, 0};
+        uint64_t reply[4];
+        (void)nm_session_call(&power, data, nullptr, nullptr, reply, nullptr);
+        nm_session_close(&power);
+    }
+    say("the machine stays on");
+    show_login("The computer did not do it. Its power button may.");
 }
 
 /* The sessions an earlier instance of this program left behind. */
@@ -385,14 +425,19 @@ static bool change_password(void) {
     return false;
 }
 
+/* The password that was just set is the one to log on with. */
+static void use_fresh(struct lw_login *form) {
+    memset_explicit(form->pass, 0, sizeof form->pass);
+    memcpy(form->pass, form->fresh, form->fresh_len);
+    form->pass_len = form->fresh_len;
+}
+
 static void log_on(bool change) {
     struct lw_login *form = &me.form;
     if (change) {
         if (!change_password())
             return;
-        memset_explicit(form->pass, 0, sizeof form->pass);
-        memcpy(form->pass, form->fresh, form->fresh_len);
-        form->pass_len = form->fresh_len;
+        use_fresh(form);
     }
     uint64_t session = 0, files_door = NM_VOID_CAP;
     const int64_t status = nm_auth_logon_fs(&me.auth, form->login, form->pass, form->pass_len, SCRATCH_VA, &session,
@@ -411,6 +456,55 @@ static void log_on(bool change) {
     start_desktop(files_door);
     if (files_door != NM_VOID_CAP)
         (void)nomad_cap_destroy(files_door);
+}
+
+/* The filled form of AT_SETUP: the owner's account, then their desktop. */
+static void make_owner(void) {
+    struct lw_login *form = &me.form;
+    const int64_t status = lw_make_owner(&me.auth, form, SCRATCH_VA);
+    if (status == NM_USERS_E_WEAK_PASSWORD)
+        return lw_login_ask_new(form, "The password is too short.");
+    if (status != NM_USERS_OK) {
+        say("the owner's account was not made");
+        return lw_login_ask_new(form, "The account was not saved, try again.");
+    }
+    say("the owner's account is there");
+    form->first = false;
+    me.at = AT_LOGIN;
+    use_fresh(form);
+    log_on(false);
+}
+
+/* What this program begins with: the login, the owner's account where there
+ * is none yet, or nothing at all where the only account has no password (a
+ * system in memory). Only once: whoever logs off sees the login. */
+static void look_at_accounts(void) {
+    if (!me.unsettled || me.at == AT_DESKTOP)
+        return;
+    char name[LW_NAME_MAX + 1];
+    const enum lw_accounts there = lw_accounts_look(&me.auth, SCRATCH_VA, name);
+    if (there == LW_ACCOUNTS_UNKNOWN) {
+        if (me.at == AT_START && (uint64_t)nomad_time_now() >= me.start_ends) {
+            say("the accounts are not there");
+            show_login("The disk with the accounts does not answer.");
+        }
+        return;
+    }
+    me.unsettled = false;
+    if (there == LW_ACCOUNTS_NONE) {
+        say("no accounts yet");
+        lw_login_first(&me.form);
+        me.line = nullptr;
+        me.at = AT_SETUP;
+        return draw(DL_ALL, false);
+    }
+    if (me.at == AT_START || there == LW_ACCOUNTS_OPEN)
+        show_login(nullptr);
+    if (there == LW_ACCOUNTS_OPEN) {
+        log_on(false);
+        if (me.at != AT_DESKTOP)
+            draw(DL_ALL, false);
+    }
 }
 
 static void resume(void) {
@@ -440,6 +534,10 @@ static void choose(enum dl_choice choice) {
         lw_login_for(&me.form, me.user);
         me.at = AT_PASSWORD;
         break;
+    case DL_RESTART:
+        return leave(POWER_REBOOT);
+    case DL_OFF:
+        return leave(POWER_OFF);
     default:
         return end_session(nullptr);
     }
@@ -564,7 +662,7 @@ static void menu_key(uint32_t usage, enum lw_keycode code) {
 static void form_key(enum lw_keycode code, uint32_t cp) {
     struct lw_login *form = &me.form;
     enum lw_key key;
-    if (!lw_form_key(code, &key))
+    if (me.at == AT_START || !lw_form_key(code, &key))
         return;
     const enum lw_action action = lw_login_key(form, key, cp);
     if (action == LW_CANCEL && me.at == AT_PASSWORD)
@@ -577,6 +675,9 @@ static void form_key(enum lw_keycode code, uint32_t cp) {
     switch (me.at) {
     case AT_LOGIN:
         log_on(action == LW_CHANGE);
+        break;
+    case AT_SETUP:
+        make_owner();
         break;
     case AT_LOCK:
         if (lw_prove(&me.auth, form, SCRATCH_VA))
@@ -731,7 +832,10 @@ int main(void) {
     if (nm_session_open(&me.auth, door(AUTH_BRAND), AUTH_VA) != 0 || nm_pm_open(&me.pm, PM_VA) != 0)
         die("no login service");
     lw_login_init(&me.form);
-    if (!take_over(AT_LOGIN))
+    me.unsettled = true;
+    me.start_ends = nm_deadline_ms(START_MS);
+    me.line = "Starting\u2026";
+    if (!take_over(AT_START))
         die("no keyboard");
     say("ready");
     lw_account_watch(&me.account, &me.auth, &me.waiter, WAKE_ACCOUNT);
@@ -740,11 +844,14 @@ int main(void) {
         const size_t heard = hear_keys();
         hear_screen();
         hear_session();
+        look_at_accounts();
         look_after_seat();
         const bool behind = me.at == AT_DESKTOP;
         if (tell_time() && !behind)
             draw(DL_TIME, false);
         if (heard == 0)
-            (void)nm_waiter_wait(&me.waiter, nm_deadline_ms(behind ? LOOK_BEHIND_MS : LOOK_MS));
+            (void)nm_waiter_wait(&me.waiter, nm_deadline_ms(behind         ? LOOK_BEHIND_MS
+                                                            : me.at == AT_START ? LOOK_START_MS
+                                                                                : LOOK_MS));
     }
 }

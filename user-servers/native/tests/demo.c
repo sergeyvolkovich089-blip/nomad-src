@@ -67,6 +67,17 @@ int main(int argc, char **argv) {
     type(&l, "secret");
     dl_draw(&s, &v, DL_ALL);
     save(dir, "desk-login");
+    struct lw_login first;
+    lw_login_first(&first);
+    v.page = DL_SETUP;
+    v.form = &first;
+    type(&first, "olena");
+    lw_login_key(&first, LW_KEY_ENTER, 0);
+    type(&first, "secret");
+    lw_login_ask_new(&first, "The password is too short.");
+    dl_draw(&s, &v, DL_ALL);
+    save(dir, "desk-setup");
+    v.form = &l;
     v.page = DL_MENU;
     dl_draw(&s, &v, DL_ALL);
     save(dir, "desk-menu");

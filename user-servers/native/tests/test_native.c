@@ -537,6 +537,27 @@ static void test_login(void) {
     CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN && !l.change);
     CHECK(l.fresh[0] == 0);
 
+    /* The first account: a proper name, and its password twice. */
+    lw_login_first(&l);
+    CHECK(type(&l, "7") == LW_NONE && type(&l, "-") == LW_NONE && type(&l, "О") == LW_NONE);
+    CHECK(type(&l, "Olena") == LW_ECHO);
+    CHECK(type(&l, " ") == LW_NONE && type(&l, "é") == LW_NONE && type(&l, "_7-") == LW_ECHO);
+    CHECK_STR(l.login, "olena_7-");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_REDRAW && l.field == LW_FIELD_NEW);
+    type(&l, "x");
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_NONE && l.field == LW_FIELD_NEW);
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN);
+    CHECK(type(&l, "aaaaaaaaaaaa") == LW_NONE && l.login_len == LW_NAME_MAX);
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "long enough");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "long enough");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_CHANGE && l.pass_len == 0);
+    CHECK_STR(l.fresh, "long enough");
+    lw_login_ask_new(&l, "refused");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN);
+    CHECK(l.first && l.login_len == 0 && l.fresh[0] == 0);
+
     /* Login length cap. */
     lw_login_init(&l);
     for (int i = 0; i < LW_LOGIN_MAX + 10; i++)

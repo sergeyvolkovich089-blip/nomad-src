@@ -73,6 +73,10 @@ pub const USERS_FLAG_MUST_CHANGE: u64 = 2;
 /// The account is locked out after failed proofs (read-only: the
 /// server sets and clears it).
 pub const USERS_FLAG_LOCKED_OUT: u64 = 4;
+/// The account has no password (read-only): only the boot facts make one,
+/// for a system that lives in memory. An empty password opens it at the
+/// login program's screen.
+pub const USERS_FLAG_NO_PASSWORD: u64 = 8;
 /// USER_UPDATE's field mask.
 pub const USERS_FIELD_DISPLAY: u64 = 1;
 pub const USERS_FIELD_AVATAR: u64 = 2;
@@ -163,8 +167,15 @@ pub const USERS_E_CANCELLED: u64 = 46;
 
 /// One user's public record, by cursor (0 first). Fills the frame;
 /// the reply's `next` is the cursor of the next user, 0 at the end.
+/// E_NO_USER at 0: there is no account yet (USER_ADD makes the owner);
+/// E_NO_STORE: the store is not open and the facts name nobody.
 pub const USERS_OP_USER_LIST: u64 = 32;
 /// Create an account (RIGHT_USERS).
+///
+/// The first account of a system whose facts say `auth.mode setup` has no
+/// administrator to prove: while the store is empty, the login program sends
+/// `name` and `password` with no actor, and the server makes the machine's
+/// owner of them.
 pub const USERS_OP_USER_ADD: u64 = 33;
 /// Change the fields `fields` names (FIELD_*) of `uid`.
 pub const USERS_OP_USER_UPDATE: u64 = 34;
@@ -630,6 +641,8 @@ pub mod msg {
 
     /// One user's public record, by cursor (0 first). Fills the frame;
     /// the reply's `next` is the cursor of the next user, 0 at the end.
+    /// E_NO_USER at 0: there is no account yet (USER_ADD makes the owner);
+    /// E_NO_STORE: the store is not open and the facts name nobody.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct UserListRequest {
         pub tag: u64,
@@ -672,6 +685,11 @@ pub mod msg {
     }
 
     /// Create an account (RIGHT_USERS).
+    ///
+    /// The first account of a system whose facts say `auth.mode setup` has no
+    /// administrator to prove: while the store is empty, the login program sends
+    /// `name` and `password` with no actor, and the server makes the machine's
+    /// owner of them.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct UserAddRequest {
         pub tag: u64,

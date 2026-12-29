@@ -19,8 +19,15 @@ enum : uint32_t {
     C_WARN = 0xEAA08C,
 };
 
+/* What DL_SETUP says above its fields. */
+static const char *const setup_lines[] = {
+    "Nobody has an account on this system yet.",
+    "The first one is its owner's: it may change everything.",
+};
+
 /* Measures at the small size; `large` ones are half as big again. */
-enum { CARD_W = 400, CARD_H = 300, CONFIRM_W = 440, CONFIRM_H = 270, PAD = 28, BOX_H = 36, ROW_H = 40, RADIUS = 12, CLOCK_GAP = 48 };
+enum { CARD_W = 400, CARD_H = 300, CONFIRM_W = 440, CONFIRM_H = 270,
+       SETUP_W = 460, SETUP_H = 400, MENU_H = 370, PAD = 28, BOX_H = 36, ROW_H = 40, RADIUS = 12, CLOCK_GAP = 48 };
 
 struct layout {
     bool large;
@@ -41,6 +48,12 @@ static struct layout layout_of(const struct gfx_surface *s, const struct dl_view
     if (v->page == DL_CONFIRM) { /* its lines above two fields */
         l.card_w = sized(&l, CONFIRM_W);
         l.card_h = sized(&l, CONFIRM_H) + (int)v->ask->count * (dl_font_height(l.text) + sized(&l, 4));
+    }
+    if (v->page == DL_MENU)
+        l.card_h = sized(&l, MENU_H);
+    if (v->page == DL_SETUP) {
+        l.card_w = sized(&l, SETUP_W);
+        l.card_h = sized(&l, SETUP_H);
     }
     l.card_x = (s->width - l.card_w) / 2;
     l.card_y = (s->height - l.card_h) / 2 + sized(&l, 40);
@@ -149,7 +162,13 @@ static int field(struct gfx_surface *s, const struct layout *l, int y, const cha
 static void form_page(struct gfx_surface *s, const struct layout *l, const struct dl_view *v, int y) {
     const struct lw_login *f = v->form;
     const bool busy = f->field == LW_FIELD_BUSY;
-    if (f->change) {
+    if (f->first) {
+        /* Eight: the policy a new store starts with. The server checks. */
+        y = field(s, l, y, "Your name: letters, digits, - and _", f->login, f->login_len, false,
+                  f->field == LW_FIELD_LOGIN);
+        y = field(s, l, y, "Password: at least 8 characters", "", f->fresh_len, true, f->field == LW_FIELD_NEW);
+        (void)field(s, l, y, "Password again", "", f->again_len, true, f->field == LW_FIELD_REPEAT);
+    } else if (f->change) {
         y = field(s, l, y, "New password", "", f->fresh_len, true, f->field == LW_FIELD_NEW);
         (void)field(s, l, y, "New password again", "", f->again_len, true, f->field == LW_FIELD_REPEAT);
     } else {
@@ -169,6 +188,8 @@ static void menu_page(struct gfx_surface *s, const struct layout *l, const struc
         [DL_LOCK] = "Lock the screen",
         [DL_CHANGE] = "Change the password",
         [DL_LOGOFF] = "Log off, unsaved work is lost",
+        [DL_RESTART] = "Restart the computer",
+        [DL_OFF] = "Turn the computer off",
     };
     const int x = l->card_x + l->pad, w = l->card_w - 2 * l->pad, h = sized(l, ROW_H);
     const int line = dl_font_height(l->text);
@@ -185,7 +206,7 @@ static struct gfx_rect draw_card(struct gfx_surface *s, const struct layout *l, 
     const struct gfx_rect r = {l->card_x, l->card_y, l->card_w, l->card_h};
     background(s, r); /* under the round corners */
     framed(s, r, sized(l, RADIUS), 1, C_EDGE, C_CARD);
-    const char *title = v->page == DL_LOGIN ? "Nomad" : v->page == DL_CONFIRM ? v->ask->title : v->user ? v->user : "";
+    const char *title = v->page == DL_LOGIN ? "Nomad" : v->page == DL_SETUP ? "Welcome to Nomad" : v->page == DL_CONFIRM ? v->ask->title : v->user ? v->user : "";
     int y = l->card_y + l->pad / 2 + sized(l, 4);
     centred(s, l->title, s->width / 2, y, title, C_BRIGHT);
     y += dl_font_height(l->title) + sized(l, 14);
@@ -194,6 +215,11 @@ static struct gfx_rect draw_card(struct gfx_surface *s, const struct layout *l, 
     case DL_LOCKED:
     case DL_PASSWORD:
         form_page(s, l, v, y);
+        break;
+    case DL_SETUP:
+        for (size_t i = 0; i < sizeof setup_lines / sizeof *setup_lines; i++, y += dl_font_height(l->text) + sized(l, 4))
+            centred(s, l->text, s->width / 2, y, setup_lines[i], C_DIM);
+        form_page(s, l, v, y + sized(l, 12));
         break;
     case DL_CONFIRM:
         for (unsigned i = 0; i < v->ask->count; i++, y += dl_font_height(l->text) + sized(l, 4))

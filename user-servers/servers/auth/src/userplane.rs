@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use authabi::users::{
-    LogRecord, SessionInfo, Settings, UserEdit, UserInfo, USERS_E_BAD_FRAME, USERS_E_BAD_OPCODE, USERS_E_DENIED, USERS_E_FULL, USERS_E_NO_USER, USERS_OK,
+    LogRecord, SessionInfo, Settings, UserEdit, UserInfo, USERS_E_BAD_FRAME, USERS_E_BAD_OPCODE, USERS_E_DENIED, USERS_E_FULL, USERS_E_NO_STORE, USERS_E_NO_USER, USERS_OK,
     USERS_OP_SETTINGS_GET, USERS_OP_SETTINGS_SET, USERS_OP_USER_ADD, USERS_OP_USER_LIST,
     USERS_OP_USER_PASSWORD, USERS_OP_USER_REMOVE, USERS_OP_USER_UPDATE, USERS_OP_WATCH,
     USERS_OP_LOG_READ, USERS_OP_PROOF, USERS_OP_PROPOSAL_CLOSE, USERS_OP_PROPOSAL_NEXT, USERS_OP_PROPOSAL_STATE,
@@ -218,7 +218,8 @@ impl<I: StoreIo> UsersServe<I> {
                     if caps[0] != VOID_CAP {
                         let _ = nomad::cap::cap_destroy(CapHandle(caps[0] as usize));
                     }
-                    return (USERS_E_NO_USER, 0, 0);
+                    let open = self.plane.borrow().has_store();
+                    return (if open { USERS_E_NO_USER } else { USERS_E_NO_STORE }, 0, 0);
                 };
                 let written = self.with_frame(caps[0], |page| info.encode_into(&mut page[..UserInfo::LEN]));
                 match written {

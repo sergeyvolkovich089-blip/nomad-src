@@ -259,7 +259,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         // local world — the composition's documented path).
         Err(srv_auth::vars::FactsError::NoWindow) => {
             let (mode, store) = default_facts();
-            (mode, store, default_seeds())
+            (mode, Some(store), default_seeds())
         }
         Err(_) => boot_fail(1, b"auth: bad config window"),
     };
@@ -315,6 +315,11 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         nomad::log::log(b"auth: hash worker up");
     }
     let mut hash_offload = RealHashOffload { plane: plane.clone(), worker_up };
+    // The remote sources fall back to the facts' users.
+    let fallback = || match store {
+        Some(store) => store,
+        None => boot_fail(1, b"auth: `setup` goes with the local source"),
+    };
     // The composition: the source's word picks the gate (the brief's
     // §2 table — the local store today, the AUTHR walk with its
     // degrade, the KDC worlds' two words).
@@ -322,7 +327,6 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         Source::Local => {
             // The local source: the store's hashes (the facts until it
             // opens).
-            let _ = store;
             let gate = DbGate { plane };
             let mut core = match AuthCore::new(gate, mode, sources.as_slice()) {
                 Ok(core) => core,
@@ -351,7 +355,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
                     ),
                     None => RemoteGate::new(transport, 1),
                 },
-                store,
+                fallback(),
                 srv_auth::remote::degrade::AUTHR,
             );
             run_gate(gate, mode, &sources, &mut mint, &mut frames, &mut users, &mut fs_sessions, &mut hash_offload, doorbell, as_cap);
@@ -377,7 +381,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
                 KDC_PORT as u16,
             );
             let kdc = KdcGate::new(transport, 1, remote.realm_str().as_bytes(), &remote.hostkey);
-            let gate = FallbackGate::new(kdc, store, srv_auth::remote::degrade::KDC);
+            let gate = FallbackGate::new(kdc, fallback(), srv_auth::remote::degrade::KDC);
             run_gate(gate, mode, &sources, &mut mint, &mut frames, &mut users, &mut fs_sessions, &mut hash_offload, doorbell, as_cap);
         }
     }
