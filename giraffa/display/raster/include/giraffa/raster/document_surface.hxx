@@ -154,6 +154,12 @@ private:
     m_PresentationsDirty = true;
   }
   void emit_ui_event(SemanticUiEvent ev);
+  /// The pointer is where it was when a new document takes the old one's place:
+  /// what is under it stays highlighted, and a button held down over an element
+  /// with the same id still clicks it. Otherwise nobody could click in a window
+  /// that shows its progress.
+  void resume_pointer();
+  [[nodiscard]] std::string id_under_pointer() const;
 
   FontEngine &m_FontEngine;
   ResourceStore *m_SharedResources = nullptr;
@@ -183,6 +189,10 @@ private:
   float m_LastPointerX = 0.0f;
   float m_LastPointerY = 0.0f;
   std::uint32_t m_LastModifiers = 0;
+  std::string m_HeldId;          // the element the button went down on
+  bool m_PointerInside = false;
+  bool m_PointerLost = false;    // the document does not know of the pointer
+  bool m_ResumingPointer = false; // the client knows what happens now
 
   protocol::SurfacePresentationMode m_PresentationMode =
       protocol::SurfacePresentationMode::Window;

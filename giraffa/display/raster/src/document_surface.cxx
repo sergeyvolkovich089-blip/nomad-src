@@ -1363,6 +1363,7 @@ bool DocumentSurface::load_document(std::string_view html, std::string_view css,
   if (std::string view = std::string(base_uri) + '\n' + std::string(view_key);
       view != m_View) {
     m_View = std::move(view);
+    m_HeldId.clear();
     m_ScrollX = 0.0f;
     m_ScrollY = 0.0f;
   } // else layout() keeps the position inside the new document
@@ -1397,9 +1398,29 @@ bool DocumentSurface::load_document(std::string_view html, std::string_view css,
     m_Document->root()->compute_styles(true);
   }
 
+  m_PointerLost = true;
   m_LayoutDirty = true;
   mark_dirty();
   return true;
+}
+
+void DocumentSurface::resume_pointer() {
+  if (!std::exchange(m_PointerLost, false) || !m_PointerInside) {
+    return;
+  }
+  m_ResumingPointer = true;
+  const auto redraw = [](const litehtml::position &) {}; // all of it is drawn anew
+  const auto mods = to_litehtml_mods(m_LastModifiers);
+  const float x = m_LastPointerX, y = m_LastPointerY;
+  (void)m_Document->on_mouse_over(x + m_ScrollX, y + m_ScrollY, x, y, mods, redraw);
+  if (!m_HeldId.empty() && id_under_pointer() == m_HeldId) {
+    (void)m_Document->on_lbutton_down(x + m_ScrollX, y + m_ScrollY, x, y, mods, redraw);
+  }
+  m_ResumingPointer = false;
+}
+
+std::string DocumentSurface::id_under_pointer() const {
+  return nearest_element_id(std::const_pointer_cast<litehtml::element>(m_Document->get_over_element()));
 }
 
 bool DocumentSurface::set_slot_html(std::string_view slot_name,
@@ -1664,6 +1685,7 @@ float DocumentSurface::layout() {
   const float max_scroll =
       std::max(0.0f, m_ContentHeight - static_cast<float>(m_ViewportH));
   m_ScrollY = std::clamp(m_ScrollY, 0.0f, max_scroll);
+  resume_pointer();
   return m_ContentHeight;
 }
 
@@ -1789,6 +1811,7 @@ bool DocumentSurface::on_pointer_move(float x, float y,
   m_LastPointerX = x;
   m_LastPointerY = y;
   m_LastModifiers = modifiers;
+  m_PointerInside = true;
 
   bool needs_redraw = false;
   const float doc_x = x + m_ScrollX;
@@ -1814,6 +1837,7 @@ bool DocumentSurface::on_pointer_button(std::uint32_t button, bool pressed,
   m_LastPointerX = x;
   m_LastPointerY = y;
   m_LastModifiers = modifiers;
+  m_PointerInside = true;
 
   bool needs_redraw = false;
   auto redraw_cb = [&needs_redraw](const litehtml::position &) {
@@ -1827,6 +1851,7 @@ bool DocumentSurface::on_pointer_button(std::uint32_t button, bool pressed,
               : m_Document->on_lbutton_up(doc_x, doc_y, x, y,
                                           to_litehtml_mods(modifiers),
                                           redraw_cb);
+  m_HeldId = pressed ? id_under_pointer() : std::string{};
   if (changed || needs_redraw) {
     m_Dirty = true;
   }
@@ -1834,6 +1859,8 @@ bool DocumentSurface::on_pointer_button(std::uint32_t button, bool pressed,
 }
 
 bool DocumentSurface::on_pointer_leave() {
+  m_PointerInside = false;
+  m_HeldId.clear();
   if (!m_Document) {
     return false;
   }
@@ -1888,6 +1915,9 @@ bool DocumentSurface::on_scroll(float dx, float dy, float x, float y) {
 }
 
 void DocumentSurface::emit_ui_event(SemanticUiEvent ev) {
+  if (m_ResumingPointer) {
+    return;
+  }
   m_PendingUiEvents.push_back(std::move(ev));
 }
 

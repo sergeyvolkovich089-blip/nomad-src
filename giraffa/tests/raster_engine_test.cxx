@@ -167,6 +167,64 @@ void test_document_surface_html_css_svg() {
             << btn_rect.width << "x" << btn_rect.height << ")\n";
 }
 
+/// A window that shows its progress is a new document several times a second:
+/// a button in it can be clicked all the same.
+void test_click_across_documents() {
+  std::cout << "2b) Testing a click while the document is replaced...\n";
+  raster::FontEngine fonts;
+  CHECK(fonts.register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+  fonts.set_default_family("Roboto");
+  raster::DocumentSurface doc(fonts);
+  doc.set_viewport(300, 200);
+  const std::string css = "button { display: block; width: 100px; height: 30px; }";
+  const auto show = [&](int percent, const char *id, const char *view) {
+    CHECK(doc.load_document("<p>" + std::to_string(percent) + "%</p><button id='" + id + "'>Stop</button>", css,
+                            "giraffa://app/", view));
+    (void)doc.ensure_display_list();
+  };
+  const auto clicked = [&] {
+    std::string out;
+    for (const auto &ev : doc.drain_ui_events()) {
+      if (ev.kind == protocol::UiEventKind::Click) out += ev.target_id;
+    }
+    return out;
+  };
+  show(1, "stop", "work");
+  const auto r = doc.query_element_rect("#stop");
+  const float x = r.x + 20.0f, y = r.y + 10.0f;
+  doc.on_pointer_move(x, y);
+  (void)doc.drain_ui_events();
+  show(2, "stop", "work");
+  CHECK(doc.drain_ui_events().empty()); // the pointer did not move
+  doc.on_pointer_button(0, true, x, y);
+  show(3, "stop", "work");
+  show(4, "stop", "work");
+  doc.on_pointer_button(0, false, x, y);
+  CHECK(clicked() == "stop");
+  show(5, "stop", "work");
+  doc.on_pointer_button(0, false, x, y);
+  CHECK(clicked().empty());
+
+  // Another button came to this place, or another page: it was not pressed.
+  doc.on_pointer_button(0, true, x, y);
+  show(6, "close", "work");
+  doc.on_pointer_button(0, false, x, y);
+  CHECK(clicked().empty());
+  show(7, "stop", "work");
+  doc.on_pointer_button(0, true, x, y);
+  show(8, "stop", "done");
+  doc.on_pointer_button(0, false, x, y);
+  CHECK(clicked().empty());
+  // The pointer went away with the button down.
+  doc.on_pointer_button(0, true, x, y);
+  doc.on_pointer_leave();
+  show(9, "stop", "done");
+  doc.on_pointer_move(x, y);
+  doc.on_pointer_button(0, false, x, y);
+  CHECK(clicked().empty());
+  std::cout << "   [PASS] click across documents\n";
+}
+
 void test_hybrid_client_to_raster_engine() {
   std::cout << "3) Testing end-to-end libdisplay <-> RasterEngine (Mode 1 + Mode 2)...\n";
 
@@ -1220,6 +1278,7 @@ void test_scroll_hover_titles_and_menus() {
 int main() {
   test_font_engine_harfbuzz();
   test_document_surface_html_css_svg();
+  test_click_across_documents();
   test_hybrid_client_to_raster_engine();
   test_native_shell_surface();
   test_glass_themes();
