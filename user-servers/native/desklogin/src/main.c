@@ -626,15 +626,19 @@ static void attention(void) {
 static size_t hear_keys(void) {
     struct lw_key_event events[2 * LW_KEY_BATCH];
     const size_t n = lw_seats_poll(&me.seats, events);
+    bool elsewhere = false; /* the picture is another one than the batch began with */
     for (size_t i = 0; i < n; i++) {
         const struct nm_input_event *e = &events[i].raw;
         const enum place was = me.at;
         if (e->flags & NM_INPUT_FLAG_SYNC_LOST)
             lw_seats_release(&me.seats);
+        /* Of the three keys every release counts, whatever is on the screen:
+         * one that is missed leaves its key down for good, and Ctrl alone
+         * would bring the menu up. */
         if (events[i].reserved) {
             if (lw_seats_attention(&me.seats, e))
                 attention();
-        } else if (me.at != AT_DESKTOP) {
+        } else if (me.at != AT_DESKTOP && !elsewhere) {
             uint32_t cp = 0;
             const enum lw_keycode code = lw_keys_feed(&me.seats.keys, e->usage, e->value, &cp);
             /* A key that was down before the seat came here was pressed
@@ -647,8 +651,7 @@ static size_t hear_keys(void) {
                 form_key(code, cp);
         }
         /* The rest of the batch was typed into another picture. */
-        if ((was == AT_DESKTOP) != (me.at == AT_DESKTOP))
-            break;
+        elsewhere |= (was == AT_DESKTOP) != (me.at == AT_DESKTOP);
     }
     memset_explicit(events, 0, sizeof events);
     return n;
