@@ -423,6 +423,108 @@ impl hadris_storage::sync::BlockDevice for Gather<'_> {
     }
 }
 
+/// The tables and directories of a FAT volume, read a run at a time and kept:
+/// its driver looks each name up sector by sector, from the directory's
+/// beginning. Writes go to the disk at once, and into what is kept.
+pub(crate) struct Kept {
+    slice: Slice,
+    /// (the run's first sector, its bytes, asked for since the hand came by).
+    runs: Vec<(u64, Vec<u8>, bool)>,
+    hand: usize,
+}
+
+impl Kept {
+    const RUN: usize = 16 * 1024;
+    const MOST: usize = 64;
+
+    pub(crate) fn new(slice: Slice) -> Self {
+        Self { slice, runs: Vec::new(), hand: 0 }
+    }
+
+    /// The run from sector `at`; `None`: it cannot be had whole.
+    fn run(&mut self, at: u64) -> Option<&[u8]> {
+        let found = self.runs.iter().position(|run| run.0 == at);
+        let place = match found {
+            Some(place) => place,
+            None => {
+                let sector = self.slice.sector_size() as usize;
+                let len = ((Self::RUN / sector) as u64).min(self.slice.sectors().checked_sub(at)?);
+                let mut bytes = vec![0; len as usize * sector];
+                self.slice.read_sectors(at, &mut bytes).ok()?;
+                if self.runs.len() < Self::MOST {
+                    self.runs.push((at, bytes, true));
+                    self.runs.len() - 1
+                } else {
+                    while core::mem::take(&mut self.runs[self.hand].2) {
+                        self.hand = (self.hand + 1) % Self::MOST;
+                    }
+                    let place = self.hand;
+                    self.hand = (place + 1) % Self::MOST;
+                    self.runs[place] = (at, bytes, true);
+                    place
+                }
+            }
+        };
+        self.runs[place].2 = true;
+        Some(&self.runs[place].1)
+    }
+}
+
+impl ErrorType for Kept {
+    type Error = DiskError;
+}
+
+impl hadris_storage::sync::BlockDevice for Kept {
+    fn block_size(&self) -> BlockSize {
+        hadris_storage::sync::BlockDevice::block_size(&self.slice)
+    }
+
+    fn block_count(&self) -> u64 {
+        self.slice.sectors()
+    }
+
+    fn writable(&self) -> bool {
+        !self.slice.read_only()
+    }
+
+    fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<DiskError>> {
+        let sector = self.slice.sector_size() as usize;
+        let per = (Self::RUN / sector) as u64;
+        let (first, count) = (first.get(), (buf.len() / sector) as u64);
+        let at = first / per * per;
+        // Files are read in long pieces: they go by.
+        if buf.len() < Self::RUN && first + count <= at + per {
+            let from = (first - at) as usize * sector;
+            if let Some(held) = self.run(at).and_then(|run| run.get(from..from + buf.len())) {
+                buf.copy_from_slice(held);
+                return Ok(());
+            }
+        }
+        self.slice.read_sectors(first, buf).map_err(hadris_error)
+    }
+
+    fn write_blocks(&mut self, first: BlockIndex, buf: &[u8]) -> Result<(), Error<DiskError>> {
+        let sector = u64::from(self.slice.sector_size());
+        let (from, to) = (first.get() * sector, first.get() * sector + buf.len() as u64);
+        let written = self.slice.write_sectors(first.get(), buf, false);
+        self.runs.retain_mut(|(at, run, _)| {
+            let (start, end) = (*at * sector, *at * sector + run.len() as u64);
+            let (a, b) = (from.max(start), to.min(end));
+            if a < b && written.is_ok() {
+                run[(a - start) as usize..(b - start) as usize].copy_from_slice(&buf[(a - from) as usize..(b - from) as usize]);
+            }
+            // What a refused write left on the disk nobody knows.
+            a >= b || written.is_ok()
+        });
+        self.hand = 0;
+        written.map_err(hadris_error)
+    }
+
+    fn flush(&mut self) -> Result<(), Error<DiskError>> {
+        self.slice.flush_disk().map_err(hadris_error)
+    }
+}
+
 /// A disk that is only read, a run at a time: who reads a partition table
 /// asks for it sector by sector.
 pub(crate) struct Ahead {
@@ -687,6 +789,37 @@ mod tests {
         assert_eq!(disk.read(43, &mut [0; 1024]), Err(DiskError::Bounds));
         assert_eq!(disk.read(0, &mut [0; 100]), Err(DiskError::Bounds));
         assert_eq!(disk.read(u64::MAX, &mut [0; 512]), Err(DiskError::Bounds));
+    }
+
+    #[test]
+    fn what_is_kept_of_a_volume_is_what_the_disk_holds() {
+        use hadris_storage::sync::BlockDevice as _;
+        // 3 MiB and a bit: more runs than are kept, the last one not whole.
+        let disk = shared(MemDisk::new(6005, 512));
+        let slice = Slice::whole(disk, false);
+        let mut kept = Kept::new(slice.clone());
+        let mut seed = 7u64;
+        let mut next = |most: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % most
+        };
+        for turn in 0..6000 {
+            let len = 1 + next(if turn % 9 == 0 { 70 } else { 8 });
+            let at = next(6005 - len + 1);
+            let mut bytes = vec![0; len as usize * 512];
+            if next(3) == 0 {
+                bytes.fill(turn as u8);
+                kept.write_blocks(BlockIndex::new(at), &bytes).unwrap();
+            } else {
+                let mut there = bytes.clone();
+                kept.read_blocks(BlockIndex::new(at), &mut bytes).unwrap();
+                slice.read_sectors(at, &mut there).unwrap();
+                assert_eq!(bytes, there, "turn {turn}: {len} sectors from {at}");
+            }
+        }
+        assert_eq!(kept.runs.len(), Kept::MOST);
+        assert!(kept.read_blocks(BlockIndex::new(6004), &mut [0; 1024]).is_err());
+        assert!(kept.read_blocks(BlockIndex::new(9000), &mut [0; 512]).is_err());
     }
 
     #[test]

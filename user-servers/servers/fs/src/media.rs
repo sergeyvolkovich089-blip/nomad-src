@@ -32,7 +32,7 @@ use hadris_part::{DiskLayout, MbrType, PartitionKind, PartitionSpec, PartitionTa
 use hlfs::{block::BlockDevice, consts::BLK, mkfs, volume::Volume};
 
 use crate::backend::FsBackend;
-use crate::disk::{Disk, Gather, Sectors, Slice};
+use crate::disk::{Disk, Gather, Kept, Sectors, Slice};
 use crate::hadris_backend::{CLOCK, HadrisBackend, MutationClock};
 use crate::hlfs_backend::HlfsBackend;
 use crate::install::{Claim, Listing};
@@ -170,10 +170,10 @@ fn mount_options(slice: &Slice) -> MountOptions {
 }
 
 fn open_fat(slice: &Slice) -> Option<Backing> {
-    if let Ok(fat) = FatFs::mount(slice.clone(), mount_options(slice)) {
+    if let Ok(fat) = FatFs::mount(Kept::new(slice.clone()), mount_options(slice)) {
         return Some(Box::new(HadrisBackend::new(fat)));
     }
-    let exfat = ExFatFs::mount(slice.clone(), mount_options(slice)).ok()?;
+    let exfat = ExFatFs::mount(Kept::new(slice.clone()), mount_options(slice)).ok()?;
     Some(Box::new(HadrisBackend::new(exfat)))
 }
 
