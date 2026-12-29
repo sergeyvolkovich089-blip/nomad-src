@@ -24,6 +24,9 @@ SettingFieldKind parse_kind(std::string_view s) {
   if (low == "choice" || low == "enum" || low == "select") {
     return SettingFieldKind::Choice;
   }
+  if (low == "color" || low == "colour") {
+    return SettingFieldKind::Color;
+  }
   if (low == "int" || low == "integer" || low == "number") {
     return SettingFieldKind::Int;
   }
@@ -335,23 +338,67 @@ bool set_field_value(ConfigDocument &doc, const SettingField &f, std::string_vie
     }
     doc.set_string(f.section, f.key, value);
     return true;
+  case SettingFieldKind::Color:
+    if (!value.empty() && !parse_color(value)) return false;
+    doc.set_string(f.section, f.key, value.empty() ? std::string() : to_hex(*parse_color(value)));
+    return true;
   }
   return false;
 }
 
-std::vector<SettingsPage> shell_settings_pages(const std::vector<std::string> &theme_names) {
+std::vector<SettingsPage> shell_settings_pages(const std::vector<ThemeInfo> &themes) {
   using K = SettingFieldKind;
   std::vector<SettingsPage> pages;
 
   SettingsPage look;
   look.id = "shell.appearance";
-  look.title = "Theme";
+  look.title = "Appearance";
   look.category = std::string(kSettingsClassAppearance);
-  look.description = "Colors of the desktop and window frames.";
-  look.fields.push_back(make_field("session", "theme", "Theme",
-                                   "Colors and window chrome of the whole desktop.",
-                                   K::Choice, theme_names.empty() ? "" : theme_names.front(),
-                                   theme_names));
+  look.description = "The theme of the desktop, and what you change about it.";
+  SettingField theme = make_field("session", "theme", "Theme", "", K::Choice,
+                                  themes.empty() ? "" : themes.front().id);
+  for (const auto &t : themes) {
+    theme.choices.push_back(t.id);
+    theme.choice_labels.push_back(t.title);
+    theme.choice_pictures.push_back({t.shell, t.surface, t.ink, t.accent});
+  }
+  look.fields.push_back(std::move(theme));
+  const auto choice = [](const char *key, const char *label, const char *hint,
+                         std::vector<std::string> values, std::vector<std::string> names) {
+    SettingField f = make_field("appearance", key, label, hint, K::Choice, "theme", std::move(values));
+    f.choice_labels = std::move(names);
+    return f;
+  };
+  look.fields.push_back(choice("scheme", "Light or dark",
+                               "For themes that have a partner. \"By the clock\" is dark in the evening.",
+                               {"theme", "light", "dark", "auto"}, {"As the theme", "Light", "Dark", "By the clock"}));
+  const auto hour = [&](const char *key, const char *label, const char *value) {
+    SettingField f = make_field("appearance", key, label, "", K::Int, value);
+    f.min_val = 0;
+    f.max_val = 23;
+    f.show_if_key = "scheme";
+    f.show_if_value = "auto";
+    return f;
+  };
+  look.fields.push_back(hour("dark_from", "Dark from (hour)", "20"));
+  look.fields.push_back(hour("light_from", "Light from (hour)", "7"));
+  look.fields.push_back(make_field("appearance", "accent", "Accent colour",
+                                   "Buttons, marks and links. The first is the theme's own.", K::Color, "",
+                                   {"#3D7BE0", "#2C9C8F", "#4E9F4A", "#C9942B", "#DB6B2C", "#D0495B", "#B4509E",
+                                    "#7B61D1", "#6C7A89"}));
+  SettingField size = make_field("appearance", "text_size", "Size of text",
+                                 "In windows, in pixels. 0: the theme's.", K::Int, "0");
+  size.min_val = 0;
+  size.max_val = 18;
+  look.fields.push_back(std::move(size));
+  look.fields.push_back(choice("density", "Distances", "How close rows and buttons stand.",
+                               {"theme", "compact", "normal", "roomy"}, {"As the theme", "Compact", "Normal", "Roomy"}));
+  look.fields.push_back(choice("corners", "Corners", "", {"theme", "square", "soft", "round"},
+                               {"As the theme", "Square", "Soft", "Round"}));
+  look.fields.push_back(choice("header", "Title bar", "It can run into the window or stay a bar of its own.",
+                               {"theme", "flow", "bar"}, {"As the theme", "Flows into the window", "A bar"}));
+  look.fields.push_back(make_field("appearance", "transparency", "Transparency",
+                                   "Of the themes made of glass.", K::Bool, "true"));
   pages.push_back(std::move(look));
 
   // Wallpaper: one source at a time; fields of other sources stay hidden.

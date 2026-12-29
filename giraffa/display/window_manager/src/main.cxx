@@ -6,7 +6,7 @@
 #include <giraffa/backend/snapshot_backend.hxx>
 #include <giraffa/config/session_config.hxx>
 #include <giraffa/config/settings_registry.hxx>
-#include <giraffa/config/theme_pack.hxx>
+#include <giraffa/config/theme_engine.hxx>
 #include <giraffa/ipc/shared_memory.hxx>
 #include <giraffa/ipc/transport.hxx>
 #include <giraffa/objects/action_registry.hxx>
@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <cstdlib>
 #include <filesystem>
 #include <random>
@@ -81,6 +82,13 @@ std::filesystem::path resolve_project_path(std::string_view raw_path) {
     return p;
   }
   return std::filesystem::path(GIRAFFA_PROJECT_ROOT) / p;
+}
+
+/// For themes that change with the time of day.
+int local_hour() {
+  const std::time_t now = std::time(nullptr);
+  std::tm tm{};
+  return localtime_r(&now, &tm) != nullptr ? tm.tm_hour : 12;
 }
 
 std::vector<std::uint8_t> read_file_bytes(const std::filesystem::path &path) {
@@ -234,16 +242,15 @@ int main(int argc, char **argv) {
   }
 
   const auto themes_dir = resolve_project_path(cfg.themes_dir);
-  auto available_themes =
-      config::ThemePack::list_available_themes(themes_dir.string());
+  const config::ThemeLibrary themes = config::ThemeLibrary::of_session(themes_dir.string(), state_dir.string());
+  const bool night = cfg.look.night(local_hour());
   config::ThemePack initial_pack;
-  bool theme_ok = config::ThemePack::load(themes_dir.string(), cfg.theme, initial_pack);
+  bool theme_ok = themes.load(cfg.theme, cfg.look, initial_pack, night);
   if (!theme_ok && cfg.theme != base_theme && theme_override.empty()) {
     std::cerr << "[WM] Theme \"" << cfg.theme << "\" from Settings not found; using \""
               << base_theme << "\" from " << resolved_cfg_path << "\n";
     cfg.theme = base_theme;
-    initial_pack = config::ThemePack{};
-    theme_ok = config::ThemePack::load(themes_dir.string(), cfg.theme, initial_pack);
+    theme_ok = themes.load(cfg.theme, cfg.look, initial_pack, night);
   }
   if (!theme_ok) {
     std::cerr << "[WM] Failed to load theme \"" << cfg.theme << "\" from "
@@ -252,9 +259,9 @@ int main(int argc, char **argv) {
   }
 
   wm::SessionManager session(
-      std::move(cfg), std::move(initial_pack), themes_dir.string(),
-      std::move(available_themes),
+      std::move(cfg), std::move(initial_pack), themes,
       backend::LibinputSource::is_compiled_with_libinput());
+  (void)session.set_hour(local_hour()); // the theme is already of this hour
 
   const auto font_path = resolve_project_path(session.config().font_path);
   const auto projects_dir = resolve_project_path(session.config().projects_dir);
@@ -525,6 +532,7 @@ int main(int argc, char **argv) {
                                   wallpaper_seed());
   }
   std::string wallpaper_status;
+  auto last_hour_check = std::chrono::steady_clock::now();
   // Setting a wallpaper by hand (drop, "Set as Wallpaper", panel button)
   // while a file / carousel / web source is active switches the source back
   // to "By hand", saved in the Settings overrides like a Settings change.
@@ -728,14 +736,7 @@ int main(int argc, char **argv) {
 #endif
   wm_thread.start();
 
-  auto initial_theme = raster::WindowTheme::from_theme_pack(
-      session.theme(), session.config().window_header_height);
-  initial_theme.focus_accent_active_only =
-      session.config().focus_accent_active_only;
-  initial_theme.buttons_position =
-      (session.config().window_buttons_position == "right")
-          ? raster::WindowButtonsPosition::Right
-          : raster::WindowButtonsPosition::Left;
+  const auto initial_theme = session.window_theme();
 
   wm_thread.post_command(
       [&](raster::RasterEngine &engine, wm::WindowManager &wm) {
@@ -1879,6 +1880,14 @@ int main(int argc, char **argv) {
           dispatch_actions_locked(std::move(actions));
           refresh_shell_locked();
         }
+      }
+    }
+    if (now - last_hour_check > std::chrono::seconds(20)) {
+      last_hour_check = now;
+      std::lock_guard lock(state_mutex);
+      if (auto actions = session.set_hour(local_hour()); !actions.empty()) {
+        dispatch_actions_locked(std::move(actions));
+        refresh_shell_locked();
       }
     }
     if (auto wp = wallpaper_ctl.tick(now)) {

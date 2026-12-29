@@ -69,47 +69,61 @@ Command change(SettingsModel &m, ViewState &st, const SettingField &f, std::stri
 }
 
 constexpr std::string_view kCss = R"(
+.set-row.tall { flex-direction: column; align-items: stretch; gap: 10px; }
+.set-cards { display: flex; flex-direction: row; flex-wrap: wrap; gap: 12px; }
+.set-card { display: flex; flex-direction: column; gap: 5px; padding: 4px; border: 2px solid transparent; border-radius: var(--giraffa-radius-card, 6px); }
+.set-card:hover { background: var(--giraffa-surface-hover); }
+.set-card.active { border-color: var(--giraffa-accent); }
+.set-card-name { font-size: var(--giraffa-text-small, 11px); color: var(--giraffa-fg); text-align: center; }
+.set-pic { display: flex; flex-direction: column; width: 112px; height: 68px; padding: 11px 12px 0 26px; border-radius: 5px; border: 1px solid var(--giraffa-border); }
+.set-pic-win { display: flex; flex-direction: column; gap: 5px; height: 56px; padding: 7px 8px 0 8px; border-radius: 5px 5px 0 0; }
+.set-pic-line { height: 3px; border-radius: 2px; opacity: 0.75; }
+.set-pic-btn { width: 22px; height: 8px; border-radius: 3px; }
+.set-dot { width: 22px; height: 22px; border-radius: 11px; border: 2px solid transparent; }
+.set-dot-ring { padding: 2px; border-radius: 15px; border: 2px solid transparent; }
+.set-dot-ring:hover { border-color: var(--giraffa-border-strong); }
+.set-dot-ring.active { border-color: var(--giraffa-fg); }
+.set-dot.none { border: 2px dashed var(--giraffa-muted); }
 .g-app.set-root { flex-direction: row; height: 100%; }
-.set-side { display: flex; flex-direction: column; width: 196px; padding: 14px 10px; gap: 2px; background: var(--giraffa-surface-low); border-right: 1px solid var(--giraffa-border); }
-.set-brand { font-size: 15px; font-weight: 700; color: var(--giraffa-fg); padding: 2px 10px 10px 10px; }
-.set-class { font-size: 10px; font-weight: 700; letter-spacing: 1px; color: var(--giraffa-muted); padding: 12px 10px 4px 10px; }
-.set-nav { font-size: 12.5px; color: var(--giraffa-fg); padding: 6px 10px; border-radius: var(--giraffa-radius-control, 5px); }
+.set-side { display: flex; flex-direction: column; flex-shrink: 0; width: 196px; padding: 14px 10px; gap: 2px; background: var(--giraffa-side); border-right: 1px solid var(--giraffa-side-line); }
+.set-class { font-size: var(--giraffa-text-tiny, 10px); font-weight: 700; letter-spacing: 1px; color: var(--giraffa-muted); padding: 12px 10px 4px 10px; }
+.set-nav { font-size: var(--giraffa-text-body, 12.5px); color: var(--giraffa-fg); padding: 6px 10px; border-radius: var(--giraffa-radius-control, 5px); }
 .set-nav:hover { background: var(--giraffa-surface-hover); }
-.set-nav.active { background: var(--giraffa-win-tint); color: var(--giraffa-fg); font-weight: 700; }
+.set-nav.active { background: var(--giraffa-surface-active); color: var(--giraffa-fg); font-weight: 700; }
 .set-main { display: flex; flex-direction: column; flex-grow: 1; padding: 22px 28px; gap: 16px; }
-.set-title { font-size: 20px; font-weight: 700; color: var(--giraffa-fg); }
-.set-desc { font-size: 12px; color: var(--giraffa-muted); margin-top: 4px; }
+.set-title { font-size: var(--giraffa-text-title, 20px); font-weight: 700; color: var(--giraffa-fg); }
+.set-desc { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); margin-top: 4px; }
 .set-group { display: flex; flex-direction: column; background: var(--giraffa-surface-elevated); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-card, 6px); }
-.set-row { display: flex; flex-direction: row; align-items: center; gap: 16px; padding: 12px 14px; border-bottom: 1px solid var(--giraffa-border); }
+.set-row { display: flex; flex-direction: row; align-items: center; gap: 16px; padding: var(--giraffa-row-y, 11px) 14px; border-bottom: 1px solid var(--giraffa-border); }
 .set-row.last { border-bottom: none; }
 .set-text { display: flex; flex-direction: column; flex-grow: 1; gap: 3px; }
-.set-label { font-size: 13px; color: var(--giraffa-fg); }
-.set-hint { font-size: 11px; color: var(--giraffa-muted); }
-.set-badge { font-size: 10px; color: var(--giraffa-muted); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-badge, 3px); padding: 0 5px; margin-left: 6px; }
+.set-label { font-size: var(--giraffa-text-body, 13px); color: var(--giraffa-fg); }
+.set-hint { font-size: var(--giraffa-text-small, 11px); color: var(--giraffa-muted); }
+.set-badge { font-size: var(--giraffa-text-tiny, 10px); color: var(--giraffa-muted); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-badge, 3px); padding: 0 5px; margin-left: 6px; }
 .set-ctl { display: flex; flex-direction: row; align-items: center; gap: 6px; }
 .set-switch { width: 34px; height: 18px; border-radius: 9px; background: var(--giraffa-border-strong); display: flex; flex-direction: row; align-items: center; padding: 2px; }
 .set-switch.on { background: var(--giraffa-win-primary); justify-content: flex-end; }
 .set-knob { width: 14px; height: 14px; border-radius: 7px; background: var(--giraffa-surface); }
 .set-seg { display: flex; flex-direction: row; flex-wrap: wrap; gap: 2px; padding: 2px; background: var(--giraffa-surface-low); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
-.set-seg-item { font-size: 12px; color: var(--giraffa-muted); padding: 3px 10px; border-radius: var(--giraffa-radius-badge, 3px); }
+.set-seg-item { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); padding: 3px 10px; border-radius: var(--giraffa-radius-badge, 3px); }
 .set-seg-item:hover { color: var(--giraffa-fg); }
 .set-seg-item.active { background: var(--giraffa-surface-elevated); color: var(--giraffa-fg); font-weight: 700; }
 .set-dd-wrap { display: flex; flex-direction: column; min-width: 190px; }
-.set-dd { display: flex; flex-direction: row; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; padding: 5px 9px; color: var(--giraffa-fg); background: var(--giraffa-surface); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
+.set-dd { display: flex; flex-direction: row; justify-content: space-between; align-items: center; gap: 10px; font-size: var(--giraffa-text-body, 12px); padding: 5px 9px; color: var(--giraffa-fg); background: var(--giraffa-surface); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
 .set-dd:hover { border-color: var(--giraffa-border-strong); }
 .set-dd.open { border-color: var(--giraffa-win-primary); }
-.set-dd-arrow { color: var(--giraffa-muted); font-size: 10px; }
+.set-dd-arrow { color: var(--giraffa-muted); font-size: var(--giraffa-text-tiny, 10px); }
 .set-dd-list { display: flex; flex-direction: column; margin-top: 4px; padding: 3px; background: var(--giraffa-surface-elevated); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
-.set-dd-item { font-size: 12px; color: var(--giraffa-fg); padding: 5px 8px; border-radius: var(--giraffa-radius-badge, 3px); }
+.set-dd-item { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-fg); padding: 5px 8px; border-radius: var(--giraffa-radius-badge, 3px); }
 .set-dd-item:hover { background: var(--giraffa-surface-hover); }
 .set-dd-item.active { background: var(--giraffa-win-tint); font-weight: 700; }
-.set-num { font-family: var(--giraffa-font-mono, monospace); font-size: 12px; min-width: 26px; text-align: center; color: var(--giraffa-fg); }
-.set-input { min-width: 170px; font-size: 12px; padding: 5px 9px; color: var(--giraffa-fg); background: var(--giraffa-surface); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
+.set-num { font-family: var(--giraffa-font-mono, monospace); font-size: var(--giraffa-text-body, 12px); min-width: 26px; text-align: center; color: var(--giraffa-fg); }
+.set-input { min-width: 170px; font-size: var(--giraffa-text-body, 12px); padding: 5px 9px; color: var(--giraffa-fg); background: var(--giraffa-surface); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
 .set-input.editing { border-color: var(--giraffa-win-primary); }
 .set-input .empty { color: var(--giraffa-muted); }
 .set-caret { color: var(--giraffa-win-primary); font-weight: 700; }
-.set-note { font-size: 11.5px; color: var(--giraffa-muted); }
-.set-empty { font-size: 12px; color: var(--giraffa-muted); padding: 18px 14px; }
+.set-note { font-size: var(--giraffa-text-small, 11.5px); color: var(--giraffa-muted); }
+.set-empty { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); padding: 18px 14px; }
 )";
 
 void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &st,
@@ -122,7 +136,37 @@ void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &s
     h << "<div id=\"" << id << "-toggle\" class=\"set-switch" << (v == "true" ? " on" : "")
       << "\"><div class=\"set-knob\"></div></div>";
     break;
+  case SettingFieldKind::Color: {
+    const auto dot = [&](const std::string &tail, const std::string &color, bool active) {
+      h << "<div id=\"" << id << tail << "\" class=\"set-dot-ring" << (active ? " active" : "")
+        << "\"><div class=\"set-dot" << (color.empty() ? " none\"" : "\" style=\"background:" + color + "\"")
+        << "></div></div>";
+    };
+    dot("-none", "", v.empty());
+    bool listed = v.empty();
+    for (std::size_t k = 0; k < f.choices.size(); ++k) {
+      dot("-opt-" + std::to_string(k), f.choices[k], f.choices[k] == v);
+      listed = listed || f.choices[k] == v;
+    }
+    if (!listed) dot("-own", v, true);
+    break;
+  }
   case SettingFieldKind::Choice:
+    if (f.choice_pictures.size() == f.choices.size() && !f.choices.empty()) {
+      h << "<div class=\"set-cards\">";
+      for (std::size_t k = 0; k < f.choices.size(); ++k) {
+        const auto &[desk, window, ink, accent] = f.choice_pictures[k];
+        h << "<div id=\"" << id << "-opt-" << k << "\" class=\"set-card" << (f.choices[k] == v ? " active" : "")
+          << "\"><div class=\"set-pic\" style=\"background:" << desk << "\"><div class=\"set-pic-win\" style=\"background:"
+          << window << "\"><div class=\"set-pic-line\" style=\"width:44px;background:" << ink
+          << "\"></div><div class=\"set-pic-line\" style=\"width:30px;background:" << ink
+          << "\"></div><div class=\"set-pic-btn\" style=\"background:" << accent
+          << "\"></div></div></div><div class=\"set-card-name\">"
+          << escape_html(k < f.choice_labels.size() ? f.choice_labels[k] : f.choices[k]) << "</div></div>";
+      }
+      h << "</div>";
+      break;
+    }
     if (uses_dropdown(f)) {
       auto label_of = [&](std::size_t k) {
         return k < f.choice_labels.size() ? f.choice_labels[k] : pretty_choice(f.choices[k]);
@@ -181,12 +225,13 @@ void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &s
 } // namespace
 
 bool uses_dropdown(const SettingField &f) {
+  if (!f.choice_pictures.empty()) return false;
   if (f.choices.size() > 4) return true;
   std::size_t total = 0;
   for (std::size_t k = 0; k < f.choices.size(); ++k) {
     total += k < f.choice_labels.size() ? f.choice_labels[k].size() : f.choices[k].size();
   }
-  return total > 36;
+  return total > 32;
 }
 
 bool is_visible(const PageStore &store, const SettingField &f) {
@@ -251,7 +296,7 @@ std::string build_settings_html(const SettingsModel &model, const ViewState &st)
   h << "<!DOCTYPE html><html><body><div id=\"settings-root\" class=\"g-app set-root\">";
 
   // Sidebar: task classes, each with its pages.
-  h << "<div class=\"set-side\"><div class=\"set-brand\">Settings</div>";
+  h << "<div class=\"set-side\">";
   std::string_view open_class;
   for (const auto i : sidebar_order(model)) {
     const auto &p = model.pages[i].page;
@@ -288,7 +333,7 @@ std::string build_settings_html(const SettingsModel &model, const ViewState &st)
     for (std::size_t i = 0; i < ps.page.fields.size(); ++i) {
       const auto &f = ps.page.fields[i];
       if (!is_visible(ps, f)) continue;
-      h << "<div class=\"set-row" << (i == last_visible ? " last" : "")
+      h << "<div class=\"set-row" << (i == last_visible ? " last" : "") << (f.choice_pictures.empty() ? "" : " tall")
         << "\"><div class=\"set-text\"><div class=\"set-label\">" << escape_html(f.label);
       if (f.restart_required) h << "<span class=\"set-badge\">After restart</span>";
       h << "</div>";
@@ -358,7 +403,11 @@ Command handle_click_inner(SettingsModel &model, ViewState &st, std::string_view
     st.editing.reset();
     return {CommandKind::Redraw, st.page};
   }
-  if (verb.starts_with("opt-") && f.kind == SettingFieldKind::Choice) {
+  if (verb == "none" && f.kind == SettingFieldKind::Color) {
+    st.editing.reset();
+    return v.empty() ? Command{} : change(model, st, f, "");
+  }
+  if (verb.starts_with("opt-") && (f.kind == SettingFieldKind::Choice || f.kind == SettingFieldKind::Color)) {
     st.editing.reset();
     const auto k = parse_index(verb.substr(4));
     if (!k || *k >= f.choices.size()) return {};

@@ -1,7 +1,9 @@
 #pragma once
 
 #include <giraffa/config/config_document.hxx>
+#include <giraffa/config/theme_engine.hxx>
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -17,6 +19,7 @@ enum class SettingFieldKind : std::uint8_t {
   Choice,
   Int,
   String,
+  Color, ///< one of `choices` or any other "#RRGGBB"; "": nothing chosen
 };
 
 /// Single configurable option declared on a `SettingsPage`.
@@ -40,6 +43,9 @@ struct SettingField {
   std::string show_if_value;
   /// Display names for `choices`, same order (schema: `labels = [...]`).
   std::vector<std::string> choice_labels;
+  /// What the choices look like, same order: "#RRGGBB" of a desk, a window, its
+  /// ink and its accent. Shown as cards.
+  std::vector<std::array<std::string, 4>> choice_pictures;
   /// String fields: offer the system file picker (Powerbox). "folder" picks
   /// a folder; otherwise comma-separated MIME patterns of acceptable files
   /// ("image/*"), or "*" for any file (schema: `pick = "image/*"`).
@@ -104,14 +110,14 @@ inline constexpr std::string_view kSettingsClassSystem = "System";
 /// The stored value of `f` in `doc`, or its default.
 [[nodiscard]] std::string field_value(const ConfigDocument &doc, const SettingField &f);
 /// Stores `value` for `f` after validating it for the field's kind (bool,
-/// choice from the list, int clamped to [min, max], single-line string of at
+/// choice from the list, a colour, int clamped to [min, max], single-line string of at
 /// most 2048 bytes). Returns false and leaves `doc` unchanged if invalid.
 bool set_field_value(ConfigDocument &doc, const SettingField &f, std::string_view value);
 
 /// The shell's own pages (theme, windows, keyboard, session), one or more per
 /// task class; fields map onto session.conf sections / keys.
 [[nodiscard]] std::vector<SettingsPage>
-shell_settings_pages(const std::vector<std::string> &theme_names);
+shell_settings_pages(const std::vector<ThemeInfo> &themes);
 
 /// Pluggable settings provider seam (mirrors `IVfsBackend`, `IActionRegistry`).
 /// Implementations may supply built-in desktop pages, scan `.giraffa-settings`

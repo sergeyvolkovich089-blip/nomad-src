@@ -3,5 +3,5 @@ giraffa_add_module(config
         src/config_document.cxx
         src/session_config.cxx
         src/settings_registry.cxx
-        src/theme_pack.cxx
+        src/theme_engine.cxx
 )

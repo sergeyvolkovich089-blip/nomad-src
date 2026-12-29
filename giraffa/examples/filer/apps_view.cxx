@@ -140,7 +140,7 @@ void emit_drag_attrs(std::ostringstream &h, const apps::AppManifest &app) {
 
 constexpr std::string_view kAppsCss = R"(
 .apps-head { display: flex; flex-direction: column; gap: 10px; padding: 12px 14px 0 14px; }
-.apps-search { padding: 8px 12px; font-size: 13px; }
+.apps-search { padding: 8px 12px; font-size: var(--giraffa-text-body, 13px); }
 .apps-caret { color: var(--giraffa-win-primary); font-weight: 700; }
 .apps-tabsrow { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
 .apps-chips { display: flex; flex-direction: row; flex-wrap: wrap; gap: 6px; }
@@ -150,19 +150,19 @@ constexpr std::string_view kAppsCss = R"(
 .app-card { display: flex; flex-direction: column; gap: 10px; width: 170px; padding: 11px 12px; }
 .app-card-top { display: flex; flex-direction: row; align-items: center; justify-content: space-between; }
 .app-card-icon { width: 32px; height: 32px; border-radius: 6px; }
-.app-card-name { font-size: 13px; font-weight: 700; color: var(--giraffa-fg); }
-.app-card-add { width: 170px; min-height: 84px; font-size: 12px; font-weight: 700; }
+.app-card-name { font-size: var(--giraffa-text-body, 13px); font-weight: 700; color: var(--giraffa-fg); }
+.app-card-add { width: 170px; min-height: 84px; font-size: var(--giraffa-text-body, 12px); font-weight: 700; }
 .recent-card { display: flex; flex-direction: row; align-items: center; gap: 9px; width: 170px; padding: 8px 10px; }
 .recent-icon { width: 24px; height: 24px; border-radius: 5px; }
 .app-row { display: flex; flex-direction: row; align-items: center; gap: 10px; padding: 7px 10px; }
 .app-row-icon { width: 24px; height: 24px; border-radius: 5px; }
 .app-row-main { display: flex; flex-direction: column; flex-grow: 1; gap: 1px; }
-.app-row-id { font-family: var(--giraffa-font-mono, monospace); font-size: 10px; color: var(--giraffa-muted); }
+.app-row-id { font-family: var(--giraffa-font-mono, monospace); font-size: var(--giraffa-text-tiny, 10px); color: var(--giraffa-muted); }
 .app-list { display: flex; flex-direction: column; gap: 6px; }
 .apps-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 16px; color: var(--giraffa-muted); }
 .apps-hints { display: flex; flex-direction: row; align-items: center; gap: 12px; }
 .builtin-icon { display: flex; align-items: center; justify-content: center; font-weight: 700; color: var(--giraffa-win-primary); background: var(--giraffa-surface-low); border: 1px solid var(--giraffa-border); }
-.slot-caption { font-size: 10px; color: var(--giraffa-muted); }
+.slot-caption { font-size: var(--giraffa-text-tiny, 10px); color: var(--giraffa-muted); }
 )";
 
 } // namespace

@@ -1,5 +1,5 @@
 #include <giraffa/config/session_config.hxx>
-#include <giraffa/config/theme_pack.hxx>
+#include <giraffa/config/theme_engine.hxx>
 #include <giraffa/objects/action_registry.hxx>
 #include <giraffa/objects/datatype_registry.hxx>
 #include <giraffa/objects/flow_transformer.hxx>
@@ -46,15 +46,14 @@ wm::SessionManager make_test_session(const std::string &layout = "corner",
   cfg.panel_side = side;
 
   const std::string themes_dir = root + "/" + cfg.themes_dir;
-  auto themes = config::ThemePack::list_available_themes(themes_dir);
-  assert(!themes.empty());
+  config::ThemeLibrary themes({{themes_dir, config::ThemeOrigin::System}});
+  assert(!themes.list().empty());
 
   config::ThemePack pack;
   const bool pack_ok = config::ThemePack::load(themes_dir, cfg.theme, pack);
   assert(pack_ok);
 
-  return wm::SessionManager(std::move(cfg), std::move(pack), themes_dir,
-                            std::move(themes), false);
+  return wm::SessionManager(std::move(cfg), std::move(pack), std::move(themes), false);
 }
 
 void test_initial_state_and_boards() {
@@ -64,7 +63,8 @@ void test_initial_state_and_boards() {
   assert(sm.active_board_index() == 0);
   assert(!sm.config().boards[sm.active_board_index()].locked);
   assert(sm.config().panel_top_height == 40);
-  assert(sm.config().window_header_height == 30);
+  assert(sm.config().window_header_height == 0); // as the theme says
+  assert(sm.window_theme().titlebar_height == 32);
 
   const auto wa = sm.compute_workarea();
   assert(wa.y == 40.0f);
@@ -2056,10 +2056,10 @@ void test_settings_reload_and_notify() {
   auto next = sm.config();
   next.window_buttons_position = "right";
   next.keyboard_layout = "us,ua";
-  const auto themes = config::ThemePack::list_available_themes(
-      std::string(GIRAFFA_PROJECT_ROOT) + "/" + sm.config().themes_dir);
+  const auto themes = config::ThemeLibrary({{std::string(GIRAFFA_PROJECT_ROOT) + "/" + sm.config().themes_dir,
+                                             config::ThemeOrigin::System}}).list();
   for (const auto &t : themes) {
-    if (t != sm.config().theme) { next.theme = t; break; }
+    if (t.id != sm.config().theme) { next.theme = t.id; break; }
   }
   const std::string old_layout = sm.config().keyboard_layout;
   const auto applied = sm.apply_settings(next);

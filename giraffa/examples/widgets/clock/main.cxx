@@ -38,7 +38,7 @@ struct ClockState {
 };
 
 constexpr std::string_view kCss = R"(
-body { padding: 7px 9px; font-size: 11px; }
+body { padding: 7px 9px; font-size: var(--giraffa-text-small, 11px); }
 .root { display: flex; flex-direction: column; gap: 5px; width: 100%; height: 100%; }
 .top { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: 4px; }
 .tabs {
@@ -53,7 +53,7 @@ body { padding: 7px 9px; font-size: 11px; }
 .tab {
   padding: 2px 7px;
   border-radius: 3px;
-  font-size: 9px;
+  font-size: var(--giraffa-text-tiny, 9px);
   font-weight: 700;
   color: var(--giraffa-muted);
 }
@@ -69,7 +69,7 @@ body { padding: 7px 9px; font-size: 11px; }
   background: var(--giraffa-surface-low);
   border: 1px solid var(--giraffa-border);
   color: var(--giraffa-muted);
-  font-size: 9px;
+  font-size: var(--giraffa-text-tiny, 9px);
   font-weight: 700;
 }
 .pill-btn:hover { color: var(--giraffa-fg); border-color: var(--giraffa-muted); background: var(--giraffa-surface-hover); }
@@ -87,19 +87,19 @@ body { padding: 7px 9px; font-size: 11px; }
 }
 .hhmm:hover { background: var(--giraffa-surface-hover); }
 .hhmm.done { color: var(--giraffa-ok-text); }
-.ampm { font-size: 10px; font-weight: 700; color: var(--giraffa-accent); }
+.ampm { font-size: var(--giraffa-text-tiny, 10px); font-weight: 700; color: var(--giraffa-accent); }
 .sec {
   padding: 2px 5px;
   border-radius: 3px;
   background: var(--giraffa-surface-low);
   border: 1px solid var(--giraffa-border);
   color: var(--giraffa-muted);
-  font-size: 10px;
+  font-size: var(--giraffa-text-tiny, 10px);
   font-weight: 700;
 }
 .sec:hover { color: var(--giraffa-fg); border-color: var(--giraffa-muted); }
 .date {
-  font-size: 10px;
+  font-size: var(--giraffa-text-tiny, 10px);
   font-weight: 700;
   color: var(--giraffa-muted);
   padding: 1px 2px;
@@ -114,7 +114,7 @@ body { padding: 7px 9px; font-size: 11px; }
   background: var(--giraffa-surface-low);
   border: 1px solid var(--giraffa-border);
   color: var(--giraffa-muted);
-  font-size: 9px;
+  font-size: var(--giraffa-text-tiny, 9px);
   font-weight: 700;
 }
 .day:hover { color: var(--giraffa-fg); border-color: var(--giraffa-muted); }
@@ -154,8 +154,8 @@ body.giraffa-mode-mini .mini-view {
   height: 100%;
   line-height: 1.05;
 }
-.mini-hh { font-size: 10px; font-weight: 700; color: var(--giraffa-fg); }
-.mini-mm { font-size: 10px; font-weight: 700; color: var(--giraffa-muted); }
+.mini-hh { font-size: var(--giraffa-text-tiny, 10px); font-weight: 700; color: var(--giraffa-fg); }
+.mini-mm { font-size: var(--giraffa-text-tiny, 10px); font-weight: 700; color: var(--giraffa-muted); }
 .mini-mm.run { color: var(--giraffa-accent); }
 )";
 

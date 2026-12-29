@@ -1,7 +1,7 @@
 #pragma once
 
 #include <giraffa/config/session_config.hxx>
-#include <giraffa/config/theme_pack.hxx>
+#include <giraffa/config/theme_engine.hxx>
 #include <giraffa/input/events.hxx>
 #include <giraffa/protocol/common_generated.h>
 #include <giraffa/raster/canvas.hxx>
@@ -247,8 +247,7 @@ using SessionAction = std::variant<
 class SessionManager {
 public:
   SessionManager(config::SessionConfig cfg, config::ThemePack theme,
-                 std::string themes_dir,
-                 std::vector<std::string> available_themes,
+                 config::ThemeLibrary themes,
                  bool native_libinput = false);
 
   [[nodiscard]] const config::SessionConfig &config() const noexcept {
@@ -257,6 +256,11 @@ public:
   [[nodiscard]] const config::ThemePack &theme() const noexcept {
     return m_Theme;
   }
+  /// The frames of all windows, by the theme and the user's settings.
+  [[nodiscard]] raster::WindowTheme window_theme() const;
+  /// Tells the hour of the local time: with `scheme = "auto"` the desktop
+  /// turns dark in the evening. Cheap to call often.
+  [[nodiscard]] std::vector<SessionAction> set_hour(int hour);
   [[nodiscard]] std::uint32_t viewport_width() const noexcept {
     return m_ViewportW;
   }
@@ -598,8 +602,9 @@ private:
 
   config::SessionConfig m_Config;
   config::ThemePack m_Theme;
-  std::string m_ThemesDir;
-  std::vector<std::string> m_AvailableThemes;
+  config::ThemeLibrary m_Themes;
+  std::vector<config::ThemeInfo> m_AvailableThemes;
+  bool m_Night = false;
   bool m_NativeLibinput = false;
 
   std::uint32_t m_ViewportW = 1280;

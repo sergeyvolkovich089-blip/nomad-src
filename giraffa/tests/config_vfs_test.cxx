@@ -1,5 +1,5 @@
 #include <giraffa/config/session_config.hxx>
-#include <giraffa/config/theme_pack.hxx>
+#include <giraffa/config/theme_engine.hxx>
 #include <giraffa/input/events.hxx>
 #include <giraffa/raster/document_surface.hxx>
 #include <giraffa/raster/scene.hxx>
@@ -177,7 +177,7 @@ int main() {
   assert(config::SessionConfig::load_file(cfg_path, cfg));
   assert(cfg.theme == "material-dark");
   assert(cfg.panel_top_height == 40);
-  assert(cfg.window_header_height == 30);
+  assert(cfg.window_header_height == 0); // as the theme says
   assert(cfg.panel_right_collapsed_width() == cfg.panel_top_height);
   assert(cfg.panel_inner_corner_radius == 24);
   assert(cfg.panel_widgets.empty());
@@ -190,12 +190,12 @@ int main() {
   assert(reparsed_doc.parse(serialized));
   const auto cfg2 = config::SessionConfig::from_document(reparsed_doc);
   assert(cfg2.theme == cfg.theme);
-  assert(cfg2.window_header_height == 30);
+  assert(cfg2.window_header_height == 0);
   assert(cfg2.boards.size() == cfg.boards.size());
 
   const std::string themes_dir =
       std::string(GIRAFFA_PROJECT_ROOT) + "/" + cfg.themes_dir;
-  const auto themes = config::ThemePack::list_available_themes(themes_dir);
+  const auto themes = config::ThemeLibrary({{themes_dir, config::ThemeOrigin::System}}).list();
   assert(themes.size() >= 4);
 
   config::ThemePack pack;
@@ -204,7 +204,7 @@ int main() {
   assert(!pack.kit_css.empty());
   const auto wt =
       raster::WindowTheme::from_theme_pack(pack, cfg.window_header_height);
-  assert(wt.titlebar_height == 30);
+  assert(wt.titlebar_height == 32);
   assert(wt.tokens.colors_for_app("giraffa-filer").primary_bg == "#EAD39C");
   assert(wt.tokens.btn_maximize_bg == "#7DC399");
   assert(!wt.tokens.role_palette.empty());
@@ -222,7 +222,7 @@ int main() {
   assert(light_css.find("--giraffa-surface-hover:") != std::string::npos);
   assert(light_css.find(".g-btn") != std::string::npos);
   assert(light_css.find("--giraffa-surface: #FFFFFF;") == std::string::npos);
-  std::cout << "   [PASS] SessionConfig + ThemePacks + UI kit + 30px WindowTheme\n";
+  std::cout << "   [PASS] SessionConfig + ThemePacks + UI kit + WindowTheme\n";
 
   // 2) Test locked-board protection and user workspace add/remove in WorkspaceManager
   std::cout << "2) Testing locked board protection & workspace add/remove...\n";

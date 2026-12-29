@@ -5,22 +5,6 @@
 
 namespace giraffa::config {
 
-namespace {
-
-AppHeaderColors parse_app_colors(const ConfigDocument &doc,
-                                 std::string_view sec,
-                                 const AppHeaderColors &fallback) {
-  AppHeaderColors c = fallback;
-  c.primary_bg = doc.get_string_or(sec, "primary_bg", c.primary_bg);
-  c.primary_fg = doc.get_string_or(sec, "primary_fg", c.primary_fg);
-  c.slash_bg = doc.get_string_or(sec, "slash_bg", c.slash_bg);
-  c.secondary_bg = doc.get_string_or(sec, "secondary_bg", c.secondary_bg);
-  c.secondary_fg = doc.get_string_or(sec, "secondary_fg", c.secondary_fg);
-  return c;
-}
-
-} // namespace
-
 const AppHeaderColors &
 ThemeTokens::colors_for_app(std::string_view app_id) const noexcept {
   if (!app_id.empty()) {
@@ -39,65 +23,6 @@ ThemeTokens::colors_for_app(std::string_view app_id) const noexcept {
   return default_app_colors;
 }
 
-ThemeTokens ThemeTokens::from_document(const ConfigDocument &doc) {
-  ThemeTokens t;
-  t.name = doc.get_string_or("theme", "name", "");
-  t.shell_bg = doc.get_string_or("colors", "shell_bg", "");
-  t.canvas_bg = doc.get_string_or("colors", "canvas_bg", "");
-  t.card_bg = doc.get_string_or("colors", "card_bg", "");
-  t.surface_low_bg = doc.get_string_or("colors", "surface_low_bg", t.card_bg);
-  t.fg = doc.get_string_or("colors", "fg", "");
-  t.muted_fg = doc.get_string_or("colors", "muted_fg", "");
-  t.border = doc.get_string_or("colors", "border", "");
-  t.accent = doc.get_string_or("colors", "accent", "");
-  t.btn_minimize_bg = doc.get_string_or("colors", "btn_minimize_bg", "");
-  t.btn_minimize_fg = doc.get_string_or("colors", "btn_minimize_fg", "");
-  t.btn_maximize_bg = doc.get_string_or("colors", "btn_maximize_bg", "");
-  t.btn_maximize_fg = doc.get_string_or("colors", "btn_maximize_fg", "");
-  t.btn_close_bg = doc.get_string_or("colors", "btn_close_bg", "");
-  t.btn_close_fg = doc.get_string_or("colors", "btn_close_fg", "");
-  t.inner_corner_radius = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-      doc.get_int_or("metrics", "inner_corner_radius", 24), 0, 48));
-  t.default_header_height = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-      doc.get_int_or("metrics", "header_height", 30), 22, 56));
-  t.window_radius = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-      doc.get_int_or("metrics", "window_radius", 12), 0, 24));
-  t.buttons_style = doc.get_string_or("style", "buttons_style", "flat");
-  if (t.buttons_style != "flat" && t.buttons_style != "aqua" &&
-      t.buttons_style != "dots") {
-    t.buttons_style = "flat";
-  }
-  t.glossy_chrome = doc.get_bool_or("style", "glossy_chrome", false);
-
-  t.glass_shell = doc.get_string_or("glass", "shell", "");
-  t.glass_sheet = doc.get_string_or("glass", "sheet", t.glass_shell);
-  t.glass_pop = doc.get_string_or("glass", "pop", t.glass_sheet);
-  for (std::size_t i = 0; i < t.glass_wall.size(); ++i) {
-    t.glass_wall[i] =
-        doc.get_string_or("glass", "wall" + std::to_string(i + 1), t.canvas_bg);
-  }
-
-  t.default_app_colors = parse_app_colors(doc, "app.default", {});
-  for (const auto &sec : doc.sections()) {
-    if (sec.starts_with("app.") && sec != "app.default" && sec.size() > 4) {
-      const std::string app_id = sec.substr(4);
-      t.app_colors[app_id] = parse_app_colors(doc, sec, t.default_app_colors);
-    } else if (sec.starts_with("role.") && sec.size() > 5) {
-      t.role_palette.push_back(parse_app_colors(doc, sec, t.default_app_colors));
-    }
-  }
-  return t;
-}
-
-bool ThemeTokens::load_file(std::string_view path, ThemeTokens &out) {
-  ConfigDocument doc;
-  if (!doc.load_file(path)) {
-    return false;
-  }
-  out = from_document(doc);
-  return !out.shell_bg.empty() && !out.card_bg.empty();
-}
-
 SessionConfig SessionConfig::from_document(const ConfigDocument &doc) {
   SessionConfig cfg;
 
@@ -109,6 +34,7 @@ SessionConfig SessionConfig::from_document(const ConfigDocument &doc) {
   cfg.apps_dir = doc.get_string_or("paths", "apps_dir", "");
 
   cfg.theme = doc.get_string_or("session", "theme", "");
+  cfg.look = ThemeLook::from_document(doc);
   cfg.locale = doc.get_string_or("session", "locale", "en-US");
   cfg.wallpaper = doc.get_string_or("session", "wallpaper", "");
   cfg.wallpaper_fit = doc.get_string_or("session", "wallpaper_fit", "cover");
@@ -176,9 +102,9 @@ SessionConfig SessionConfig::from_document(const ConfigDocument &doc) {
       doc.get_bool_or("panel", "auto_collapse_widgets_on_max", true);
   cfg.panel_widgets = doc.get_string_list("panel", "widgets");
 
-  cfg.window_header_height =
-      static_cast<std::uint32_t>(std::clamp<std::int64_t>(
-          doc.get_int_or("window.chrome", "header_height", 30), 22, 56));
+  if (const auto h = doc.get_int_or("window.chrome", "header_height", 0); h > 0) {
+    cfg.window_header_height = static_cast<std::uint32_t>(std::clamp<std::int64_t>(h, 22, 56));
+  }
   cfg.focus_accent_active_only =
       doc.get_bool_or("window.chrome", "focus_accent_active_only", true);
   cfg.window_buttons_position =
@@ -215,6 +141,7 @@ ConfigDocument SessionConfig::to_document() const {
   }
 
   doc.set_string("session", "theme", theme);
+  look.to_document(doc);
   doc.set_string("session", "locale", locale);
   if (!wallpaper.empty()) {
     doc.set_string("session", "wallpaper", wallpaper);

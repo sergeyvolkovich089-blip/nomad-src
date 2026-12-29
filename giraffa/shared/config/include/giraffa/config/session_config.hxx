@@ -1,6 +1,7 @@
 #pragma once
 
 #include <giraffa/config/config_document.hxx>
+#include <giraffa/config/theme_look.hxx>
 
 #include <array>
 #include <cstdint>
@@ -32,8 +33,13 @@ struct AppHeaderColors {
 };
 
 /// Data-driven theme token pack loaded from `themes/<name>/theme.conf`.
+/// What everything is drawn with: a theme with nothing missing, made by
+/// resolve_theme (theme_engine.hxx). Colours are "#RRGGBB".
 struct ThemeTokens {
-  std::string name;
+  std::string name;  ///< its directory
+  std::string title; ///< for people
+  bool dark = true;
+
   std::string shell_bg;
   std::string canvas_bg;
   std::string card_bg;
@@ -48,29 +54,45 @@ struct ThemeTokens {
   std::string btn_maximize_fg;
   std::string btn_close_bg;
   std::string btn_close_fg;
+
+  /// Inside a window: the page, what is sunk into it, what lies on it, and the
+  /// same under the pointer and pressed; hairlines.
+  std::string surface, surface_sunk, surface_elevated, surface_hover, surface_active;
+  std::string line, line_strong;
+  /// Good, careful, bad and neutral news: a field and a readable ink.
+  std::string ok, ok_text, warn, warn_text, danger, danger_text, info, info_text;
+
   std::uint32_t inner_corner_radius = 24;
   std::uint32_t default_header_height = 30;
-  std::uint32_t window_radius = 12;
-  /// Optional data-driven chrome style tokens (`[style]` section in theme.conf).
-  std::string buttons_style = "flat"; // flat | aqua | dots
+  std::uint32_t window_radius = 8;
+  std::uint32_t card_radius = 7, control_radius = 6, badge_radius = 5;
+
+  std::string buttons_style = "flat"; ///< flat | aqua | dots
   bool glossy_chrome = false;
-  /// Optional `[glass]` section: tints (#RRGGBBAA) through which the wallpaper
-  /// shows, and the gradient that stands in for a missing wallpaper. The plain
-  /// colors above stay the fallback. Without it the theme is opaque.
+  /// bar: the title bar is a strip of its own; flow: it runs into the window.
+  std::string header_style = "bar";
+
+  std::uint32_t text_size = 12; ///< px, of plain text in windows
+  std::string font_sans = "Roboto, sans-serif";
+  std::string font_mono = "monospace, Roboto, sans-serif";
+  std::uint32_t density = 100; ///< percent of the usual distances
+
+  /// Of a window: px, px, percent. An inactive one has half of it.
+  std::uint32_t shadow_blur = 20, shadow_drop = 6, shadow_strength = 36;
+
+  /// Glass: tints (#RRGGBBAA) through which the wallpaper shows, and the
+  /// gradient that stands in for a missing wallpaper. The plain colours above
+  /// stay the fallback. Empty: the theme is opaque.
   std::string glass_shell, glass_sheet, glass_pop;
   std::array<std::string, 4> glass_wall;
 
   AppHeaderColors default_app_colors;
   std::unordered_map<std::string, AppHeaderColors> app_colors;
-  /// Ordered fallback accent palette (`[role.<name>]`) assigned deterministically
-  /// to apps that do not declare an explicit `[app.<id>]` override.
+  /// Colours of the apps the theme does not name, one for each by its id.
   std::vector<AppHeaderColors> role_palette;
 
   [[nodiscard]] const AppHeaderColors &
   colors_for_app(std::string_view app_id) const noexcept;
-
-  [[nodiscard]] static ThemeTokens from_document(const ConfigDocument &doc);
-  [[nodiscard]] static bool load_file(std::string_view path, ThemeTokens &out);
 };
 
 /// Fully data-driven GiraffaOS desktop session configuration (`session.conf`).
@@ -86,6 +108,7 @@ struct SessionConfig {
 
   // [session]
   std::string theme;
+  ThemeLook look; ///< what the user changed about it, `[appearance]`
   std::string locale;
   std::string wallpaper;               // Default wallpaper path (empty = solid canvas)
   std::string wallpaper_fit = "cover"; // cover | contain | stretch
@@ -144,7 +167,7 @@ struct SessionConfig {
   std::vector<std::string> panel_widgets;
 
   // [window.chrome]
-  std::uint32_t window_header_height = 30;
+  std::uint32_t window_header_height = 0; ///< px, 0: as high as the theme says
   bool focus_accent_active_only = true;
   std::string window_buttons_position = "left"; // left | right
   std::string window_grouping_policy = "none";   // all | same_app | none

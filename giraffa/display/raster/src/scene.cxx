@@ -170,6 +170,7 @@ void CompositorScene::rebuild_chrome(Window &w) {
   state.is_wayland_client = (w.origin == ClientOrigin::Wayland);
   state.color_override = w.color_override;
   state.tabs = w.tabs;
+  state.document = w.content != nullptr && w.content->kind() == ContentKind::Document;
 
   w.chrome_layout = w.chrome->relayout(
       m_Theme, state, w.titlebar_widgets,
@@ -1659,10 +1660,15 @@ void CompositorScene::paint_window(SurfaceId id, ICanvas2D &canvas,
     s.y -= w->geometry.y;
     screen = s;
   }
+  const bool document = w->content && w->content->kind() == ContentKind::Document;
   if (w->chrome) {
+    w->chrome->set_content_edge(w->content ? w->content->edge_color() : std::nullopt);
     w->chrome->paint(canvas, screen);
-  } else if (glass.active() && w->content && w->content->kind() == ContentKind::Document) {
+  } else if (glass.active() && document) {
     glass.pane(canvas, w->content_rect_local(), {}, GlassTint::Sheet, screen);
+  } else if (m_Theme.flows() && document) {
+    // Its page is transparent (see --giraffa-page), and no frame is under it.
+    canvas.fill_rect(w->content_rect_local(), {}, parse_hex_color(m_Theme.tokens.surface, {0x20, 0x25, 0x2E, 255}));
   }
 
   if (w->content) {

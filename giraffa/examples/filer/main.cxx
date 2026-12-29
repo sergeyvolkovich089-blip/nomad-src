@@ -398,7 +398,7 @@ constexpr std::string_view kFilerCss = R"(
   padding: 3px 7px;
   border-radius: 4px;
   color: var(--giraffa-fg);
-  font-size: 12px;
+  font-size: var(--giraffa-text-body, 12px);
 }
 .nav-btn:hover { background: var(--giraffa-surface-hover); }
 .nav-btn.disabled { opacity: 0.3; }
@@ -413,17 +413,17 @@ constexpr std::string_view kFilerCss = R"(
 .crumb {
   padding: 2px 5px;
   border-radius: 3px;
-  font-size: 12px;
+  font-size: var(--giraffa-text-body, 12px);
   white-space: nowrap;
   color: var(--giraffa-muted);
 }
 .crumb:hover { background: var(--giraffa-surface-hover); color: var(--giraffa-fg); }
 .crumb.current { color: var(--giraffa-fg); }
-.crumb-sep { font-size: 12px; color: var(--giraffa-muted); opacity: 0.5; }
+.crumb-sep { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); opacity: 0.5; }
 .view-btn {
   padding: 3px 8px;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: var(--giraffa-text-body, 12px);
   white-space: nowrap;
   color: var(--giraffa-muted);
 }
@@ -436,7 +436,7 @@ constexpr std::string_view kFilerCss = R"(
   justify-content: flex-end;
   gap: 4px;
   padding: 0 12px 6px 12px;
-  background: var(--giraffa-surface);
+  background: var(--giraffa-page);
 }
 .filer-root-bar { border-bottom: none; }
 .filer-body {
@@ -453,6 +453,7 @@ constexpr std::string_view kFilerCss = R"(
   width: 132px;
   flex-shrink: 0;
   padding: 10px 8px;
+  background: var(--giraffa-side);
 }
 .side-group { display: flex; flex-direction: column; gap: 2px; }
 .side-item {
@@ -463,7 +464,7 @@ constexpr std::string_view kFilerCss = R"(
   gap: 6px;
   padding: 4px 6px;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: var(--giraffa-text-body, 12px);
   color: var(--giraffa-muted);
 }
 .side-item:hover { background: var(--giraffa-surface-hover); color: var(--giraffa-fg); }
@@ -537,7 +538,7 @@ constexpr std::string_view kFilerCss = R"(
   font-weight: 700;
   color: var(--giraffa-muted);
 }
-.obj-name { width: 100%; text-align: center; font-size: 12px; white-space: nowrap; overflow: hidden; color: var(--giraffa-fg); }
+.obj-name { width: 100%; text-align: center; font-size: var(--giraffa-text-body, 12px); white-space: nowrap; overflow: hidden; color: var(--giraffa-fg); }
 /* No cards: space separates the items, a surface only marks hover/selection. */
 .grid .obj-card { background: transparent; border: 1px solid transparent; border-radius: 6px; }
 .grid .obj-card:hover { background: var(--giraffa-surface-hover); }
@@ -551,7 +552,7 @@ constexpr std::string_view kFilerCss = R"(
   flex-direction: row;
   align-items: center;
   padding: 3px 8px;
-  font-size: 9px;
+  font-size: var(--giraffa-text-tiny, 9px);
   font-weight: 700;
   color: var(--giraffa-muted);
   border-bottom: 1px solid var(--giraffa-border);
@@ -566,9 +567,9 @@ constexpr std::string_view kFilerCss = R"(
 }
 .list-row:hover { background: var(--giraffa-surface-hover); border-color: var(--giraffa-border); }
 .list-row.selected { background: var(--giraffa-win-tint); border-color: var(--giraffa-win-primary); }
-.col-name { display: flex; flex-direction: row; align-items: center; gap: 8px; flex-grow: 1; font-size: 11px; font-weight: 600; color: var(--giraffa-fg); }
-.col-type { width: 100px; font-size: 10px; color: var(--giraffa-muted); }
-.col-size { width: 70px; text-align: right; font-size: 10px; color: var(--giraffa-muted); }
+.col-name { display: flex; flex-direction: row; align-items: center; gap: 8px; flex-grow: 1; font-size: var(--giraffa-text-small, 11px); font-weight: 600; color: var(--giraffa-fg); }
+.col-type { width: 100px; font-size: var(--giraffa-text-tiny, 10px); color: var(--giraffa-muted); }
+.col-size { width: 70px; text-align: right; font-size: var(--giraffa-text-tiny, 10px); color: var(--giraffa-muted); }
 .list-thumb { width: 16px; height: 16px; border-radius: 2px; }
 .inspector {
   display: flex;
@@ -594,7 +595,7 @@ constexpr std::string_view kFilerCss = R"(
   width: 100%;
   color: var(--giraffa-muted);
 }
-.loc-path { font-weight: 700; color: var(--giraffa-fg); font-size: 11px; }
+.loc-path { font-weight: 700; color: var(--giraffa-fg); font-size: var(--giraffa-text-small, 11px); }
 body.giraffa-mode-widget .sidebar,
 body.giraffa-mode-widget .inspector,
 body.giraffa-mode-widget .breadcrumbs,

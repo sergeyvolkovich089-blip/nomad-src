@@ -7,7 +7,7 @@
 #include <giraffa/apps/app_resources.hxx>
 #include <giraffa/config/session_config.hxx>
 #include <giraffa/config/settings_registry.hxx>
-#include <giraffa/config/theme_pack.hxx>
+#include <giraffa/config/theme_engine.hxx>
 #include <giraffa/display/connection.hxx>
 #include <giraffa/display/surface.hxx>
 #include <giraffa/input/events.hxx>
@@ -107,8 +107,7 @@ int main(int argc, char **argv) {
 
   settings::SettingsModel model;
   const std::string tdir = cfg.themes_dir.empty() ? "themes" : cfg.themes_dir;
-  const auto themes = config::ThemePack::list_available_themes(
-      resolve_project_path(tdir).string());
+  const auto themes = config::ThemeLibrary::of_session(resolve_project_path(tdir).string(), state_dir).list();
   for (auto &page : config::shell_settings_pages(themes)) {
     settings::PageStore ps;
     ps.base = session_doc;

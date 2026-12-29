@@ -43,6 +43,9 @@ public:
 
   /// Paints the exterior drop shadow outside the window frame (call before
   /// clipping to window geometry).
+  /// See ISurfaceContent::edge_color; before each paint.
+  void set_content_edge(std::optional<Color> edge) noexcept { m_Edge = edge; }
+
   void paint_shadow(ICanvas2D &canvas) const;
   /// `screen` is the whole screen in frame coordinates, for glass themes.
   void paint(ICanvas2D &canvas, std::optional<RectF> screen = std::nullopt) const;
@@ -106,6 +109,7 @@ private:
 
   // layout results
   WindowTheme m_Theme;
+  std::optional<Color> m_Edge;
   WindowFrameState m_State; // title views point into m_Title/m_AppId below
   std::string m_Title, m_AppId, m_Classes;
   float m_W = 0, m_H = 0;

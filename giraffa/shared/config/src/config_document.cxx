@@ -95,6 +95,11 @@ void ConfigDocument::clear() noexcept {
   m_SectionOrder.clear();
 }
 
+void ConfigDocument::erase(std::string_view section) {
+  m_Sections.erase(std::string(section));
+  std::erase(m_SectionOrder, section);
+}
+
 bool ConfigDocument::parse(std::string_view text) {
   std::string current_section;
   std::size_t pos = 0;

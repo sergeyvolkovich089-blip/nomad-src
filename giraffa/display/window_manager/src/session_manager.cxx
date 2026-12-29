@@ -57,12 +57,10 @@ std::optional<std::uint64_t> parse_u64(std::string_view sv) noexcept {
 } // namespace
 
 SessionManager::SessionManager(config::SessionConfig cfg,
-                               config::ThemePack theme, std::string themes_dir,
-                               std::vector<std::string> available_themes,
+                               config::ThemePack theme, config::ThemeLibrary themes,
                                bool native_libinput)
     : m_Config(std::move(cfg)), m_Theme(std::move(theme)),
-      m_ThemesDir(std::move(themes_dir)),
-      m_AvailableThemes(std::move(available_themes)),
+      m_Themes(std::move(themes)), m_AvailableThemes(m_Themes.list()),
       m_NativeLibinput(native_libinput),
       m_RailCollapsed(m_Config.panel_right_collapsed),
       m_RailCollapsedChoice(m_Config.panel_right_collapsed) {
@@ -72,8 +70,8 @@ SessionManager::SessionManager(config::SessionConfig cfg,
       break;
     }
   }
-  m_StatusText = "Loaded " + m_Theme.tokens.name + " (" +
-                 std::to_string(m_Config.window_header_height) + "px header)";
+  m_StatusText = "Loaded " + m_Theme.tokens.title + " (" +
+                 std::to_string(window_theme().titlebar_height) + "px header)";
   m_FilerSync.last_sync_time = current_hhmm();
 }
 
@@ -136,7 +134,7 @@ SessionManager::os_service_info(std::string_view service_id) const {
   } else if (service_id == "theme_engine") {
     title = "Theme Engine";
     kind = "HTML+CSS Pack";
-    detail = m_Theme.tokens.name + " (" +
+    detail = m_Theme.tokens.title + " (" +
              std::to_string(m_AvailableThemes.size()) + " installed)";
     if (m_AvailableThemes.size() > 1) {
       action_id = "btn-cycle-theme";
@@ -312,7 +310,9 @@ SessionManager::build_shell_model() const {
   m->style = ShellStyle::from_tokens(m_Theme.tokens);
   m->style.inner_radius =
       static_cast<float>(m_Config.panel_inner_corner_radius);
-  m->style.header_height = static_cast<float>(m_Config.window_header_height);
+  if (m_Config.window_header_height != 0) {
+    m->style.header_height = static_cast<float>(m_Config.window_header_height);
+  }
   m->theme_name = m_Theme.tokens.name;
   m->status_text = m_StatusText;
   const std::string wp = active_wallpaper();
@@ -364,7 +364,7 @@ SessionManager::build_shell_model() const {
       }
     } else {
       m->stage_header =
-          "Workspace: " + ab.name + " | Theme: " + m_Theme.tokens.name;
+          "Workspace: " + ab.name + " | Theme: " + m_Theme.tokens.title;
     }
   }
 
@@ -416,7 +416,7 @@ SessionManager::build_shell_model() const {
       rc.id = "telemetry";
       rc.title = "System";
       rc.badge = std::to_string(m_Windows.size()) + " win";
-      rc.lines = {"Theme: " + m_Theme.tokens.name,
+      rc.lines = {"Theme: " + m_Theme.tokens.title,
                   "Trash: " + m_Config.trash_policy};
     } else if (w == "shelf") {
       rc.kind = RailCardKind::Shelf;
@@ -1068,26 +1068,18 @@ SessionManager::handle_shell_click(std::string_view tid,
   }
 
   if (tid == "btn-cycle-theme" && !m_AvailableThemes.empty()) {
-    auto it = std::find(m_AvailableThemes.begin(), m_AvailableThemes.end(),
-                        m_Theme.tokens.name);
-    const std::size_t idx =
-        (it == m_AvailableThemes.end())
-            ? 0
-            : (static_cast<std::size_t>(it - m_AvailableThemes.begin()) + 1) %
-                  m_AvailableThemes.size();
-    config::ThemePack next_pack;
-    if (config::ThemePack::load(m_ThemesDir, m_AvailableThemes[idx],
-                                next_pack)) {
-      m_Theme = std::move(next_pack);
-      m_Config.theme = m_Theme.tokens.name;
-      m_StatusText = "Switched theme -> " + m_Theme.tokens.name;
-      auto wt = raster::WindowTheme::from_theme_pack(
-          m_Theme, m_Config.window_header_height);
-      wt.focus_accent_active_only = m_Config.focus_accent_active_only;
-      wt.buttons_position = (m_Config.window_buttons_position == "right")
-                                ? raster::WindowButtonsPosition::Right
-                                : raster::WindowButtonsPosition::Left;
-      actions.push_back(SessionActionSetWindowTheme{std::move(wt)});
+    const auto &all = m_AvailableThemes;
+    auto at = static_cast<std::size_t>(
+        std::find_if(all.begin(), all.end(), [&](const auto &t) { return t.id == m_Config.theme; }) - all.begin());
+    for (std::size_t i = 0; i < all.size(); ++i) {
+      at = at + 1 < all.size() ? at + 1 : 0;
+      // One that the wished scheme turns into its partner has its own turn.
+      if (m_Themes.choose(all[at].id, m_Config.look, m_Night) != all[at].id) continue;
+      if (!m_Themes.load(all[at].id, m_Config.look, m_Theme, m_Night)) continue;
+      m_Config.theme = all[at].id;
+      m_StatusText = "Switched theme -> " + m_Theme.tokens.title;
+      actions.push_back(SessionActionSetWindowTheme{window_theme()});
+      break;
     }
     return actions;
   }
@@ -2022,6 +2014,26 @@ void SessionManager::forget_client_file_picks(std::uint64_t client) {
   std::erase_if(m_FilePicks, [client](const PendingFilePick &p) { return p.client == client; });
 }
 
+raster::WindowTheme SessionManager::window_theme() const {
+  auto wt = raster::WindowTheme::from_theme_pack(m_Theme, m_Config.window_header_height);
+  wt.focus_accent_active_only = m_Config.focus_accent_active_only;
+  wt.buttons_position = m_Config.window_buttons_position == "right" ? raster::WindowButtonsPosition::Right
+                                                                    : raster::WindowButtonsPosition::Left;
+  return wt;
+}
+
+std::vector<SessionAction> SessionManager::set_hour(int hour) {
+  const bool night = m_Config.look.night(hour);
+  if (night == m_Night) return {};
+  m_Night = night;
+  if (m_Config.look.scheme != "auto" ||
+      m_Themes.choose(m_Config.theme, m_Config.look, night) == m_Theme.tokens.name ||
+      !m_Themes.load(m_Config.theme, m_Config.look, m_Theme, night)) {
+    return {};
+  }
+  return {SessionActionSetWindowTheme{window_theme()}};
+}
+
 std::vector<SessionAction>
 SessionManager::apply_settings(const config::SessionConfig &next) {
   std::vector<SessionAction> actions;
@@ -2044,19 +2056,13 @@ SessionManager::apply_settings(const config::SessionConfig &next) {
   m_Config.merge_maximized_header = next.merge_maximized_header;
   m_Config.merged_header_align = next.merged_header_align;
   m_Config.auto_collapse_widgets_on_max = next.auto_collapse_widgets_on_max;
-  if (!next.theme.empty() && next.theme != m_Config.theme) {
-    config::ThemePack pack;
-    if (config::ThemePack::load(m_ThemesDir, next.theme, pack)) {
-      m_Theme = std::move(pack);
-      m_Config.theme = next.theme;
-    }
+  if (m_Themes.load(next.theme, next.look, m_Theme, m_Night)) {
+    m_Config.theme = next.theme;
+    m_Config.look = next.look;
+  } else if (next.look != m_Config.look && m_Themes.load(m_Config.theme, next.look, m_Theme, m_Night)) {
+    m_Config.look = next.look; // the theme is gone, the wishes are not
   }
-  auto wt = raster::WindowTheme::from_theme_pack(m_Theme, m_Config.window_header_height);
-  wt.focus_accent_active_only = m_Config.focus_accent_active_only;
-  wt.buttons_position = (m_Config.window_buttons_position == "right")
-                            ? raster::WindowButtonsPosition::Right
-                            : raster::WindowButtonsPosition::Left;
-  actions.push_back(SessionActionSetWindowTheme{std::move(wt)});
+  actions.push_back(SessionActionSetWindowTheme{window_theme()});
   const auto wa = compute_workarea();
   actions.push_back(SessionActionSetWorkarea{wa});
   if (m_MaximizedSurface != 0) {

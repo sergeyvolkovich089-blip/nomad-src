@@ -52,6 +52,9 @@ struct WindowFrameState {
   std::optional<config::AppHeaderColors> color_override;
   /// When non-empty, renders these per-app colored tabs in the titlebar.
   std::span<const WindowTabInfo> tabs;
+  /// The content is a document: with a flowing title bar the window's own
+  /// ground is seen under it.
+  bool document = false;
 };
 
 /// Resolved geometry computed by laying out the full-window HTML+CSS theme.
@@ -82,6 +85,11 @@ struct WindowTheme {
   /// When true, unfocused windows drop their colored Neo-Haiku tab fill to a
   /// quiet neutral tone with only a subtle accent bar.
   bool focus_accent_active_only = true;
+
+  /// The title bar and the content are one surface (`header = "flow"`).
+  [[nodiscard]] bool flows() const noexcept {
+    return layout == ChromeLayoutKind::TopBar && tokens.header_style == "flow";
+  }
 
   /// Colors / per-app header pairs (empty fields fall back to the dark palette).
   config::ThemeTokens tokens;

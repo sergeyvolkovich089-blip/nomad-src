@@ -140,9 +140,17 @@ void test_schemas_and_safety() {
   std::cout << "   [PASS] inline + sidecar pages, ownership, paths, validation\n";
 }
 
+std::vector<config::ThemeInfo> themes(std::initializer_list<const char *> names) {
+  std::vector<config::ThemeInfo> out;
+  for (const char *n : names) {
+    out.push_back({n, n, config::ThemeOrigin::System, true, "", "#101010", "#202020", "#EEEEEE", "#3D7BE0"});
+  }
+  return out;
+}
+
 settings::SettingsModel make_model() {
   settings::SettingsModel m;
-  for (auto &page : config::shell_settings_pages({"giraffa-dark", "giraffa-light"})) {
+  for (auto &page : config::shell_settings_pages(themes({"giraffa-dark", "giraffa-light"}))) {
     settings::PageStore ps;
     ps.page = std::move(page);
     ps.path = "/st/settings/shell.conf";
@@ -189,7 +197,7 @@ void test_view_and_editing() {
   CHECK(a != std::string::npos && a < w && w < k && k < ap && ap < sy);
   CHECK(html.find("id=\"" + nav(clock) + "\"") != std::string::npos);
   // Theme comes from session.conf until overridden.
-  CHECK(html.find("id=\"f0-opt-1\" class=\"set-seg-item active\"") != std::string::npos);
+  CHECK(html.find("id=\"f0-opt-1\" class=\"set-card active\"") != std::string::npos);
 
   // Choice: pick the dark theme -> saved into the page's own doc.
   auto cmd = settings::handle_click(m, st, "f0-opt-0");
@@ -343,30 +351,48 @@ void test_dropdown_and_picker() {
   std::cout << "4) Long choices as a drop-down; Choose... uses the file picker...\n";
   settings::SettingsModel m;
   for (auto &page : config::shell_settings_pages(
-           {"aqua", "amiga-slate", "haiku-classic", "material-dark", "material-light",
-            "obsidian-noir", "giraffa"})) {
+           themes({"aqua", "amiga-slate", "haiku-classic", "material-dark", "material-light",
+                   "obsidian-noir", "giraffa"}))) {
     m.pages.push_back(settings::PageStore{std::move(page), {}, {}, "/st/settings/shell.conf"});
   }
   settings::ViewState st;
-  st.page = 0; // Theme
-  CHECK(settings::uses_dropdown(m.pages[0].page.fields[0]));
+  st.page = 0; // Appearance
+  // Themes are cards with their colours, all in sight.
+  CHECK(!settings::uses_dropdown(m.pages[0].page.fields[0]));
   auto html = settings::build_settings_html(m, st);
-  CHECK(html.find("id=\"f0-dd\"") != std::string::npos);
-  CHECK(html.find("f0-opt-") == std::string::npos); // closed: no options listed
-  CHECK(settings::handle_click(m, st, "f0-dd").kind == CommandKind::Redraw);
-  html = settings::build_settings_html(m, st);
-  CHECK(html.find("id=\"f0-opt-6\"") != std::string::npos && html.find("set-dd open") != std::string::npos);
-  // Picking an option saves and closes; clicking elsewhere / Escape closes.
+  CHECK(html.find("id=\"f0-opt-6\"") != std::string::npos && html.find("background:#202020") != std::string::npos);
   auto cmd = settings::handle_click(m, st, "f0-opt-3");
-  CHECK(cmd.kind == CommandKind::Save && !st.open_choice);
+  CHECK(cmd.kind == CommandKind::Save);
   CHECK(m.pages[0].doc.get_string_or("session", "theme", "") == "material-dark");
-  (void)settings::handle_click(m, st, "f0-dd");
+
+  // A long choice: "Light or dark", with hours only for the clock's one.
+  CHECK(settings::uses_dropdown(m.pages[0].page.fields[1]));
+  CHECK(!settings::uses_dropdown(m.pages[0].page.fields[7])); // corners: four short words
+  CHECK(html.find("id=\"f1-dd\"") != std::string::npos);
+  CHECK(html.find("f1-opt-") == std::string::npos); // closed: no options listed
+  CHECK(html.find("Dark from") == std::string::npos);
+  CHECK(settings::handle_click(m, st, "f1-dd").kind == CommandKind::Redraw);
+  html = settings::build_settings_html(m, st);
+  CHECK(html.find("id=\"f1-opt-3\"") != std::string::npos && html.find("set-dd open") != std::string::npos);
+  // Picking an option saves and closes; clicking elsewhere / Escape closes.
+  cmd = settings::handle_click(m, st, "f1-opt-3");
+  CHECK(cmd.kind == CommandKind::Save && !st.open_choice);
+  CHECK(settings::build_settings_html(m, st).find("Dark from") != std::string::npos);
+  (void)settings::handle_click(m, st, "f1-dd");
   CHECK(settings::handle_click(m, st, "somewhere").kind == CommandKind::Redraw && !st.open_choice);
-  (void)settings::handle_click(m, st, "f0-dd");
+  (void)settings::handle_click(m, st, "f1-dd");
   CHECK(settings::handle_key(m, st, settings::Key::Escape).kind == CommandKind::Redraw &&
         !st.open_choice);
-  (void)settings::handle_click(m, st, "f0-dd");
-  CHECK(settings::handle_click(m, st, "f0-dd").kind == CommandKind::Redraw && !st.open_choice);
+  (void)settings::handle_click(m, st, "f1-dd");
+  CHECK(settings::handle_click(m, st, "f1-dd").kind == CommandKind::Redraw && !st.open_choice);
+
+  // The accent: one of the list, or the theme's own again.
+  CHECK(settings::handle_click(m, st, "f4-opt-1").kind == CommandKind::Save);
+  CHECK(m.pages[0].doc.get_string_or("appearance", "accent", "") == "#2C9C8F");
+  CHECK(settings::handle_click(m, st, "f4-none").kind == CommandKind::Save);
+  CHECK(m.pages[0].doc.get_string_or("appearance", "accent", "x").empty());
+  CHECK(settings::handle_click(m, st, "f4-none").kind == CommandKind::None);
+  CHECK(!config::set_field_value(m.pages[0].doc, m.pages[0].page.fields[4], "red; }"));
 
   // Wallpaper "File": a Choose... button asking for images.
   st.page = 1;

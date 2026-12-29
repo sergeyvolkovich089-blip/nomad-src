@@ -99,7 +99,7 @@ constexpr std::string_view kDocumentCss = R"(
   background: var(--giraffa-surface-low);
   border: 1px solid var(--giraffa-border);
   color: var(--giraffa-win-accent-text);
-  font-size: 15px;
+  font-size: var(--giraffa-text-large, 15px);
   font-weight: 700;
 }
 .status {

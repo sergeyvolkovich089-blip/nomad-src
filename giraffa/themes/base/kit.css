@@ -1,5 +1,7 @@
 /* GiraffaOS Shared Application UI Kit — Strict Minimalism + Neo-Haiku
  * Automatically injected after `:root` design tokens for all Mode 2 surfaces.
+ * `--giraffa-page` is the ground of the whole window: leave it under everything
+ * that is not a card, and the title bar runs into the content.
  * Uses only litehtml-safe CSS properties and `--giraffa-*` custom properties.
  */
 
@@ -12,10 +14,10 @@ html, body {
   padding: 0;
   width: 100%;
   height: 100%;
-  background: var(--giraffa-surface);
+  background: var(--giraffa-page);
   color: var(--giraffa-fg);
   font-family: var(--giraffa-font-sans, Roboto, sans-serif);
-  font-size: 12px;
+  font-size: var(--giraffa-text-body, 12px);
   line-height: 1.35;
 }
 
@@ -26,7 +28,7 @@ html, body {
   flex-direction: column;
   width: 100%;
   min-height: 100%;
-  background: var(--giraffa-surface);
+  background: var(--giraffa-page);
   color: var(--giraffa-fg);
 }
 
@@ -90,9 +92,9 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: var(--giraffa-space-2, 8px);
-  padding: 7px 12px;
-  background: var(--giraffa-surface);
-  border-bottom: 1px solid var(--giraffa-border);
+  padding: var(--giraffa-space-2, 8px) var(--giraffa-space-3, 12px);
+  background: var(--giraffa-page);
+  border-bottom: 1px solid var(--giraffa-bar-line);
 }
 
 .g-subbar {
@@ -115,8 +117,17 @@ html, body {
   padding: 6px 12px;
   background: var(--giraffa-surface-low);
   border-top: 1px solid var(--giraffa-border);
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   color: var(--giraffa-muted);
+}
+
+/* A column at the side: it comes out of the title bar above it. */
+.g-side {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  background: var(--giraffa-side);
+  border-right: 1px solid var(--giraffa-side-line);
 }
 
 /* ---- Surfaces & containers ---- */
@@ -184,7 +195,7 @@ html, body {
 }
 
 .g-section-title {
-  font-size: 10px;
+  font-size: var(--giraffa-text-tiny, 10px);
   font-weight: 700;
   color: var(--giraffa-muted);
   letter-spacing: 0.4px;
@@ -198,12 +209,12 @@ html, body {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 5px 11px;
+  padding: var(--giraffa-pad-y, 5px) var(--giraffa-pad-x, 11px);
   border-radius: var(--giraffa-radius-control, 4px);
   background: var(--giraffa-surface-elevated);
   border: 1px solid var(--giraffa-border-strong);
   color: var(--giraffa-fg);
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   font-weight: 700;
 }
 
@@ -218,7 +229,7 @@ html, body {
 
 .g-btn-sm {
   padding: 3px 9px;
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
 }
 
 .g-btn-primary {
@@ -298,7 +309,7 @@ html, body {
   border-radius: var(--giraffa-radius-badge, 3px);
   background: transparent;
   color: var(--giraffa-muted);
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   font-weight: 700;
 }
 
@@ -320,7 +331,7 @@ html, body {
   background: transparent;
   border: 1px solid var(--giraffa-border);
   color: var(--giraffa-muted);
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   font-weight: 700;
 }
 
@@ -345,7 +356,7 @@ html, body {
   background: var(--giraffa-surface-low);
   border: 1px solid var(--giraffa-border);
   color: var(--giraffa-muted);
-  font-size: 9px;
+  font-size: var(--giraffa-text-tiny, 9px);
   font-weight: 700;
 }
 
@@ -370,29 +381,29 @@ html, body {
 /* ---- Typography ---- */
 
 .g-title {
-  font-size: 14px;
+  font-size: var(--giraffa-text-large, 14px);
   font-weight: 700;
   color: var(--giraffa-fg);
 }
 
 .g-subtitle {
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   color: var(--giraffa-muted);
 }
 
 .g-label {
-  font-size: 12px;
+  font-size: var(--giraffa-text-body, 12px);
   font-weight: 700;
   color: var(--giraffa-fg);
 }
 
 .g-muted {
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   color: var(--giraffa-muted);
 }
 
 .g-caption {
-  font-size: 10px;
+  font-size: var(--giraffa-text-tiny, 10px);
   color: var(--giraffa-muted);
 }
 
@@ -441,7 +452,7 @@ html, body {
   background: var(--giraffa-surface-low);
   border: 1px solid var(--giraffa-border-strong);
   color: var(--giraffa-fg);
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
 }
 
 .g-search.active {
@@ -461,7 +472,7 @@ html, body {
   border: 1px solid var(--giraffa-border-strong);
   color: var(--giraffa-fg);
   font-family: var(--giraffa-font-mono, monospace, Roboto, sans-serif);
-  font-size: 9px;
+  font-size: var(--giraffa-text-tiny, 9px);
   font-weight: 700;
 }
 
@@ -470,7 +481,7 @@ html, body {
   flex-direction: row;
   align-items: center;
   gap: 4px;
-  font-size: 10px;
+  font-size: var(--giraffa-text-tiny, 10px);
   color: var(--giraffa-muted);
 }
 
@@ -499,7 +510,7 @@ html, body {
   border-radius: var(--giraffa-radius-pill, 999px);
   background: var(--giraffa-surface-low);
   border: 1px solid var(--giraffa-border);
-  font-size: 9px;
+  font-size: var(--giraffa-text-tiny, 9px);
   font-weight: 700;
   color: var(--giraffa-muted);
 }
@@ -545,7 +556,7 @@ html, body {
   background: var(--giraffa-surface-elevated);
   border: 1px solid var(--giraffa-border);
   color: var(--giraffa-muted);
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   font-weight: 700;
 }
 

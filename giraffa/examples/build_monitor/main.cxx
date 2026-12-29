@@ -40,7 +40,7 @@ std::string escape_html(std::string_view s) {
 constexpr std::string_view kBuildCss = R"(
 .log-box {
   flex-grow: 1;
-  font-size: 11px;
+  font-size: var(--giraffa-text-small, 11px);
   line-height: 1.45;
   overflow: auto;
 }
@@ -53,7 +53,7 @@ constexpr std::string_view kBuildCss = R"(
   width: 100%;
   height: 100%;
 }
-.wv-ok { font-size: 12px; font-weight: 700; color: var(--giraffa-ok-text); }
+.wv-ok { font-size: var(--giraffa-text-body, 12px); font-weight: 700; color: var(--giraffa-ok-text); }
 .mini-dot {
   display: none;
   width: 8px;

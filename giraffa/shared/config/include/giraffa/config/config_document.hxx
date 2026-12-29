@@ -30,6 +30,8 @@ public:
 
   void clear() noexcept;
 
+  void erase(std::string_view section);
+
   /// Copies every key of `other` over this document (other wins), keeping
   /// values exactly as stored. Used to layer user overrides over a base file.
   void merge_from(const ConfigDocument &other);

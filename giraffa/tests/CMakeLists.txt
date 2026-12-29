@@ -110,6 +110,20 @@ target_compile_definitions(config_vfs_test PRIVATE
 
 add_test(NAME config_vfs_test COMMAND config_vfs_test)
 
+giraffa_add_module(theme_engine_test EXECUTABLE
+    SOURCES
+        theme_engine_test.cxx
+    DEPENDS
+        Giraffa::config
+        Giraffa::raster
+)
+
+target_compile_definitions(theme_engine_test PRIVATE
+    GIRAFFA_PROJECT_ROOT="${CMAKE_SOURCE_DIR}"
+)
+
+add_test(NAME theme_engine_test COMMAND theme_engine_test)
+
 giraffa_add_module(project_snapshot_test EXECUTABLE
     SOURCES
         project_snapshot_test.cxx

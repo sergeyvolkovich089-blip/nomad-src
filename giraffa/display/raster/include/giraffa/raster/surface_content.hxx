@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -83,6 +84,9 @@ public:
   [[nodiscard]] virtual std::string_view cursor_name() const noexcept {
     return "default";
   }
+  /// The colour of its upper edge, if that is one colour and opaque: the
+  /// title bar above runs into it.
+  [[nodiscard]] virtual std::optional<Color> edge_color() const { return std::nullopt; }
 };
 
 /// Mode 1 pixel buffer content — shared by Wayland (wl_shm / dmabuf) and Giraffa Pixel mode.
@@ -136,8 +140,11 @@ public:
 
   void paint(ICanvas2D &canvas, RectF dst_rect,
              Radii clip_radius = {}) override;
+  [[nodiscard]] std::optional<Color> edge_color() const override { return m_Edge; }
 
 private:
+  void find_edge();
+  std::optional<Color> m_Edge;
   ImageId m_ImageId = 0;
   std::string m_CursorName = "default";
   bool m_WaylandPixels = false;

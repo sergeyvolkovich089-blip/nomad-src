@@ -35,7 +35,34 @@ bool PixelSurfaceContent::commit_pixels(std::uint32_t width,
   m_Frame.format = format;
   m_Frame.data.assign(bytes.data(), bytes.data() + required);
   ++m_Frame.generation;
+  find_edge();
   return true;
+}
+
+void PixelSurfaceContent::find_edge() {
+  // A few pixels of the first row, a margin away from its ends.
+  constexpr std::uint32_t kLook = 32;
+  m_Edge.reset();
+  const bool bgr = m_Frame.format == protocol::PixelFormat::BGRA8888 || m_Frame.format == protocol::PixelFormat::XRGB8888;
+  const bool solid = m_Frame.format == protocol::PixelFormat::XRGB8888;
+  const auto at = [&](std::uint32_t i) {
+    const std::uint32_t x = (2 * i + 1) * m_Frame.width / (2 * kLook);
+    const std::uint8_t *p = m_Frame.data.data() + static_cast<std::size_t>(x) * 4U;
+    return Color{p[bgr ? 2 : 0], p[1], p[bgr ? 0 : 2], solid ? std::uint8_t{255} : p[3]};
+  };
+  const auto near = [](Color a, Color b) {
+    return std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b) < 24;
+  };
+  for (const std::uint32_t pick : {kLook / 2, kLook / 4, kLook * 3 / 4}) {
+    const Color c = at(pick);
+    if (c.a < 250) continue;
+    std::uint32_t same = 0;
+    for (std::uint32_t i = 0; i < kLook; ++i) same += near(at(i), c) ? 1U : 0U;
+    if (same * 4 >= kLook * 3) {
+      m_Edge = Color{c.r, c.g, c.b, 255};
+      return;
+    }
+  }
 }
 
 const ImageBitmap &PixelSurfaceContent::rgba_bitmap() const {

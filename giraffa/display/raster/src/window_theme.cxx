@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <sstream>
+#include <utility>
 
 namespace giraffa::raster {
 
@@ -45,63 +46,35 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
                                  std::string_view app_id,
                                  const config::AppHeaderColors *override_col,
                                  std::string_view kit_css) {
-  const Color shell = parse_hex_color(tk.shell_bg, {0x13, 0x16, 0x1B, 255});
-  const Color canvas = parse_hex_color(tk.canvas_bg, {0x19, 0x1D, 0x24, 255});
-  const Color card_raw = parse_hex_color(tk.card_bg, {0x20, 0x25, 0x2E, 255});
-  const Color low_raw =
-      parse_hex_color(tk.surface_low_bg, {0x16, 0x1A, 0x20, 255});
-  const Color fg = parse_hex_color(tk.fg, {0xEC, 0xEF, 0xF4, 255});
-  const Color muted = parse_hex_color(tk.muted_fg, {0x8E, 0x99, 0xAB, 255});
-  const Color border_raw = parse_hex_color(tk.border, {0x2E, 0x35, 0x42, 255});
-  const Color accent = parse_hex_color(tk.accent, {0x77, 0x98, 0xBD, 255});
+  // The engine left nothing out; the fallbacks are for a theme made by hand.
+  const auto color = [](const std::string &hex, const std::string &other) {
+    return parse_hex_color(hex.empty() ? other : hex, {0x20, 0x25, 0x2E, 255});
+  };
+  const Color shell = color(tk.shell_bg, tk.card_bg);
+  const Color canvas = color(tk.canvas_bg, tk.card_bg);
+  const Color fg = color(tk.fg, "#ECEFF4");
+  const Color muted = color(tk.muted_fg, tk.fg);
+  const Color accent = color(tk.accent, "#7798BD");
+  const Color surface = color(tk.surface, tk.card_bg);
+  const Color surface_low = color(tk.surface_sunk, tk.surface_low_bg);
+  const Color elevated = color(tk.surface_elevated, tk.card_bg);
+  const Color surface_hover = color(tk.surface_hover, tk.card_bg);
+  const Color surface_active = color(tk.surface_active, tk.card_bg);
+  const Color border = color(tk.line, tk.border);
+  const Color border_strong = color(tk.line_strong, tk.border);
+  const bool is_dark = luma(surface) < 0.5f;
 
   const config::AppHeaderColors &ac =
       override_col != nullptr ? *override_col : tk.colors_for_app(app_id);
-  const Color win_primary =
-      parse_hex_color(ac.primary_bg, {0xEA, 0xD3, 0x9C, 255});
+  const Color win_primary = color(ac.primary_bg, tk.accent);
   const Color win_primary_fg =
       ac.primary_fg.empty() ? contrast_fg(win_primary)
                             : parse_hex_color(ac.primary_fg, contrast_fg(win_primary));
-  const Color win_secondary =
-      parse_hex_color(ac.secondary_bg, accent);
+  const Color win_secondary = color(ac.secondary_bg, tk.accent);
   const Color win_secondary_fg =
       ac.secondary_fg.empty()
           ? contrast_fg(win_secondary)
           : parse_hex_color(ac.secondary_fg, contrast_fg(win_secondary));
-
-  const bool is_dark = (luma(card_raw) < 0.5f);
-
-  // Guarantee 3 distinct surface steps (low -> surface -> elevated) on BOTH dark and light themes.
-  Color surface_low = low_raw;
-  Color surface = card_raw;
-  Color elevated = card_raw;
-  if (is_dark) {
-    elevated = blend_color(card_raw, Color{255, 255, 255, 255}, 0.055f);
-  } else {
-    if (luma(card_raw) > 0.96f) {
-      surface = blend_color(card_raw, shell, 0.28f);
-      elevated = Color{255, 255, 255, 255};
-    } else {
-      elevated = blend_color(card_raw, Color{255, 255, 255, 255}, 0.72f);
-    }
-    if (luma(surface_low) >= luma(surface) - 0.01f) {
-      surface_low = blend_color(surface, Color{0, 0, 0, 255}, 0.045f);
-    }
-  }
-
-  const Color surface_hover =
-      is_dark ? blend_color(surface, Color{255, 255, 255, 255}, 0.07f)
-              : blend_color(surface, Color{0, 0, 0, 255}, 0.045f);
-  const Color surface_active =
-      is_dark ? blend_color(surface, Color{255, 255, 255, 255}, 0.12f)
-              : blend_color(surface, Color{0, 0, 0, 255}, 0.085f);
-
-  const Color border = is_dark ? blend_color(border_raw, surface, 0.22f)
-                               : border_raw;
-  const Color border_strong =
-      is_dark ? blend_color(border_raw, fg, 0.18f)
-              : blend_color(border_raw, Color{0, 0, 0, 255}, 0.16f);
-
   const Color win_tint =
       blend_color(surface, win_primary, is_dark ? 0.07f : 0.10f);
   // Readable accent ink on `surface` (never pale yellow on white!).
@@ -112,20 +85,6 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
                      ? win_secondary
                      : blend_color(win_secondary, Color{0, 0, 0, 255}, 0.32f));
 
-  const Color ok_bg = is_dark ? Color{0x3E, 0x9B, 0x6B, 255}
-                              : Color{0x2F, 0x85, 0x5A, 255};
-  const Color warn_bg = is_dark ? Color{0xD1, 0x9A, 0x45, 255}
-                                : Color{0xB7, 0x79, 0x1F, 255};
-  const Color danger_bg = is_dark ? Color{0xC9, 0x5D, 0x63, 255}
-                                  : Color{0xC5, 0x3D, 0x43, 255};
-
-  const Color ok_text = is_dark ? Color{0x7D, 0xC9, 0x9E, 255}
-                                : Color{0x22, 0x6B, 0x46, 255};
-  const Color warn_text = is_dark ? Color{0xE8, 0xC0, 0x78, 255}
-                                  : Color{0x8A, 0x58, 0x12, 255};
-  const Color danger_text = is_dark ? Color{0xE5, 0x8B, 0x90, 255}
-                                    : Color{0x9E, 0x2A, 0x30, 255};
-
   // Glass: the window's sheet is painted below the document, which only lays
   // faint layers of its ink on it.
   const bool glass = !tk.glass_shell.empty();
@@ -133,10 +92,26 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
     return glass ? to_rgba(ink, a) : to_hex(solid);
   };
 
-  const int r_win = static_cast<int>(tk.window_radius);
-  const int r_card = std::max(2, r_win - 1);
-  const int r_ctrl = std::max(2, r_win - 2);
-  const int r_badge = std::max(2, r_win - 3);
+  // Under a flowing title bar the page shows the window's own ground, and what
+  // stands at its top comes out of it softly.
+  const bool flow = tk.header_style == "flow";
+  const auto low = [&](float part) {
+    return glass ? to_rgba(fg, 0.05f * part) : to_rgba(surface_low, part);
+  };
+  const std::string side = !flow ? "var(--giraffa-surface-low)"
+                                 : "linear-gradient(180deg, " + low(0.0f) + " 0px, " + low(0.55f) + " 48px, " +
+                                       low(1.0f) + " 128px)";
+
+  const auto space = [&](unsigned px) { return std::max(1U, px * tk.density / 100U); };
+  // A state's three colours: its field, a breath of it, and its ink.
+  const auto state = [&](std::ostream &o, const char *name, const std::string &bg_hex,
+                         const std::string &text_hex) {
+    const Color bg = color(bg_hex, tk.accent);
+    o << "  --giraffa-" << name << "-bg: " << to_hex(bg) << ";\n"
+      << "  --giraffa-" << name << "-fg: " << to_hex(contrast_fg(bg)) << ";\n"
+      << "  --giraffa-" << name << "-subtle: " << to_rgba(bg, is_dark ? 0.16f : 0.12f) << ";\n"
+      << "  --giraffa-" << name << "-text: " << to_hex(color(text_hex, tk.fg)) << ";\n";
+  };
 
   std::ostringstream app_tok;
   app_tok << ":root {\n"
@@ -144,6 +119,10 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
           << "  --giraffa-bg: " << to_hex(canvas) << ";\n"
           << "  --giraffa-surface-low: " << layer(surface_low, fg, 0.04f) << ";\n"
           << "  --giraffa-surface: " << layer(surface, fg, 0.0f) << ";\n"
+          << "  --giraffa-page: " << (flow ? "transparent" : layer(surface, fg, 0.0f)) << ";\n"
+          << "  --giraffa-side: " << side << ";\n"
+          << "  --giraffa-side-line: " << (flow ? "transparent" : layer(border, fg, 0.15f)) << ";\n"
+          << "  --giraffa-bar-line: " << (flow ? "transparent" : layer(border, fg, 0.15f)) << ";\n"
           << "  --giraffa-surface-elevated: " << layer(elevated, fg, 0.06f) << ";\n"
           << "  --giraffa-surface-hover: " << layer(surface_hover, fg, 0.12f) << ";\n"
           << "  --giraffa-surface-active: " << layer(surface_active, fg, 0.18f) << ";\n"
@@ -158,30 +137,31 @@ std::string build_app_tokens_css(const config::ThemeTokens &tk,
           << "  --giraffa-win-secondary: " << to_hex(win_secondary) << ";\n"
           << "  --giraffa-on-win-secondary: " << to_hex(win_secondary_fg) << ";\n"
           << "  --giraffa-win-tint: " << layer(win_tint, win_primary, 0.22f) << ";\n"
-          << "  --giraffa-win-accent-text: " << to_hex(win_accent_text) << ";\n"
-          << "  --giraffa-ok-bg: " << to_hex(ok_bg) << ";\n"
-          << "  --giraffa-ok-fg: " << to_hex(contrast_fg(ok_bg)) << ";\n"
-          << "  --giraffa-ok-subtle: " << to_rgba(ok_bg, is_dark ? 0.16f : 0.12f) << ";\n"
-          << "  --giraffa-ok-text: " << to_hex(ok_text) << ";\n"
-          << "  --giraffa-warn-bg: " << to_hex(warn_bg) << ";\n"
-          << "  --giraffa-warn-fg: " << to_hex(contrast_fg(warn_bg)) << ";\n"
-          << "  --giraffa-warn-text: " << to_hex(warn_text) << ";\n"
-          << "  --giraffa-danger-bg: " << to_hex(danger_bg) << ";\n"
-          << "  --giraffa-danger-fg: " << to_hex(contrast_fg(danger_bg)) << ";\n"
-          << "  --giraffa-danger-subtle: " << to_rgba(danger_bg, is_dark ? 0.16f : 0.11f) << ";\n"
-          << "  --giraffa-danger-text: " << to_hex(danger_text) << ";\n"
-          << "  --giraffa-radius: " << r_win << "px;\n"
-          << "  --giraffa-radius-window: " << r_win << "px;\n"
-          << "  --giraffa-radius-card: " << r_card << "px;\n"
-          << "  --giraffa-radius-control: " << r_ctrl << "px;\n"
-          << "  --giraffa-radius-badge: " << r_badge << "px;\n"
-          << "  --giraffa-radius-pill: 999px;\n"
-          << "  --giraffa-space-1: 4px;\n"
-          << "  --giraffa-space-2: 8px;\n"
-          << "  --giraffa-space-3: 12px;\n"
-          << "  --giraffa-space-4: 16px;\n"
-          << "  --giraffa-font-sans: Roboto, sans-serif;\n"
-          << "  --giraffa-font-mono: monospace, Roboto, sans-serif;\n"
+          << "  --giraffa-win-accent-text: " << to_hex(win_accent_text) << ";\n";
+  state(app_tok, "ok", tk.ok, tk.ok_text);
+  state(app_tok, "warn", tk.warn, tk.warn_text);
+  state(app_tok, "danger", tk.danger, tk.danger_text);
+  state(app_tok, "info", tk.info, tk.info_text);
+  app_tok << "  --giraffa-radius: " << tk.window_radius << "px;\n"
+          << "  --giraffa-radius-window: " << tk.window_radius << "px;\n"
+          << "  --giraffa-radius-card: " << tk.card_radius << "px;\n"
+          << "  --giraffa-radius-control: " << tk.control_radius << "px;\n"
+          << "  --giraffa-radius-badge: " << tk.badge_radius << "px;\n"
+          << "  --giraffa-radius-pill: 999px;\n";
+  // Distances and sizes of text: the theme's, or the user's own.
+  for (const auto &[name, px] : {std::pair{"1", 4U}, {"2", 8U}, {"3", 12U}, {"4", 16U}, {"5", 24U}, {"6", 32U}}) {
+    app_tok << "  --giraffa-space-" << name << ": " << space(px) << "px;\n";
+  }
+  app_tok << "  --giraffa-pad-y: " << space(5) << "px;\n"
+          << "  --giraffa-pad-x: " << space(11) << "px;\n"
+          << "  --giraffa-row-y: " << space(11) << "px;\n";
+  const std::uint32_t text = tk.text_size;
+  for (const auto &[name, px] : {std::pair{"tiny", text - 2}, {"small", text - 1}, {"body", text}, {"large", text + 2},
+                                 {"title", text * 5 / 3}, {"display", text * 7 / 3}}) {
+    app_tok << "  --giraffa-text-" << name << ": " << px << "px;\n";
+  }
+  app_tok << "  --giraffa-font-sans: " << tk.font_sans << ";\n"
+          << "  --giraffa-font-mono: " << tk.font_mono << ";\n"
           << "}\n";
   if (!kit_css.empty()) {
     app_tok << kit_css << "\n";
@@ -221,7 +201,9 @@ WindowTheme WindowTheme::default_theme() {
   t.tokens.btn_close_bg = "#DC8383";
   t.tokens.btn_close_fg = "#FFF8F8";
   t.tokens.window_radius = 6;
-  t.tokens.default_header_height = 30;
+  t.tokens.card_radius = 5;
+  t.tokens.control_radius = 4;
+  t.tokens.badge_radius = 3;
   t.tokens.default_app_colors = {"#EAD39C", "#241D0E", "#C8B37F", "#7798BD", "#F6F9FC"};
   t.app_tokens_css = build_app_tokens_css(t.tokens, {}, nullptr, {});
   return t;

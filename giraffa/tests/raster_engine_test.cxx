@@ -1,3 +1,4 @@
+#include <giraffa/config/theme_engine.hxx>
 #include <giraffa/display.hxx>
 #include <giraffa/ipc/shared_memory.hxx>
 #include <giraffa/ipc/transport.hxx>
@@ -784,7 +785,8 @@ void test_glass_themes() {
   const raster::ImageBitmap walls[] = {flat({20, 26, 38, 255}), flat({245, 240, 230, 255}),
                                        flat({200, 30, 40, 255}), mixed};
 
-  for (const auto &name : config::ThemePack::list_available_themes(themes)) {
+  for (const auto &info : config::ThemeLibrary({{themes, config::ThemeOrigin::System}}).list()) {
+    const std::string &name = info.id;
     config::ThemePack pack;
     CHECK(config::ThemePack::load(themes, name, pack));
     const auto st = raster::ShellStyle::from_tokens(pack.tokens);
