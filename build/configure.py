@@ -522,7 +522,13 @@ class Build:
 
     # --- profiles ----------------------------------------------------------------
 
-    def profile(self, name, profile):
+    def profile(self, name):
+        """Writes a profile's graph once. What an installer takes from it:
+        {name of the boot partition's file: file}, {the volume's path: file},
+        the volume's folders."""
+        if name in self.made:
+            return self.made[name]
+        profile = self.profiles[name]
         g, out, images = self.g, OUT / name, {}
         kernel, payload = self.kernel()
         efi, mkimage = self.bootloader()
@@ -602,6 +608,30 @@ class Build:
                             ["--out", rel(out / "usb.img"), "--esp", esp, "--root", volume, "--guid", guid], "USB",
                             implicit=[esp, volume, guid, BUILD / "disk.py"])
             g.phony(f"{name}/usb", usb, symbols)
+        boot = dict(zip(("BOOTX64.EFI", "kernel.elf", "init.elf", "boot.pak"), (rel(efi), payload, *init)))
+        self.made[name] = boot, *(root[2:] if root else ({}, []))
+        return self.made[name]
+
+    def install_set(self, name, target, files):
+        """What an installer's image holds beside its own system
+        (native/libinstall): {path: file}. The target's own files
+        are not doubled: they are copied from the running system."""
+        if target not in self.profiles:
+            raise BuildError(f"профиль «{name}»: installs: нет профиля «{target}»")
+        if self.profiles[target].get("root", {}).get("in_memory", "root" not in self.profiles[target]):
+            raise BuildError(f"профиль «{name}»: installs: у «{target}» нет тома на диске")
+        boot, held, dirs = self.profile(target)
+        for path, file in held.items():
+            if path.startswith(("state/", "home/")):
+                raise BuildError(f"профиль «{target}»: {path}: установщик не кладёт файлов в /state и /home")
+            if files.get(path) != file:
+                raise BuildError(f"профиль «{name}» ставит «{target}», но сам не содержит его {path}")
+        plan = rel(OUT / target / "root.json")
+        out = rel(OUT / name / "install.list")
+        boots = [f"{file}={path}" for file, path in boot.items()]
+        self.step(out, "install-list", ["--out", out, "--plan", plan, "--release", str(self.release), *boots], "LIST",
+                  implicit=[plan, *boot.values(), *held.values()])
+        return {"list": out} | {f"boot/{file}": path for file, path in boot.items()}
 
     def guid(self, name, out, held):
         target = rel(out / "root.guid")
@@ -638,7 +668,8 @@ class Build:
         return self.make(target, "facts", [target, *words, *texts], inputs)
 
     def root(self, name, profile):
-        """The root volume's tree: (its stamp, the files it holds). What the
+        """The root volume's tree: (its stamp, what it is made of, {path on
+        it: file}, its folders). What the
         profile puts under `system` is one release, `/releases/<n>`: srv-fs
         shows it as `/system`, and no program can write there."""
         about, out = profile["root"], OUT / name
@@ -683,13 +714,16 @@ class Build:
             top, _, rest = path.partition("/")
             return f"releases/{self.release}/{rest}" if top == "system" else path
 
-        dirs, files = [placed(d) for d in dirs], {placed(place): file for place, file in files.items()}
-        plan = self.written(out / "root.json", json.dumps({"dirs": sorted(dirs), "files": files}, indent=1, sort_keys=True))
+        dirs, files = sorted(placed(d) for d in dirs), {placed(place): file for place, file in files.items()}
+        if target := about.get("installs"):
+            files |= {placed(f"system/install/{path}"): file
+                      for path, file in self.install_set(name, target, files).items()}
+        plan = self.written(out / "root.json", json.dumps({"dirs": dirs, "files": files}, indent=1, sort_keys=True))
         held = [files[k] for k in sorted(files)]
         stamp = self.step(out / "root.stamp", "root-tree",
                           ["--out", rel(out / "root"), "--plan", plan, "--stamp", rel(out / "root.stamp")], "ROOT",
                           implicit=[plan, *held])
-        return stamp, [plan, *dict.fromkeys(held)]
+        return stamp, [plan, *dict.fromkeys(held)], files, dirs
 
     def write(self):
         self.rules()
@@ -700,8 +734,9 @@ class Build:
         stamp, libs = self.sdk()
         g = self.g
         g.phony("sdk", stamp, *libs)
-        for name, profile in profiles.load_all().items():
-            self.profile(name, profile)
+        self.profiles, self.made = profiles.load_all(), {}
+        for name in self.profiles:
+            self.profile(name)
         g.phony("kernel-elf", *self.kernel())
         g.phony("bootloader", *self.bootloader())
         g.phony("programs", *(self.program(n)[0] for n in (*self.parts["utility"]["commands"], *self.parts["program"])))

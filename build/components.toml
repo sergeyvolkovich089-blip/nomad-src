@@ -63,6 +63,10 @@ include = ["native/liblogon/src", "native/libconsole/include", "native/libconsol
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
 include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
 
+[flavor.install]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
+include = ["native/libinstall/include", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+
 [flavor.utility-posix]
 flags = ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
 include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
@@ -288,7 +292,7 @@ parts = [{ flavor = "login", sources = [
 # ceiling of everything it starts; the console narrows them to the
 # account's rights at launch.
 [program.nsh]
-grants = ["fs history=purge", "auth", "devices", "media", "net", "pkg"]
+grants = ["fs history=purge", "auth", "devices", "media", "net", "pkg", "install"]
 # Its share is what the programs started from it have between them.
 memory = 2048
 parts = [{ flavor = "utility", sources = [
@@ -334,6 +338,18 @@ parts = [
     { flavor = "utility-posix", sources = ["native/utils/netcfg.c"] },
     { flavor = "utility", sources = [
         "native/utils/network.c", "native/libnomad-c/src/nm.c", "native/libpad/src/pad.c",
+        "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+    ] },
+]
+
+# Puts the system on a disk; the installer's image alone has its door.
+[program.sysinst]
+grants = ["fs", "install"]
+parts = [
+    { flavor = "install", sources = ["native/utils/main.c"], define = ["NOMAD_UTILITY=sysinst"] },
+    { flavor = "install", sources = ["native/utils/sysinst.c", "native/libinstall/src/*.c"] },
+    { flavor = "utility", sources = [
+        "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libpad/src/pad.c",
         "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
     ] },
 ]

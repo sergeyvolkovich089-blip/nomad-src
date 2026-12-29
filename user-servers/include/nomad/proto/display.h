@@ -486,7 +486,7 @@ struct nm_display_atomic_frame {
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
 static inline size_t nm_display_atomic_frame_encoded_len(const struct nm_display_atomic_frame *v) {
-    if (v->count < 0u || v->count > 8u) return 0;
+    if (v->count > 8u) return 0;
     return 16 + (size_t)v->count * 16;
 }
 
@@ -507,7 +507,7 @@ static inline bool nm_display_atomic_frame_decode(struct nm_display_atomic_frame
     nm_zero(v, sizeof *v);
     if (len < 4) return false;
     v->count = (uint32_t)nm_get_le(in + 0, 4);
-    if (v->count < 0u || v->count > 8u) return false;
+    if (v->count > 8u) return false;
     for (size_t i = 0; i < (size_t)v->count; i++) {
         size_t at = 16 + i * 16;
         if (len < at + 16) return false;

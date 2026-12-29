@@ -14,7 +14,7 @@ SCHEMA = {
     "commands": list, "ports": list, "facts": dict, "doors": list, "root": dict, "qemu": dict,
 }
 BOOT_KEYS = {"name", "role", "priority", "image", "facts", "modules"}
-TABLE_KEYS = {"root": {"size_mib", "in_memory", "dirs", "files", "trees"}, "qemu": {"nic", "usb"}}
+TABLE_KEYS = {"root": {"size_mib", "in_memory", "dirs", "files", "trees", "installs"}, "qemu": {"nic", "usb"}}
 # Not inherited: they speak of one profile.
 OWN = ("description", "abstract", "inherits")
 
@@ -50,6 +50,7 @@ def check(name, data):
     # What srv-exec hands out beyond the usual (srv_init::facts::parse_plan_line).
     if wrong := set(data.get("doors", ())) - {"install"}:
         raise BuildError(f"profiles/{name}.toml: doors: неизвестная дверь «{wrong.pop()}»")
+    # `installs` = the profile that goes to a disk: its files are in this image.
     for table, keys in TABLE_KEYS.items():
         if wrong := data.get(table, {}).keys() - keys:
             raise BuildError(f"profiles/{name}.toml: {table}: неизвестный ключ «{wrong.pop()}»")

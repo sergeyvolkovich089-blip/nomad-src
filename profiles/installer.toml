@@ -1,0 +1,12 @@
+description = "установщик: живой рабочий стол в памяти, который ставит desktop-disk"
+inherits = "desktop"
+
+drivers = ["ahci"]
+commands = ["sysinst"]
+
+# srv-exec hands out the file server's installer plane (abi/permabi).
+doors = ["install"]
+
+[root]
+size_mib = 128
+installs = "desktop-disk"

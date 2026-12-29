@@ -29,6 +29,7 @@ int invol(struct pad *out, int argc, char **argv);
 int pst(struct pad *out, int argc, char **argv);
 int devtree(struct pad *out, int argc, char **argv);
 
+int sysinst(struct pad *out, int argc, char **argv);
 int part(struct pad *out, int argc, char **argv);
 int df(struct pad *out, int argc, char **argv);
 int uptime(struct pad *out, int argc, char **argv);

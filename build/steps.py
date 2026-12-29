@@ -258,6 +258,28 @@ def root_tree(args):
     args.stamp.write_text("")
 
 
+def install_list(args):
+    """What an installer makes on the new root volume, a line each
+    (native/libinstall/include/nomad/install.h). The forks go with their
+    files, so they are not in it."""
+    plan = json.loads(args.plan.read_text())
+    release = f"releases/{args.release}"
+    dirs = {parent.as_posix() for path in (*plan["dirs"], *(str(Path(f).parent) for f in plan["files"]))
+            for parent in (Path(path), *Path(path).parents)} - {"."}
+    lines, total = [f"d {path}" for path in sorted(dirs) if ".forks" not in Path(path).parts], 0
+    for path, source in sorted(plan["files"].items()):
+        if ".forks" in Path(path).parts:
+            continue
+        size = Path(source).stat().st_size
+        total += size
+        lines.append(f"f {size} {path}")
+    for pair in args.boot:
+        total += Path(pair.partition("=")[2]).stat().st_size
+    if long := next((line for line in lines if len(line.encode()) > 400 or "\n" in line), None):
+        raise BuildError(f"путь не для установщика: {long}")
+    args.out.write_text("\n".join([f"nomad-install 1 {total} {release}", *lines]) + "\n")
+
+
 def usb(args):
     guid = uuid.UUID(args.guid.read_text().strip())
     part = args.out.with_name(f".{args.out.name}.part")
@@ -320,6 +342,7 @@ def main():
     step(driver_key, "key")
     step(root_guid, "out", profile={"required": True}, inputs={**many, "type": Path})
     step(root_tree, "out", "plan", "stamp")
+    step(install_list, "out", "plan", release={"required": True}, boot=dict(many))
     step(usb, "out", "esp", "root", "guid")
     step(memory_disk, "out", "root", "guid")
     step(iso, "out", "esp")

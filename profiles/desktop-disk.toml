@@ -1,0 +1,12 @@
+description = "GiraffaDesktop на диске: то, что ставит профиль installer"
+inherits = "desktop-common"
+
+drivers = ["ahci"]
+
+[facts]
+auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+
+# The size of the image to rehearse on; an installation has the size of
+# the place it was given.
+[root]
+size_mib = 256

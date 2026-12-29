@@ -1,0 +1,36 @@
+description = "GiraffaDesktop: то, что общее у образа в памяти, у диска и у установщика"
+abstract = true
+inherits = "base"
+
+boot = [
+    { name = "ps2", role = "platform:PNP0303", priority = 115, image = "drv-ps2" },
+    { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
+    { name = "input", role = "input", priority = 112, image = "srv-input" },
+    { name = "display", role = "display", priority = 101, image = "srv-display" },
+    { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
+    # Before exec: Init hands the manager its door.
+    { name = "srv-auth", role = "auth", priority = 74, image = "srv-auth", facts = "auth" },
+    { name = "keys", role = "keys", priority = 83, image = "srv-keys", facts = "perm" },
+    # The programs in /apps. A program of std: its priority is that of std's threads.
+    { name = "pkg", role = "pkg", priority = 100, image = "srv-pkg" },
+    { name = "exec", role = "exec", priority = 80, image = "srv-exec" },
+    # Starts the desktop (the port below) in the session of who logs in.
+    { name = "desklogin", role = "login", priority = 100, image = "desklogin" },
+]
+
+drivers = ["gpu"]
+
+# //system/binaries: the shell of the Terminal window and its programs.
+commands = [
+    "nsh", "ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "head", "tail", "grep", "wc", "hexdump",
+    "find", "du", "df", "stat", "date", "load", "tasks", "pst", "uptime", "free", "devtree", "visuedit", "vistaskmgr",
+    "dlt", "vers", "keepv", "trash", "undel", "purge", "hist", "npkg",
+]
+
+# The desktop, its apps, themes, fonts and settings.
+ports = ["giraffa"]
+
+# The volume ("desktop" keeps it in memory).
+[root]
+dirs = ["system/configs", "home"]
+files = { "system/configs/session.nsh" = "profiles/files/session-desktop.nsh" }

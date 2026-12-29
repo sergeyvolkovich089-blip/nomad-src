@@ -31,6 +31,12 @@ $CC $flags -I"$here/tests/fake" $inc -I"$here/libnomad-c/include" "$here/libnoma
     "$here/tests/test_stream.c" -o "$out/test_stream"
 "$out/test_stream"
 
+# libinstall's engine, over a model of the file server.
+# shellcheck disable=SC2086
+$CC $flags -I"$here/libinstall/include" $inc "$here/libinstall/src/install.c" "$here/libinstall/src/places.c" \
+    "$here/tests/test_install.c" -o "$out/test_install"
+"$out/test_install"
+
 if [ "${1:-}" = demo ]; then
     # shellcheck disable=SC2086
     $CC $flags $inc $src "$here/tests/demo.c" -o "$out/demo"

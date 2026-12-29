@@ -1138,7 +1138,7 @@ struct nm_fs_install_frame {
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
 static inline size_t nm_fs_install_frame_encoded_len(const struct nm_fs_install_frame *v) {
-    if (v->count < 0u || v->count > 16u) return 0;
+    if (v->count > 16u) return 0;
     return 96 + (size_t)v->count * 32;
 }
 
@@ -1180,7 +1180,7 @@ static inline bool nm_fs_install_frame_decode(struct nm_fs_install_frame *v, con
     nm_copy(v->new_disk, in + 72, 16);
     if (len < 92) return false;
     v->count = (uint32_t)nm_get_le(in + 88, 4);
-    if (v->count < 0u || v->count > 16u) return false;
+    if (v->count > 16u) return false;
     for (size_t i = 0; i < (size_t)v->count; i++) {
         size_t at = 96 + i * 32;
         if (len < at + 32) return false;

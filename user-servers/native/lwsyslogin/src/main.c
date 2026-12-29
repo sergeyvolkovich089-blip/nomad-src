@@ -339,7 +339,9 @@ static uint64_t user_fs_door = NM_VOID_CAP;
 #define NSH_PATH "/system/binaries/nsh"
 /* What the shell's manifest asks for: the ceiling of what it starts.
  * The launch withholds what the account does not hold (PM NARROW). */
-#define NSH_RIGHTS (UINT64_C(1) | 2 | 8 | 16 | 32) /* fs net auth media devices */
+#define NSH_RIGHTS                                                                                       \
+    (NM_USERS_RIGHT_FS | NM_USERS_RIGHT_NET | NM_USERS_RIGHT_AUTH | NM_USERS_RIGHT_MEDIA |                \
+     NM_USERS_RIGHT_DEVICES | NM_USERS_RIGHT_PKG | NM_USERS_RIGHT_INSTALL)
 
 struct shell {
     struct screen *sc;
