@@ -661,10 +661,10 @@ class Build:
             if guid:
                 words += ["--str", f"fs.root.guid={guid}"]
                 texts = [*texts, self.written(out / "release.txt", f"u64 fs.release {self.release}\n")]
+                inputs += [guid, texts[-1]]
             # An installer must not take the stick it runs from.
             if "install" in profile.get("doors", ()):
                 words += ["--str", f"fs.boot.disk={STICK_GUID}"]
-                inputs += [guid, texts[-1]]
         return self.make(target, "facts", [target, *words, *texts], inputs)
 
     def root(self, name, profile):
