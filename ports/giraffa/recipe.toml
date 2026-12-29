@@ -56,7 +56,7 @@ rev = "ce3bf745eb2d2dbc14a50bf2446783f691ac4353"
 [apps]
 # Its services are the ceiling of what the shell in its window starts.
 # and its memory is theirs: every launch leaves the starter half.
-"bin/giraffa_console" = { memory = 4096, grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "pkg", "install"] }
+"bin/giraffa_console" = { memory = 32768, grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "pkg", "install"] }
 "bin/describe" = ["fs"]
 "bin/giraffa_demo_editor" = ["fs", "wayland"]
 "bin/giraffa_filer" = ["fs", "wayland"]

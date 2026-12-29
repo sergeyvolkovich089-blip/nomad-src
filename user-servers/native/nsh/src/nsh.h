@@ -61,7 +61,7 @@ enum nsh_parse_status {
 /* Parses one statement from *line: words are copied into buf (bufsz
  * bytes), argv points into it. *line advances past the statement and
  * its ';' or newline; at the end it points at the NUL. */
-enum nsh_parse_status nsh_parse(const char **line, char *buf, size_t bufsz, struct nsh_pipeline *out);
+enum nsh_parse_status nsh_parse(const char **line, const char *home, char *buf, size_t bufsz, struct nsh_pipeline *out);
 
 const char *nsh_parse_message(enum nsh_parse_status st);
 

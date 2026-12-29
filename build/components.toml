@@ -216,7 +216,15 @@ rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--b
 # this list does not name.
 [program.agent]
 grants = ["fs", "net"]
+# What it starts, compilers too, lives on half of this.
+memory = 4096
 rust-std = ["--manifest-path", "native/agent/Cargo.toml", "--bin", "agent"]
+
+# Writes the manifest a program needs to be started; the SDK for Linux has
+# the same one.
+[program.nomad-bundle]
+grants = ["fs"]
+rust-std = ["-p", "build-bundle", "--bin", "nomad-bundle"]
 
 # The package manager (npkg/): the only writer of /apps, and its command.
 [program.srv-pkg]
@@ -303,7 +311,7 @@ parts = [{ flavor = "login", sources = [
 [program.nsh]
 grants = ["fs history=purge", "auth", "devices", "media", "net", "netconf", "pkg", "install"]
 # Its share is what the programs started from it have between them.
-memory = 2048
+memory = 16384
 parts = [{ flavor = "utility", sources = [
     "native/nsh/src/nsh.c",
     "native/nsh/src/main.c",
@@ -385,6 +393,7 @@ entry = { date = "nomad_date", free = "nomad_free", stat = "nomad_stat" }
 ld = ["fs"]
 catf = ["fs history=read"]
 cpf = ["fs history=read"]
+cpt = ["fs"]
 crd = ["fs"]
 dlf = ["fs"]
 dlt = ["fs history=read"]

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define PAGE 4096u
 #define FS_RING_VA UINT64_C(0x620000000000)
@@ -669,6 +670,189 @@ int cpf(struct pad *out, int argc, char **argv) {
     }
     fs_disconnect(&fs);
     return fs_report(out, "cpf", failed_path, status);
+}
+
+/* ---- cpt ------------------------------------------------------------ */
+
+/* So many files that did not make it, and the rest will not either. */
+#define COPY_FAILURES_MAX 20
+/* A long copy says how far it is every so many seconds. */
+#define COPY_TELL_SECONDS 5
+
+struct tree_copy {
+    struct pad *out;
+    struct nm_fs *fs;
+    uint64_t files, bytes;
+    unsigned failed;
+    time_t told;
+};
+
+static void tree_copy_tell(const struct tree_copy *c) {
+    pad_text(c->out, PAD_NORMAL, "%llu files, %llu MiB", (unsigned long long)c->files,
+             (unsigned long long)(c->bytes >> 20));
+}
+
+static uint64_t walk_to(struct nm_fs *fs, uint64_t dir, const char *name, uint64_t *handle) {
+    strcpy((char *)fs->page, name);
+    uint64_t result[2];
+    uint64_t status = request(fs, NM_FS_OP_WALK, dir, 0, true, result, nullptr);
+    *handle = result[0];
+    return status;
+}
+
+static uint64_t create_in(struct nm_fs *fs, uint64_t dir, const char *name, unsigned kind, uint64_t *handle) {
+    strcpy((char *)fs->page, name);
+    uint64_t result[2];
+    uint64_t status = request(fs, NM_FS_OP_CREATE, dir, kind, true, result, nullptr);
+    *handle = result[0];
+    return status;
+}
+
+/* One file with its forks. What was copied of a file that failed goes. */
+static uint64_t copy_entry(struct tree_copy *c, uint64_t from_dir, uint64_t to_dir, const char *name) {
+    uint64_t from, to;
+    uint64_t status = walk_to(c->fs, from_dir, name, &from);
+    if (status != NM_FS_OK)
+        return status;
+    status = create_in(c->fs, to_dir, name, NM_FS_KIND_FILE, &to);
+    if (status == NM_FS_OK) {
+        bool writing;
+        status = copy_file(c->fs, from, to, &writing);
+        if (status == NM_FS_OK || request(c->fs, NM_FS_OP_REMOVE, to, 0, false, nullptr, nullptr) != NM_FS_OK)
+            close_file(c->fs, to);
+    }
+    close_file(c->fs, from);
+    return status;
+}
+
+/* All of `from` into the empty directory `to`. A file that fails is named
+ * and the others go on; the answer is not OK when they cannot. `path` is
+ * `from` for the messages and grows by the names below it (PAGE bytes). */
+static uint64_t copy_inside(struct tree_copy *c, uint64_t from, uint64_t to, char *path) {
+    unsigned char *batch = malloc(PAGE);
+    if (!batch)
+        return NM_FS_E_IO;
+    size_t base = strlen(path);
+    uint64_t status = NM_FS_OK;
+    for (uint64_t cookie = 0; status == NM_FS_OK && cookie != NM_FS_READDIR_END;) {
+        uint64_t result[2];
+        status = request(c->fs, NM_FS_OP_READDIR, from, cookie, true, result, nullptr);
+        if (status != NM_FS_OK)
+            break;
+        size_t len = (size_t)result[0];
+        if (result[0] > PAGE || (result[1] != NM_FS_READDIR_END && (!len || result[1] == cookie))) {
+            status = NM_FS_E_IO;
+            break;
+        }
+        cookie = result[1];
+        memcpy(batch, c->fs->page, len);
+        for (size_t at = 0; at < len && status == NM_FS_OK;) {
+            const char *name = (const char *)batch + at + NM_FS_STAT_FIXED;
+            const char *end = len - at > NM_FS_STAT_FIXED ? memchr(name, 0, len - at - NM_FS_STAT_FIXED) : nullptr;
+            if (!end || end == name || end - name > NM_FS_NAME_MAX) {
+                status = NM_FS_E_IO;
+                break;
+            }
+            unsigned kind = batch[at + NM_FS_STAT_KIND_OFFSET];
+            uint64_t size = le64(batch + at + NM_FS_STAT_SIZE_OFFSET);
+            at += NM_FS_STAT_FIXED + (((size_t)(end - name) + 8) & ~(size_t)7);
+            if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                continue;
+            uint64_t done = NM_FS_E_NAME_TOO_LONG;
+            if (base + 1 + (size_t)(end - name) < PAGE) {
+                path[base] = '/';
+                strcpy(path + base + 1, name);
+                if (kind == NM_FS_KIND_DIR) {
+                    uint64_t inner_from, inner_to;
+                    done = walk_to(c->fs, from, name, &inner_from);
+                    if (done == NM_FS_OK) {
+                        done = create_in(c->fs, to, name, NM_FS_KIND_DIR, &inner_to);
+                        if (done == NM_FS_OK) {
+                            status = copy_inside(c, inner_from, inner_to, path);
+                            close_file(c->fs, inner_to);
+                        }
+                        close_file(c->fs, inner_from);
+                    }
+                } else {
+                    done = kind == NM_FS_KIND_FILE ? copy_entry(c, from, to, name) : NM_FS_E_NOT_FILE;
+                    if (done == NM_FS_OK) {
+                        c->files++;
+                        c->bytes += size;
+                    }
+                }
+            }
+            if (done != NM_FS_OK) {
+                fs_report(c->out, "cpt", path, done);
+                if (done == NM_FS_E_NOSPC || ++c->failed >= COPY_FAILURES_MAX)
+                    status = done;
+            }
+            path[base] = '\0';
+            time_t now = time(nullptr);
+            if (now - c->told >= COPY_TELL_SECONDS) {
+                c->told = now;
+                tree_copy_tell(c);
+            }
+        }
+    }
+    free(batch);
+    return status;
+}
+
+/* Whether `path` is `dir` or lies in it, both as the user wrote them. */
+static bool lies_in(const char *path, const char *dir) {
+    static char full[2][2 * PAGE];
+    const char *wd = getenv("PWD"), *given[] = {path, dir};
+    for (int i = 0; i < 2; i++) {
+        int n = snprintf(full[i], sizeof full[i], "%s/%s", given[i][0] == '/' || !wd ? "" : wd, given[i]);
+        if (n < 0 || (size_t)n >= sizeof full[i])
+            return false; /* no such path can be opened */
+        nm_fs_normalize(full[i]);
+    }
+    size_t n = strlen(full[1]);
+    return strncmp(full[0], full[1], n) == 0 && (full[1][n - 1] == '/' || full[0][n] == '/' || !full[0][n]);
+}
+
+int cpt(struct pad *out, int argc, char **argv) {
+    static char path[PAGE];
+    if (argc != 2)
+        return fs_usage(out, "cpt DIRECTORY NEW-DIRECTORY");
+    if (strlen(argv[0]) >= sizeof path)
+        return fs_report(out, "cpt", argv[0], NM_FS_E_NAME_TOO_LONG);
+    strcpy(path, argv[0]);
+    for (size_t n = strlen(path); n && path[n - 1] == '/';)
+        path[--n] = '\0';
+    if (lies_in(argv[1], argv[0])) {
+        pad_text(out, PAD_ERROR, "cpt: %s lies in %s itself", argv[1], argv[0]);
+        return 1;
+    }
+    struct nm_fs fs;
+    if (fs_connect(&fs, out, "cpt") != 0)
+        return 1;
+    struct tree_copy c = {.out = out, .fs = &fs, .told = time(nullptr)};
+    const char *failed_path = argv[0];
+    uint64_t from, to;
+    uint64_t status = open_path(&fs, argv[0], &from);
+    if (status == NM_FS_OK) {
+        unsigned kind;
+        status = file_kind(&fs, from, &kind);
+        if (status == NM_FS_OK && kind != NM_FS_KIND_DIR)
+            status = NM_FS_E_NOT_DIR;
+        if (status == NM_FS_OK) {
+            failed_path = argv[1];
+            status = create(&fs, argv[1], NM_FS_KIND_DIR, &to);
+        }
+        if (status == NM_FS_OK) {
+            failed_path = argv[0];
+            status = copy_inside(&c, from, to, path);
+            close_file(&fs, to);
+            tree_copy_tell(&c);
+            if (status != NM_FS_OK || c.failed)
+                pad_text(out, PAD_ERROR, "cpt: %s is not complete", argv[1]);
+        }
+        close_file(&fs, from);
+    }
+    fs_disconnect(&fs);
+    return fs_report(out, "cpt", failed_path, status) || c.failed;
 }
 
 int crd(struct pad *out, int argc, char **argv) {

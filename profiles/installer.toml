@@ -2,7 +2,8 @@ description = "установщик: живой рабочий стол в па�
 inherits = "desktop-common"
 
 drivers = ["ahci"]
-commands = ["sysinst"]
+# Besides its own program, what desktop-disk adds: it installs the files it has.
+commands = ["sysinst", "agent", "nomad-bundle"]
 
 # srv-exec hands out the file server's installer plane (abi/permabi).
 doors = ["install"]

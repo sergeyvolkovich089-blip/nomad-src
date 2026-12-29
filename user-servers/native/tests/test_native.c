@@ -785,7 +785,7 @@ static void test_nsh_parse(void) {
     char buf[256];
     struct nsh_pipeline pl;
     const char *p = "ld  //x 'a b' \"c\\\"d\" e\\ f | where size>1 ; next # tail";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK);
     CHECK(pl.stages == 2 && pl.cmd[0].argc == 5 && pl.cmd[1].argc == 2);
     CHECK_STR(pl.cmd[0].argv[1], "//x");
     CHECK_STR(pl.cmd[0].argv[2], "a b");
@@ -793,37 +793,49 @@ static void test_nsh_parse(void) {
     CHECK_STR(pl.cmd[0].argv[4], "e f");
     CHECK(pl.cmd[0].argv[5] == nullptr);
     CHECK_STR(pl.cmd[1].argv[1], "size>1");
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK);
     CHECK(pl.stages == 1 && pl.cmd[0].argc == 1);
     CHECK_STR(pl.cmd[0].argv[0], "next");
     CHECK(*p == 0);
 
     p = "'' x";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.cmd[0].argc == 2);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.cmd[0].argc == 2);
     CHECK_STR(pl.cmd[0].argv[0], "");
 
     p = "a 'open ; b";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_QUOTE && *p == 0);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_QUOTE && *p == 0);
     p = "a | | b; c";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK);
     CHECK_STR(pl.cmd[0].argv[0], "c");
     p = "a |";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
     p = "| a";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
     char tiny[4];
     p = "abcdef";
-    CHECK(nsh_parse(&p, tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
+    CHECK(nsh_parse(&p, nullptr, tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
     p = "  ;  ";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.stages == 0);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.stages == 0);
     /* '&' ends a statement that runs as a job. */
     p = "make all & ls; x 'a&b'";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.background && pl.cmd[0].argc == 2);
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.background && pl.cmd[0].argc == 2);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
     CHECK_STR(pl.cmd[0].argv[0], "ls");
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
     CHECK_STR(pl.cmd[0].argv[1], "a&b");
+
+    /* ~ is the home, at the start of a word and out of quotes alone. */
+    p = "cpt a~ ~ ~/sdk '~' \\~/x ~olena";
+    CHECK(nsh_parse(&p, "/home/me", buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.cmd[0].argc == 7);
+    CHECK_STR(pl.cmd[0].argv[1], "a~");
+    CHECK_STR(pl.cmd[0].argv[2], "/home/me");
+    CHECK_STR(pl.cmd[0].argv[3], "/home/me/sdk");
+    CHECK_STR(pl.cmd[0].argv[4], "~");
+    CHECK_STR(pl.cmd[0].argv[5], "~/x");
+    CHECK_STR(pl.cmd[0].argv[6], "~olena");
+    p = "wd ~/abc";
+    CHECK(nsh_parse(&p, "/home/me", tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
 }
 
 static void test_nsh_path(void) {
@@ -946,6 +958,12 @@ static void test_nsh_search(void) {
     pad_open_text(&out, sink_of(&b));
     CHECK(nsh_line(&sh, "path add /file") == 1);
     CHECK_STR(b.s, "path: /file: not a directory\n");
+    /* try: what is not there is not worth a word. */
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "path try /file /home/me/bin") == 0);
+    CHECK_STR(b.s, "");
+    CHECK(sh.path_n == 3);
+    nsh_line(&sh, "path del /home/me/bin");
     CHECK(nsh_line(&sh, "path frob /x") == 2);
     CHECK(nsh_line(&sh, "path add") == 2);
 

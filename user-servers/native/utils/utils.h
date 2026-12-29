@@ -6,6 +6,7 @@ struct pad;
 int ld(struct pad *out, int argc, char **argv);
 int catf(struct pad *out, int argc, char **argv);
 int cpf(struct pad *out, int argc, char **argv);
+int cpt(struct pad *out, int argc, char **argv);
 int crd(struct pad *out, int argc, char **argv);
 int dlf(struct pad *out, int argc, char **argv);
 int dlt(struct pad *out, int argc, char **argv);

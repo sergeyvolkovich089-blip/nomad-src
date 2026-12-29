@@ -24,9 +24,10 @@ drivers = ["gpu"]
 
 # //system/binaries: the shell of the Terminal window and its programs.
 commands = [
-    "nsh", "ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "head", "tail", "grep", "wc", "hexdump",
+    "nsh", "ld", "catf", "cpf", "cpt", "crd", "dlf", "mvf", "chn", "lvolfs", "head", "tail", "grep", "wc", "hexdump",
     "find", "du", "df", "stat", "date", "load", "tasks", "pst", "uptime", "free", "devtree", "visuedit", "vistaskmgr",
     "netstat", "resolve", "tcpcheck", "netcfg", "dlt", "vers", "keepv", "trash", "undel", "purge", "hist", "npkg",
+    "sha256sum",
 ]
 
 # The desktop, its apps, themes, fonts and settings.

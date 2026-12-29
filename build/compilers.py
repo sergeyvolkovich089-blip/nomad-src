@@ -153,9 +153,9 @@ def options_file(zig):
 
 def stage(zig):
     """out/llvm/stage: the user's SDK folder, as it lies on a volume."""
-    bundle = COMMON / "cargo/user/release/build-bundle"
+    bundle = COMMON / "cargo/user/release/nomad-bundle"
     if not bundle.is_file():
-        raise BuildError("нет build-bundle: сначала соберите любой образ")
+        raise BuildError("нет nomad-bundle: сначала соберите любой образ")
     out, built = PLACE / "stage", PLACE / "nomad"
     shutil.rmtree(out, ignore_errors=True)
     (out / "bin").mkdir(parents=True)

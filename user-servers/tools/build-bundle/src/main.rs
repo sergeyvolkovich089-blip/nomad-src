@@ -28,7 +28,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: build-bundle flatten|trim|manifest|sign|net-profile|facts|pack ... (see src/main.rs)";
+const USAGE: &str = "usage: nomad-bundle manifest OUT.mf NAME [--grant SERVICE]... [--memory MIB], or flatten|trim|sign|net-profile|facts|pack (src/main.rs)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
-            eprintln!("build-bundle: {why}");
+            eprintln!("nomad-bundle: {why}");
             ExitCode::FAILURE
         }
     }

@@ -126,7 +126,7 @@ class Build:
         cache = f"ZIG_GLOBAL_CACHE_DIR={shlex.quote(str(COMMON / 'zig-cache'))}"
         tools = f"env {cache} ZIG={zig} NOMAD_SDK={shlex.quote(str(COMMON / 'sdk'))}"
         clang = f"{tools} {rel(USER / 'tools/toolchain/nomad-clang')}"
-        self.bundle = rel(COMMON / "cargo/user/release/build-bundle")
+        self.bundle = rel(COMMON / "cargo/user/release/nomad-bundle")
         g.rule("configure", f"{shlex.quote(sys.executable)} -B build/configure.py", generator=1, description="граф сборки")
         g.rule("step", f"env {cache} {step} $args", restat=1, description="$what $out")
         g.rule("cargo_user", f"{step} cargo --target-dir {rel(COMMON / 'cargo/user')} $args", restat=1, pool="cargo_user",
@@ -163,7 +163,7 @@ class Build:
 
     def make(self, output, name, args, inputs=()):
         """An edge of the build-bundle tool."""
-        self.host_tool("build-bundle", "build-bundle")
+        self.host_tool("build-bundle", "nomad-bundle")
         return self.g.build(output, "bundle", implicit=[*inputs, self.bundle], args=command(name, *args))
 
     # --- Rust --------------------------------------------------------------
@@ -487,7 +487,7 @@ class Build:
             recipe = ports.load(name)
             if "toolkit" in recipe:
                 parts.append(self.port(name)[1][recipe["toolkit"]])
-        self.host_tool("build-bundle", "build-bundle")
+        self.host_tool("build-bundle", "nomad-bundle")
         rust = COMMON / "rust-sysroot"
         std = self.cargo(rust / "libraries.txt", USER, [str(rust)], rule="rust_std",
                          tool=[sys.executable, "-B", "tools/toolchain/rust-std/prepare.py", "--sysroot"])

@@ -1,7 +1,7 @@
 //! The system's side: the shell's pad, the process view, the entropy.
 use std::fmt::Write;
 use std::os::nomad::rt::{exec, nomad};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nomad::SysResult;
@@ -57,6 +57,14 @@ const INSTALLED: [&str; 11] = [
     "/games",
 ];
 
+/// The compilers in the user's own folder: the programs read them too, from
+/// whatever directory the user works in.
+fn sdk(cwd: &Path) -> Option<PathBuf> {
+    let sdk = Path::new(&std::env::var_os("HOME")?).join("sdk");
+    // Inside the working directory it is theirs already.
+    (sdk.is_dir() && !sdk.starts_with(cwd)).then_some(sdk)
+}
+
 /// From here on the programs this one starts, and all they start, have no
 /// network and see `cwd` and the installed programs alone. The system
 /// holds them to it: nothing may be started if it does not take the order.
@@ -64,6 +72,9 @@ pub fn fence(cwd: &Path) -> Result<(), String> {
     exec::withhold(exec::wire::RIGHT_NET);
     let scope = |dir: &str, read_only| exec::scope(dir, read_only).map_err(|e| format!("{dir}: {e:?}"));
     scope(cwd.to_str().ok_or("its name is not UTF-8")?, false)?;
+    if let Some(sdk) = sdk(cwd) {
+        scope(sdk.to_str().ok_or("the SDK's name is not UTF-8")?, true)?;
+    }
     INSTALLED.iter().filter(|dir| Path::new(dir).is_dir()).try_for_each(|dir| scope(dir, true))
 }
 

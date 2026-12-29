@@ -128,7 +128,7 @@ def probe(jobs):
         "-o", where / "probe.o", ZIG=toolchain.zig(), NOMAD_SDK=SDK)
     program = with_c(HERE / "probe", where / "target", "rust-cxx-smoke", objects=[where / "probe.o"], jobs=jobs)
     shutil.copy2(program, where)
-    run(COMMON / "cargo/user/release/build-bundle", "manifest", where / "rust-cxx-smoke.mf", "rust-cxx-smoke",
+    run(COMMON / "cargo/user/release/nomad-bundle", "manifest", where / "rust-cxx-smoke.mf", "rust-cxx-smoke",
         "--grant", "fs")
 
 
@@ -146,7 +146,7 @@ def cargo_itself(jobs):
 
 def stage(programs):
     """out/rustc/stage: the SDK folder of out/llvm/stage with Rust in it."""
-    bundle = COMMON / "cargo/user/release/build-bundle"
+    bundle = COMMON / "cargo/user/release/nomad-bundle"
     out = PLACE / "stage"
     shutil.rmtree(out, ignore_errors=True)
     shutil.copytree(LLVM / "stage", out, copy_function=os.link)

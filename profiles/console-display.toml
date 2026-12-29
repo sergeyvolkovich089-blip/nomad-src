@@ -22,7 +22,7 @@ boot = [
 
 # //system/binaries
 commands = [
-    "ld", "catf", "cpf", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr",
+    "ld", "catf", "cpf", "cpt", "crd", "dlf", "mvf", "chn", "lvolfs", "date", "load", "tasks", "pst", "usr",
     "chpass", "salvol", "invol", "devtree", "visuedit", "vistaskmgr", "policyedit", "netcfg", "nsh",
     "dlt", "vers", "keepv", "trash", "undel", "purge", "hist", "npkg",
 ]
