@@ -510,9 +510,9 @@ mod workers {
     use srv_fs::shared::BackendCell;
     use srv_fs::sync::{Lock, now_ms, relax};
 
-    /// Media take lane `slot % LANES` (two sticks in parallel; a third
-    /// shares a lane).
-    const LANES: usize = 2;
+    /// Media take lane `slot % LANES`: up to this many work side by side,
+    /// and a slow one keeps nobody else. A lane starts with its first medium.
+    const LANES: usize = 8;
     /// Lane `n`'s worker is thread `n`, its flusher thread `LANES + n`.
     const THREADS: usize = 2 * LANES;
     /// Jobs queued past this run on the front (backpressure).
@@ -523,10 +523,6 @@ mod workers {
     /// after every word; the line itself means nothing).
     const WORKER_LINE: u64 = 0xF5;
 
-    #[repr(C, align(16))]
-    struct Stack([u8; STACK_BYTES]);
-    static mut STACKS: [Stack; THREADS] = [const { Stack([0; STACK_BYTES]) }; THREADS];
-
     static JOBS: [Lock<VecDeque<Job>>; THREADS] = [const { Lock::new(VecDeque::new()) }; THREADS];
     static WAKE: [AtomicUsize; THREADS] = [const { AtomicUsize::new(0) }; THREADS];
     static DONE: Lock<VecDeque<Done>> = Lock::new(VecDeque::new());
@@ -536,15 +532,45 @@ mod workers {
     /// sleeps without one: no wake is needed.
     static LOOKING: [AtomicBool; LANES] = [const { AtomicBool::new(false) }; LANES];
 
-    /// The first `lanes` lanes: the threads of the others did not start.
+    /// Whether each lane's threads run; `None`: nobody needed it yet.
     struct RealLanes {
-        lanes: usize,
+        as_cap: u64,
+        runs: [Option<bool>; LANES],
     }
 
     impl RealLanes {
-        fn lane(&self, slot: usize) -> usize {
-            slot % LANES % self.lanes
+        /// The lane of a connection slot, started. One that does not start
+        /// leaves its jobs to the first.
+        fn lane(&mut self, slot: usize) -> usize {
+            let lane = slot % LANES;
+            let as_cap = self.as_cap;
+            if *self.runs[lane].get_or_insert_with(|| start_lane(as_cap, lane).is_ok()) { lane } else { 0 }
         }
+    }
+
+    fn start_lane(as_cap: u64, lane: usize) -> Result<(), u32> {
+        let spawn = |thread: usize, main: extern "C" fn(u64) -> !| {
+            match nomad::sleep::sleep_handle_create() {
+                SysResult::Ok(h) => WAKE[thread].store(h, Ordering::Release),
+                SysResult::Err(c) => return Err(c),
+            }
+            // The thread never ends, and its stack stays with it.
+            let mut stack = Vec::<u8>::new();
+            stack.try_reserve_exact(STACK_BYTES).map_err(|_| 0xD01u32)?;
+            let top = stack.leak().as_mut_ptr() as usize + STACK_BYTES;
+            // It runs on its own; its handle is not needed.
+            nomad::thread::spawn(
+                nomad::caps::handle_of(as_cap),
+                nomad::caps::kind_of(as_cap),
+                nomad::demux::DEFAULT_PRIO,
+                main,
+                lane as u64,
+                top & !15,
+            )
+            .map(drop)
+        };
+        spawn(LANES + lane, flusher_main)?;
+        spawn(lane, worker_main)
     }
 
     impl Lanes for RealLanes {
@@ -559,10 +585,14 @@ mod workers {
 
         /// A volume its lane already has keeps its deadline.
         fn watch(&mut self, volumes: &[(usize, BackendCell)]) {
-            for (lane, list) in VOLUMES.iter().enumerate().take(self.lanes) {
+            let of: Vec<usize> = volumes.iter().map(|(slot, _)| self.lane(*slot)).collect();
+            for (lane, list) in VOLUMES.iter().enumerate() {
+                if self.runs[lane] != Some(true) {
+                    continue;
+                }
                 let mut list = list.lock();
                 let mut old = core::mem::take(&mut *list);
-                for (_, cell) in volumes.iter().filter(|(slot, _)| self.lane(*slot) == lane) {
+                for (_, cell) in volumes.iter().zip(&of).filter(|(_, of)| **of == lane).map(|(volume, _)| volume) {
                     let known = old.iter().position(|w| w.is(cell)).map(|i| old.swap_remove(i));
                     list.push(known.unwrap_or_else(|| Watched::new(cell.clone())));
                 }
@@ -681,37 +711,12 @@ mod workers {
             SysResult::Err(c) => return Err(c),
         };
         SENDER.store(sender, Ordering::Release);
-        for wake in &WAKE {
-            match nomad::sleep::sleep_handle_create() {
-                SysResult::Ok(h) => wake.store(h, Ordering::Release),
-                SysResult::Err(c) => return Err(c),
-            }
-        }
         // From here a busy lock is another thread's.
         srv_fs::sync::set_threaded();
-        // The thread runs on its own; its handle is not needed.
-        let spawn = |thread: usize, main: extern "C" fn(u64) -> !| {
-            // SAFETY: each thread gets its own stack, once.
-            let lo = unsafe { core::ptr::addr_of_mut!(STACKS[thread]) } as usize;
-            nomad::thread::spawn(
-                nomad::caps::handle_of(as_cap),
-                nomad::caps::kind_of(as_cap),
-                nomad::demux::DEFAULT_PRIO,
-                main,
-                (thread % LANES) as u64,
-                lo + STACK_BYTES,
-            )
-            .map(drop)
-        };
-        for lane in 0..LANES {
-            match spawn(LANES + lane, flusher_main).and_then(|()| spawn(lane, worker_main)) {
-                Ok(()) => {}
-                Err(c) if lane == 0 => return Err(c),
-                // Fewer lanes than planned: jobs of the others go to them.
-                Err(_) => return Ok(Box::new(RealLanes { lanes: lane })),
-            }
-        }
-        Ok(Box::new(RealLanes { lanes: LANES }))
+        start_lane(as_cap, 0)?;
+        let mut runs = [None; LANES];
+        runs[0] = Some(true);
+        Ok(Box::new(RealLanes { as_cap, runs }))
     }
 }
 

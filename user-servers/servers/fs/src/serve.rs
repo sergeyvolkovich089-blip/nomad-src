@@ -162,6 +162,8 @@ pub fn handle_budget_for(pool_left_pages: Option<u64>) -> u64 {
 
 /// One read/write step of COPY inside the server.
 const COPY_STEP: usize = 64 * 1024;
+/// What COPY takes at a time of a file that is in memory.
+const COPY_HELD: usize = 1 << 20;
 
 /// The FS server: the VFS core, the kernel seam, and the brand policy
 /// — everything the loop needs, nothing the wire says.
@@ -287,6 +289,10 @@ struct JobState {
     view: Option<MapView>,
     /// The data area the job reads or writes, by its key.
     area: Option<u64>,
+    /// COPY: the file the bytes come from, pinned too.
+    source: Option<Target>,
+    /// COPY from a file that is in memory: its bytes, for the job to write.
+    held: Vec<u8>,
     then: Then,
 }
 
@@ -1446,6 +1452,34 @@ impl<K: KernelSeam> FsServer<K> {
             // destination that cannot hold them still gets the data).
             let _ = self.vfs.copy_forks(brand, from, to, now_ms);
         }
+        // To a disk the bytes go on its lane: an installer copies a whole
+        // system, and everybody else is served meanwhile.
+        if let Some(target) = self.lane_target(brand, to, true) {
+            let target = match target {
+                Ok(target) => target,
+                Err(e) => return Reply::err(tag, e),
+            };
+            let then = Then::Write { generation: target.generation };
+            let mut job = self.job_state(tag, target, None, None, then);
+            let work = match self.lane_target(brand, from, false) {
+                Some(Ok(source)) => {
+                    let work = Work::Copy { from: source.cell.clone(), node: source.node, now_ms };
+                    self.vfs.pin(source.backend, source.node);
+                    job.source = Some(source);
+                    work
+                }
+                Some(Err(e)) => return Reply::err(tag, e),
+                None => {
+                    job.held = alloc::vec![0; COPY_HELD];
+                    match self.vfs.read(brand, from, offset, &mut job.held) {
+                        Ok(0) => return Reply::ok(tag, 0, 0),
+                        Ok(n) => Work::Write { src: job.held.as_ptr(), len: n as usize, now_ms },
+                        Err(e) => return Reply::err(tag, e),
+                    }
+                }
+            };
+            return self.launch(job, offset, work);
+        }
         let mut buf = alloc::vec![0u8; COPY_STEP];
         let mut done = 0u64;
         while done < fs::FS_COPY_MAX {
@@ -2207,6 +2241,8 @@ impl<K: KernelSeam> FsServer<K> {
             cell: target.cell,
             view,
             area,
+            source: None,
+            held: Vec::new(),
             then,
         }
     }
@@ -2246,7 +2282,7 @@ impl<K: KernelSeam> FsServer<K> {
             if lanes.submit(job).is_ok() {
                 self.next_job += 1;
                 self.defer = None;
-                let state = JobState { tag, lane, backend, node, cell, view: None, area: None, then: Then::Fence };
+                let state = JobState { tag, lane, backend, node, cell, view: None, area: None, source: None, held: Vec::new(), then: Then::Fence };
                 self.pending.insert(id, Pending { token, caps: [VOID_CAP; 4], job: state });
                 self.deferred = Some(id);
                 return Reply::ok(tag, 0, 0);
@@ -2260,10 +2296,17 @@ impl<K: KernelSeam> FsServer<K> {
 
     /// The reply of a job that ran.
     fn finish(&mut self, state: JobState, result: Result<(u32, u64), u64>) -> Reply {
-        let JobState { tag, backend, node, cell, view, area, then, .. } = state;
+        let JobState { tag, backend, node, cell, view, area, source, then, .. } = state;
         // A medium removed meanwhile took its handles and pins with it;
         // the index may name another mount now.
-        let live = self.routes.get(&backend).is_some_and(|(_, c)| alloc::sync::Arc::ptr_eq(c, &cell));
+        let mounted = |backend: usize, cell: &BackendCell| self.routes.get(&backend).is_some_and(|(_, c)| alloc::sync::Arc::ptr_eq(c, cell));
+        let live = mounted(backend, &cell);
+        let source = source.map(|source| (mounted(source.backend, &source.cell), source));
+        // A copy at the source's end wrote nothing.
+        let wrote = source.is_none() || !matches!(result, Ok((0, _)));
+        if let Some((true, source)) = source {
+            self.vfs.unpin(source.backend, source.node);
+        }
         if live && !matches!(then, Then::Fence) {
             self.vfs.unpin(backend, node);
         }
@@ -2275,7 +2318,7 @@ impl<K: KernelSeam> FsServer<K> {
         let reply = match then {
             Then::Count | Then::Fence => count(result),
             Then::Write { generation } | Then::Append { generation } => {
-                if result.is_ok() && live {
+                if result.is_ok() && live && wrote {
                     self.vfs.note_write(backend, node, generation);
                 }
                 count(result)
@@ -2312,7 +2355,10 @@ impl<K: KernelSeam> FsServer<K> {
     /// for the loop). A fence is no hindrance: it waits for the end of a
     /// group itself.
     fn quiesce(&mut self, backend: usize) {
-        while self.pending.values().any(|p| p.job.backend == backend && !matches!(p.job.then, Then::Fence)) {
+        let moves = |job: &JobState| {
+            job.backend == backend && !matches!(job.then, Then::Fence) || job.source.as_ref().is_some_and(|s| s.backend == backend)
+        };
+        while self.pending.values().any(|p| moves(&p.job)) {
             let next = match self.lanes.as_mut() {
                 Some(lanes) => lanes.take(),
                 None => return,
@@ -4072,6 +4118,50 @@ mod tests {
         let mut srv = stick_world();
         assert_eq!(create(&mut srv, "new").status, fs::FS_OK);
         assert!(!owes(&srv), "without workers the reply is the fence");
+    }
+
+    /// An installer copies for minutes: COPY to a disk runs on its lane,
+    /// from a disk as from memory, and others are served meanwhile.
+    #[test]
+    fn copy_to_a_disk_runs_on_its_lane() {
+        let (mut srv, lanes) = laned_world();
+        let body: Vec<u8> = (0..700_000u32).map(|i| (i * 7) as u8).collect();
+        let (root, _, _) = srv.vfs.open(7, "/").unwrap();
+        let (held, _) = srv.vfs.create(7, root, "held", FS_KIND_FILE as u64, 0).unwrap();
+        assert_eq!(srv.vfs.write(7, held, 0, &body, 0), Ok(body.len() as u32));
+        let (first, second) = (create(&mut srv, "first").result0, create(&mut srv, "second").result0);
+        for (from, to) in [(held, first), (first, second)] {
+            let word = fs::copy_arg(from, to).unwrap();
+            let mut at = 0;
+            while at < body.len() as u64 {
+                let r = ring(&mut srv, 80 + at, [fs::FS_OP_COPY, 41, word, at], [VOID_CAP; 4]);
+                assert!(matches!(r, nomad::server::Reply::Deferred));
+                // A client gets its answers while the copy waits.
+                assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, fs::FS_OK);
+                assert_eq!(lanes.run_all(), 1);
+                let reply = completed(&mut srv).unwrap();
+                assert_eq!((reply.tag, reply.status), (41, fs::FS_OK));
+                assert_ne!(reply.result0, 0);
+                at += reply.result0;
+            }
+            assert_eq!(at, body.len() as u64);
+            // The source's end.
+            assert_eq!(call(&mut srv, 7, [fs::FS_OP_COPY, 42, word, at], [VOID_CAP; 4]).result0, 0);
+            let mut out = alloc::vec![0u8; body.len() + 10];
+            let mut got = 0;
+            while let Ok(n @ 1..) = srv.vfs.read(7, to, got as u64, &mut out[got..]) {
+                got += n as usize;
+            }
+            assert!(out[..got] == body[..]);
+        }
+        // Handles that may not be read or written are refused at once.
+        for (from, to) in [(999, first), (first, 999)] {
+            let r = ring(&mut srv, 90, [fs::FS_OP_COPY, 42, fs::copy_arg(from, to).unwrap(), 0], [VOID_CAP; 4]);
+            assert!(matches!(r, nomad::server::Reply::Transfer { .. }));
+        }
+        let r = ring(&mut srv, 91, [fs::FS_OP_COPY, 43, fs::copy_arg(first, held).unwrap(), 0], [VOID_CAP; 4]);
+        assert!(matches!(r, nomad::server::Reply::Transfer { .. }), "to memory: here");
+        assert_eq!(srv.pending_jobs(), 0);
     }
 
     /// The disk may flush for seconds: FSYNC answers later, from the lane's

@@ -52,8 +52,19 @@ pub enum Work {
     /// racing the sizes they each cached. Answers (written, new_end)
     /// through [`Done::result1`].
     Append { src: *const u8, len: usize, now_ms: u64 },
+    /// COPY: up to [`fs::FS_COPY_MAX`] bytes of `node` in `from`, at the
+    /// job's offset in both files. It runs on the lane of the disk it
+    /// writes to; the two volumes are never locked together.
+    Copy { from: BackendCell, node: NodeId, now_ms: u64 },
     /// FSYNC of the whole volume.
     Fence,
+}
+
+impl Work {
+    /// It changes the volume.
+    fn changes(&self) -> bool {
+        matches!(self, Self::Write { .. } | Self::Append { .. } | Self::Copy { .. })
+    }
 }
 
 /// One byte transfer of one file.
@@ -65,12 +76,15 @@ pub struct Job {
     pub node: NodeId,
     pub offset: u64,
     pub work: Work,
-    /// Bytes a `fill` read before a flush got in its way.
+    /// Bytes a `fill` or a copy moved before a flush got in its way.
     moved: usize,
     /// Tries in a row that a flush cut short.
     cut: u32,
     /// The disk knows that it waits ([`crate::disk::Disk::wait`]).
     waits: bool,
+    /// A copy between two pieces: nothing keeps it, it only lets the others
+    /// have a turn.
+    between: bool,
 }
 
 /// Tries a flush may cut short; the next one holds the volume and waits. A
@@ -94,7 +108,7 @@ pub struct Done {
 
 impl Job {
     pub fn new(id: u64, lane: usize, cell: BackendCell, node: NodeId, offset: u64, work: Work) -> Self {
-        Self { id, lane, cell, node, offset, work, moved: 0, cut: 0, waits: false }
+        Self { id, lane, cell, node, offset, work, moved: 0, cut: 0, waits: false, between: false }
     }
 
     /// One engine read, as [`Self::attempt`].
@@ -107,6 +121,41 @@ impl Job {
         read
     }
 
+    /// COPY's transfer, as [`Self::attempt`], a piece a call. Bytes already
+    /// copied stand: an error after them is the next call's.
+    fn copy(&mut self, from: &BackendCell, node: NodeId, now_ms: u64) -> Option<Result<(u32, u64), u64>> {
+        let ended = |moved: usize, e: FsError| Some(if moved == 0 { Err(e.status()) } else { Ok((moved as u32, 0)) });
+        if self.cell.flushing() {
+            return None;
+        }
+        let mut buf = alloc::vec![0u8; FILL_CHUNK];
+        let at = self.offset + self.moved as u64;
+        let read = if self.cut >= CUTS_MAX { Some(from.lock().read(node, at, &mut buf)) } else { from.read_now(node, at, &mut buf) };
+        self.cut += u32::from(read.is_none());
+        let n = match read? {
+            Ok(n) => n as usize,
+            Err(e) => return ended(self.moved, e),
+        };
+        let mut put = 0;
+        while put < n {
+            let at = self.offset + self.moved as u64;
+            match self.cell.lock_idle()?.write(self.node, at, &buf[put..n], now_ms) {
+                Ok(0) => return Some(Err(fs::FS_E_IO)),
+                Ok(w) => {
+                    put += w as usize;
+                    self.moved += w as usize;
+                }
+                Err(e) => return ended(self.moved, e),
+            }
+        }
+        self.cut = 0;
+        if n < buf.len() || self.moved as u64 >= fs::FS_COPY_MAX {
+            return Some(Ok((self.moved as u32, 0)));
+        }
+        self.between = true;
+        None
+    }
+
     /// The transfer. Each engine call takes the volume's lock for
     /// itself. Answers the count moved (or the FS status) and the
     /// second reply word (APPEND's new end; `0` elsewhere). `None`: the
@@ -114,10 +163,14 @@ impl Job {
     /// later goes on from there.
     fn attempt(&mut self) -> Option<Result<(u32, u64), u64>> {
         let status = |e: FsError| e.status();
-        if self.cell.writes_flush() && matches!(self.work, Work::Write { .. } | Work::Append { .. }) {
+        if self.cell.writes_flush() && self.work.changes() {
             self.cell.courtesy();
         }
         match self.work {
+            Work::Copy { ref from, node, now_ms } => {
+                let from = from.clone();
+                self.copy(&from, node, now_ms)
+            }
             Work::Read { dst, len, fill } => {
                 // SAFETY: `[dst, dst + len)` is mapped writable and
                 // reserved for this job (the type's contract).
@@ -168,7 +221,9 @@ impl Job {
             if let Some(result) = self.attempt() {
                 return result;
             }
-            crate::sync::relax();
+            if !core::mem::take(&mut self.between) {
+                crate::sync::relax();
+            }
         }
     }
 
@@ -189,8 +244,8 @@ impl Job {
     pub fn flushes(&self) -> bool {
         match self.work {
             Work::Fence => true,
-            Work::Write { .. } | Work::Append { .. } => self.cell.writes_flush(),
             Work::Read { .. } => false,
+            _ => self.cell.writes_flush(),
         }
     }
 
@@ -220,34 +275,41 @@ impl Lane {
     /// jobs still wait — come back soon.
     pub fn run(&mut self, next: &mut dyn FnMut() -> Option<Job>, finished: &mut dyn FnMut(Option<bool>, Done)) -> bool {
         loop {
+            let mut goes_on = false;
             for _ in 0..self.aside.len() {
                 let Some(job) = self.aside.pop_front() else { break };
                 if job.cell.flushing() {
                     self.aside.push_back(job);
                     continue;
                 }
-                self.turn(job, finished);
+                goes_on |= self.turn(job, finished);
             }
             let Some(job) = (self.aside.len() < ASIDE_MAX).then(&mut *next).flatten() else {
+                if goes_on {
+                    continue;
+                }
                 return !self.aside.is_empty();
             };
             self.turn(job, finished);
         }
     }
 
-    fn turn(&mut self, mut job: Job, finished: &mut dyn FnMut(Option<bool>, Done)) {
+    /// `true`: the job is set aside, though nothing keeps it.
+    fn turn(&mut self, mut job: Job, finished: &mut dyn FnMut(Option<bool>, Done)) -> bool {
         match job.attempt() {
             Some(result) => {
                 let done = job.as_done(result);
-                let changes = matches!(job.work, Work::Write { .. } | Work::Append { .. });
-                let pressed = changes.then(|| job.cell.lock().pressed());
+                let pressed = job.work.changes().then(|| job.cell.lock().pressed());
                 job.wait(false);
                 drop(job);
                 finished(pressed, done);
+                false
             }
             None => {
-                job.wait(true);
+                let between = core::mem::take(&mut job.between);
+                job.wait(!between);
                 self.aside.push_back(job);
+                between
             }
         }
     }
@@ -813,6 +875,41 @@ mod tests {
 
     /// The volume hears of every close: the next change of the file is a new
     /// editing session. A flush only puts off the work with the disk.
+    /// Whoever opens a menu during an installation does not wait for the
+    /// four megabytes of a COPY.
+    #[test]
+    fn a_copy_gives_way_after_every_piece() {
+        use crate::ramfs::RamFs;
+        let body: Vec<u8> = (0..fs::FS_COPY_MAX as u32 + 5).map(|i| (i * 7 >> 3) as u8).collect();
+        let file = |bytes: &[u8]| {
+            let mut ram = RamFs::new();
+            let root = ram.root();
+            let node = ram.create(root, "file", Kind::File, "u", 0).unwrap();
+            ram.write(node, 0, bytes, 0).unwrap();
+            (crate::shared::cell(alloc::boxed::Box::new(ram)), node)
+        };
+        let ((from, source), (to, node)) = (file(&body), file(b""));
+        let mut small = [0u8; 4];
+        let copy = || Job::new(1, 0, to.clone(), node, 0, Work::Copy { from: from.clone(), node: source, now_ms: 0 });
+        let read = Job::new(2, 0, from.clone(), source, 0, Work::Read { dst: small.as_mut_ptr(), len: 4, fill: false });
+        let mut jobs = VecDeque::from([copy(), read]);
+        let mut done = Vec::new();
+        let waits = Lane::default().run(&mut || jobs.pop_front(), &mut |_, d| done.push((d.id, d.result)));
+        assert!(!waits, "nothing keeps a copy");
+        assert_eq!(done, [(2, Ok(4)), (1, Ok(fs::FS_COPY_MAX as u32))]);
+        assert_eq!(small, body[..4]);
+        // The rest, and the end; a copy that runs here does the same.
+        let mut rest = copy();
+        rest.offset = fs::FS_COPY_MAX;
+        assert_eq!(rest.run(), Ok((5, 0)));
+        rest = copy();
+        rest.offset = body.len() as u64;
+        assert_eq!(rest.run(), Ok((0, 0)));
+        let mut out = alloc::vec![0; body.len() + 1];
+        assert_eq!(to.lock().read(node, 0, &mut out), Ok(body.len() as u32));
+        assert!(out[..body.len()] == body[..]);
+    }
+
     #[test]
     fn a_close_during_a_flush_is_not_lost() {
         let slice = Slice::whole(Disk::shared(Box::new(MemDisk::new(8, 512))), false);

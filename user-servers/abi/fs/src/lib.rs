@@ -459,8 +459,8 @@ pub const FS_OP_WRITE_DATA: u64 = 20;
 /// another at the same offset, without the bytes crossing IPC. The
 /// handle word is [`copy_arg`] (source, destination); the offset word
 /// is where both start. One call copies up to [`FS_COPY_MAX`] bytes and
-/// answers the count (0 — the source's end): the client loops, so one
-/// big copy never holds the server for long.
+/// answers the count (0 — the source's end): the client loops. To a disk
+/// the bytes go on its worker, so a big copy holds up nobody else.
 pub const FS_OP_COPY: u64 = 21;
 /// The most one `COPY` moves.
 pub const FS_COPY_MAX: u64 = 4 << 20;
