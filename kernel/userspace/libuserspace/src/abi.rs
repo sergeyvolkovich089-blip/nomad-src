@@ -203,6 +203,10 @@ pub const SYS_AS_CPU_TIME: usize = 81;
 /// inherits the parent's max_order). Destroying/revoking the sub-pool
 /// refunds remaining pages back to the parent.
 pub const SYS_POOL_SPLIT: usize = 82;
+/// `POOL_SPLIT` flag in the cap kind's word: the sub-pool is a ceiling. It
+/// takes nothing from the parent until it is drawn from, and then no more
+/// than leaves the parent `keep` pages (the fifth argument).
+pub const POOL_CEILING: usize = 1 << 8;
 /// `TASK_INTERRUPT(task, kind)` (2026-12-11, право SCHED): оборвать одно
 /// блокирующее ожидание задачи — см. `system_impl::abi::SYS_TASK_INTERRUPT`.
 pub const SYS_TASK_INTERRUPT: usize = 83;

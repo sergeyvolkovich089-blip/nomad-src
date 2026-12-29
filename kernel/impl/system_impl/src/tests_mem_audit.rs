@@ -91,7 +91,12 @@ fn audit_exec_child_cycle_returns_the_parent_pool() {
             ok(&c, abi::SYS_MEM_MOVE, [c.aspace, OO | ((r.bits() as usize) << 16), ah, VA, DST + i * 16 * PAGE, (i + 1) * PAGE]);
         }
         ok(&c, abi::SYS_MEM_ANON, [ph, OO, ah, DST + 64 * PAGE, 4 * PAGE, rw()]);
-        let sub = ok(&c, abi::SYS_POOL_SPLIT, [ph, OWN, 512, usize::MAX, 0, 0]);
+        // Отрезанный субпул и потолок шире самого пула.
+        let split = if round % 4 < 2 { [ph, OWN, 512, usize::MAX, 0, 0] } else { [ph, OWN | abi::POOL_CEILING, 1 << 20, usize::MAX, 100, 0] };
+        let before = left(&c, parent);
+        let sub = ok(&c, abi::SYS_POOL_SPLIT, split);
+        assert_eq!((left(&c, parent), ok(&c, abi::SYS_POOL_QUERY, [sub, OWN, 0, 0, 0, 0])),
+            if round % 4 < 2 { (before - 512, 512) } else { (before, before - 100) });
         ok(&c, abi::SYS_MEM_RESERVE, [sub, OO, ah, DST + 128 * PAGE, 64 * PAGE, rw()]);
         for i in 0..5 {
             assert!(c.env.syscall().commit_reserved(pid, DST + (128 + i) * PAGE, true, false));

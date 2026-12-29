@@ -343,9 +343,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
         Ok(left.min(usize::try_from(headroom).unwrap_or(usize::MAX)))
     }
 
-    /// `POOL_SPLIT(parent_pool, kind, pages, max_order) -> owned_subpool`.
+    /// `POOL_SPLIT(parent_pool, kind | flags, pages, max_order, keep) -> owned_subpool`.
     pub(crate) fn pool_split(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
-        let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
+        let kind = CapKind::from_arg(args[1] & !crate::abi::POOL_CEILING).ok_or(SysError::BadArgument)?;
+        let ceiling = args[1] & crate::abi::POOL_CEILING != 0;
         let pages = args[2];
         if pages == 0 {
             return Err(SysError::BadArgument);
@@ -356,10 +357,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
             Some(u8::try_from(args[3]).map_err(|_| SysError::BadArgument)?)
         };
         let parent = self.resolve_cap_object::<MemoryPoolKObj>(ctx, args[0], kind, Rights::ALLOC)?;
-        let sub_obj = self
-            .pools
-            .subdivide(parent, pages, max_order)
-            .map_err(SysError::Pool)?;
+        let sub_obj = if ceiling {
+            self.pools.subdivide_ceiling(parent, pages, max_order, args[4])
+        } else {
+            self.pools.subdivide(parent, pages, max_order)
+        }
+        .map_err(SysError::Pool)?;
         match self.procs.with_process(ctx.proc, |p| {
             p.insert_owned::<MemoryPoolKObj>(CapabilityData::new(sub_obj))
         }) {

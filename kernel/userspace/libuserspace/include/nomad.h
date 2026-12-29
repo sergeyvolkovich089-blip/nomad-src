@@ -160,7 +160,8 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_POOL_QUERY        79 /* pool, kind -> pages left */
 #define NOMAD_SYS_CPU_STATS         80 /* cpu -> busy, rdx = idle (MAX: count) */
 #define NOMAD_SYS_AS_CPU_TIME       81 /* as, kind -> ticks the process ran */
-#define NOMAD_SYS_POOL_SPLIT        82 /* parent, kind, pages, max_order -> owned subpool */
+#define NOMAD_SYS_POOL_SPLIT        82 /* parent, kind, pages, max_order, keep -> owned subpool */
+#define NOMAD_POOL_CEILING          0x100 /* with the kind: nothing is taken until used, `keep` pages stay the parent's */
 #define NOMAD_SYS_TASK_INTERRUPT    83 /* task, kind -> 1 woke a parked wait, 0 latched */
 #define NOMAD_SYS_THREAD_UPCALL_SET 84 /* entry, alt_base, alt_len: exceptions/kicks of THIS thread */
 #define NOMAD_SYS_UPCALL_RETURN     85 /* frame: restore regs + block from a (possibly edited) frame */

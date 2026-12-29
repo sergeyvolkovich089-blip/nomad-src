@@ -371,7 +371,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
 
     // 6. Глобальные таблицы ядра.
     FRAMES.call_once(|| FrameTable::new(4096));
-    POOLS.call_once(|| PoolTable::new(256));
+    POOLS.call_once(|| PoolTable::new(512));
     SPACES.call_once(|| AddressSpaceTable::new(1024));
     // Шаг 20: программы (TCB) для task-группы — как AS, монотонные
     // индексы, квоты не нужны (контейнер — не ресурс).

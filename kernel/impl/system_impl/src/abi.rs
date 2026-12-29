@@ -660,6 +660,10 @@ pub const SYS_AS_CPU_TIME: usize = 81;
 /// нового пула с этой квотой (`max_order == usize::MAX` наследует потолок
 /// родителя). Уничтожение/ревокация субпула возвращает остаток родителю.
 pub const SYS_POOL_SPLIT: usize = 82;
+/// Флаг `POOL_SPLIT` в слове вида капа: субпул - потолок
+/// (`system_types::pool`). Ничего не списывается сразу, пятый аргумент -
+/// `keep`: сколько страниц ребёнок всегда оставит родителю.
+pub const POOL_CEILING: usize = 1 << 8;
 /// `TASK_INTERRUPT(task, task_kind)` (2026-12-11) — право `SCHED`.
 ///
 /// Обрывает ОДНО блокирующее ожидание задачи: SLEEP_WAIT/FUTEX_WAIT
