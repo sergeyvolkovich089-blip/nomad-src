@@ -75,6 +75,10 @@ impl GrantPlan {
         let desktop = req.opcode == permabi::PM_OP_LAUNCH_DESKTOP;
         for word in manifest.services() {
             let Some(word) = word else { continue };
+            // By the account's other rights (`grant_by_account`).
+            if matches!(word, permabi::SERVICE_NETCONF | permabi::SERVICE_ACCOUNTS) {
+                continue;
+            }
             let right = permabi::service_right(word).unwrap_or(0);
             if right & withhold != 0 {
                 continue;
@@ -118,6 +122,23 @@ impl GrantPlan {
             mask |= right;
         }
         Ok(Self { grants, len, mask })
+    }
+
+    /// Adds the services no account holds by name, once the account's
+    /// `rights` are known: `netconf` for an administrator, `accounts` for
+    /// whoever may reach SRV.Auth. Over the manager's own doors, for a
+    /// manifest that lists them and a parent (`ceiling`) that has them to give.
+    pub fn grant_by_account(&mut self, manifest: &Manifest, doors: Doors, withhold: u64, ceiling: u64, rights: u64) {
+        for (service, right, needs, door) in [
+            (permabi::SERVICE_NETCONF, permabi::RIGHT_NETCONF, authabi::users::USERS_RIGHT_USERS, doors.net),
+            (permabi::SERVICE_ACCOUNTS, permabi::RIGHT_ACCOUNTS, permabi::RIGHT_AUTH, doors.auth),
+        ] {
+            if rights & needs != 0 && manifest.rights & ceiling & !withhold & right != 0 && door != 0 {
+                self.grants[self.len] = (Some(service), door);
+                self.len += 1;
+                self.mask |= right;
+            }
+        }
     }
 }
 
@@ -203,6 +224,43 @@ mod tests {
             GrantPlan::plan(&m, &req, Doors::default(), RIGHT_FS),
             Err(PlanError::NoService(permabi::SERVICE_AUTH))
         );
+    }
+
+    #[test]
+    fn some_services_wait_for_the_accounts_rights() {
+        let m = manifest_of(b"<app name=\"set\"><grant service=\"fs\"/><grant service=\"netconf\"/></app>");
+        let req = request([0x40, 0x51, VOID_CAP, VOID_CAP]);
+        let doors = Doors { net: 0x77, ..Doors::default() };
+        let (netconf, all) = (permabi::RIGHT_NETCONF, u64::MAX);
+        let plan = GrantPlan::plan(&m, &req, doors, 0).unwrap();
+        assert_eq!((plan.len, plan.mask), (1, RIGHT_FS), "left out, not refused");
+        let users = authabi::users::USERS_RIGHT_USERS;
+        let granted = |doors, withhold, ceiling| {
+            let mut plan = plan;
+            plan.grant_by_account(&m, doors, withhold, ceiling, users);
+            (plan.len, plan.mask, plan.grants[1])
+        };
+        assert_eq!(granted(doors, 0, all), (2, RIGHT_FS | netconf, (Some(permabi::SERVICE_NETCONF), 0x77)));
+        let without = (1, RIGHT_FS, (None, VOID_CAP));
+        assert_eq!(granted(Doors::default(), 0, all), without);
+        assert_eq!(granted(doors, netconf, all), without);
+        assert_eq!(granted(doors, 0, all & !netconf), without);
+        let after = |manifest: &Manifest, rights| {
+            let mut plan = GrantPlan::plan(manifest, &req, doors, 0).unwrap();
+            plan.grant_by_account(manifest, Doors { auth: 0x88, ..doors }, 0, all, rights);
+            (plan.mask, plan.grants[plan.len - 1])
+        };
+        let plain = manifest_of(b"<app name=\"a\"><grant service=\"fs\"/></app>");
+        assert_eq!(after(&plain, all).0, RIGHT_FS);
+
+        // `accounts` goes to whoever may reach SRV.Auth, over its door, and
+        // brings no `auth`; the bit itself is no account's.
+        let both = manifest_of(b"<app name=\"s\"><grant service=\"fs\"/><grant service=\"netconf\"/><grant service=\"accounts\"/></app>");
+        let accounts = permabi::RIGHT_ACCOUNTS;
+        let door = (Some(permabi::SERVICE_ACCOUNTS), 0x88);
+        assert_eq!(after(&both, permabi::RIGHT_AUTH), (RIGHT_FS | accounts, door));
+        assert_eq!(after(&both, permabi::RIGHT_AUTH | users), (RIGHT_FS | netconf | accounts, door));
+        assert_eq!(after(&both, accounts | netconf).0, RIGHT_FS);
     }
 
     #[test]

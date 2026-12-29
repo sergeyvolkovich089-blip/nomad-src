@@ -906,6 +906,10 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             if let Some(dev_door) = door_of(world, BootRole::Dev) {
                 push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
             }
+            // Where the interface's configuration is kept.
+            if let Some(fs_door) = door_of(world, BootRole::SrvFs) {
+                push(&mut grants, &mut n, service_grant(fs_door, fs::FS_NET_BRAND, 0));
+            }
         }
         BootRole::SrvFs => {
             push(&mut grants, &mut n, Entry {

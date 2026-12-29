@@ -2193,6 +2193,41 @@ mod tests {
         }
     }
 
+    /// The network's configuration is an administrator's to change: for
+    /// anybody else the program starts all the same, without that door.
+    #[test]
+    fn the_configurators_door_goes_to_administrators() {
+        const DOOR: u64 = 0x99;
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        perm.authority.net_door = DOOR;
+        let held = permabi::RIGHT_FS | permabi::RIGHT_NET;
+        for (rights, admin) in [
+            (Some(held | authabi::users::USERS_RIGHT_USERS), true),
+            // The bit itself is no account's: it opens nothing.
+            (Some(held | permabi::RIGHT_NETCONF), false),
+            (None, false),
+        ] {
+            let mut seam = FakeSeam::new();
+            let app = b"<app name=\"set\"><grant service=\"fs\"/><grant service=\"net\"/><grant service=\"netconf\"/></app>";
+            seam.files.push((9, signed_sidecar(app, b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.user_rights = Ok(rights);
+            let mut req = launch_req();
+            req.caps[2] = permabi::VOID_CAP;
+            let reply = serve(&mut perm, &mut seam, req, 0xAA);
+            let mask = if admin { held | permabi::RIGHT_NETCONF } else { held };
+            assert_eq!((reply.status, reply.word1), (PM_OK, mask));
+            let pid = reply.word0;
+            let doors: Vec<_> = seam.granted.iter().filter(|(door, _)| *door == DOOR).copied().collect();
+            let mut expected = vec![(DOOR, permabi::net_app_brand(pid))];
+            expected.extend(admin.then(|| (DOOR, permabi::net_config_brand(pid))));
+            assert_eq!(doors, expected);
+        }
+    }
+
     /// v17: the login screen starts a user's desktop with the screen and
     /// the seat; the `wayland` of what the desktop starts is a sender of
     /// the desktop's own door, and nobody else's.

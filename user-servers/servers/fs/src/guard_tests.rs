@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use fs::{FS_AUTH_BRAND, FS_PKG_BRAND, FS_E_NOT_FOUND, FS_E_PERM, FS_KIND_DIR, FS_KIND_FILE};
+use fs::{FS_AUTH_BRAND, FS_NET_BRAND, FS_PKG_BRAND, FS_E_NOT_FOUND, FS_E_PERM, FS_KIND_DIR, FS_KIND_FILE};
 use hlfs::mkfs::{MkfsOpts, mkfs};
 use hlfs::volume::Volume;
 
@@ -74,6 +74,7 @@ fn world() -> (Vfs, usize) {
         ("/releases/1/lib/libc.so", Some("libc 1")),
         ("/releases/2/binaries/ld", Some("ld 2")),
         ("/state/auth/users.db", Some("accounts")),
+        ("/state/net/config", Some("addresses")),
         ("/apps/jove/jove", Some("jove")),
         ("/home/me/notes", Some("notes")),
         ("/home/me/dir", None),
@@ -85,6 +86,7 @@ fn world() -> (Vfs, usize) {
     vfs.register_session(FS_AUTH_BRAND, "srv-auth", R_USER);
     vfs.grant_labels(FS_AUTH_BRAND, &[fs::FS_LABEL_ALL]).unwrap();
     vfs.register_session(FS_PKG_BRAND, "srv-pkg", R_ALL);
+    vfs.register_session(FS_NET_BRAND, "srv-net", R_USER);
     vfs.user_session(USER, 1000, 1).unwrap();
     vfs.clone_view(USER, CLONE, 0, false, false, R_USER).unwrap();
     vfs.clone_view(USER, SCOPED, 0, false, false, R_USER).unwrap();
@@ -208,8 +210,36 @@ fn nobody_writes_to_the_running_system() {
             tried += attack(&mut vfs, who, dir, "users.db");
         }
     }
+    for who in [SYSTEM, USER, CLONE, SCOPED, POSIX, FS_PKG_BRAND, FS_AUTH_BRAND] {
+        for dir in ["/state/net", "/disk/state/net"] {
+            assert_eq!(vfs.open(who, dir), Err(FS_E_NOT_FOUND), "{who} opens {dir}");
+            tried += attack(&mut vfs, who, dir, "config");
+        }
+    }
     assert!(tried > 30, "{tried} attempts: the roads are blocked, not the places");
     assert!(tree(&mut vfs, root) == before);
+}
+
+/// The network server parses what strangers send: its session has the one
+/// folder, whatever else is mounted, and works there.
+#[test]
+fn the_network_server_sees_its_folder_alone() {
+    let (mut vfs, root) = world();
+    let before = tree(&mut vfs, root);
+    for place in ["/", "/tmp", "/disk", "/home/me/notes", "/system/binaries/ld", "/apps/jove", "/state", "/state/auth",
+                  "/state/auth/users.db", "/releases/1/configs/session.nsh", "/state/network"] {
+        assert_eq!(vfs.open(FS_NET_BRAND, place), Err(FS_E_NOT_FOUND), "{place}");
+    }
+    assert!(tree(&mut vfs, root) == before);
+    let dir = vfs.open(FS_NET_BRAND, "/state/net").unwrap().0;
+    let file = vfs.walk(FS_NET_BRAND, dir, "config").unwrap().0;
+    vfs.write(FS_NET_BRAND, file, 0, b"new", 1).unwrap();
+    vfs.create(FS_NET_BRAND, dir, "other", FS_KIND_FILE as u64, 1).unwrap();
+    assert!(vfs.walk(FS_NET_BRAND, dir, "..").is_err());
+    // Without a root volume there is nothing for it at all.
+    let mut early = Vfs::new(vec![Box::new(RamFs::new())]);
+    early.register_session(FS_NET_BRAND, "srv-net", R_USER);
+    assert_eq!(early.open(FS_NET_BRAND, "/"), Err(FS_E_NOT_FOUND));
 }
 
 #[test]

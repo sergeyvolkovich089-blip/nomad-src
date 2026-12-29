@@ -186,27 +186,11 @@ pub struct SocketPlane {
     dns_epoch: u64,
     /// A TCP port the stack itself listens on (the echo service).
     pub reserved_tcp: Option<u16>,
-    /// The interface's addressing as the stack last applied it (static
-    /// facts or the DHCP lease) — IFACE_INFO's answer.
-    pub iface: IfaceInfo,
-}
-
-/// The interface's addressing (IFACE_INFO's source — the main loop
-/// writes it on bring-up and on every DHCP event).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IfaceInfo {
-    /// The address (packed, `ip_pack` order); 0 = none.
-    pub ip: u64,
-    /// The prefix length.
-    pub prefix: u64,
-    /// The default gateway (packed); 0 = none.
-    pub gw: u64,
-    /// The first DNS server (packed); 0 = none.
-    pub dns0: u64,
-    /// The address is live.
-    pub configured: bool,
-    /// The address came from DHCPv4.
-    pub dhcp: bool,
+    /// What the interface was asked to be and what it has now: the
+    /// answer to IFACE_INFO and CONFIG_GET. The main loop fills it in.
+    pub net: NetState,
+    /// A configuration a client has just set, for the main loop to apply.
+    pub wanted: Option<NetConfig>,
 }
 
 /// Per-client cap on concurrent lookups (the resolver's own slots are
@@ -236,7 +220,8 @@ impl SocketPlane {
             keeps: Vec::new(),
             dns_epoch: 0,
             reserved_tcp: None,
-            iface: IfaceInfo::default(),
+            net: NetState::default(),
+            wanted: None,
         }
     }
 
@@ -516,9 +501,10 @@ impl SocketPlane {
 
     /// `IFACE_INFO` (v4) — `(r0, r1)` per the wire.
     pub fn iface_info(&self) -> (u64, u64) {
-        let i = self.iface;
-        let flags = if i.configured { IFACE_CONFIGURED } else { 0 } | if i.dhcp { IFACE_DHCP } else { 0 };
-        (iface_word(i.ip, i.prefix, flags), (i.gw & 0xFFFF_FFFF) | ((i.dns0 & 0xFFFF_FFFF) << 32))
+        let n = &self.net;
+        let live = if n.flags & NET_STATE_CONFIGURED != 0 { IFACE_CONFIGURED } else { 0 };
+        let dhcp = if n.config.manual { 0 } else { IFACE_DHCP };
+        (iface_word(n.address as u64, n.prefix as u64, live | dhcp), n.gateway as u64 | (n.dns[0] as u64) << 32)
     }
 
     /// A free row for one more of `owner`'s sockets (the table grows);
@@ -1229,6 +1215,11 @@ pub trait FrameIo {
     fn wake(&mut self, _cap: u64) -> bool {
         true
     }
+    /// Keeps the interface's configuration for the next start; `false` —
+    /// there is nowhere to.
+    fn keep_config(&mut self, _bytes: &[u8]) -> bool {
+        false
+    }
 }
 
 /// The real frame IO (the nomad target): one scratch page. Only the
@@ -1242,6 +1233,8 @@ pub trait FrameIo {
 pub struct RealFrameIo {
     /// The server's own AS cap (`ROLE_SELF_AS` — the map authority).
     pub as_cap: u64,
+    /// Where the interface's configuration is kept (`None`: no file server).
+    pub store: Option<crate::store::ConfigStore>,
 }
 
 /// The stack's frame-copy page. Kept above the NIC driver's BAR mapping
@@ -1316,6 +1309,10 @@ impl FrameIo for RealFrameIo {
         let sent = nomad::ipc::ipc_try_send(nomad::caps::handle_of(cap), nomad::caps::kind_of(cap), 1);
         !matches!(sent, nomad::SysResult::Err(nomad::abi::code::IPC_CLOSED))
     }
+
+    fn keep_config(&mut self, bytes: &[u8]) -> bool {
+        self.store.as_mut().is_some_and(|s| s.save(bytes).is_ok())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,6 +1371,41 @@ impl<I: FrameIo> SocketsHandler<'_, '_, I> {
         }
     }
 
+    /// `CONFIG_GET`, `CONFIG_SET` (v7).
+    fn configuration(&mut self, badge: u64, req: &Request, frame: u64) -> Reply {
+        if frame == nomad::wire::VOID_CAP || frame == 0 {
+            return Reply::err(req.tag, E_BAD_ARGS);
+        }
+        if req.op == NS_OP_CONFIG_GET {
+            if req.a0 < NET_STATE_BYTES as u64 {
+                return Reply::err(req.tag, E_TOO_SMALL);
+            }
+            let state = self.plane.net.encode();
+            return match self.io.write_frame(frame, state.len(), &state) {
+                Ok(()) => Reply::ok(req.tag, 0, 0),
+                Err(code) => Reply::err(req.tag, code),
+            };
+        }
+        if !is_config_badge(badge) {
+            return Reply::err(req.tag, E_DENIED);
+        }
+        if req.a0 != NET_CONFIG_BYTES as u64 {
+            return Reply::err(req.tag, E_BAD_ARGS);
+        }
+        let mut bytes = [0; NET_CONFIG_BYTES];
+        if let Err(code) = self.io.read_frame(frame, NET_CONFIG_BYTES, &mut bytes) {
+            return Reply::err(req.tag, code);
+        }
+        let Some(config) = NetConfig::decode(&bytes) else {
+            return Reply::err(req.tag, E_BAD_ARGS);
+        };
+        let kept = self.io.keep_config(&bytes);
+        self.plane.net.config = config;
+        self.plane.net.flags = self.plane.net.flags & !NET_STATE_KEPT | if kept { NET_STATE_KEPT } else { 0 };
+        self.plane.wanted = Some(config);
+        Reply::ok(req.tag, kept as u64, 0)
+    }
+
     fn release_caps(&mut self, caps: [u64; 4]) {
         for cap in caps {
             if cap != nomad::wire::VOID_CAP && cap != 0 {
@@ -1406,6 +1438,9 @@ impl<'a, 's, I: FrameIo> nomad::server::Handler for SocketsHandler<'a, 's, I> {
     fn request(&mut self, badge: u64, data: [u64; 4], mut caps: [u64; 4]) -> nomad::server::Reply {
         let req = Request::decode(&data);
         let reply = match req.op {
+            NS_OP_CONFIG_GET | NS_OP_CONFIG_SET => self.configuration(badge, &req, caps[0]),
+            // The configurator's door is for that alone: sockets take `net`.
+            _ if is_config_badge(badge) => Reply::err(req.tag, E_DENIED),
             NS_OP_GIVE | NS_OP_CLONE | NS_OP_KEEP | NS_OP_DROP => self.manager(badge, &req),
             NS_OP_SET_WAKE if caps[0] != nomad::wire::VOID_CAP && caps[0] != 0 => {
                 let lane = core::mem::replace(&mut caps[0], nomad::wire::VOID_CAP);
@@ -1591,6 +1626,8 @@ mod tests {
         released: std::vec::Vec<u64>,
         woken: std::vec::Vec<u64>,
         closed: std::vec::Vec<u64>,
+        /// The file the configuration goes to, when there is one.
+        kept: Option<std::vec::Vec<u8>>,
     }
 
     impl FakeIo {
@@ -1601,6 +1638,7 @@ mod tests {
                 released: std::vec::Vec::new(),
                 woken: std::vec::Vec::new(),
                 closed: std::vec::Vec::new(),
+                kept: None,
             }
         }
 
@@ -1610,6 +1648,10 @@ mod tests {
     }
 
     impl FrameIo for FakeIo {
+        fn keep_config(&mut self, bytes: &[u8]) -> bool {
+            self.kept.as_mut().map(|file| *file = bytes.to_vec()).is_some()
+        }
+
         fn wake(&mut self, cap: u64) -> bool {
             self.woken.push(cap);
             !self.closed.contains(&cap)
@@ -2677,17 +2719,70 @@ mod tests {
             E_REFUSED
         );
         plane.dns_reset(&mut set, &[]);
-        plane.iface = IfaceInfo {
-            ip: ip_pack(10, 0, 2, 15),
+        plane.net = NetState {
+            address: ip_pack(10, 0, 2, 15) as u32,
             prefix: 24,
-            gw: ip_pack(10, 0, 2, 2),
-            dns0: ip_pack(10, 0, 2, 3),
-            configured: true,
-            dhcp: true,
+            gateway: ip_pack(10, 0, 2, 2) as u32,
+            dns: [ip_pack(10, 0, 2, 3) as u32, 0, 0],
+            flags: NET_STATE_CONFIGURED,
+            ..NetState::default()
         };
         let (r0, r1) = plane.iface_info();
         assert_eq!((iface_ip(r0), iface_prefix(r0)), (ip_pack(10, 0, 2, 15), 24));
         assert_ne!(r0 & IFACE_DHCP, 0);
         assert_eq!(r1, ip_pack(10, 0, 2, 2) | (ip_pack(10, 0, 2, 3) << 32));
+    }
+
+    /// v7: everybody may look, the configurator's door alone changes, and
+    /// that door does nothing else.
+    #[test]
+    fn only_a_configurator_sets_the_interface_up() {
+        let mut w = World::new();
+        let mut ask = |badge: u64, op: u64, len: u64, frame: &[u8], file: bool| {
+            w.io.put(0x50, frame);
+            w.io.kept = file.then(std::vec::Vec::new);
+            let mut handler =
+                SocketsHandler { plane: &mut w.plane, set: &mut w.set, io: &mut w.io, cx: w.iface.context() };
+            let cap = nomad::wire::VOID_CAP;
+            let nomad::server::Reply::Sync { data, .. } = handler.request(badge, [op, 7, len, 0], [0x50, cap, cap, cap])
+            else {
+                panic!("the plane answers at once");
+            };
+            let page = w.io.frames[&0x50].clone();
+            (Reply::decode(&data), page, w.io.kept.clone(), w.plane.wanted.take())
+        };
+        let (app, tool) = (net_app_badge(12), net_config_badge(12));
+        let config = NetConfig {
+            manual: true,
+            address: ip_pack(10, 0, 2, 15) as u32,
+            prefix: 24,
+            gateway: ip_pack(10, 0, 2, 2) as u32,
+            dns: [ip_pack(10, 0, 2, 3) as u32, 0, 0],
+        };
+        let bytes = config.encode();
+        let len = bytes.len() as u64;
+        for badge in [app, NET_MANAGER_BRAND, NET_SERVICE_BRAND] {
+            let (reply, _, _, wanted) = ask(badge, NS_OP_CONFIG_SET, len, &bytes, true);
+            assert_eq!((reply.status, wanted), (E_DENIED, None));
+        }
+        let (reply, _, kept, wanted) = ask(tool, NS_OP_CONFIG_SET, len, &bytes, true);
+        assert_eq!((reply.status, reply.r0, wanted), (NS_OK, 1, Some(config)));
+        assert_eq!(kept.as_deref(), Some(&bytes[..]));
+        let page = [0; NET_STATE_BYTES + 8];
+        let (reply, page, ..) = ask(app, NS_OP_CONFIG_GET, page.len() as u64, &page, true);
+        let state = NetState::decode(&page).unwrap();
+        assert_eq!((reply.status, state.config, state.flags), (NS_OK, config, NET_STATE_KEPT));
+        // Nowhere to keep it: it holds until the next start, and says so.
+        let (reply, _, _, wanted) = ask(tool, NS_OP_CONFIG_SET, len, &NetConfig::default().encode(), false);
+        assert_eq!((reply.status, reply.r0, wanted), (NS_OK, 0, Some(NetConfig::default())));
+        // What is no configuration changes nothing.
+        for (len, frame) in [(len, &[0; 32][..]), (31, &bytes[..]), (len, &bytes[..8]), (1 << 40, &bytes[..])] {
+            let (reply, _, _, wanted) = ask(tool, NS_OP_CONFIG_SET, len, frame, true);
+            assert!(reply.status != NS_OK && wanted.is_none());
+        }
+        assert_eq!(ask(app, NS_OP_CONFIG_GET, 71, &[0; 71], true).0.status, E_TOO_SMALL);
+        for op in [NS_OP_DIAL, NS_OP_STREAM_LISTEN, NS_OP_DNS_START, NS_OP_DROP, NS_OP_SET_WAKE] {
+            assert_eq!(ask(tool, op, 1, &[0; 8], true).0.status, E_DENIED, "op {op}");
+        }
     }
 }

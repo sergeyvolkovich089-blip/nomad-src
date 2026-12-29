@@ -238,10 +238,27 @@ giraffa_add_module(settings_view_test EXECUTABLE
     DEPENDS
         Giraffa::apps
         Giraffa::config
+        Giraffa::ui
 )
 target_include_directories(settings_view_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/settings)
 
 add_test(NAME settings_view_test COMMAND settings_view_test)
+
+# The pages that talk to the system's servers, over servers of the test.
+giraffa_add_module(system_pages_test EXECUTABLE
+    SOURCES
+        system_pages_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/settings/settings_view.cxx
+        ${CMAKE_SOURCE_DIR}/examples/settings/network_page.cxx
+        ${CMAKE_SOURCE_DIR}/examples/settings/users_page.cxx
+    DEPENDS
+        Giraffa::apps
+        Giraffa::config
+        Giraffa::ui
+        nomad_netconf
+)
+target_include_directories(system_pages_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/settings)
+add_test(NAME system_pages_test COMMAND system_pages_test)
 
 # Real-GPU regression test for NanoVG's Vulkan backend (skips without a GPU).
 if(TARGET nanovg::vk)

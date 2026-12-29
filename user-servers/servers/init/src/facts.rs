@@ -474,6 +474,7 @@ mod tests {
         // srv-net hears the manager's holder words on permabi's door brand.
         assert_eq!(netsockabi::NET_MANAGER_BRAND, permabi::PM_NET_BRAND);
         assert_eq!(netsockabi::NET_APP_TAG, permabi::NET_APP_TAG);
+        assert_eq!(netsockabi::net_config_badge(0x1234), permabi::net_config_brand(0x1234));
         assert_eq!(netsockabi::net_app_badge(0x1234), permabi::net_app_brand(0x1234));
         // srv-pkg reads its clients' rights in the tags the manager mints.
         for admin in [false, true] {

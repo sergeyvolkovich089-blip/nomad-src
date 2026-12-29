@@ -11,14 +11,20 @@
 //    manifest or a `<app_id>.giraffa-settings` sidecar. Values are saved to
 //    config::settings_store_path(state, app_id) and the app is told through
 //    shell://settings/changed/<app_id>.
+// Some of the shell's pages are live (live_page.hxx): they talk to a server of
+// the system instead of a file.
 // The sidebar groups pages by task class (config::settings_classes()).
+
+#include "live_page.hxx"
 
 #include <giraffa/apps/app_registry.hxx>
 #include <giraffa/config/config_document.hxx>
 #include <giraffa/config/settings_registry.hxx>
+#include <giraffa/ui/text_field.hxx>
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,6 +42,8 @@ struct PageStore {
   std::string path;
   /// `doc` as it was read from `path`; the difference is what the user changed.
   config::ConfigDocument loaded;
+  /// Set: the page draws itself and `page` has only its names.
+  std::shared_ptr<ILivePage> live;
 };
 
 /// Shows on `store` what its file says now (`disk`). The shell's pages share
@@ -58,7 +66,7 @@ struct ViewState {
   std::optional<std::size_t> editing;
   /// Index (in the current page) of the choice field whose list is open.
   std::optional<std::size_t> open_choice;
-  std::string edit_buffer;
+  ui::TextField edit{{.limit = 2048}};
   std::string note;
 };
 
@@ -76,7 +84,7 @@ struct Command {
 Command apply_picked(SettingsModel &model, ViewState &st, std::size_t page, std::size_t field,
                      std::string_view uri);
 
-enum class Key : std::uint8_t { Other, Up, Down, Enter, Escape, Backspace };
+using Key = ui::Key;
 
 /// A field's effective value: written value, else base layer, else default.
 [[nodiscard]] std::string value_of(const PageStore &store, const config::SettingField &f);

@@ -49,7 +49,14 @@ pub const USERS_RIGHT_PKG: u64 = 128;
 /// Making a place for another system on a disk. Only an installer's image
 /// has the service at all.
 pub const USERS_RIGHT_INSTALL: u64 = 256;
-/// Every service bit.
+/// Not an account's: `netconf`, the network's configuration, goes to the
+/// programs of whoever holds RIGHT_USERS. A launch may withhold it.
+pub const USERS_RIGHT_NETCONF: u64 = 512;
+/// Not an account's either: `accounts`, the door for programs with windows.
+/// It goes to whoever holds RIGHT_AUTH. A program there reads the users, the
+/// policy and the sessions and may PROPOSE a change; it never sees a password.
+pub const USERS_RIGHT_ACCOUNTS: u64 = 1024;
+/// Every service bit an account may hold.
 pub const USERS_RIGHTS_SERVICES: u64 = 511;
 /// What an account without a single service bit holds: everything but
 /// raw media and installing. USER_ADD with no service bit creates such an account; to
@@ -85,6 +92,13 @@ pub const USERS_EVENT_SETTINGS: u64 = 4;
 pub const USERS_EVENT_STORE: u64 = 5;
 /// A session of the user was opened or closed.
 pub const USERS_EVENT_SESSIONS: u64 = 6;
+/// What a proposal asks for. PROPOSE_ADD: `edit` is the new account.
+pub const USERS_PROPOSE_ADD: u64 = 1;
+/// The fields `fields` names of the account `edit.uid`.
+pub const USERS_PROPOSE_UPDATE: u64 = 2;
+pub const USERS_PROPOSE_REMOVE: u64 = 3;
+/// A new password for the account `edit.uid`.
+pub const USERS_PROPOSE_PASSWORD: u64 = 4;
 /// What a LogRecord tells.
 pub const USERS_LOG_LOGON: u64 = 1;
 pub const USERS_LOG_LOGOFF: u64 = 2;
@@ -140,6 +154,10 @@ pub const USERS_E_BAD_FRAME: u64 = 42;
 pub const USERS_E_SAME_PASSWORD: u64 = 43;
 /// The actor must change its own password first (FLAG_MUST_CHANGE).
 pub const USERS_E_MUST_CHANGE: u64 = 44;
+/// Another proposal is on the login program's screen just now.
+pub const USERS_E_BUSY: u64 = 45;
+/// The proposal was refused by the user, or another took its place.
+pub const USERS_E_CANCELLED: u64 = 46;
 
 // Opcodes: stable, never renumbered.
 
@@ -178,13 +196,27 @@ pub const USERS_OP_SESSION_END: u64 = 41;
 pub const USERS_OP_LOG_READ: u64 = 42;
 /// Checks the actor's password and changes nothing (a locked screen).
 pub const USERS_OP_PROOF: u64 = 43;
+/// Asks for a change of the accounts without a proof (the `accounts` door).
+/// Nothing happens until the user presses Ctrl+Alt+Delete: only the login
+/// program sees that key, so no window can pass for its screen. It shows the
+/// proposal, takes the passwords and makes the change itself. The password
+/// fields of `edit` are not read. One proposal waits at a time: a later one
+/// takes the place of an earlier, unless that is on the screen (E_BUSY).
+pub const USERS_OP_PROPOSE: u64 = 44;
+/// What became of the client's own proposal.
+pub const USERS_OP_PROPOSAL_STATE: u64 = 45;
+/// The login program: the proposal that waits, now on its screen.
+/// E_NO_USER: none.
+pub const USERS_OP_PROPOSAL_NEXT: u64 = 46;
+/// The login program: what the proposal ended with.
+pub const USERS_OP_PROPOSAL_CLOSE: u64 = 47;
 
 /// The opcodes this schema declares.
 pub mod ops {
-    pub const ALL: [u64; 12] = [super::USERS_OP_USER_LIST, super::USERS_OP_USER_ADD, super::USERS_OP_USER_UPDATE, super::USERS_OP_USER_REMOVE, super::USERS_OP_USER_PASSWORD, super::USERS_OP_SETTINGS_GET, super::USERS_OP_SETTINGS_SET, super::USERS_OP_WATCH, super::USERS_OP_SESSION_LIST, super::USERS_OP_SESSION_END, super::USERS_OP_LOG_READ, super::USERS_OP_PROOF];
+    pub const ALL: [u64; 16] = [super::USERS_OP_USER_LIST, super::USERS_OP_USER_ADD, super::USERS_OP_USER_UPDATE, super::USERS_OP_USER_REMOVE, super::USERS_OP_USER_PASSWORD, super::USERS_OP_SETTINGS_GET, super::USERS_OP_SETTINGS_SET, super::USERS_OP_WATCH, super::USERS_OP_SESSION_LIST, super::USERS_OP_SESSION_END, super::USERS_OP_LOG_READ, super::USERS_OP_PROOF, super::USERS_OP_PROPOSE, super::USERS_OP_PROPOSAL_STATE, super::USERS_OP_PROPOSAL_NEXT, super::USERS_OP_PROPOSAL_CLOSE];
 
     pub const fn known(opcode: u64) -> bool {
-        matches!(opcode, super::USERS_OP_USER_LIST | super::USERS_OP_USER_ADD | super::USERS_OP_USER_UPDATE | super::USERS_OP_USER_REMOVE | super::USERS_OP_USER_PASSWORD | super::USERS_OP_SETTINGS_GET | super::USERS_OP_SETTINGS_SET | super::USERS_OP_WATCH | super::USERS_OP_SESSION_LIST | super::USERS_OP_SESSION_END | super::USERS_OP_LOG_READ | super::USERS_OP_PROOF)
+        matches!(opcode, super::USERS_OP_USER_LIST | super::USERS_OP_USER_ADD | super::USERS_OP_USER_UPDATE | super::USERS_OP_USER_REMOVE | super::USERS_OP_USER_PASSWORD | super::USERS_OP_SETTINGS_GET | super::USERS_OP_SETTINGS_SET | super::USERS_OP_WATCH | super::USERS_OP_SESSION_LIST | super::USERS_OP_SESSION_END | super::USERS_OP_LOG_READ | super::USERS_OP_PROOF | super::USERS_OP_PROPOSE | super::USERS_OP_PROPOSAL_STATE | super::USERS_OP_PROPOSAL_NEXT | super::USERS_OP_PROPOSAL_CLOSE)
     }
 }
 
@@ -1083,6 +1115,181 @@ pub mod msg {
     }
 
     impl ProofReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, 0, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1] }
+        }
+    }
+
+    /// Asks for a change of the accounts without a proof (the `accounts` door).
+    /// Nothing happens until the user presses Ctrl+Alt+Delete: only the login
+    /// program sees that key, so no window can pass for its screen. It shows the
+    /// proposal, takes the passwords and makes the change itself. The password
+    /// fields of `edit` are not read. One proposal waits at a time: a later one
+    /// takes the place of an earlier, unless that is on the screen (E_BUSY).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposeRequest {
+        pub tag: u64,
+        /// PROPOSE_*.
+        pub kind: u64,
+        /// PROPOSE_UPDATE: FIELD_*.
+        pub fields: u64,
+        /// A frame capability carrying [`UserEdit`].
+        pub edit: u64,
+    }
+
+    impl ProposeRequest {
+        pub const OPCODE: u64 = USERS_OP_PROPOSE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.kind, self.fields];
+            *caps = [self.edit, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], kind: data[2], fields: data[3], edit: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposeReply {
+        pub tag: u64,
+        pub status: u64,
+        pub id: u64,
+    }
+
+    impl ProposeReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.id, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], id: data[2] }
+        }
+    }
+
+    /// What became of the client's own proposal.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposalStateRequest {
+        pub tag: u64,
+        pub id: u64,
+        /// Not 0: the client takes it back.
+        pub withdraw: u64,
+    }
+
+    impl ProposalStateRequest {
+        pub const OPCODE: u64 = USERS_OP_PROPOSAL_STATE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.id, self.withdraw];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], id: data[2], withdraw: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposalStateReply {
+        pub tag: u64,
+        pub status: u64,
+        /// 1 once `outcome` is known.
+        pub done: u64,
+        /// The status the change ended with.
+        pub outcome: u64,
+    }
+
+    impl ProposalStateReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.done, self.outcome];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], done: data[2], outcome: data[3] }
+        }
+    }
+
+    /// The login program: the proposal that waits, now on its screen.
+    /// E_NO_USER: none.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposalNextRequest {
+        pub tag: u64,
+        /// A frame capability carrying [`UserEdit`].
+        pub edit: u64,
+    }
+
+    impl ProposalNextRequest {
+        pub const OPCODE: u64 = USERS_OP_PROPOSAL_NEXT;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, 0, 0];
+            *caps = [self.edit, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], edit: caps[0] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposalNextReply {
+        pub tag: u64,
+        pub status: u64,
+        pub id: u64,
+        /// `kind << 32 | fields`.
+        pub what: u64,
+    }
+
+    impl ProposalNextReply {
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [self.tag, self.status, self.id, self.what];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], id: data[2], what: data[3] }
+        }
+    }
+
+    /// The login program: what the proposal ended with.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposalCloseRequest {
+        pub tag: u64,
+        pub id: u64,
+        pub outcome: u64,
+    }
+
+    impl ProposalCloseRequest {
+        pub const OPCODE: u64 = USERS_OP_PROPOSAL_CLOSE;
+
+        pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
+            *data = [Self::OPCODE, self.tag, self.id, self.outcome];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
+        }
+
+        /// `None` when the words carry another opcode.
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Option<Self> {
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], id: data[2], outcome: data[3] })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProposalCloseReply {
+        pub tag: u64,
+        pub status: u64,
+    }
+
+    impl ProposalCloseReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [self.tag, self.status, 0, 0];
             *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];

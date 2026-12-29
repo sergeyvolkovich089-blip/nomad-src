@@ -1,5 +1,5 @@
-/* nomad/net.h: TCP connections and host names through srv-net
- * (abi/netsockabi). IPv4 only.
+/* nomad/net.h: TCP connections, host names and the interface's set-up
+ * through srv-net (abi/netsockabi). IPv4 only.
  *
  * A program needs the service "net" in its manifest. One `nm_net` is one
  * thread's: a program that downloads from several threads opens several.
@@ -7,6 +7,7 @@
 #ifndef NOMAD_NET_H
 #define NOMAD_NET_H
 
+#include <nomad/netconf.h>
 #include <nomad/nm.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -26,6 +27,7 @@ enum nm_net_error {
     NM_NET_E_NOT_FOUND = -4, /* no such host */
     NM_NET_E_CLOSED = -5,    /* the connection was cut */
     NM_NET_E_BAD_ARGS = -6,
+    NM_NET_E_DENIED = -7, /* for an administrator's programs only */
 };
 
 struct nm_net {
@@ -51,6 +53,16 @@ int nm_net_open(struct nm_net *n, uint64_t va);
 void nm_net_close(struct nm_net *n);
 
 int nm_net_info(struct nm_net *n, struct nm_net_info *out);
+
+/* The interface's set-up (nomad/netconf.h). */
+int nm_net_state(struct nm_net *n, struct nm_net_state *out);
+
+/* Whether this program may change it: the service "netconf" in its manifest,
+ * started by an administrator of the accounts. */
+int nm_net_may_configure(void);
+/* It holds at once. `kept` (or NULL): whether the next start will have it. 0,
+ * or an error. */
+int nm_net_configure(struct nm_net *n, const struct nm_net_config *config, int *kept);
 
 /* `deadline` is absolute (nm_deadline_ms) in all of these. */
 

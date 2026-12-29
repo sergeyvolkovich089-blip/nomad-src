@@ -1,5 +1,5 @@
-/* A model of the kernel calls libnomad-c's stream.c makes, for host tests:
- * channels, frames and the capabilities to them. One process plays both
+/* A model of the kernel calls libnomad-c's stream.c and net.c make, for host
+ * tests: channels, frames and the capabilities to them. One process plays both
  * ends, so every handle lives in one table. */
 #ifndef FAKE_NOMAD_H
 #define FAKE_NOMAD_H
@@ -21,6 +21,7 @@ typedef struct nomad_cap_info {
 #define NOMAD_KOBJ_FRAME_RANGE 3
 #define NOMAD_RIGHT_READ (1u << 0)
 #define NOMAD_RIGHT_WRITE (1u << 1)
+#define NOMAD_RIGHT_MAP (1u << 3)
 #define NOMAD_RIGHT_TRANSFER (1u << 4)
 #define NOMAD_MAP_PIN (UINT64_C(1) << 34)
 #define NOMAD_MAP_CACHE_DEFAULT 0u
@@ -33,6 +34,8 @@ int64_t nomad_ipc_channel_create(uint64_t capacity);
 int64_t nomad_ipc_channel_orphan_close(nomad_cap_t chan);
 int64_t nomad_cap_mint(nomad_cap_t src, enum nomad_cap_kind kind, uint32_t rights, uint64_t badge);
 int64_t nomad_cap_destroy(nomad_cap_t cap);
+int64_t nomad_cap_destroy_owned(nomad_cap_t cap);
+int64_t nomad_random(void *buf, uint64_t len);
 int64_t nomad_cap_revoke(nomad_cap_t cap);
 int64_t nomad_cap_info(nomad_cap_t cap, enum nomad_cap_kind kind, void *buf, uint64_t len);
 int64_t nomad_time_now(void);

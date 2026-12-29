@@ -3,6 +3,7 @@
 #ifndef DESKLOGIN_VIEW_H
 #define DESKLOGIN_VIEW_H
 
+#include "ask.h"
 #include "clock.h" /* liblogon */
 #include "form.h"
 
@@ -13,6 +14,7 @@ enum dl_page {
     DL_MENU,     /* Ctrl+Alt+Delete over a running session */
     DL_LOCKED,   /* the password of the session's user */
     DL_PASSWORD, /* the user changes the password */
+    DL_CONFIRM,  /* a program's change of the accounts, and the password for it */
     DL_WAIT,     /* one line: something is going on */
 };
 
@@ -24,6 +26,7 @@ struct dl_view {
     const char *user; /* the session's; the pages after DL_LOGIN */
     const char *line; /* DL_WAIT's, and a word above DL_MENU's choices */
     enum dl_choice chosen;
+    const struct dl_ask *ask; /* DL_CONFIRM's */
     struct lw_clock clock;
 };
 

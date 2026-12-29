@@ -290,6 +290,7 @@ parts = [{ flavor = "login", sources = [
     "native/liblogon/src/clock.c",
     "native/liblogon/src/form.c",
     "native/liblogon/src/seats.c",
+    "native/desklogin/src/ask.c",
     "native/desklogin/src/font.c",
     "native/desklogin/src/view.c",
     "native/desklogin/src/main.c",
@@ -300,7 +301,7 @@ parts = [{ flavor = "login", sources = [
 # ceiling of everything it starts; the console narrows them to the
 # account's rights at launch.
 [program.nsh]
-grants = ["fs history=purge", "auth", "devices", "media", "net", "pkg", "install"]
+grants = ["fs history=purge", "auth", "devices", "media", "net", "netconf", "pkg", "install"]
 # Its share is what the programs started from it have between them.
 memory = 2048
 parts = [{ flavor = "utility", sources = [
@@ -340,12 +341,13 @@ parts = [
 
 [program.netcfg]
 link = ["--posix"]
-grants = ["fs", "net"]
+grants = ["fs", "net", "netconf"]
 parts = [
     { flavor = "utility-posix", sources = ["native/utils/main.c"], define = ["NOMAD_UTILITY=netcfg"] },
     { flavor = "utility-posix", sources = ["native/utils/netcfg.c"] },
     { flavor = "utility", sources = [
-        "native/utils/network.c", "native/libnomad-c/src/nm.c", "native/libpad/src/pad.c",
+        "native/utils/network.c", "native/utils/netset.c", "native/libnomad-c/src/nm.c",
+        "native/libnomad-c/src/net.c", "native/libnomad-c/src/netconf.c", "native/libpad/src/pad.c",
         "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
     ] },
 ]

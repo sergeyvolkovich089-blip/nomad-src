@@ -945,6 +945,10 @@ pub const FS_AUTH_BRAND: u64 = u32::from_le_bytes(*b"fsau") as u64;
 /// `/apps`. Not `fses`: that one is shared by every server without a door of
 /// its own.
 pub const FS_PKG_BRAND: u64 = u32::from_le_bytes(*b"fspk") as u64;
+/// SRV.Net's own FS door (2026-12-29): `/state/net` and nothing else of the
+/// tree. The server parses what comes off the wire: broken into, it holds no
+/// files of anybody.
+pub const FS_NET_BRAND: u64 = u32::from_le_bytes(*b"fsnt") as u64;
 /// The label SRV.Auth's store carries.
 pub const FS_AUTH_LABEL: &str = "auth";
 /// The label that holds every label (SRV.Auth's session: it labels the

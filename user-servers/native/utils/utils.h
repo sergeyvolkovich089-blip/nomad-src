@@ -42,6 +42,7 @@ int grep(struct pad *out, int argc, char **argv);
 int wc(struct pad *out, int argc, char **argv);
 int hexdump(struct pad *out, int argc, char **argv);
 int netstat(struct pad *out, int argc, char **argv);
+int netset(struct pad *out, int argc, char **argv);
 int netcfg(struct pad *out, int argc, char **argv);
 int resolve(struct pad *out, int argc, char **argv);
 int tcpcheck(struct pad *out, int argc, char **argv);

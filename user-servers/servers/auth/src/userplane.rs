@@ -9,15 +9,17 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use authabi::users::{
-    LogRecord, SessionInfo, Settings, UserEdit, UserInfo, USERS_E_BAD_FRAME, USERS_E_BAD_OPCODE, USERS_E_FULL, USERS_E_NO_USER, USERS_OK,
+    LogRecord, SessionInfo, Settings, UserEdit, UserInfo, USERS_E_BAD_FRAME, USERS_E_BAD_OPCODE, USERS_E_DENIED, USERS_E_FULL, USERS_E_NO_USER, USERS_OK,
     USERS_OP_SETTINGS_GET, USERS_OP_SETTINGS_SET, USERS_OP_USER_ADD, USERS_OP_USER_LIST,
     USERS_OP_USER_PASSWORD, USERS_OP_USER_REMOVE, USERS_OP_USER_UPDATE, USERS_OP_WATCH,
-    USERS_OP_LOG_READ, USERS_OP_PROOF, USERS_OP_SESSION_END, USERS_OP_SESSION_LIST, VOID_CAP,
+    USERS_OP_LOG_READ, USERS_OP_PROOF, USERS_OP_PROPOSAL_CLOSE, USERS_OP_PROPOSAL_NEXT, USERS_OP_PROPOSAL_STATE,
+    USERS_OP_PROPOSE, USERS_OP_SESSION_END, USERS_OP_SESSION_LIST, VOID_CAP,
 };
 use authcore::{Gate, GateError, Projection};
 use nomad::cap::{CapHandle, Rights};
 use nomad::{CapKind, SysResult};
 
+use crate::proposals::Proposals;
 use crate::run::UserPlaneSeam;
 use crate::userdb::{Caller, Plane, SessionChange, StoreIo};
 
@@ -70,6 +72,20 @@ pub struct UsersServe<I: StoreIo> {
     watchers: Vec<Watcher>,
     /// The sessions LOGON opened, oldest first.
     sessions: Vec<SessionInfo>,
+    proposals: Proposals,
+}
+
+/// Whether `badge` may use the word `op`: a program with `accounts` looks and
+/// proposes, the login program (no program of the manager's) takes proposals.
+fn allowed(badge: u64, op: u64) -> bool {
+    match op {
+        USERS_OP_USER_LIST | USERS_OP_SETTINGS_GET | USERS_OP_WATCH | USERS_OP_SESSION_LIST => true,
+        USERS_OP_PROPOSE | USERS_OP_PROPOSAL_STATE => permabi::is_accounts_app_brand(badge),
+        USERS_OP_PROPOSAL_NEXT | USERS_OP_PROPOSAL_CLOSE => {
+            !permabi::is_accounts_app_brand(badge) && !permabi::is_auth_app_brand(badge)
+        }
+        _ => !permabi::is_accounts_app_brand(badge),
+    }
 }
 
 struct Watcher {
@@ -83,7 +99,7 @@ struct Watcher {
 
 impl<I: StoreIo> UsersServe<I> {
     pub fn new(plane: Rc<RefCell<Plane<I>>>, as_cap: CapHandle, source: &'static [u8]) -> Self {
-        UsersServe { plane, as_cap, source, watchers: Vec::new(), sessions: Vec::new() }
+        UsersServe { plane, as_cap, source, watchers: Vec::new(), sessions: Vec::new(), proposals: Proposals::default() }
     }
 
     /// Runs `f` over the request frame mapped read-write; the frame
@@ -164,7 +180,39 @@ impl<I: StoreIo> UsersServe<I> {
 
     fn op(&mut self, badge: u64, data: &[u64; 4], caps: &[u64; 4]) -> (u64, u64, u64) {
         let (a, b) = (data[2], data[3]);
+        if !allowed(badge, data[0]) {
+            for &c in caps.iter().filter(|&&c| c != VOID_CAP) {
+                let _ = nomad::cap::cap_destroy(CapHandle(c as usize));
+            }
+            return (USERS_E_DENIED, 0, 0);
+        }
         match data[0] {
+            USERS_OP_PROPOSE => {
+                let Some(e) = self.edit(caps[0]) else { return (USERS_E_BAD_FRAME, 0, 0) };
+                match self.proposals.propose(badge, a, b, e) {
+                    Ok(id) => (USERS_OK, id, 0),
+                    Err(status) => (status, 0, 0),
+                }
+            }
+            USERS_OP_PROPOSAL_STATE => {
+                let outcome = self.proposals.state(badge, a, b != 0);
+                (USERS_OK, outcome.is_some() as u64, outcome.unwrap_or(0))
+            }
+            USERS_OP_PROPOSAL_NEXT => {
+                let next = self.proposals.next();
+                let written = self.with_frame(caps[0], |page| {
+                    next.map(|(id, kind, fields, e)| (e.encode_into(&mut page[..UserEdit::LEN]), id, kind << 32 | fields))
+                });
+                match written {
+                    Some(Ok((Some(_), id, what))) => (USERS_OK, id, what),
+                    Some(Err(status)) => (status, 0, 0),
+                    _ => (USERS_E_BAD_FRAME, 0, 0),
+                }
+            }
+            USERS_OP_PROPOSAL_CLOSE => {
+                self.proposals.close(a, b);
+                (USERS_OK, 0, 0)
+            }
             USERS_OP_USER_LIST => {
                 let Some((info, next)) = self.plane.borrow_mut().list(a) else {
                     if caps[0] != VOID_CAP {
@@ -325,5 +373,25 @@ impl<I: StoreIo> UserPlaneSeam for UsersServe<I> {
 
     fn disconnected(&mut self, badge: u64) {
         self.unwatch(badge);
+        self.proposals.gone(badge);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_may_say_what() {
+        let (accounts, auth, login) = (permabi::accounts_app_brand(0x1000), permabi::auth_app_brand(0x1000), 0x6874_7561);
+        for op in USERS_OP_USER_LIST..=USERS_OP_PROPOSAL_CLOSE {
+            let reads = [USERS_OP_USER_LIST, USERS_OP_SETTINGS_GET, USERS_OP_WATCH, USERS_OP_SESSION_LIST].contains(&op);
+            let asks = op == USERS_OP_PROPOSE || op == USERS_OP_PROPOSAL_STATE;
+            let takes = op == USERS_OP_PROPOSAL_NEXT || op == USERS_OP_PROPOSAL_CLOSE;
+            assert_eq!(allowed(accounts, op), reads || asks, "{op}");
+            assert_eq!(allowed(auth, op), !asks && !takes, "{op}");
+            assert_eq!(allowed(login, op), !asks, "{op}");
+        }
+        assert!(!allowed(accounts, 99));
     }
 }

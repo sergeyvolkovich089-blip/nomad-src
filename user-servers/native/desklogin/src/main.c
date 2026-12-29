@@ -50,7 +50,8 @@
 
 /* What the desktop's manifest asks for: the ceiling of its programs. */
 #define DESKTOP_SERVICES                                                                                 \
-    (NM_USERS_RIGHT_FS | NM_USERS_RIGHT_DEVICES | NM_USERS_RIGHT_WAYLAND | NM_USERS_RIGHT_PKG | NM_USERS_RIGHT_INSTALL)
+    (NM_USERS_RIGHT_FS | NM_USERS_RIGHT_NET | NM_USERS_RIGHT_DEVICES | NM_USERS_RIGHT_WAYLAND |          \
+     NM_USERS_RIGHT_PKG | NM_USERS_RIGHT_INSTALL)
 /* Without these there is no desktop at all. */
 #define DESKTOP_NEEDS (NM_USERS_RIGHT_FS | NM_USERS_RIGHT_WAYLAND)
 
@@ -64,6 +65,7 @@ enum place {
     AT_MENU,
     AT_LOCK,
     AT_PASSWORD,
+    AT_CONFIRM, /* a program's change of the accounts */
 };
 
 static struct {
@@ -88,6 +90,13 @@ static struct {
     char user[LW_LOGIN_MAX + 1];
     uint64_t desktop;
     bool death_watched;
+
+    /* The change on the screen (AT_CONFIRM). */
+    struct {
+        uint64_t id, what; /* PROPOSAL_NEXT's words */
+        struct nm_users_user_edit edit;
+        struct dl_ask told;
+    } proposal;
 } me;
 
 static void say(const char *what) {
@@ -113,7 +122,7 @@ static uint64_t door(uint64_t badge) {
 static void draw(enum dl_part part, bool waiting) {
     static const enum dl_page pages[] = {
         [AT_LOGIN] = DL_LOGIN, [AT_DESKTOP] = DL_WAIT, [AT_MENU] = DL_MENU,
-        [AT_LOCK] = DL_LOCKED, [AT_PASSWORD] = DL_PASSWORD,
+        [AT_LOCK] = DL_LOCKED, [AT_PASSWORD] = DL_PASSWORD, [AT_CONFIRM] = DL_CONFIRM,
     };
     for (int attempt = 0; attempt < 4; attempt++) {
         if (me.screen_changed || !me.screen.pixels) {
@@ -130,7 +139,7 @@ static void draw(enum dl_part part, bool waiting) {
                                 (uint8_t)me.screen.format};
         const struct dl_view view = {
             .page = waiting ? DL_WAIT : pages[me.at], .form = &me.form, .user = me.user, .line = me.line,
-            .chosen = me.chosen, .clock = me.clock,
+            .chosen = me.chosen, .ask = &me.proposal.told, .clock = me.clock,
         };
         const struct gfx_rect r = dl_draw(&s, &view, part);
         if (r.w <= 0 || r.h <= 0)
@@ -437,6 +446,99 @@ static void choose(enum dl_choice choice) {
     draw(DL_CARD, false);
 }
 
+/* --- What a program asks to change (PROPOSE) ----------------------------------- */
+
+static bool find_user(uint64_t uid, struct nm_users_user_info *info) {
+    uint64_t next[2] = {0};
+    for (unsigned guard = 0; guard < 4096; guard++) {
+        uint8_t frame[NM_USERS_USER_INFO_LEN] = {0};
+        if (nm_users_call(&me.auth, NM_USERS_OP_USER_LIST, next[0], 0, frame, sizeof frame, SCRATCH_VA, next) !=
+                NM_USERS_OK ||
+            !nm_users_user_info_decode(info, frame, sizeof frame))
+            return false;
+        if (info->uid == uid)
+            return true;
+        if (next[0] == 0)
+            return false;
+    }
+    return false;
+}
+
+static void close_proposal(uint64_t outcome) {
+    (void)nm_users_call(&me.auth, NM_USERS_OP_PROPOSAL_CLOSE, me.proposal.id, outcome, nullptr, 0, SCRATCH_VA, nullptr);
+    memset(&me.proposal, 0, sizeof me.proposal);
+}
+
+/* Whether there is a change to confirm; it is ready to be shown. */
+static bool take_proposal(void) {
+    uint8_t frame[NM_USERS_USER_EDIT_LEN] = {0};
+    uint64_t words[2] = {0};
+    struct nm_users_user_info now;
+    if (nm_users_call(&me.auth, NM_USERS_OP_PROPOSAL_NEXT, 0, 0, frame, sizeof frame, SCRATCH_VA, words) != NM_USERS_OK)
+        return false;
+    me.proposal.id = words[0];
+    me.proposal.what = words[1];
+    const bool fresh = words[1] >> 32 == NM_USERS_PROPOSE_ADD;
+    if (!nm_users_user_edit_decode(&me.proposal.edit, frame, sizeof frame) ||
+        (!fresh && !find_user(me.proposal.edit.uid, &now))) {
+        close_proposal(NM_USERS_E_NO_USER);
+        return false;
+    }
+    if (!dl_ask_tell(&me.proposal.told, words[1], &me.proposal.edit, fresh ? nullptr : &now)) {
+        close_proposal(NM_USERS_E_BAD_FIELD);
+        return false;
+    }
+    return true;
+}
+
+/* Makes the change with the passwords of the form. */
+static void make_change(void) {
+    static const uint64_t ops[] = {
+        [NM_USERS_PROPOSE_ADD] = NM_USERS_OP_USER_ADD, [NM_USERS_PROPOSE_UPDATE] = NM_USERS_OP_USER_UPDATE,
+        [NM_USERS_PROPOSE_REMOVE] = NM_USERS_OP_USER_REMOVE, [NM_USERS_PROPOSE_PASSWORD] = NM_USERS_OP_USER_PASSWORD,
+    };
+    const struct lw_login *form = &me.form;
+    struct nm_users_user_edit edit = me.proposal.edit;
+    uint8_t frame[NM_USERS_USER_EDIT_LEN];
+    int64_t status = NM_USERS_E_BAD_FIELD;
+    if (form->login_len < sizeof edit.actor && form->pass_len < sizeof edit.actor_password &&
+        form->fresh_len < sizeof edit.password) {
+        memcpy(edit.actor, form->login, form->login_len);
+        memcpy(edit.actor_password, form->pass, form->pass_len);
+        memcpy(edit.password, form->fresh, form->fresh_len);
+        nm_users_user_edit_encode(&edit, frame, sizeof frame);
+        /* USER_ADD reads no words, and the others not all of them. */
+        status = nm_users_call(&me.auth, ops[me.proposal.what >> 32], edit.uid, me.proposal.what & UINT32_MAX, frame,
+                               sizeof frame, SCRATCH_VA, nullptr);
+    }
+    memset_explicit(&edit, 0, sizeof edit);
+    memset_explicit(frame, 0, sizeof frame);
+    if (status == NM_USERS_E_WEAK_PASSWORD)
+        return lw_login_ask_new(&me.form, "The new password is too short.");
+    if (status == NM_USERS_E_SAME_PASSWORD)
+        return lw_login_ask_new(&me.form, "That is the old password, choose another.");
+    say(status == NM_USERS_OK ? "the accounts were changed" : "the change of the accounts was refused");
+    close_proposal(status < 0 ? NM_USERS_E_IO : (uint64_t)status);
+    resume();
+}
+
+static void confirm(enum lw_action action) {
+    if (action == LW_CANCEL) {
+        close_proposal(NM_USERS_E_CANCELLED);
+        return resume();
+    }
+    if (action == LW_SUBMIT) {
+        /* The password stays in the form for the change itself. */
+        struct lw_login copy = me.form;
+        if (!lw_prove(&me.auth, &copy, SCRATCH_VA))
+            return lw_login_again(&me.form, "The password is wrong.");
+        const uint64_t kind = me.proposal.what >> 32;
+        if (kind == NM_USERS_PROPOSE_ADD || kind == NM_USERS_PROPOSE_PASSWORD)
+            return lw_login_ask_new(&me.form, "");
+    }
+    make_change();
+}
+
 static void show_menu(const char *line) {
     me.at = AT_MENU;
     me.chosen = DL_RETURN;
@@ -467,6 +569,8 @@ static void form_key(enum lw_keycode code, uint32_t cp) {
     const enum lw_action action = lw_login_key(form, key, cp);
     if (action == LW_CANCEL && me.at == AT_PASSWORD)
         return show_menu(nullptr);
+    if (action == LW_CANCEL && me.at == AT_CONFIRM)
+        return confirm(action);
     draw(DL_CARD, false); /* "one moment" too: what follows takes time */
     if (action != LW_SUBMIT && action != LW_CHANGE)
         return;
@@ -493,6 +597,9 @@ static void form_key(enum lw_keycode code, uint32_t cp) {
             return show_menu("The password was changed.");
         }
         break;
+    case AT_CONFIRM:
+        confirm(action);
+        break;
     default:
         return;
     }
@@ -507,7 +614,13 @@ static void attention(void) {
         return; /* the login is on the screen already */
     me.chosen = DL_RETURN;
     me.line = nullptr;
-    (void)take_over(AT_MENU);
+    /* A program asks to change the accounts: only here is it confirmed, for
+     * no program can draw this screen. */
+    const bool asked = take_proposal();
+    if (asked)
+        lw_login_for(&me.form, me.user);
+    if (!take_over(asked ? AT_CONFIRM : AT_MENU) && asked)
+        close_proposal(NM_USERS_E_CANCELLED);
 }
 
 static size_t hear_keys(void) {

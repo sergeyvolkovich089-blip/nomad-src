@@ -20,7 +20,7 @@ enum : uint32_t {
 };
 
 /* Measures at the small size; `large` ones are half as big again. */
-enum { CARD_W = 400, CARD_H = 300, PAD = 28, BOX_H = 36, ROW_H = 40, RADIUS = 12, CLOCK_GAP = 48 };
+enum { CARD_W = 400, CARD_H = 300, CONFIRM_W = 440, CONFIRM_H = 270, PAD = 28, BOX_H = 36, ROW_H = 40, RADIUS = 12, CLOCK_GAP = 48 };
 
 struct layout {
     bool large;
@@ -30,7 +30,7 @@ struct layout {
 
 static int sized(const struct layout *l, int v) { return l->large ? v * 3 / 2 : v; }
 
-static struct layout layout_of(const struct gfx_surface *s) {
+static struct layout layout_of(const struct gfx_surface *s, const struct dl_view *v) {
     struct layout l = {.large = s->height >= 1000 && s->width >= 1400};
     l.text = dl_font(DL_TEXT, l.large);
     l.title = dl_font(DL_TITLE, l.large);
@@ -38,6 +38,10 @@ static struct layout layout_of(const struct gfx_surface *s) {
     l.pad = sized(&l, PAD);
     l.card_w = sized(&l, CARD_W);
     l.card_h = sized(&l, CARD_H);
+    if (v->page == DL_CONFIRM) { /* its lines above two fields */
+        l.card_w = sized(&l, CONFIRM_W);
+        l.card_h = sized(&l, CONFIRM_H) + (int)v->ask->count * (dl_font_height(l.text) + sized(&l, 4));
+    }
     l.card_x = (s->width - l.card_w) / 2;
     l.card_y = (s->height - l.card_h) / 2 + sized(&l, 40);
     return l;
@@ -151,8 +155,8 @@ static void form_page(struct gfx_surface *s, const struct layout *l, const struc
     } else {
         if (!f->fixed)
             y = field(s, l, y, "Name", f->login, f->login_len, false, f->field == LW_FIELD_LOGIN);
-        (void)field(s, l, y, v->page == DL_PASSWORD ? "Current password" : "Password", "", f->pass_len, true,
-                    f->field == LW_FIELD_PASSWORD);
+        const char *label = v->page == DL_PASSWORD ? "Current password" : v->page == DL_CONFIRM ? "Your password" : "Password";
+        (void)field(s, l, y, label, "", f->pass_len, true, f->field == LW_FIELD_PASSWORD);
     }
     const int line = dl_font_height(l->text), bottom = l->card_y + l->card_h - l->pad / 2 - line;
     const char *below = busy ? "One moment\u2026" : f->msg;
@@ -181,7 +185,7 @@ static struct gfx_rect draw_card(struct gfx_surface *s, const struct layout *l, 
     const struct gfx_rect r = {l->card_x, l->card_y, l->card_w, l->card_h};
     background(s, r); /* under the round corners */
     framed(s, r, sized(l, RADIUS), 1, C_EDGE, C_CARD);
-    const char *title = v->page == DL_LOGIN ? "Nomad" : v->user ? v->user : "";
+    const char *title = v->page == DL_LOGIN ? "Nomad" : v->page == DL_CONFIRM ? v->ask->title : v->user ? v->user : "";
     int y = l->card_y + l->pad / 2 + sized(l, 4);
     centred(s, l->title, s->width / 2, y, title, C_BRIGHT);
     y += dl_font_height(l->title) + sized(l, 14);
@@ -190,6 +194,12 @@ static struct gfx_rect draw_card(struct gfx_surface *s, const struct layout *l, 
     case DL_LOCKED:
     case DL_PASSWORD:
         form_page(s, l, v, y);
+        break;
+    case DL_CONFIRM:
+        for (unsigned i = 0; i < v->ask->count; i++, y += dl_font_height(l->text) + sized(l, 4))
+            (void)dl_text(s, l->text, l->card_x + l->pad, y, v->ask->lines[i], strlen(v->ask->lines[i]), C_BRIGHT,
+                          l->card_x + l->card_w - l->pad / 2);
+        form_page(s, l, v, y + sized(l, 10));
         break;
     case DL_MENU:
         menu_page(s, l, v, y);
@@ -206,7 +216,7 @@ static struct gfx_rect draw_card(struct gfx_surface *s, const struct layout *l, 
 }
 
 struct gfx_rect dl_draw(struct gfx_surface *s, const struct dl_view *v, enum dl_part part) {
-    const struct layout l = layout_of(s);
+    const struct layout l = layout_of(s, v);
     struct gfx_rect r = {0, 0, s->width, s->height};
     if (part == DL_TIME)
         return draw_time(s, &l, &v->clock);

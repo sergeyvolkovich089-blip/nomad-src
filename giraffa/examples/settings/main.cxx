@@ -1,7 +1,9 @@
 // Giraffa Settings: one window for the shell's settings and every page
 // installed apps register (see settings_view.hxx).
 
+#include "network_page.hxx"
 #include "settings_view.hxx"
+#include "users_page.hxx"
 
 #include <giraffa/apps/app_registry.hxx>
 #include <giraffa/apps/app_resources.hxx>
@@ -60,15 +62,16 @@ bool write_doc(vfs::IVfsBackend &fs, const std::string &path,
                                   text.size()));
 }
 
-settings::Key key_from_hid(std::uint32_t hid) {
-  switch (static_cast<input::KeyCode>(hid)) {
-  case input::KeyCode::Up: return settings::Key::Up;
-  case input::KeyCode::Down: return settings::Key::Down;
-  case input::KeyCode::Enter: return settings::Key::Enter;
-  case input::KeyCode::Escape: return settings::Key::Escape;
-  case input::KeyCode::Backspace: return settings::Key::Backspace;
-  default: return settings::Key::Other;
-  }
+/// A page that talks to a server of the system.
+settings::PageStore live_page(std::string id, std::string title, std::string description,
+                              std::shared_ptr<settings::ILivePage> page) {
+  settings::PageStore ps;
+  ps.page.id = std::move(id);
+  ps.page.title = std::move(title);
+  ps.page.description = std::move(description);
+  ps.page.category = config::kSettingsClassSystem;
+  ps.live = std::move(page);
+  return ps;
 }
 
 } // namespace
@@ -78,6 +81,7 @@ int main(int argc, char **argv) {
   std::string config_path = env_or("GIRAFFA_CONFIG", "config/session.conf");
   bool run_once = false;
   std::string first_page; // an id, as "shell.keyboard"
+  std::vector<std::string> pressed; // on it, before the first picture: to look at a page as it is in use
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--socket" && i + 1 < argc) {
@@ -86,6 +90,8 @@ int main(int argc, char **argv) {
       config_path = argv[++i];
     } else if (arg == "--page" && i + 1 < argc) {
       first_page = argv[++i];
+    } else if (arg == "--press" && i + 1 < argc) {
+      pressed.emplace_back(argv[++i]);
     } else if (arg == "--once") {
       run_once = true;
     }
@@ -121,6 +127,17 @@ int main(int argc, char **argv) {
     ps.page = std::move(page);
     settings::load_page(ps, overrides);
     model.pages.push_back(std::move(ps));
+  }
+
+  // ---- What the system's servers keep -------------------------------------
+  if (auto network = settings::system_network()) {
+    model.pages.push_back(live_page("shell.network", "Network", "The address of this computer.",
+                                    std::make_shared<settings::NetworkPage>(std::move(network))));
+  }
+
+  if (auto accounts = settings::system_accounts()) {
+    model.pages.push_back(live_page("shell.users", "Users", "Who may log in here, and what their programs may do.",
+                                    std::make_shared<settings::UsersPage>(std::move(accounts))));
   }
 
   // ---- Pages installed apps register -------------------------------------
@@ -196,6 +213,7 @@ int main(int argc, char **argv) {
   for (std::size_t i = 0; i < model.pages.size(); ++i) {
     if (model.pages[i].page.id == first_page) view.page = i;
   }
+  for (const auto &id : pressed) (void)settings::handle_click(model, view, id);
   std::uint64_t frame_token = 1;
   bool running = true;
   bool got_frame_done = false;
@@ -204,7 +222,7 @@ int main(int argc, char **argv) {
   auto repaint = [&]() {
     if (view.page < model.pages.size()) { // others write these files too
       auto &ps = model.pages[view.page];
-      settings::load_page(ps, read_doc(*fs, ps.path));
+      if (!ps.live) settings::load_page(ps, read_doc(*fs, ps.path));
     }
     (void)surface.load_document(settings::build_settings_html(model, view), css, {},
                                 std::nullopt, "page " + std::to_string(view.page));
@@ -274,7 +292,7 @@ int main(int argc, char **argv) {
   };
   cb.on_input_event = [&](const protocol::InputEvent &ev) {
     if (const auto *ke = ev.payload_as_KeyEvent()) {
-      const auto key = key_from_hid(ke->key());
+      const auto key = ui::key_of(ke->key(), ke->modifiers());
       const bool once = key == settings::Key::Enter || key == settings::Key::Escape;
       if (ke->state() == protocol::KeyState::Pressed ||
           (ke->state() == protocol::KeyState::Repeat && !once)) {
@@ -299,7 +317,13 @@ int main(int argc, char **argv) {
   repaint();
 
   const auto start = std::chrono::steady_clock::now();
+  constexpr auto kAskAgain = std::chrono::milliseconds(700);
+  auto asked = start;
   while (running && conn.is_open()) {
+    if (const auto now = std::chrono::steady_clock::now(); now - asked >= kAskAgain && view.page < model.pages.size()) {
+      asked = now;
+      if (const auto &live = model.pages[view.page].live; live && live->refresh()) repaint();
+    }
     const auto st = conn.poll_once(16);
     if (st == ipc::TransportStatus::Closed || st == ipc::TransportStatus::Error) break;
     (void)conn.dispatch_pending();

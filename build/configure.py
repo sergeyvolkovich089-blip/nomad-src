@@ -282,7 +282,7 @@ class Build:
         # The system's own client layer for native programs built outside
         # this graph (ports). Programs of the tree compile it themselves.
         self.native = g.build(lib / "libnomad.a", "ar", [*self.flavored(
-            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "net", "stream")]})], order_only=[stamp])
+            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "accounts", "net", "netconf", "stream")]})], order_only=[stamp])
         # Text and tables in the shell's window.
         self.pad = g.build(lib / "libpad.a", "ar", [*self.flavored(
             {"flavor": "utility", "sources": [*(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "console")),
@@ -508,10 +508,12 @@ class Build:
         """[(directory, file, manifest)]: the programs of a port's `[apps]`."""
         recipe, built = self.port(name)
         found = []
-        for app, grants in recipe.get("apps", {}).items():
+        for app, about in recipe.get("apps", {}).items():
             file = Path(app)
+            if isinstance(about, list):
+                about = {"grants": about}
             found.append((str(Path(recipe["prefix"]) / file.parent), self.trimmed(file.name, built[app]),
-                          self.app_manifest(file.name, grants)))
+                          self.app_manifest(file.name, about["grants"], memory=about.get("memory"))))
         return found
 
     def port_data(self, name):
@@ -682,7 +684,7 @@ class Build:
         # `state`: what the system's servers keep between releases. They
         # cannot make their folders in it, srv-fs guards the names.
         # `apps` is srv-pkg's: it waits for the folder to know its volume.
-        dirs += ["system/binaries", "system/drv", "system/lib", "state/auth", "apps"]
+        dirs += ["system/binaries", "system/drv", "system/lib", "state/auth", "state/net", "apps"]
         # Whole folders that are made outside the graph (build/compilers.py).
         for place, folder in about.get("trees", {}).items():
             if not (ROOT / folder).is_dir():

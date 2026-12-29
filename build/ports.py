@@ -48,8 +48,11 @@ def load(name):
     if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()) or data and "tree" not in recipe:
         raise BuildError(f"{path}: [data] — это «путь на томе» = «путь в tree»")
     apps = recipe.get("apps", {})
-    if not isinstance(apps, dict) or not all(isinstance(g, list) for g in apps.values()):
-        raise BuildError(f"{path}: [apps] — это «файл» = [права]")
+    if not isinstance(apps, dict) or not all(
+        isinstance(a, list) or isinstance(a, dict) and isinstance(a.get("grants"), list) and a.keys() <= {"grants", "memory"}
+        for a in apps.values()
+    ):
+        raise BuildError(f"{path}: [apps] — это «файл» = [права] или {{ grants = [права], memory = МиБ }}")
     if not isinstance(recipe.get("toolkit", ""), str):
         raise BuildError(f"{path}: toolkit — это tar в $DEST, часть полного SDK")
     for source in recipe["source"]:

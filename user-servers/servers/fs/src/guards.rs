@@ -24,6 +24,7 @@ pub(crate) const SYSTEM: &str = "/system";
 pub(crate) const LIB: &str = "/lib";
 const RELEASES: &str = "/releases";
 const STATE: &str = "/state";
+const NET: &str = "/state/net";
 const APPS: &str = "/apps";
 
 /// The folder of a release in the root volume.
@@ -53,6 +54,7 @@ impl Guards {
             row(RELEASES, 0, None),
             row(STATE, 0, None),
             row("/state/auth", 0, Some(fs::FS_AUTH_BRAND)),
+            row(NET, 0, Some(fs::FS_NET_BRAND)),
             row(APPS, R_READ, Some(fs::FS_PKG_BRAND)),
         ];
         rows.extend(release.map(|n| row(&release_dir(n), R_READ, None)));
@@ -62,6 +64,10 @@ impl Guards {
     /// The rights the innermost protected place around `local` leaves to the
     /// session `brand`.
     pub(crate) fn limit(&self, brand: u64, backend: usize, local: &str) -> u32 {
+        // This one is confined, wherever it looks and whatever is mounted.
+        if brand == fs::FS_NET_BRAND && !(self.backend == Some(backend) && within(local, NET)) {
+            return 0;
+        }
         if self.backend != Some(backend) {
             return u32::MAX;
         }

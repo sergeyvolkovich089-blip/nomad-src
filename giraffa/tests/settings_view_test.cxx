@@ -278,9 +278,9 @@ void test_view_and_editing() {
   (void)settings::handle_text(m, st, "us,ua");
   (void)settings::handle_text(m, st, "\xD0\xB9"); // й
   (void)settings::handle_key(m, st, settings::Key::Backspace);
-  CHECK(st.edit_buffer == "us,ua");
+  CHECK(st.edit.text() == "us,ua");
   html = settings::build_settings_html(m, st);
-  CHECK(html.find("set-input editing\">us,ua") != std::string::npos);
+  CHECK(html.find("g-input focused\"><span class=\"g-input-text\">us,ua<") != std::string::npos);
   CHECK(html.find("After restart") != std::string::npos);
   cmd = settings::handle_key(m, st, settings::Key::Enter);
   CHECK(cmd.kind == CommandKind::Save && !st.editing);

@@ -938,10 +938,43 @@ pub const fn install_app_brand(pid: u64) -> u64 {
     (u16::from_le_bytes(*b"fi") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The `netconf` service (2026-12-29): changing the network interface's
+/// configuration at SRV.Net. It rides the manager's `net` door under a badge
+/// of its own ([`net_config_brand`]), and only an administrator's programs get
+/// it: no account holds the bit, `RIGHT_USERS` stands for it. A program that
+/// lists it starts without it for anybody else, or under a parent that lacks
+/// it, and has `net` to look.
+pub const SERVICE_NETCONF: &str = "netconf";
+/// The tag of a configurator's badge at the net door.
+pub const NET_CONFIG_TAG: u16 = u16::from_le_bytes(*b"nc");
+
+/// A configurator's badge at the net door: the pid under the `nc` tag.
+pub const fn net_config_brand(pid: u64) -> u64 {
+    (NET_CONFIG_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// The `accounts` service (2026-12-29): SRV.Auth's list of users, and changes
+/// to it that the user confirms on the login program's screen (proto/users.nidl,
+/// `PROPOSE`). For programs with windows, which get no `auth`: this one takes
+/// no password. It rides the manager's `auth` door under a badge of its own
+/// ([`accounts_app_brand`]); no account holds the bit, `RIGHT_AUTH` stands for
+/// it. Left out like `netconf` for whoever may not have it.
+pub const SERVICE_ACCOUNTS: &str = "accounts";
+
+/// An app's badge at SRV.Auth for `accounts`: the pid under the `ac` tag.
+pub const fn accounts_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"ac") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// Whether `badge` may only look at the accounts and propose changes.
+pub const fn is_accounts_app_brand(badge: u64) -> bool {
+    badge >> 48 == u16::from_le_bytes(*b"ac") as u64
+}
+
 /// Services a system may do without: a program that lists one starts there
 /// all the same, without it.
 pub fn service_optional(service: &str) -> bool {
-    matches!(service, SERVICE_PKG | SERVICE_INSTALL)
+    matches!(service, SERVICE_PKG | SERVICE_INSTALL | SERVICE_NETCONF | SERVICE_ACCOUNTS)
 }
 
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
@@ -963,7 +996,11 @@ pub const RIGHT_WAYLAND: u64 = 64;
 pub const RIGHT_PKG: u64 = 128;
 /// The dictionary's bit for `install`.
 pub const RIGHT_INSTALL: u64 = 256;
-pub const SERVICE_COUNT: usize = 9;
+/// The dictionary's bit for `netconf` (never an account's).
+pub const RIGHT_NETCONF: u64 = 512;
+/// The dictionary's bit for `accounts` (never an account's).
+pub const RIGHT_ACCOUNTS: u64 = 1024;
+pub const SERVICE_COUNT: usize = 11;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -990,6 +1027,8 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_WAYLAND => Some(RIGHT_WAYLAND),
         SERVICE_PKG => Some(RIGHT_PKG),
         SERVICE_INSTALL => Some(RIGHT_INSTALL),
+        SERVICE_NETCONF => Some(RIGHT_NETCONF),
+        SERVICE_ACCOUNTS => Some(RIGHT_ACCOUNTS),
         _ => None,
     }
 }

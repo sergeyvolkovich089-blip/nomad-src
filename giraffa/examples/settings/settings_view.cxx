@@ -10,20 +10,7 @@ namespace {
 using config::SettingField;
 using config::SettingFieldKind;
 
-std::string escape_html(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  for (char c : s) {
-    switch (c) {
-    case '&': out += "&amp;"; break;
-    case '<': out += "&lt;"; break;
-    case '>': out += "&gt;"; break;
-    case '"': out += "&quot;"; break;
-    default: out.push_back(c); break;
-    }
-  }
-  return out;
-}
+using ui::escape_html;
 
 /// "same_app" -> "Same app".
 std::string pretty_choice(std::string_view v) {
@@ -107,7 +94,8 @@ constexpr std::string_view kCss = R"(
 .set-ctl { display: flex; flex-direction: row; align-items: center; gap: 6px; }
 .set-switch { width: 34px; height: 18px; border-radius: 9px; background: var(--giraffa-border-strong); display: flex; flex-direction: row; align-items: center; padding: 2px; }
 .set-switch.on { background: var(--giraffa-win-primary); justify-content: flex-end; }
-.set-knob { width: 14px; height: 14px; border-radius: 7px; background: var(--giraffa-surface); }
+.set-knob { width: 14px; height: 14px; border-radius: 7px; background: var(--giraffa-fg); }
+.set-switch.on .set-knob { background: var(--giraffa-on-win-primary); }
 .set-seg { display: flex; flex-direction: row; flex-wrap: wrap; gap: 2px; padding: 2px; background: var(--giraffa-surface-low); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
 .set-seg-item { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); padding: 3px 10px; border-radius: var(--giraffa-radius-badge, 3px); }
 .set-seg-item:hover { color: var(--giraffa-fg); }
@@ -122,11 +110,20 @@ constexpr std::string_view kCss = R"(
 .set-dd-item:hover { background: var(--giraffa-surface-hover); }
 .set-dd-item.active { background: var(--giraffa-win-tint); font-weight: 700; }
 .set-num { font-family: var(--giraffa-font-mono, monospace); font-size: var(--giraffa-text-body, 12px); min-width: 26px; text-align: center; color: var(--giraffa-fg); }
-.set-input { min-width: 170px; font-size: var(--giraffa-text-body, 12px); padding: 5px 9px; color: var(--giraffa-fg); background: var(--giraffa-surface); border: 1px solid var(--giraffa-border); border-radius: var(--giraffa-radius-control, 5px); }
-.set-input.editing { border-color: var(--giraffa-win-primary); }
-.set-input .empty { color: var(--giraffa-muted); }
-.set-caret { color: var(--giraffa-win-primary); font-weight: 700; }
 .set-note { font-size: var(--giraffa-text-small, 11.5px); color: var(--giraffa-muted); }
+.set-note.bad { color: var(--giraffa-danger-text); }
+.set-value { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); }
+.set-fields { display: flex; flex-direction: column; gap: 6px; }
+.set-user { display: flex; flex-direction: row; align-items: center; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--giraffa-border); }
+.set-user.last { border-bottom: 0; }
+.set-user.opens:hover { background: var(--giraffa-surface-hover); }
+.set-face { width: 34px; height: 34px; border-radius: 17px; font-size: 15px; line-height: 34px; text-align: center; font-weight: 700; background: var(--giraffa-win-primary); color: var(--giraffa-on-win-primary); }
+.set-face.off { background: var(--giraffa-surface-active); color: var(--giraffa-muted); }
+.set-ask { display: flex; flex-direction: column; gap: 10px; padding: 18px; }
+.set-ask-title { font-size: 15px; font-weight: 700; color: var(--giraffa-fg); }
+.set-keys { display: flex; flex-direction: row; align-items: center; gap: 6px; font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); }
+.set-key { padding: 4px 9px; border-radius: 5px; border: 1px solid var(--giraffa-border-strong); background: var(--giraffa-surface-elevated); color: var(--giraffa-fg); font-weight: 700; }
+.set-actions { display: flex; flex-direction: row; gap: 8px; }
 .set-empty { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); padding: 18px 14px; }
 )";
 
@@ -240,13 +237,12 @@ void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &s
     break;
   case SettingFieldKind::String:
     if (st.editing == i) {
-      h << "<div class=\"set-input editing\">" << escape_html(st.edit_buffer)
-        << "<span class=\"set-caret\">|</span></div>"
-        << "<div id=\"edit-save\" class=\"g-btn g-btn-sm g-btn-primary\">Save</div>"
+      h << st.edit.html(id + "-edit", true) << "<div id=\"edit-save\" class=\"g-btn g-btn-sm g-btn-primary\">Save</div>"
         << "<div id=\"edit-cancel\" class=\"g-btn g-btn-sm g-btn-ghost\">Cancel</div>";
     } else {
-      h << "<div id=\"" << id << "-edit\" class=\"set-input\">"
-        << (v.empty() ? "<span class=\"empty\">Not set</span>" : escape_html(v)) << "</div>";
+      ui::TextField shown({.placeholder = "Not set"});
+      shown.set_text(v);
+      h << shown.html(id + "-edit", false);
       if (!f.picker.empty()) {
         h << "<div id=\"" << id << "-pick\" class=\"g-btn g-btn-sm\">Choose...</div>";
       }
@@ -355,7 +351,12 @@ std::string build_settings_html(const SettingsModel &model, const ViewState &st)
     if (!ps.page.description.empty()) {
       h << "<div class=\"set-desc\">" << escape_html(ps.page.description) << "</div>";
     }
-    h << "</div><div class=\"set-group\">";
+    h << "</div>";
+    if (ps.live) {
+      h << ps.live->html() << "</div></div></body></html>";
+      return h.str();
+    }
+    h << "<div class=\"set-group\">";
     if (ps.page.fields.empty()) {
       h << "<div class=\"set-empty\">This page has no settings.</div>";
     }
@@ -418,6 +419,7 @@ Command handle_click_inner(SettingsModel &model, ViewState &st, std::string_view
   if (tid == "edit-cancel") return handle_key(model, st, Key::Escape);
 
   PageStore *ps = current(model, st);
+  if (ps != nullptr && ps->live) return ps->live->click(tid) ? Command{CommandKind::Redraw, st.page} : Command{};
   if (ps == nullptr || !tid.starts_with("f")) return {};
   const auto dash = tid.find('-');
   const auto idx = parse_index(tid.substr(1, dash == std::string_view::npos ? 0 : dash - 1));
@@ -477,8 +479,9 @@ Command handle_click_inner(SettingsModel &model, ViewState &st, std::string_view
     return {CommandKind::Pick, st.page, *idx};
   }
   if (verb == "edit" && f.kind == SettingFieldKind::String) {
+    if (st.editing == *idx) return {}; // keep what is being typed
     st.editing = *idx;
-    st.edit_buffer = v;
+    st.edit.set_text(v);
     return {CommandKind::Redraw, st.page};
   }
   return {};
@@ -495,26 +498,20 @@ Command handle_key(SettingsModel &model, ViewState &st, Key key) {
     case Key::Escape:
       st.editing.reset();
       return {CommandKind::Redraw, st.page};
-    case Key::Backspace:
-      if (st.edit_buffer.empty()) return {};
-      // Drop one UTF-8 character.
-      while (st.edit_buffer.size() > 1 &&
-             (static_cast<unsigned char>(st.edit_buffer.back()) & 0xC0) == 0x80) {
-        st.edit_buffer.pop_back(); // continuation bytes
-      }
-      st.edit_buffer.pop_back(); // the lead byte
-      return {CommandKind::Redraw, st.page};
     case Key::Enter: {
       const std::size_t i = *st.editing;
       st.editing.reset();
       if (ps == nullptr || i >= ps->page.fields.size()) return {CommandKind::Redraw, st.page};
       const SettingField f = ps->page.fields[i];
-      if (st.edit_buffer == value_of(*ps, f)) return {CommandKind::Redraw, st.page};
-      return change(model, st, f, st.edit_buffer);
+      if (st.edit.text() == value_of(*ps, f)) return {CommandKind::Redraw, st.page};
+      return change(model, st, f, st.edit.text());
     }
     default:
-      return {};
+      return st.edit.key(key) ? Command{CommandKind::Redraw, st.page} : Command{};
     }
+  }
+  if (PageStore *ps = current(model, st); ps != nullptr && ps->live && ps->live->key(key)) {
+    return {CommandKind::Redraw, st.page};
   }
   if (key != Key::Up && key != Key::Down) return {};
   const auto order = sidebar_order(model);
@@ -533,15 +530,10 @@ Command handle_key(SettingsModel &model, ViewState &st, Key key) {
   return {CommandKind::Redraw, st.page};
 }
 
-Command handle_text(SettingsModel &, ViewState &st, std::string_view utf8) {
-  if (!st.editing || utf8.empty()) return {};
-  for (const char c : utf8) {
-    const auto uc = static_cast<unsigned char>(c);
-    if (uc < 0x20U || uc == 0x7FU) return {}; // control characters & DEL
-  }
-  if (st.edit_buffer.size() + utf8.size() > 2048) return {};
-  st.edit_buffer += utf8;
-  return {CommandKind::Redraw, st.page};
+Command handle_text(SettingsModel &model, ViewState &st, std::string_view utf8) {
+  PageStore *ps = current(model, st);
+  const bool typed = ps != nullptr && ps->live ? ps->live->type(utf8) : st.editing && st.edit.type(utf8);
+  return typed ? Command{CommandKind::Redraw, st.page} : Command{};
 }
 
 Command apply_picked(SettingsModel &model, ViewState &st, std::size_t page, std::size_t field,

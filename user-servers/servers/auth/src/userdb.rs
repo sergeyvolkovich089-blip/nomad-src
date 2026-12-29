@@ -142,6 +142,28 @@ fn valid_text(field: &[u8]) -> bool {
         }
 }
 
+/// Whether the words of a change are well-formed: those `fields` names, or
+/// all of a new account's (`None`).
+pub fn proper_edit(edit: &UserEdit, fields: Option<u64>) -> bool {
+    let named = |bit: u64| fields.is_none_or(|f| f & bit != 0);
+    let name = text(&edit.name);
+    let texts = [
+        (USERS_FIELD_DISPLAY, &edit.display[..]),
+        (USERS_FIELD_AVATAR, &edit.avatar[..]),
+        (USERS_FIELD_SESSION, &edit.session[..]),
+        (USERS_FIELD_LOCALE, &edit.locale[..]),
+        (USERS_FIELD_KEYMAP, &edit.keymap[..]),
+    ];
+    let flags = USERS_FLAG_LOCKED | USERS_FLAG_MUST_CHANGE | USERS_FLAG_LOCKED_OUT;
+    texts.iter().all(|&(bit, field)| !named(bit) || valid_text(field))
+        && match fields {
+            None => valid_name(name) && name.len() <= USERS_NAME_MAX,
+            Some(f) => {
+                f & !(OWN_FIELDS | ADMIN_FIELDS) == 0 && (!named(USERS_FIELD_FLAGS) || edit.flags as u64 & !flags == 0)
+            }
+        }
+}
+
 // ---------------------------------------------------------------------------
 // Records
 // ---------------------------------------------------------------------------
@@ -1021,14 +1043,7 @@ impl<I: StoreIo> Plane<I> {
             return Err(USERS_E_DENIED);
         }
         let name = text(&edit.name);
-        if !valid_name(name)
-            || name.len() > USERS_NAME_MAX
-            || !valid_text(&edit.display)
-            || !valid_text(&edit.avatar)
-            || !valid_text(&edit.session)
-            || !valid_text(&edit.locale)
-            || !valid_text(&edit.keymap)
-        {
+        if !proper_edit(edit, None) {
             return Err(USERS_E_BAD_FIELD);
         }
         let password = text(&edit.password);
@@ -1098,20 +1113,7 @@ impl<I: StoreIo> Plane<I> {
         if !admin && (slot != actor || fields & ADMIN_FIELDS != 0) {
             return Err(USERS_E_DENIED);
         }
-        for (bit, field) in [
-            (USERS_FIELD_DISPLAY, &edit.display[..]),
-            (USERS_FIELD_AVATAR, &edit.avatar[..]),
-            (USERS_FIELD_SESSION, &edit.session[..]),
-            (USERS_FIELD_LOCALE, &edit.locale[..]),
-            (USERS_FIELD_KEYMAP, &edit.keymap[..]),
-        ] {
-            if fields & bit != 0 && !valid_text(field) {
-                return Err(USERS_E_BAD_FIELD);
-            }
-        }
-        if fields & USERS_FIELD_FLAGS != 0
-            && edit.flags as u64 & !(USERS_FLAG_LOCKED | USERS_FLAG_MUST_CHANGE | USERS_FLAG_LOCKED_OUT) != 0
-        {
+        if !proper_edit(edit, Some(fields)) {
             return Err(USERS_E_BAD_FIELD);
         }
         // The last administrator stays one: no rights cut, no lock.

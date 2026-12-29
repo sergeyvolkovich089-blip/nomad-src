@@ -1,4 +1,5 @@
-/* TCP and host names through srv-net; the words are abi/netsockabi's. */
+/* TCP, host names and the interface through srv-net; the words are
+ * abi/netsockabi's. */
 #include <nomad/net.h>
 
 #include <nomad.h>
@@ -8,6 +9,7 @@
 #define PAGE UINT64_C(4096)
 /* nm_session's ring takes the first two pages of the span. */
 #define DATA_AT (UINT64_C(4) * PAGE)
+#define CONFIG_AT (UINT64_C(8) * PAGE) /* the configurator's ring */
 
 #define OP_CLOSE UINT64_C(4)
 #define OP_STREAM_DIAL UINT64_C(8)
@@ -18,6 +20,8 @@
 #define OP_DNS_POLL UINT64_C(15)
 #define OP_IFACE_INFO UINT64_C(16)
 #define OP_SET_WAKE UINT64_C(17)
+#define OP_CONFIG_GET UINT64_C(22)
+#define OP_CONFIG_SET UINT64_C(23)
 
 #define S_OK UINT64_C(0)
 #define S_EMPTY UINT64_C(4)
@@ -25,6 +29,15 @@
 #define S_CLOSED UINT64_C(8)
 #define S_NOT_FOUND UINT64_C(10)
 #define S_IN_USE UINT64_C(11)
+#define S_DENIED UINT64_C(12)
+
+/* The configuration on the wire and in srv-net's file. */
+#define CONFIG_BYTES 32u
+#define STATE_BYTES 72u
+#define MODE_AUTO 1
+#define MODE_MANUAL 2
+#define STATE_CONFIGURED 1u
+#define STATE_KEPT 2u
 
 #define STATE_CONNECTING UINT64_C(1)
 #define STATE_ESTABLISHED UINT64_C(2)
@@ -48,27 +61,50 @@ static uint64_t door(void) {
     }
 }
 
+static uint64_t config_door(void) {
+    for (unsigned i = 0;; i++) {
+        const struct nm_entry *e = nm_tranche_find(NM_ROLE_SERVICE, 0, i);
+        if (!e)
+            return NM_VOID_CAP;
+        if ((e->badge >> 48) == (uint64_t)('n' | 'c' << 8))
+            return e->handle;
+    }
+}
+
+int nm_net_may_configure(void) { return config_door() != NM_VOID_CAP; }
+
 int nm_net_granted(void) { return door() != NM_VOID_CAP; }
 
 static unsigned char *page_of(const struct nm_net *n) { return (unsigned char *)(uintptr_t)(n->va + DATA_AT); }
 
-/* One call; `cap` (moved) or NM_VOID_CAP. The status word, or UINT64_MAX. */
-static uint64_t call(struct nm_net *n, uint64_t op, uint64_t a, uint64_t b, uint64_t cap, uint64_t out[2]) {
+/* One call through `s`; `cap` (moved) or NM_VOID_CAP. The status word, or
+ * UINT64_MAX. */
+static uint64_t call_on(struct nm_net *n, struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, uint64_t cap,
+                        uint64_t out[2]) {
     const uint64_t data[4] = {op, ++n->tag, a, b};
     const uint64_t caps[4] = {cap, NM_VOID_CAP, NM_VOID_CAP, NM_VOID_CAP};
     uint64_t reply[4] = {0};
-    if (nm_session_call(&n->s, data, caps, nullptr, reply, nullptr) != 0 || reply[0] != data[1])
+    if (nm_session_call(s, data, caps, nullptr, reply, nullptr) != 0 || reply[0] != data[1])
         return UINT64_MAX;
     out[0] = reply[2];
     out[1] = reply[3];
     return reply[1];
 }
 
+static uint64_t call(struct nm_net *n, uint64_t op, uint64_t a, uint64_t b, uint64_t cap, uint64_t out[2]) {
+    return call_on(n, &n->s, op, a, b, cap, out);
+}
+
 /* The same with the data page. */
-static uint64_t call_page(struct nm_net *n, uint64_t op, uint64_t a, uint64_t b, uint64_t out[2]) {
+static uint64_t call_page_on(struct nm_net *n, struct nm_session *s, uint64_t op, uint64_t a, uint64_t b,
+                             uint64_t out[2]) {
     const int64_t ref = nomad_cap_mint(
         n->frame, NOMAD_CAP_OWNED, NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE | NOMAD_RIGHT_MAP | NOMAD_RIGHT_TRANSFER, 0);
-    return ref < 0 ? UINT64_MAX : call(n, op, a, b, (uint64_t)ref, out);
+    return ref < 0 ? UINT64_MAX : call_on(n, s, op, a, b, (uint64_t)ref, out);
+}
+
+static uint64_t call_page(struct nm_net *n, uint64_t op, uint64_t a, uint64_t b, uint64_t out[2]) {
+    return call_page_on(n, &n->s, op, a, b, out);
 }
 
 static int over(uint64_t deadline) { return (uint64_t)nomad_time_now() >= deadline; }
@@ -141,26 +177,69 @@ int nm_net_info(struct nm_net *n, struct nm_net_info *out) {
     return 0;
 }
 
-/* "10.0.0.1", nothing else. */
-static int literal(const char *s, uint32_t *address) {
-    uint32_t value = 0;
-    for (unsigned part = 0; part < 4; part++) {
-        unsigned octet = 0, digits = 0;
-        while (*s >= '0' && *s <= '9' && digits < 3) {
-            octet = octet * 10 + (unsigned)(*s++ - '0');
-            digits++;
-        }
-        if (digits == 0 || octet > 255 || *s != (part < 3 ? '.' : '\0'))
-            return 0;
-        value |= (uint32_t)octet << (8 * part);
-        s++;
+static uint32_t get32(const unsigned char *p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void put32(unsigned char *p, uint32_t v) {
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = (unsigned char)(v >> (8 * i));
+}
+
+int nm_net_state(struct nm_net *n, struct nm_net_state *out) {
+    uint64_t r[2];
+    memset(out, 0, sizeof *out);
+    const uint64_t st = call_page(n, OP_CONFIG_GET, PAGE, 0, r);
+    if (st != S_OK)
+        return NM_NET_E_LINK; /* an older srv-net does not know the word */
+    unsigned char p[STATE_BYTES];
+    memcpy(p, page_of(n), sizeof p);
+    out->config.manual = p[3] == MODE_MANUAL;
+    out->config.address = get32(p + 4);
+    out->config.prefix = get32(p + 8);
+    out->config.gateway = get32(p + 12);
+    const uint32_t flags = get32(p + 32);
+    out->configured = (flags & STATE_CONFIGURED) != 0;
+    out->kept = (flags & STATE_KEPT) != 0;
+    memcpy(out->mac, p + 36, sizeof out->mac);
+    out->address = get32(p + 44);
+    out->prefix = get32(p + 48);
+    out->gateway = get32(p + 52);
+    for (unsigned i = 0; i < NM_NET_DNS_MAX; i++) {
+        out->config.dns[i] = get32(p + 16 + 4 * i);
+        out->dns[i] = get32(p + 56 + 4 * i);
     }
-    *address = value;
-    return 1;
+    return 0;
+}
+
+int nm_net_configure(struct nm_net *n, const struct nm_net_config *c, int *kept) {
+    if (nm_net_config_check(c) != NM_NET_CONFIG_GOOD)
+        return NM_NET_E_BAD_ARGS;
+    const uint64_t service = config_door();
+    if (service == NM_VOID_CAP)
+        return NM_NET_E_DENIED;
+    struct nm_session s;
+    if (nm_session_open(&s, service, n->va + CONFIG_AT) != 0)
+        return NM_NET_E_LINK;
+    unsigned char *p = page_of(n);
+    memset(p, 0, CONFIG_BYTES);
+    memcpy(p, "NC1", 3);
+    p[3] = c->manual ? MODE_MANUAL : MODE_AUTO;
+    put32(p + 4, c->address);
+    put32(p + 8, c->prefix);
+    put32(p + 12, c->gateway);
+    for (unsigned i = 0; i < NM_NET_DNS_MAX; i++)
+        put32(p + 16 + 4 * i, c->dns[i]);
+    uint64_t r[2] = {0};
+    const uint64_t st = call_page_on(n, &s, OP_CONFIG_SET, CONFIG_BYTES, 0, r);
+    nm_session_close(&s);
+    if (kept)
+        *kept = st == S_OK && r[0] != 0;
+    return st == S_OK ? 0 : st == S_DENIED ? NM_NET_E_DENIED : st == UINT64_MAX ? NM_NET_E_LINK : NM_NET_E_BAD_ARGS;
 }
 
 int nm_net_resolve(struct nm_net *n, const char *host, uint32_t *address, uint64_t deadline) {
-    if (literal(host, address))
+    if (nm_net_parse_address(host, address))
         return 0;
     const size_t len = strlen(host);
     if (len == 0 || len > NAME_MAX_BYTES)

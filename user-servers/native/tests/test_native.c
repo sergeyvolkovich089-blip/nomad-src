@@ -626,6 +626,78 @@ static void test_login_given(void) {
     CHECK(c.year == 1970 && c.mon == 1 && c.day == 1);
 }
 
+static struct nm_users_user_edit edit_of(const char *name, const char *display, uint32_t rights, uint32_t flags) {
+    struct nm_users_user_edit e = {.rights = rights, .flags = flags};
+    memcpy(e.name, name, strlen(name));
+    memcpy(e.display, display, strlen(display));
+    return e;
+}
+
+static void test_desklogin_ask(void) {
+    enum : uint64_t { ADD = NM_USERS_PROPOSE_ADD << 32, UPDATE = NM_USERS_PROPOSE_UPDATE << 32 };
+    struct dl_ask a;
+    struct nm_users_user_edit e = edit_of("olena", "Олена", 0, 0);
+    CHECK(dl_ask_tell(&a, ADD, &e, nullptr));
+    CHECK_STR(a.title, "Add olena");
+    CHECK_STR(a.lines[0], "Full name: Олена");
+    CHECK_STR(a.lines[1], "Not an administrator");
+    CHECK_STR(a.lines[2], "Has files, the network, timers,");
+    CHECK_STR(a.lines[3], "    its own password, the list of devices,");
+    CHECK_STR(a.lines[4], "    the desktop, the list of programs");
+    CHECK(a.count == 5);
+    /* What the program filled in beside it is told as well. */
+    memcpy(e.keymap, "ua", 2);
+    e.rights = NM_USERS_RIGHT_FS | NM_USERS_RIGHT_USERS;
+    CHECK(dl_ask_tell(&a, ADD, &e, nullptr) && a.count == 4);
+    CHECK_STR(a.lines[1], "Keyboard: ua");
+    CHECK_STR(a.lines[2], "An administrator");
+    CHECK_STR(a.lines[3], "Has files");
+    e.uid = 7;
+    CHECK(!dl_ask_tell(&a, ADD, &e, nullptr));
+
+    struct nm_users_user_info now = {.uid = 1001, .rights = 239, .flags = NM_USERS_FLAG_LOCKED_OUT};
+    memcpy(now.name, "olena", 5);
+    e = edit_of("someone", "", 239 & ~2u, 0);
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS, &e, &now) && a.count == 1);
+    CHECK_STR(a.title, "Change olena"); /* the account's name, not the program's word */
+    CHECK_STR(a.lines[0], "Loses the network");
+    e.rights = 255 | NM_USERS_RIGHT_USERS;
+    e.flags = NM_USERS_FLAG_LOCKED;
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS | NM_USERS_FIELD_FLAGS | NM_USERS_FIELD_DISPLAY, &e, &now));
+    CHECK_STR(a.lines[0], "Full name: none");
+    CHECK_STR(a.lines[1], "Becomes an administrator");
+    CHECK_STR(a.lines[2], "Gets whole disks");
+    CHECK_STR(a.lines[3], "Is locked: nobody can log in");
+    CHECK_STR(a.lines[4], "May try to log in again at once");
+    CHECK(a.count == 5);
+    e.rights = 239;
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS, &e, &now) && a.count == 1);
+    CHECK_STR(a.lines[0], "Nothing would change.");
+    /* What it has no words for is not confirmed. */
+    e.rights = 239 | 1u << 20;
+    CHECK(!dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS, &e, &now));
+    e.flags = 1u << 9;
+    CHECK(!dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_FLAGS, &e, &now));
+    CHECK(!dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_GID, &e, &now) && !dl_ask_tell(&a, UPDATE | 1u << 12, &e, &now));
+    CHECK(!dl_ask_tell(&a, UPDATE, &e, nullptr) && !dl_ask_tell(&a, ADD, &e, &now) && !dl_ask_tell(&a, 0, &e, &now));
+    CHECK(!dl_ask_tell(&a, 5ull << 32, &e, &now) && !dl_ask_tell(&a, UINT64_MAX, &e, &now));
+
+    /* A long name is cut between letters and says so. */
+    char longest[64] = {0};
+    for (int i = 0; i < 31; i++)
+        memcpy(longest + 2 * i, "ї", 2);
+    e = edit_of("", longest, 0, 0);
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_DISPLAY, &e, &now) && a.count == 1);
+    CHECK(strstr(a.lines[0], "їїї") && strlen(a.lines[0]) < DL_ASK_LINE);
+    memset(e.avatar, 'x', sizeof e.avatar - 1);
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_AVATAR, &e, &now) && strstr(a.lines[0], "xxx\u2026"));
+
+    CHECK(dl_ask_tell(&a, NM_USERS_PROPOSE_REMOVE << 32, &e, &now) && a.count == 2);
+    CHECK_STR(a.title, "Remove olena");
+    CHECK(dl_ask_tell(&a, NM_USERS_PROPOSE_PASSWORD << 32, &e, &now) && a.count == 0);
+    CHECK_STR(a.title, "New password for olena");
+}
+
 static void test_desklogin_view(void) {
     enum { W = 1024, H = 768 };
     static uint32_t px[W * H], other[W * H];
@@ -660,6 +732,10 @@ static void test_desklogin_view(void) {
     /* Every page fits every screen, however small. */
     v.user = "sergey";
     v.line = "Logging off";
+    struct dl_ask ask;
+    struct nm_users_user_edit olena = edit_of("olena", "Олена", 0, 0);
+    CHECK(dl_ask_tell(&ask, NM_USERS_PROPOSE_ADD << 32, &olena, nullptr));
+    v.ask = &ask;
     for (int page = DL_LOGIN; page <= DL_WAIT; page++)
         for (int w = 40; w <= W; w += 328) {
             struct gfx_surface small = {px, (size_t)w, w, w / 2, GFX_FMT_XBGR8888};
@@ -1197,6 +1273,7 @@ int main(void) {
     test_login_plain();
     test_login_screen();
     test_login_given();
+    test_desklogin_ask();
     test_desklogin_view();
     test_nsh_parse();
     test_nsh_path();

@@ -746,7 +746,7 @@ fn launch_with<S: LaunchSeam>(
         pkg: auth.pkg_door,
         install: auth.install_door,
     };
-    let plan = match GrantPlan::plan(&manifest, req, doors, limits.withhold) {
+    let mut plan = match GrantPlan::plan(&manifest, req, doors, limits.withhold) {
         Ok(plan) => plan,
         Err(crate::policy::PlanError::NoService(word)) => {
             // The detail word names which service (the dictionary's
@@ -774,6 +774,7 @@ fn launch_with<S: LaunchSeam>(
                 return Err((permabi::PM_E_NO_AUTHORITY, missing));
             }
             admin = rights & authabi::users::USERS_RIGHT_USERS != 0;
+            plan.grant_by_account(&manifest, doors, limits.withhold, limits.ceiling, rights);
             id
         }
         Err(_) => return Err((permabi::PM_E_NO_AUTHORITY, plan.mask)),
@@ -908,6 +909,10 @@ fn launch_with<S: LaunchSeam>(
             // `install`: the file server knows an installer by the tag, and
             // its disk by the whole badge. Not a fork's either.
             (*conveyed, permabi::install_app_brand(pid))
+        } else if word == permabi::SERVICE_NETCONF {
+            (*conveyed, permabi::net_config_brand(pid))
+        } else if word == permabi::SERVICE_ACCOUNTS {
+            (*conveyed, permabi::accounts_app_brand(pid))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
             // keys the sockets by it). v13: the caller's sockets the child

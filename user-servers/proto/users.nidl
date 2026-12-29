@@ -46,7 +46,14 @@ const RIGHT_PKG: u64 = 128;
 /// Making a place for another system on a disk. Only an installer's image
 /// has the service at all.
 const RIGHT_INSTALL: u64 = 256;
-/// Every service bit.
+/// Not an account's: `netconf`, the network's configuration, goes to the
+/// programs of whoever holds RIGHT_USERS. A launch may withhold it.
+const RIGHT_NETCONF: u64 = 512;
+/// Not an account's either: `accounts`, the door for programs with windows.
+/// It goes to whoever holds RIGHT_AUTH. A program there reads the users, the
+/// policy and the sessions and may PROPOSE a change; it never sees a password.
+const RIGHT_ACCOUNTS: u64 = 1024;
+/// Every service bit an account may hold.
 const RIGHTS_SERVICES: u64 = 511;
 /// What an account without a single service bit holds: everything but
 /// raw media and installing. USER_ADD with no service bit creates such an account; to
@@ -86,6 +93,14 @@ const EVENT_SETTINGS: u64 = 4;
 const EVENT_STORE: u64 = 5;
 /// A session of the user was opened or closed.
 const EVENT_SESSIONS: u64 = 6;
+
+/// What a proposal asks for. PROPOSE_ADD: `edit` is the new account.
+const PROPOSE_ADD: u64 = 1;
+/// The fields `fields` names of the account `edit.uid`.
+const PROPOSE_UPDATE: u64 = 2;
+const PROPOSE_REMOVE: u64 = 3;
+/// A new password for the account `edit.uid`.
+const PROPOSE_PASSWORD: u64 = 4;
 
 /// What a LogRecord tells.
 const LOG_LOGON: u64 = 1;
@@ -140,6 +155,11 @@ status E_BAD_FRAME = 42;
 status E_SAME_PASSWORD = 43;
 /// The actor must change its own password first (FLAG_MUST_CHANGE).
 status E_MUST_CHANGE = 44;
+
+/// Another proposal is on the login program's screen just now.
+status E_BUSY = 45;
+/// The proposal was refused by the user, or another took its place.
+status E_CANCELLED = 46;
 
 /// One user as everyone may see it (no hash, no failure count).
 struct UserInfo size 512 {
@@ -346,5 +366,60 @@ op LOG_READ = 42 {
 op PROOF = 43 {
     request {
         cap0 proof: frame<UserEdit>;
+    }
+}
+
+/// Asks for a change of the accounts without a proof (the `accounts` door).
+/// Nothing happens until the user presses Ctrl+Alt+Delete: only the login
+/// program sees that key, so no window can pass for its screen. It shows the
+/// proposal, takes the passwords and makes the change itself. The password
+/// fields of `edit` are not read. One proposal waits at a time: a later one
+/// takes the place of an earlier, unless that is on the screen (E_BUSY).
+op PROPOSE = 44 {
+    request {
+        /// PROPOSE_*.
+        a kind: u64;
+        /// PROPOSE_UPDATE: FIELD_*.
+        b fields: u64;
+        cap0 edit: frame<UserEdit>;
+    }
+    reply {
+        r0 id: u64;
+    }
+}
+
+/// What became of the client's own proposal.
+op PROPOSAL_STATE = 45 {
+    request {
+        a id: u64;
+        /// Not 0: the client takes it back.
+        b withdraw: u64;
+    }
+    reply {
+        /// 1 once `outcome` is known.
+        r0 done: u64;
+        /// The status the change ended with.
+        r1 outcome: u64;
+    }
+}
+
+/// The login program: the proposal that waits, now on its screen.
+/// E_NO_USER: none.
+op PROPOSAL_NEXT = 46 {
+    request {
+        cap0 edit: frame<UserEdit>;
+    }
+    reply {
+        r0 id: u64;
+        /// `kind << 32 | fields`.
+        r1 what: u64;
+    }
+}
+
+/// The login program: what the proposal ended with.
+op PROPOSAL_CLOSE = 47 {
+    request {
+        a id: u64;
+        b outcome: u64;
     }
 }

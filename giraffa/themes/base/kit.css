@@ -253,6 +253,49 @@ html, body {
   opacity: 0.45;
 }
 
+/* ---- Text the user types (giraffa/ui/text_field.hxx) ---- */
+
+.g-input {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  min-width: 170px;
+  min-height: 27px;
+  padding: 4px 9px;
+  border-radius: var(--giraffa-radius-control, 4px);
+  background: var(--giraffa-surface);
+  border: 1px solid var(--giraffa-border);
+  color: var(--giraffa-fg);
+  font-size: var(--giraffa-text-body, 12px);
+}
+
+.g-input:hover {
+  border-color: var(--giraffa-border-strong);
+}
+
+.g-input.focused {
+  border-color: var(--giraffa-win-primary);
+}
+
+.g-input.bad {
+  border-color: var(--giraffa-danger-text);
+}
+
+.g-input-text {
+  white-space: pre;
+}
+
+.g-input-empty {
+  color: var(--giraffa-muted);
+  opacity: 0.8;
+}
+
+.g-caret {
+  width: 1px;
+  height: 14px;
+  background: var(--giraffa-win-primary);
+}
+
 .g-btn-ghost {
   background: transparent;
   border-color: transparent;

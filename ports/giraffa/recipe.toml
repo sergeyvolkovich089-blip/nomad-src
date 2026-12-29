@@ -5,7 +5,7 @@ version = "0.1"
 prefix = "system/giraffa"
 # The history of a home goes on to the shell of the Terminal window
 # (HLFS-spec §9): what lies between it and the login must hold the right.
-grants = ["fs history=purge", "wayland", "devices", "pkg", "install"]
+grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "accounts", "pkg", "install"]
 # The session's list of apps ([apps] below) lies beside it.
 files = [
     "giraffa-desktop",
@@ -54,11 +54,12 @@ rev = "ce3bf745eb2d2dbc14a50bf2446783f691ac4353"
 # The programs srv-exec starts for the desktop, with their services.
 [apps]
 # Its services are the ceiling of what the shell in its window starts.
-"bin/giraffa_console" = ["fs history=purge", "wayland", "devices", "pkg", "install"]
+# and its memory is theirs: every launch leaves the starter half.
+"bin/giraffa_console" = { memory = 4096, grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "pkg", "install"] }
 "bin/describe" = ["fs"]
 "bin/giraffa_demo_editor" = ["fs", "wayland"]
 "bin/giraffa_filer" = ["fs", "wayland"]
-"bin/giraffa_settings" = ["fs", "wayland"]
+"bin/giraffa_settings" = ["fs", "wayland", "net", "netconf", "accounts"]
 "bin/giraffa_widget_clock" = ["fs", "wayland"]
 
 # On the root volume, under the prefix: what the program looks for there.

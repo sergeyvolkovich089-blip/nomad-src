@@ -104,7 +104,7 @@ def run_qemu(args, build_dir, machine):
             "e1000e": "e1000e,netdev=stand,addr=03.0",
         }[args.nic]
         command += ["-netdev", f"user,id=stand{'' if args.net else ',restrict=on'}", "-device", nic]
-    if machine.get("usb") or usb_disk is not None or args.usb_kbd or args.usb_hub:
+    if machine.get("usb") or usb_disk is not None or args.usb_kbd or args.usb_mouse or args.usb_hub:
         if args.usb_bridge:
             # The controller behind a root port (bus 1), as on real boards.
             command += ["-device", "pcie-root-port,id=usbport,chassis=2,addr=08.0",
@@ -121,6 +121,8 @@ def run_qemu(args, build_dir, machine):
         hub_port = lambda port: f",port={chain[-1]}.{port}"
     if args.usb_kbd:
         command += ["-device", f"usb-kbd,bus=xhci.0{hub_port(2)}"]
+    if args.usb_mouse:
+        command += ["-device", f"usb-mouse,bus=xhci.0{hub_port(3)}"]
     if usb_disk is not None:
         command += ["-drive", f"if=none,id=usb,format=raw,snapshot={'off' if args.usb_write else 'on'},file={qemu_path(usb_disk)}",
                     "-device", f"usb-storage,id=stick,drive=usb,bus=xhci.0{hub_port(4)}"]
@@ -209,6 +211,8 @@ def main():
     launch.add_argument("--usb-hub", type=positive_int, choices=range(1, 6), metavar="N",
                         help="USB-накопитель и клавиатура за цепочкой из N хабов (1–5, хабы USB 1.1)")
     launch.add_argument("--usb-kbd", action="store_true", help="USB-клавиатура на xHCI (sendkey в мониторе)")
+    launch.add_argument("--usb-mouse", action="store_true",
+                        help="USB-мышь на xHCI (mouse_move и mouse_button в мониторе)")
     launch.add_argument("--hotplug", action="store_true",
                         help="свободный слот PCIe (шина hp0) для device_add в мониторе")
     launch.add_argument("--virtio-disk", type=Path, help="подключить RAW-образ как virtio-blk-pci (IOMMU)")
