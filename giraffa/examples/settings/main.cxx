@@ -169,8 +169,7 @@ int main(int argc, char **argv) {
         }
       }
     }
-    apps::XdgAppResources res(*fs, std::move(manifest_dirs), std::move(data_dirs));
-    (void)registry.load_from(res);
+    (void)registry.load_from(*apps::create_session_resources(*fs, std::move(manifest_dirs), std::move(data_dirs)));
   }
   for (auto &page : settings::collect_app_pages(registry.all(), sidecars)) {
     settings::PageStore ps;

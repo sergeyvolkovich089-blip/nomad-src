@@ -5,6 +5,7 @@
 #include <foundation/bundle.hxx>
 #include <foundation/datatypes.hxx>
 #include <foundation/date.hxx>
+#include <foundation/digest.hxx>
 #include <foundation/files.hxx>
 #include <foundation/http.hxx>
 #include <foundation/json.hxx>

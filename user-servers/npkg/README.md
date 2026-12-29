@@ -92,11 +92,14 @@ asset:res/style.css = "style.css"
 - HTTPS пока нет. Подмену по дороге видно по подписи списка и по SHA-256, но кто что скачивает — не скрыто.
 
 ```sh
-npkg source add http://packages.example/nomad   # показывает отпечаток ключа
+npkg source add http://packages.example/nomad                 # показывает отпечаток ключа
+npkg source add http://packages.example/nomad 1a2b 3c4d ...   # отпечаток сверен
 npkg search editor
 npkg install calc                               # с тем, что ему нужно
 npkg update && npkg upgrade
 ```
+
+В столе то же самое делает **магазин** (`giraffa/examples/store`, приложение `giraffa-store`): главная страница с разделами, поиск, страница программы с тем, что ей будет разрешено, обновления, установленное и репозитории. Без права менять пакеты он только показывает. Установленные программы и виджеты стол находит сам по `/apps/<пакет>/desktop.giraffa-app`, темы — в Settings.
 
 Собрать репозиторий на машине сборки: `npkg repo <папка> --key <ключ> --name <имя>`. Он читает все `.npk` в папке и слова о них из `about/<пакет>.txt` (`title`, `summary`, `developer`, `category`, `icon`, `featured=1`, `description`), иконку берёт из `res/icon.svg` или `res/icon.png` пакета.
 
@@ -146,6 +149,17 @@ python3 scripts/build.py usb --profile pkg
 ```
 
 В системе: `pkg-smoke`. Он ставит программу с библиотекой, спрашивает список во время установки, отменяет её на середине, пробует повреждённый и чужой архив, обновляет, откатывает, удаляет и пишет в `/apps` мимо сервера. Тестовый ключ лежит в дереве, поэтому доверяет ему только профиль `pkg`.
+
+Магазин и репозитории:
+
+```sh
+python3 scripts/build.py image --profile store
+python3 user-servers/npkg/acceptance/repository.py            # пакеты и список в out/repository
+python3 user-servers/npkg/acceptance/repository.py --serve    # http://10.0.2.2:8000 из гостя
+python3 scripts/debug.py run --profile store --gpu --net --usb-mouse
+```
+
+`repository.py --edition 2` кладёт в репозиторий новую версию одной программы, чтобы проверить обновление.
 
 ### Чего ещё нет
 

@@ -577,6 +577,21 @@ void programs() {
   log::set_sink({});
 }
 
+void digests() {
+  const auto of = [](const std::string &text, std::size_t step) {
+    Sha256 sum;
+    const std::span<const std::uint8_t> all(reinterpret_cast<const std::uint8_t *>(text.data()), text.size());
+    for (std::size_t i = 0; i < all.size(); i += step) sum.add(all.subspan(i, std::min(step, all.size() - i)));
+    return sum.finish();
+  };
+  CHECK(of("", 1) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  CHECK(of("abc", 2) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  CHECK(of(std::string(1'000'000, 'a'), 4099) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+  // Around the ends of a block, however it is cut.
+  for (std::size_t n = 54; n < 130; ++n) CHECK(of(std::string(n, 'x'), 7) == of(std::string(n, 'x'), n));
+  CHECK(!Sha256::of_file("/no/such/file"));
+}
+
 } // namespace
 
 int main() {
@@ -596,6 +611,7 @@ int main() {
     std::filesystem::create_directories(folder);
   });
   part("values", values);
+  part("digests", digests);
   part("documents", documents);
   part("objects", objects);
   part("archives", archives);

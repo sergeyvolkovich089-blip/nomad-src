@@ -133,7 +133,7 @@ SessionManager::os_service_info(std::string_view service_id) const {
     action_label = "Cycle Policy";
   } else if (service_id == "theme_engine") {
     title = "Theme Engine";
-    kind = "HTML+CSS Pack";
+    kind = "ThemeLibrary";
     detail = m_Theme.tokens.title + " (" +
              std::to_string(m_AvailableThemes.size()) + " installed)";
     if (m_AvailableThemes.size() > 1) {

@@ -13,6 +13,7 @@ giraffa_add_module(foundation
         src/bundle.cxx
         src/datatypes.cxx
         src/date.cxx
+        src/digest.cxx
         src/files.cxx
         src/http.cxx
         src/json.cxx

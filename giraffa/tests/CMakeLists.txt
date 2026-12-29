@@ -260,6 +260,23 @@ giraffa_add_module(system_pages_test EXECUTABLE
 target_include_directories(system_pages_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/settings)
 add_test(NAME system_pages_test COMMAND system_pages_test)
 
+# The store, over a package manager in memory.
+giraffa_add_module(store_test EXECUTABLE
+    SOURCES
+        store_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/store/catalog.cxx
+        ${CMAKE_SOURCE_DIR}/examples/store/packages_demo.cxx
+        ${CMAKE_SOURCE_DIR}/examples/store/store.cxx
+        ${CMAKE_SOURCE_DIR}/examples/store/store_view.cxx
+    DEPENDS
+        Giraffa::apps
+        Giraffa::foundation
+        Giraffa::raster
+        Giraffa::ui
+)
+target_include_directories(store_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/store)
+add_test(NAME store_test COMMAND store_test)
+
 # Real-GPU regression test for NanoVG's Vulkan backend (skips without a GPU).
 if(TARGET nanovg::vk)
     add_executable(nanovg_vk_atlas_test nanovg_vk_atlas_test.cxx)

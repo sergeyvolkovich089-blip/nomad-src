@@ -4,10 +4,14 @@
 #include <nomad/launch.h>
 #include <nomad/ring.h>
 #include <nomad/fsfile.h>
+#include <nomad/pkg.h>
+#include <nomad/proto/fs.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <iostream>
@@ -24,6 +28,7 @@ namespace {
 /// This process's windows for the two sessions, beside the display's (0x5A..).
 constexpr std::uint64_t kFileSessionVa = 0x5A6000000000;
 constexpr std::uint64_t kManagerSessionVa = 0x5A6100000000;
+constexpr std::uint64_t kPackagesVa = 0x5A6200000000;
 
 /// Programs through srv-exec: each runs in the session of the user who logged
 /// in, as the desktop does, on a part of the desktop's memory pool. It has the
@@ -160,6 +165,53 @@ private:
     return gone;
   }
 
+  /// What srv-pkg says about a program under /apps: whether it may run (its
+  /// author's key may have been revoked since) and where its own libraries are,
+  /// "" for none. A refusal is nothing.
+  static std::optional<std::string> libraries_of(const std::string &image) {
+    constexpr std::string_view kRoot = "/apps/";
+    if (!image.starts_with(kRoot)) {
+      return "";
+    }
+    std::string query = image.substr(kRoot.size()); // <package>/<file>
+    nm_pkg packages{};
+    if (nm_pkg_open(&packages, kPackagesVa) != 0) {
+      return ""; // the user has no such service; srv-exec checks the signature all the same
+    }
+    char *text = nullptr;
+    std::int64_t status = nm_pkg_text(&packages, NM_PKG_OP_PREPARE_RUN, 0, query.c_str(), &text);
+    for (int i = 0; i < 200 && status == NM_PKG_E_BUSY; ++i) { // programs are changing places
+      nm_sleep_ms(10);
+      status = nm_pkg_text(&packages, NM_PKG_OP_PREPARE_RUN, 0, query.c_str(), &text);
+    }
+    nm_pkg_close(&packages);
+    if (status != NM_PKG_OK) {
+      std::cerr << "[apps] " << image << ": srv-pkg refuses, status " << status << "\n";
+      return std::nullopt;
+    }
+    const std::string answer(text); // store id, program, libraries
+    std::free(text);
+    return answer.substr(answer.rfind('\n') + 1);
+  }
+
+  /// Puts `folder` in the place of /lib, or (nullptr) what was there. The view
+  /// of the files is this whole program's; the one it starts inherits it.
+  bool bind_libraries(const char *folder) {
+    static constexpr char kLib[] = "/lib";
+    std::uint64_t handle = 0;
+    std::uint64_t result[2]{};
+    if (folder != nullptr && nm_fs_open(&m_Files, nullptr, folder, std::strlen(folder), &handle) != NM_FS_OK) {
+      return false;
+    }
+    std::memcpy(m_Files.page, kLib, sizeof kLib);
+    const std::uint64_t status = nm_fs_request(&m_Files, folder != nullptr ? NM_FS_OP_MOUNT : NM_FS_OP_UMOUNT,
+                                               handle, 0, true, result, nullptr);
+    if (folder != nullptr) {
+      nm_fs_close(&m_Files, handle);
+    }
+    return status == NM_FS_OK;
+  }
+
   void start(const Job &job) {
     const auto pointers = [](const std::vector<std::string> &strings) {
       std::vector<const char *> list;
@@ -180,7 +232,14 @@ private:
     what.withheld = ~nm_services_held();
 
     const std::int64_t begun = nomad_time_now();
-    const std::int64_t pid = nm_launch(&m_Manager, &m_Files, NM_VOID_CAP, &what);
+    const auto libraries = libraries_of(job.argv.front());
+    std::int64_t pid = 0;
+    if (libraries && (libraries->empty() || bind_libraries(libraries->c_str()))) {
+      pid = nm_launch(&m_Manager, &m_Files, NM_VOID_CAP, &what);
+      if (!libraries->empty() && !bind_libraries(nullptr)) {
+        std::cerr << "[apps] /lib did not come back\n";
+      }
+    }
     if (pid <= 0) {
       std::cerr << "[apps] " << job.argv.front() << ": not started, code " << -pid << "\n";
       std::lock_guard lock(m_Mutex);

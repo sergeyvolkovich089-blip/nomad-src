@@ -362,11 +362,14 @@ int main(int argc, char **argv) {
     }
     // Bundled repo icons (`share/icons/hicolor/scalable/apps`) as fallback.
     data_dirs.push_back(resolve_project_path("share").string());
-    app_resources = std::make_unique<apps::XdgAppResources>(
+    app_resources = apps::create_session_resources(
         *host_vfs, std::move(manifest_dirs), std::move(data_dirs));
   }
   apps::AppRegistry app_registry;
   (void)app_registry.load_from(*app_resources);
+  // The WM thread's own copy, for the icons; its state's number goes with it.
+  apps::AppRegistry icon_apps = app_registry;
+  std::atomic<std::uint64_t> icon_epoch{1};
   // Apps learn where the session keeps state (their settings files) and
   // which config the shell runs with (the Settings app edits both).
   std::vector<std::pair<std::string, std::string>> app_env{
@@ -405,7 +408,6 @@ int main(int argc, char **argv) {
 
   {
     std::vector<raster::ShellAppLauncher> launchers;
-    std::vector<raster::ShellWidgetCatalogItem> widget_catalog;
     bool loaded_pins = false;
     if (auto bytes = host_vfs->read_bytes(dock_pins_path.string())) {
       config::ConfigDocument doc;
@@ -427,24 +429,26 @@ int main(int argc, char **argv) {
         loaded_pins = true;
       }
     }
-    std::vector<wm::SessionAppEntry> installed;
-    for (const auto &m : app_registry.all()) {
-      const std::string display_name = m.name.empty() ? m.id : m.name;
-      installed.push_back(
-          wm::SessionAppEntry{m.id, display_name, m.category, m.is_widget,
-                              m.slots, m.size});
-      if (m.is_widget) {
-        widget_catalog.push_back(
-            raster::ShellWidgetCatalogItem{m.id, display_name});
-      } else if (!loaded_pins) {
-        launchers.push_back(raster::ShellAppLauncher{m.id, display_name});
+    if (!loaded_pins) {
+      for (const auto &m : app_registry.all()) {
+        if (!m.is_widget) launchers.push_back({m.id, m.name.empty() ? m.id : m.name});
       }
     }
     session.set_launchers(std::move(launchers));
-    session.set_widget_catalog(std::move(widget_catalog));
-    // Ctrl+K search and shell:// requests from the Apps window use this list.
-    session.set_installed_apps(std::move(installed));
   }
+  // Ctrl+K search and shell:// requests from the Apps window use this list.
+  auto offer_apps = [&] {
+    std::vector<wm::SessionAppEntry> installed;
+    std::vector<raster::ShellWidgetCatalogItem> widget_catalog;
+    for (const auto &m : app_registry.all()) {
+      const std::string name = m.name.empty() ? m.id : m.name;
+      installed.push_back({m.id, name, m.category, m.is_widget, m.slots, m.size});
+      if (m.is_widget) widget_catalog.push_back({m.id, name});
+    }
+    session.set_widget_catalog(std::move(widget_catalog));
+    session.set_installed_apps(std::move(installed));
+  };
+  offer_apps();
 
   // Recent apps for the Apps window, kept across sessions.
   vfs::LaunchMemoryStore launch_memory;
@@ -762,10 +766,11 @@ int main(int argc, char **argv) {
                 }
                 return std::nullopt;
               }
-              return apps::resolve_app_uri(uri, app_registry, *app_resources);
+              return apps::resolve_app_uri(uri, icon_apps, *app_resources);
             },
-            [](std::string_view uri) -> std::uint64_t {
+            [&icon_epoch](std::string_view uri) -> std::uint64_t {
               // A picture that is replaced, or was still being written, is read again.
+              if (uri.starts_with("app://")) return icon_epoch.load();
               if (!uri.starts_with("file://")) return 0;
               const auto p = resolve_project_path(uri.substr(7));
               std::error_code ec;
@@ -875,6 +880,35 @@ int main(int argc, char **argv) {
   bool saved_rail_collapsed = session.rail_collapsed_choice();
   std::vector<std::string> saved_space_names = session.space_names();
   std::uint32_t sent_hidden_spaces = 0;
+  // Programs come and go with the package manager. True: the list is another.
+  auto rescan_apps_locked = [&]() {
+    apps::AppRegistry now;
+    (void)now.load_from(*app_resources);
+    const bool same = std::equal(now.all().begin(), now.all().end(), app_registry.all().begin(),
+                                 app_registry.all().end(), [](const auto &a, const auto &b) {
+                                   return a.id == b.id && a.name == b.name && a.category == b.category &&
+                                          a.exec == b.exec && a.icon == b.icon && a.slots == b.slots;
+                                 });
+    // The program may be another version with another picture.
+    wm_thread.post_command([&icon_apps, &icon_epoch, now](raster::RasterEngine &, wm::WindowManager &) {
+      icon_apps = now;
+      ++icon_epoch;
+    });
+    if (same) return false;
+    // A pin of a program that is gone would do nothing.
+    auto pins = session.launchers();
+    const auto gone = [&](const raster::ShellAppLauncher &pin) {
+      return app_registry.find(pin.app_id) != nullptr && now.find(pin.app_id) == nullptr;
+    };
+    if (std::erase_if(pins, gone) != 0) {
+      save_dock_pins(pins);
+      session.set_launchers(std::move(pins));
+    }
+    app_registry = std::move(now);
+    offer_apps();
+    return true;
+  };
+
   auto refresh_shell_locked = [&]() {
     if (session.rail_collapsed_choice() != saved_rail_collapsed ||
         session.space_names() != saved_space_names) {
@@ -1136,6 +1170,13 @@ int main(int argc, char **argv) {
         }
         dirty = true;
         continue;
+      }
+      if (uri == "shell://apps/changed") {
+        dirty = rescan_apps_locked() || dirty;
+        continue;
+      }
+      if (uri.starts_with("app://") && app_registry.find(uri.substr(6)) == nullptr) {
+        (void)rescan_apps_locked(); // it may be new
       }
       if (uri == "shell://settings/reload") {
         config::SessionConfig next;
@@ -1856,6 +1897,7 @@ int main(int argc, char **argv) {
   // Which layout each window was left with ([keyboard] per_window).
   std::map<raster::SurfaceId, std::uint32_t> window_layouts;
   raster::SurfaceId keyboard_window = 0;
+  bool search_was_open = false;
   auto last_time = std::chrono::steady_clock::now();
   int frames = 0;
 
@@ -1928,6 +1970,11 @@ int main(int argc, char **argv) {
     key_repeat.tick(now, *keymap_service, input_events);
     {
       std::lock_guard lock(state_mutex);
+      if (const bool open = session.is_search_open(); open != search_was_open) {
+        search_was_open = open;
+        // Whoever installs an app does not have to tell the desktop.
+        if (open && rescan_apps_locked()) refresh_shell_locked();
+      }
       const auto &kb = session.config().keyboard;
       if (keyboard_changed.exchange(false)) {
         key_repeat.set(std::chrono::milliseconds(kb.repeat_delay_ms), kb.repeat_rate);

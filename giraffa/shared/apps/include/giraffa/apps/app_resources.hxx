@@ -1,6 +1,8 @@
 #pragma once
 
 #include <giraffa/apps/app_registry.hxx>
+
+#include <memory>
 #include <giraffa/vfs/vfs_backend.hxx>
 
 #include <cstdint>
@@ -108,6 +110,34 @@ private:
   std::vector<std::string> m_ManifestDirs;
   std::vector<std::string> m_DataDirs;
 };
+
+/// Apps installed by srv-pkg: `<root>/<package>/desktop.giraffa-app`, which the
+/// package manager writes, and `res/icon.{svg,png}`, `res/<name>` beside it.
+class PackageAppResources final : public IAppResources {
+public:
+  static constexpr std::string_view kRoot = "/apps";
+
+  explicit PackageAppResources(const vfs::IVfsBackend &vfs, std::string root = std::string(kRoot));
+
+  std::vector<AppManifest> discover() const override;
+  std::optional<IconData> icon(const AppManifest &app, IconState state,
+                               std::uint32_t size_px) const override;
+  std::optional<std::vector<std::uint8_t>>
+  resource(const AppManifest &app, std::string_view name) const override;
+
+private:
+  /// The folder of the app's package, or "".
+  std::string folder_of(const AppManifest &app) const;
+
+  const vfs::IVfsBackend &m_Vfs;
+  std::string m_Root;
+};
+
+/// What a session has: the system's apps (`manifest_dirs` and `data_dirs` as in
+/// XdgAppResources), then the installed ones.
+[[nodiscard]] std::unique_ptr<IAppResources>
+create_session_resources(const vfs::IVfsBackend &vfs, std::vector<std::string> manifest_dirs,
+                         std::vector<std::string> data_dirs);
 
 /// Resolves `app://<app_id>/icon/<state>[?size=N]` and
 /// `app://<app_id>/res/<name>` through `registry` + `resources`.

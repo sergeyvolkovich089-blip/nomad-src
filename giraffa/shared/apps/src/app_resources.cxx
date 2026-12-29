@@ -278,6 +278,104 @@ std::vector<std::string> XdgAppResources::default_data_dirs() {
 }
 
 // ============================================================================
+// Installed packages
+// ============================================================================
+
+PackageAppResources::PackageAppResources(const vfs::IVfsBackend &vfs, std::string root)
+    : m_Vfs(vfs), m_Root(std::move(root)) {}
+
+std::vector<AppManifest> PackageAppResources::discover() const {
+  std::vector<AppManifest> out;
+  if (!m_Vfs.is_directory(m_Root)) {
+    return out;
+  }
+  auto packages = m_Vfs.list_dir(m_Root);
+  std::sort(packages.begin(), packages.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
+  for (const auto &package : packages) {
+    // A dot: the store itself, and what is being put in its place.
+    if (package.kind != vfs::EntryKind::Directory || package.name.starts_with('.')) {
+      continue;
+    }
+    const std::string path = join(package.full_path, "desktop.giraffa-app");
+    const auto bytes = m_Vfs.read_bytes(path);
+    if (!bytes) {
+      continue;
+    }
+    if (auto m = AppManifest::parse({reinterpret_cast<const char *>(bytes->data()), bytes->size()})) {
+      m->source_path = path;
+      out.push_back(std::move(*m));
+    }
+  }
+  return out;
+}
+
+std::string PackageAppResources::folder_of(const AppManifest &app) const {
+  const std::string root = join(m_Root, "");
+  const auto slash = app.source_path.rfind('/');
+  return app.source_path.starts_with(root) && slash >= root.size() ? app.source_path.substr(0, slash)
+                                                                    : std::string();
+}
+
+std::optional<IconData> PackageAppResources::icon(const AppManifest &app, IconState state, std::uint32_t) const {
+  const std::string folder = folder_of(app);
+  if (folder.empty()) {
+    return std::nullopt;
+  }
+  for (const std::string &name : {"res/icon-" + xdg_state_suffix(state), std::string("res/icon")}) {
+    for (const char *ext : {".svg", ".png"}) {
+      if (auto found = read_file(m_Vfs, join(folder, name + ext))) {
+        return found;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::vector<std::uint8_t>>
+PackageAppResources::resource(const AppManifest &app, std::string_view name) const {
+  const std::string folder = folder_of(app);
+  if (folder.empty() || name.empty() || name.front() == '/' || name.find("..") != std::string_view::npos) {
+    return std::nullopt;
+  }
+  return m_Vfs.read_bytes(join(folder, "res/" + std::string(name)));
+}
+
+std::unique_ptr<IAppResources> create_session_resources(const vfs::IVfsBackend &vfs,
+                                                        std::vector<std::string> manifest_dirs,
+                                                        std::vector<std::string> data_dirs) {
+  /// The package's own picture goes before one of the same name in a theme;
+  /// the ids of the system's apps go before the packages'.
+  class Session final : public IAppResources {
+  public:
+    Session(const vfs::IVfsBackend &vfs, std::vector<std::string> manifests, std::vector<std::string> data)
+        : m_System(vfs, std::move(manifests), std::move(data)), m_Packages(vfs) {}
+
+    std::vector<AppManifest> discover() const override {
+      auto out = m_System.discover();
+      for (auto &app : m_Packages.discover()) {
+        if (std::none_of(out.begin(), out.end(), [&](const auto &known) { return known.id == app.id; })) {
+          out.push_back(std::move(app));
+        }
+      }
+      return out;
+    }
+    std::optional<IconData> icon(const AppManifest &app, IconState state, std::uint32_t size) const override {
+      auto found = m_Packages.icon(app, state, size);
+      return found ? std::move(found) : m_System.icon(app, state, size);
+    }
+    std::optional<std::vector<std::uint8_t>> resource(const AppManifest &app, std::string_view name) const override {
+      auto found = m_Packages.resource(app, name);
+      return found ? std::move(found) : m_System.resource(app, name);
+    }
+
+  private:
+    XdgAppResources m_System;
+    PackageAppResources m_Packages;
+  };
+  return std::make_unique<Session>(vfs, std::move(manifest_dirs), std::move(data_dirs));
+}
+
+// ============================================================================
 // app:// URIs
 // ============================================================================
 

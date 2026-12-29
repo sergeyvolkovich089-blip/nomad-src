@@ -279,6 +279,36 @@ void test_xdg_app_resources() {
   std::cout << "   [PASS] trust order, size fallback, state fallback, scalable, pixmaps\n";
 }
 
+void test_installed_packages() {
+  std::cout << "4a) Apps installed by the package manager...\n";
+  auto v = vfs::create_in_memory_vfs();
+  auto put = [&](const std::string &p, const std::vector<std::uint8_t> &b) { CHECK(v->write_bytes(p, span_of(b))); };
+  put("/sys/apps/filer.giraffa-app", bytes_of("[app]\nid = \"giraffa-filer\"\nicon = \"paint\"\nexec = [\"/sys/filer\"]\n"));
+  put("/apps/paint/desktop.giraffa-app",
+      bytes_of("[app]\nexec = [\"/apps/paint/bin/paint\"]\nid = \"paint\"\nname = \"Paint\"\nicon = \"paint\"\n"));
+  put("/apps/paint/res/icon.png", kPng);
+  put("/apps/paint/res/icon-active.svg", bytes_of(kSvg));
+  put("/apps/paint/res/help.html", bytes_of("help"));
+  // One that would be the file manager, one without a window, one half laid out.
+  put("/apps/evil/desktop.giraffa-app", bytes_of("[app]\nexec = [\"/apps/evil/bin/x\"]\nid = \"giraffa-filer\"\n"));
+  put("/apps/tool/bin/tool", bytes_of("code"));
+  put("/apps/.staging-x/desktop.giraffa-app", bytes_of("[app]\nexec = [\"/x\"]\nid = \"half\"\n"));
+  put("/data/icons/hicolor/scalable/apps/paint.svg", bytes_of("theme"));
+
+  const auto res = apps::create_session_resources(*v, {"/sys/apps"}, {"/data"});
+  apps::AppRegistry reg;
+  CHECK(reg.load_from(*res) == 2);
+  CHECK(reg.find("giraffa-filer")->exec[0] == "/sys/filer");
+  const auto *paint = reg.find("paint");
+  CHECK(paint != nullptr && paint->exec[0] == "/apps/paint/bin/paint");
+  CHECK(res->icon(*paint, apps::IconState::Idle, 32)->bytes == kPng);
+  CHECK(res->icon(*paint, apps::IconState::Active, 32)->bytes == bytes_of(kSvg));
+  CHECK(res->icon(*reg.find("giraffa-filer"), apps::IconState::Idle, 32)->bytes == bytes_of("theme"));
+  CHECK(res->resource(*paint, "help.html") == bytes_of("help"));
+  CHECK(!res->resource(*paint, "../bin/paint"));
+  std::cout << "   [PASS] found, own picture, no place of the system's apps taken\n";
+}
+
 void test_chrome_and_dock_icons() {
   std::cout << "5) WindowChrome and shell dock render app:// state icons...\n";
   auto v = vfs::create_in_memory_vfs();
@@ -551,6 +581,7 @@ int main() {
   test_content_based_decoding();
   test_fork_app_resources();
   test_xdg_app_resources();
+  test_installed_packages();
   test_chrome_and_dock_icons();
   test_bundled_app_manifests_and_icons();
   test_image_store_sizes_limit_and_changes();

@@ -1033,9 +1033,8 @@ int main(int argc, char **argv) {
       manifest_dirs.push_back(data_dirs.front() + "/giraffa/apps");
     }
     data_dirs.push_back(resolve_project_path("share").string());
-    apps::XdgAppResources res(*vfs_backend, std::move(manifest_dirs),
-                              std::move(data_dirs));
-    (void)app_registry.load_from(res);
+    (void)app_registry.load_from(*apps::create_session_resources(
+        *vfs_backend, std::move(manifest_dirs), std::move(data_dirs)));
   }
   // Installed apps plus the shell's own widgets (placeable the same way).
   std::vector<apps::AppManifest> all_apps = app_registry.all();

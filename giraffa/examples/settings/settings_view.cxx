@@ -127,6 +127,12 @@ constexpr std::string_view kCss = R"(
 .set-empty { font-size: var(--giraffa-text-body, 12px); color: var(--giraffa-muted); padding: 18px 14px; }
 )";
 
+/// Drawn, not written: not every font has such a sign.
+std::string_view chevron(bool up) {
+  return up ? R"(<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24"><path d="M5 16l7-8 7 8" fill="none" stroke="currentColor" stroke-width="3"/></svg>)"
+            : R"(<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24"><path d="M5 8l7 8 7-8" fill="none" stroke="currentColor" stroke-width="3"/></svg>)";
+}
+
 void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &st,
                   std::size_t i) {
   const SettingField &f = ps.page.fields[i];
@@ -179,7 +185,7 @@ void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &s
       const bool open = st.open_choice == i;
       h << "<div class=\"set-dd-wrap\"><div id=\"" << id << "-dd\" class=\"set-dd"
         << (open ? " open" : "") << "\"><span>" << escape_html(current)
-        << "</span><span class=\"set-dd-arrow\">" << (open ? "&#9652;" : "&#9662;")
+        << "</span><span class=\"set-dd-arrow\">" << chevron(open)
         << "</span></div>";
       if (open) {
         h << "<div class=\"set-dd-list\">";
@@ -218,7 +224,7 @@ void emit_control(std::ostringstream &h, const PageStore &ps, const ViewState &s
     }
     const bool open = st.open_choice == i;
     h << "<div class=\"set-dd-wrap\"><div id=\"" << id << "-dd\" class=\"set-dd" << (open ? " open" : "")
-      << "\"><span>Add...</span><span class=\"set-dd-arrow\">" << (open ? "&#9652;" : "&#9662;") << "</span></div>";
+      << "\"><span>Add...</span><span class=\"set-dd-arrow\">" << chevron(open) << "</span></div>";
     if (open) {
       h << "<div class=\"set-dd-list\">";
       for (std::size_t k = 0; k < f.choices.size(); ++k) {
