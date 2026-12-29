@@ -255,12 +255,13 @@ impl Slice {
     /// Zeroes `count` sectors from `lba`, clamped to the slice.
     pub fn zero(&self, lba: u64, count: u64) -> Result<(), DiskError> {
         let count = count.min(self.len.saturating_sub(lba));
-        let per = (BLK as u32 / self.sector).max(1) as u64;
-        let chunk = vec![0u8; (per * u64::from(self.sector)) as usize];
+        let sector = u64::from(self.sector);
+        let per = (self.disk.max_transfer.max(BLK) as u64 / sector).min(count.max(1));
+        let chunk = vec![0u8; (per * sector) as usize];
         let mut done = 0;
         while done < count {
             let n = per.min(count - done);
-            self.write_sectors(lba + done, &chunk[..(n * u64::from(self.sector)) as usize], false)?;
+            self.write_sectors(lba + done, &chunk[..(n * sector) as usize], false)?;
             done += n;
         }
         Ok(())
@@ -360,6 +361,133 @@ impl hadris_storage::sync::BlockDevice for Slice {
 
     fn flush(&mut self) -> Result<(), Error<DiskError>> {
         self.flush_disk().map_err(hadris_error)
+    }
+}
+
+/// Gathers writes that follow one another into pieces of the disk's largest
+/// transfer: who makes a file system writes its tables block by block, and
+/// on a rotating disk each write may cost a turn.
+pub(crate) struct Gather<'a> {
+    slice: &'a Slice,
+    at: u64,
+    run: Vec<u8>,
+}
+
+impl<'a> Gather<'a> {
+    pub(crate) fn new(slice: &'a Slice) -> Self {
+        Self { slice, at: 0, run: Vec::new() }
+    }
+
+    fn put(&mut self) -> Result<(), Error<DiskError>> {
+        let run = core::mem::take(&mut self.run);
+        if run.is_empty() { Ok(()) } else { self.slice.write_sectors(self.at, &run, false).map_err(hadris_error) }
+    }
+}
+
+impl ErrorType for Gather<'_> {
+    type Error = DiskError;
+}
+
+/// Who writes here ends with a `flush`: what is gathered goes out with it.
+impl hadris_storage::sync::BlockDevice for Gather<'_> {
+    fn block_size(&self) -> BlockSize {
+        hadris_storage::sync::BlockDevice::block_size(self.slice)
+    }
+
+    fn block_count(&self) -> u64 {
+        self.slice.sectors()
+    }
+
+    fn writable(&self) -> bool {
+        !self.slice.read_only()
+    }
+
+    fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<DiskError>> {
+        self.put()?;
+        self.slice.read_sectors(first.get(), buf).map_err(hadris_error)
+    }
+
+    fn write_blocks(&mut self, first: BlockIndex, buf: &[u8]) -> Result<(), Error<DiskError>> {
+        let next = self.at + (self.run.len() / self.slice.sector_size() as usize) as u64;
+        if first.get() != next || self.run.len() + buf.len() > self.slice.disk.max_transfer {
+            self.put()?;
+            self.at = first.get();
+        }
+        self.run.extend_from_slice(buf);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Error<DiskError>> {
+        self.put()?;
+        self.slice.flush_disk().map_err(hadris_error)
+    }
+}
+
+/// A disk that is only read, a run at a time: who reads a partition table
+/// asks for it sector by sector.
+pub(crate) struct Ahead {
+    slice: Slice,
+    at: u64,
+    run: Vec<u8>,
+}
+
+impl Ahead {
+    const RUN: usize = 32 * 1024;
+
+    pub(crate) fn new(slice: Slice) -> Self {
+        Self { slice, at: 0, run: Vec::new() }
+    }
+}
+
+impl ErrorType for Ahead {
+    type Error = DiskError;
+}
+
+impl hadris_storage::sync::BlockDevice for Ahead {
+    fn block_size(&self) -> BlockSize {
+        hadris_storage::sync::BlockDevice::block_size(&self.slice)
+    }
+
+    fn block_count(&self) -> u64 {
+        self.slice.sectors()
+    }
+
+    fn writable(&self) -> bool {
+        false
+    }
+
+    fn read_blocks(&mut self, first: BlockIndex, buf: &mut [u8]) -> Result<(), Error<DiskError>> {
+        let sector = self.slice.sector_size() as usize;
+        let (first, count) = (first.get(), (buf.len() / sector) as u64);
+        let held = |ahead: &Self| {
+            let from = usize::try_from(first.checked_sub(ahead.at)?).ok()?.checked_mul(sector)?;
+            Some(from..from.checked_add(buf.len())?).filter(|run| run.end <= ahead.run.len())
+        };
+        if held(self).is_none() {
+            // The run that holds the first sector: at the disk's end the
+            // array of a table lies before its header.
+            let per = (Self::RUN / sector) as u64;
+            let at = first / per * per;
+            let len = per.min(self.slice.sectors().saturating_sub(at));
+            if first + count > at + len {
+                return self.slice.read_sectors(first, buf).map_err(hadris_error);
+            }
+            self.run.clear();
+            let mut run = vec![0; len as usize * sector];
+            self.slice.read_sectors(at, &mut run).map_err(hadris_error)?;
+            (self.at, self.run) = (at, run);
+        }
+        let run = held(self).ok_or_else(|| hadris_error(DiskError::Bounds))?;
+        buf.copy_from_slice(&self.run[run]);
+        Ok(())
+    }
+
+    fn write_blocks(&mut self, _first: BlockIndex, _buf: &[u8]) -> Result<(), Error<DiskError>> {
+        Err(hadris_error(DiskError::ReadOnly))
+    }
+
+    fn flush(&mut self) -> Result<(), Error<DiskError>> {
+        Ok(())
     }
 }
 

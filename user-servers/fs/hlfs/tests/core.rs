@@ -10,7 +10,7 @@ use hlfs::format::dir::Hld1Leaf;
 use hlfs::format::head::Head;
 use hlfs::format::superblock::Superblock;
 use hlfs::fsck::fsck_level0;
-use hlfs::mkfs::{mkfs, MkfsOpts};
+use hlfs::mkfs::{mkfs, mkfs_fresh, MkfsOpts};
 use hlfs::volume::Volume;
 
 const VOL_BLOCKS: u64 = 4096; // 16 МиБ
@@ -55,6 +55,79 @@ fn opts(embed: Vec<(&str, Vec<u8>)>, cap: u32) -> MkfsOpts {
 
 fn big() -> Vec<u8> {
     pattern(500_000, 42)
+}
+
+/// Считает обращения к устройству: на вращающемся диске каждое может стоить
+/// оборота.
+struct Trips {
+    inner: MemDevice,
+    trips: u64,
+}
+
+impl BlockDevice for Trips {
+    fn nblocks(&self) -> u64 {
+        self.inner.nblocks()
+    }
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.read_block(lba, buf)
+    }
+    fn write_block(&mut self, lba: u64, buf: &[u8; BLK], fua: bool) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.write_block(lba, buf, fua)
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.read_blocks(lba, buf)
+    }
+    fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.write_blocks(lba, data)
+    }
+    fn flush(&mut self) -> HlfsResult<()> {
+        self.inner.flush()
+    }
+}
+
+/// Том поверх прежнего: журнал прежнего не доигрывается ни с тем же UUID
+/// (кольцо вычищено), ни с новым (кольцо не читали), и форматирование не
+/// ходит к диску за каждым блоком кольца. Сколько бы прежний том ни жил.
+#[test]
+fn mkfs_over_an_old_volume_is_quick_and_forgets_its_journal() {
+    const BLOCKS: u64 = 65536; // 256 МиБ, кольцо 32 МиБ
+    let at = |uuid| MkfsOpts { vol_blocks: BLOCKS, uuid, ..opts(vec![], 0) };
+    for files in [1, 7, 40] {
+        for fresh in [false, true] {
+            let mut dev = MemDevice::new(BLOCKS);
+            // Следы чего-то совсем другого до и после начала кольца.
+            for lba in (0..BLOCKS).step_by(97) {
+                dev.write_block(lba, &[0xa5; BLK], false).unwrap();
+            }
+            mkfs(&mut dev, &at(UUID)).unwrap();
+            let mut old = Volume::mount(dev).unwrap();
+            for i in 0..files {
+                old.create(&format!("/old{i}"), &pattern(9000, i)).unwrap();
+                old.sync().unwrap();
+            }
+            let mut dev = Trips { inner: old.into_device(), trips: 0 };
+            let uuid = if fresh { [0x5a; 16] } else { UUID };
+            let make = if fresh { mkfs_fresh } else { mkfs };
+            make(&mut dev, &at(uuid)).unwrap();
+            assert!(dev.trips < if fresh { 20 } else { 80 }, "{} trips, fresh {fresh}", dev.trips);
+            let mut new = Volume::mount(dev).unwrap();
+            assert_eq!(new.log_damaged, None);
+            for i in 0..files {
+                assert!(new.resolve_path(&format!("/old{i}")).is_err());
+            }
+            // И свой журнал новый том доигрывает.
+            let body = pattern(9000, 99);
+            new.create("/new", &body).unwrap();
+            let mut new = Volume::mount(new.into_device()).unwrap();
+            let oid = new.resolve_path("/new").unwrap().oid;
+            assert_eq!(new.read_to_vec(oid, 0, body.len() as u64).unwrap(), body);
+            assert!(fsck_level0(new.into_device().inner, true).healthy());
+        }
+    }
 }
 
 #[test]

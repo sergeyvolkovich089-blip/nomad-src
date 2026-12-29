@@ -45,6 +45,45 @@ pub struct MkfsInfo {
 }
 
 pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo> {
+    make(dev, opts, false)
+}
+
+/// То же для UUID, которого ещё не носил ни один том (только что взят у
+/// генератора случайных чисел): прежний журнал ему чужой, и кольцо не
+/// перечитывается. Десятки мегабайт чтения — секунды на медленном носителе.
+pub fn mkfs_fresh<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo> {
+    make(dev, opts, true)
+}
+
+/// Самый длинный прогон кольца за раз: 1 МиБ.
+const RING_RUN: u64 = 256;
+
+/// В кольце `ring` не остаётся транзакции, которая могла бы стать первой у
+/// нового тома (§4.9). У нового UUID чужие они все, хватает начала кольца.
+/// Иначе — нули до конца, если там не они: после первого ненулевого прогона
+/// уже не читаем, чередование чтения и записи стоит диску оборота на каждый
+/// прогон.
+fn clear_ring<D: BlockDevice>(dev: &mut D, ring: core::ops::Range<u64>, fresh: bool) -> HlfsResult<()> {
+    let zero = alloc::vec![0u8; RING_RUN as usize * BLK];
+    let ring = if fresh { ring.start..ring.end.min(ring.start + 2) } else { ring };
+    let (mut at, mut dirty) = (ring.start, fresh);
+    let mut old = if fresh { Vec::new() } else { zero.clone() };
+    while at < ring.end {
+        let n = (ring.end - at).min(RING_RUN);
+        let bytes = n as usize * BLK;
+        if !dirty {
+            dev.read_blocks(at, &mut old[..bytes])?;
+            dirty = old[..bytes] != zero[..bytes];
+        }
+        if dirty {
+            dev.write_blocks(at, &zero[..bytes])?;
+        }
+        at += n;
+    }
+    dev.flush()
+}
+
+fn make<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts, fresh: bool) -> HlfsResult<MkfsInfo> {
     // ---- геометрия ---------------------------------------------------------
     let vol = opts.vol_blocks;
     let jl = if opts.journal_len_blocks != 0 {
@@ -443,17 +482,8 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     }
     dev.flush()?;
 
-    // 5. Кольцо журнала — нули (§4.9): форматирование может идти поверх
-    // тома с тем же UUID, и старая транзакция не должна стать первой новой.
-    let zero = [0u8; BLK];
-    let mut old_block = [0u8; BLK];
-    for lba in JOURNAL_OFF..ag0 {
-        dev.read_block(lba, &mut old_block)?;
-        if old_block != zero {
-            dev.write_block(lba, &zero, false)?;
-        }
-    }
-    dev.flush()?;
+    // 5. Кольцо журнала.
+    clear_ring(dev, JOURNAL_OFF..ag0, fresh)?;
 
     // 6. Суперблоки A → C → B.
     let sb = Superblock {

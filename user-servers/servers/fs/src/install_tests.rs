@@ -40,6 +40,8 @@ struct Model {
     /// Bytes that may be written; empty: all.
     open: Vec<Range<u64>>,
     writes: usize,
+    /// Reads, writes and flushes: on a rotating disk each may cost a turn.
+    trips: usize,
     /// The power goes after so many writes.
     power: Option<usize>,
 }
@@ -123,9 +125,13 @@ impl Sectors for Sata {
         DISK / u64::from(self.sector_size())
     }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        let model = self.0.lock().unwrap();
+        let mut model = self.0.lock().unwrap();
+        model.trips += 1;
         model.load(lba * u64::from(model.sector), buf);
         Ok(())
+    }
+    fn max_transfer(&self) -> usize {
+        256 * 1024
     }
     fn write(&mut self, lba: u64, data: &[u8], _fua: bool) -> Result<(), DiskError> {
         let mut model = self.0.lock().unwrap();
@@ -137,10 +143,12 @@ impl Sectors for Sata {
         let allowed = model.open.is_empty() || model.open.iter().any(|run| run.start <= at && end <= run.end);
         assert!(allowed, "bytes {at:#x}..{end:#x} are somebody else's");
         model.writes += 1;
+        model.trips += 1;
         model.store(at, data);
         Ok(())
     }
     fn flush(&mut self) -> Result<(), DiskError> {
+        self.0.lock().unwrap().trips += 1;
         Ok(())
     }
 }
@@ -311,6 +319,35 @@ fn a_disk_is_listed_with_what_is_on_it_and_what_is_free() {
 }
 
 /// More rows than a frame holds come in pages, and none is lost between.
+/// The window asks every other second, and every request waits for this one's
+/// thread: the first real disk was kept busy by the list alone, and took
+/// minutes for the partitions, a block of the journal at a time.
+#[test]
+fn a_slow_disk_is_not_asked_twice_nor_block_by_block() {
+    let disk = theirs(512);
+    let trips = || core::mem::take(&mut disk.0.lock().unwrap().trips);
+    for flags in [0, fs::FS_MEDIA_WHOLE] {
+        let mut srv = world(&disk, flags);
+        let before = disks(&mut srv);
+        trips();
+        assert_eq!(disks(&mut srv).len(), before.len());
+        assert_eq!(trips(), 0, "listed again");
+
+        let new = 0x60 + 2 * flags as u8;
+        let run = if flags == 0 { GAP } else { 1200 * MIB..1700 * MIB };
+        let replaced: &[usize] = if flags == 0 { &[] } else { &[2, 3, 4] };
+        install(&mut srv, INSTALLER, 0, &place(run, replaced, new)).unwrap();
+        let made = trips();
+        assert!(made < 100, "{made} trips for two partitions");
+        // What changed is seen.
+        let ours = |rows: Vec<DiskRow>| rows.iter().filter(|r| [new, new + 1].contains(&r.guid[0])).map(|r| r.content).collect::<Vec<_>>();
+        let kinds = [fs::FS_FORMAT_FAT, fs::FS_FORMAT_HLFS];
+        assert_eq!(ours(disks(&mut srv)), kinds);
+        installed(&mut srv, INSTALLER).unwrap();
+        assert_eq!(ours(disks(&mut srv)), kinds);
+    }
+}
+
 #[test]
 fn a_long_list_comes_in_pages() {
     let disk = theirs(512);

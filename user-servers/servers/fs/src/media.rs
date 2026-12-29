@@ -32,10 +32,10 @@ use hadris_part::{DiskLayout, MbrType, PartitionKind, PartitionSpec, PartitionTa
 use hlfs::{block::BlockDevice, consts::BLK, mkfs, volume::Volume};
 
 use crate::backend::FsBackend;
-use crate::disk::{Disk, Sectors, Slice};
+use crate::disk::{Disk, Gather, Sectors, Slice};
 use crate::hadris_backend::{CLOCK, HadrisBackend, MutationClock};
 use crate::hlfs_backend::HlfsBackend;
-use crate::install::Claim;
+use crate::install::{Claim, Listing};
 use crate::server::Vfs;
 use crate::shared::{BackendCell, SharedBackend};
 
@@ -88,6 +88,8 @@ pub(crate) struct Medium {
     slot: usize,
     pub(crate) volumes: Vec<Vol>,
     pub(crate) claim: Option<Claim>,
+    /// For the installer's plane; `None`: to be read.
+    pub(crate) listing: Option<Listing>,
 }
 
 #[derive(Default)]
@@ -182,7 +184,7 @@ fn layout(whole: &Slice) -> Vec<(u32, Option<[u8; 16]>, Slice, Option<Backing>)>
     if let Some(backend) = open_hlfs(whole) {
         return vec![(0, None, whole.clone(), Some(backend))];
     }
-    let table = hadris_part::sync::read(&mut whole.clone()).ok();
+    let table = crate::install::read_table(whole);
     let gpt = table.as_ref().is_some_and(|disk| !matches!(disk.table(), PartitionTable::Mbr(_)));
     if !gpt && let Some(backend) = open_fat(whole) {
         return vec![(0, None, whole.clone(), Some(backend))];
@@ -218,8 +220,8 @@ pub(crate) fn wipe(slice: &Slice) -> Result<(), u64> {
 }
 
 /// Writes an empty file system of `engine`, its request checked before the
-/// first write.
-pub(crate) fn make(slice: &mut Slice, engine: u64, frame: &FormatFrame, now_ms: u64) -> Result<(), u64> {
+/// first write. `fresh`: no volume ever had this UUID.
+pub(crate) fn make(slice: &mut Slice, engine: u64, frame: &FormatFrame, now_ms: u64, fresh: bool) -> Result<(), u64> {
         let label = frame.label_text();
         let serial = u32::from_le_bytes(frame.uuid[..4].try_into().unwrap());
         let time = DateTime::new((now_ms / 1000) as i64, 0).map_err(|_| fs::FS_E_BAD_PATH)?;
@@ -251,7 +253,8 @@ pub(crate) fn make(slice: &mut Slice, engine: u64, frame: &FormatFrame, now_ms: 
                     time_ns: hlfs::consts::EPOCH_OFFSET_UNIX_NS.saturating_add(now_ms.saturating_mul(1_000_000)),
                     embed: Vec::new(),
                 };
-                mkfs::mkfs(slice, &options).map_err(HlfsBackend::<Slice>::status)?;
+                let made = if fresh { mkfs::mkfs_fresh(slice, &options) } else { mkfs::mkfs(slice, &options) };
+                made.map_err(HlfsBackend::<Slice>::status)?;
             }
             fs::FS_FORMAT_FAT => {
                 let mut options = hadris_fat::FatOptions::new()
@@ -261,7 +264,7 @@ pub(crate) fn make(slice: &mut Slice, engine: u64, frame: &FormatFrame, now_ms: 
                 if let Some(label) = label.and_then(|l| hadris_fat::VolumeLabel::new(l).ok()) {
                     options = options.with_label(label);
                 }
-                hadris_fat::sync::format(slice, &options).map_err(|e| hadris_status(e.kind()))?;
+                hadris_fat::sync::format(&mut Gather::new(slice), &options).map_err(|e| hadris_status(e.kind()))?;
             }
             _ => {
                 let mut options = hadris_fat::exfat::ExFatOptions::new()
@@ -272,7 +275,7 @@ pub(crate) fn make(slice: &mut Slice, engine: u64, frame: &FormatFrame, now_ms: 
                 if let Some(label) = label.and_then(|l| hadris_fat::exfat::VolumeLabel::new(l).ok()) {
                     options = options.with_label(label);
                 }
-                hadris_fat::exfat::sync::format(slice, &options).map_err(|e| hadris_status(e.kind()))?;
+                hadris_fat::exfat::sync::format(&mut Gather::new(slice), &options).map_err(|e| hadris_status(e.kind()))?;
             }
         }
         slice.flush_disk().map_err(|_| fs::FS_E_IO)
@@ -418,6 +421,7 @@ impl Media {
             slot,
             volumes: Vec::new(),
             claim: None,
+            listing: None,
         };
         let status = medium.rescan(vfs).map(|()| medium.volumes.iter().find_map(|v| v.backend).unwrap_or(0));
         self.entries.insert(id, medium);
@@ -565,7 +569,8 @@ impl Media {
         // Check before writing: a conflicting path must not lead to a
         // successful format followed by a predictable mount refusal.
         vfs.check_media_name(&name)?;
-        make(&mut slice, engine, frame, now_ms)?;
+        medium.changed();
+        make(&mut slice, engine, frame, now_ms, false)?;
         if frame.partition == 0 {
             medium.rescan(vfs)
         } else {
@@ -599,6 +604,7 @@ impl Media {
         let whole = medium.whole.clone();
         let geometry = hadris_storage::sync::BlockDevice::block_size(&whole);
         layout.build(whole.sectors(), geometry).map_err(|e| hadris_status(e.kind()))?;
+        medium.changed();
         wipe(&whole)?;
         hadris_part::sync::create(&mut whole.clone(), &layout).map_err(|e| hadris_status(e.kind()))?;
         whole.flush_disk().map_err(|_| fs::FS_E_IO)?;

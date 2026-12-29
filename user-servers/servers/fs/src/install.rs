@@ -17,7 +17,7 @@ use alloc::{string::String, vec::Vec};
 use fs::{DiskRow, InstallFrame};
 use hadris_part::{Disk as Table, Gpt, GptEntry, Guid, PartitionKind, PartitionName, PartitionTable, gpt::types};
 
-use crate::disk::Slice;
+use crate::disk::{Ahead, Slice};
 use crate::media::{Media, Medium, hadris_status, hlfs_signature, make, wipe};
 use crate::server::Vfs;
 
@@ -56,8 +56,16 @@ fn sector(whole: &Slice) -> u64 {
     u64::from(whole.sector_size())
 }
 
-fn read_table(whole: &Slice) -> Option<Table> {
-    hadris_part::sync::read(&mut whole.clone()).ok()
+pub(crate) fn read_table(whole: &Slice) -> Option<Table> {
+    hadris_part::sync::read(&mut Ahead::new(whole.clone())).ok()
+}
+
+fn disk_guid(table: Option<&Table>) -> Option<[u8; 16]> {
+    match table?.table() {
+        PartitionTable::Gpt(gpt) => Some(gpt.disk_guid().to_bytes()),
+        PartitionTable::Hybrid(hybrid) => Some(hybrid.gpt().disk_guid().to_bytes()),
+        _ => None,
+    }
 }
 
 /// The table of a disk that a place inside it can be had on: a GPT, both
@@ -81,20 +89,14 @@ fn aligned(run: core::ops::Range<u64>, sector: u64) -> core::ops::Range<u64> {
     start..(run.end / step * step).max(start)
 }
 
-fn plan(whole: &Slice, flags: u64, frame: &InstallFrame) -> Result<Plan, u64> {
+fn plan(whole: &Slice, old: Option<Table>, flags: u64, frame: &InstallFrame) -> Result<Plan, u64> {
     let sector = sector(whole);
     let in_sectors = |bytes: u64| (bytes % sector == 0).then_some(bytes / sector).ok_or(fs::FS_E_BAD_PATH);
     let refused = |e: hadris_part::TableError| hadris_status(e.kind());
     let replaced = frame.replaced_used().ok_or(fs::FS_E_BAD_PATH)?;
     let (start, len) = (in_sectors(frame.start)?, in_sectors(frame.bytes)?);
     let end = start.checked_add(len).ok_or(fs::FS_E_BAD_PATH)?;
-    let old = read_table(whole);
-    let listed = match old.as_ref().map(Table::table) {
-        Some(PartitionTable::Gpt(gpt)) => gpt.disk_guid().to_bytes(),
-        Some(PartitionTable::Hybrid(hybrid)) => hybrid.gpt().disk_guid().to_bytes(),
-        _ => [0; 16],
-    };
-    if listed != frame.disk {
+    if disk_guid(old.as_ref()).unwrap_or_default() != frame.disk {
         return Err(fs::FS_E_NOT_FOUND);
     }
 
@@ -179,6 +181,37 @@ fn write_table(whole: &Slice, flags: u64, plan: &Plan) -> Result<(), u64> {
     Ok(())
 }
 
+/// What a disk says of itself: its table and what its partitions hold. An
+/// installer's window asks for the disks every other second, and reading both
+/// ends of a rotating disk and every partition anew would keep it, and all
+/// who wait for this server, busy with nothing else. Nobody but this server
+/// writes to the disk, so it holds until a change of the layout
+/// ([`Medium::changed`]).
+pub(crate) struct Listing {
+    table: Option<Table>,
+    /// By the first sector of a partition; 0: of a disk without a table.
+    contents: Vec<(u64, u64)>,
+}
+
+impl Listing {
+    fn read(whole: &Slice) -> Self {
+        let table = read_table(whole);
+        let contents = match &table {
+            // The disk of a table holds partitions, not a file system.
+            Some(table) => table
+                .partitions()
+                .filter_map(|p| Some((p.start(), content(&whole.sub(p.start(), p.len())?))))
+                .collect(),
+            None => [(0, content(whole))].into(),
+        };
+        Self { table, contents }
+    }
+
+    fn content(&self, start: u64) -> u64 {
+        self.contents.iter().find(|(at, _)| *at == start).map_or(0, |(_, content)| *content)
+    }
+}
+
 /// What the first bytes of a run say it holds.
 fn content(slice: &Slice) -> u64 {
     if hlfs_signature(slice) {
@@ -220,11 +253,21 @@ fn put(out: &mut [u8], text: &str) {
 }
 
 impl Medium {
-    /// The rows of one disk, without what the partitions hold.
-    fn rows(&self, id: u64, in_use: bool) -> Vec<DiskRow> {
+    /// The disk is about to change: what was read of it no longer counts.
+    pub(crate) fn changed(&mut self) {
+        self.listing = None;
+    }
+
+    fn listing(&mut self) -> &Listing {
+        let whole = &self.whole;
+        self.listing.get_or_insert_with(|| Listing::read(whole))
+    }
+
+    /// The rows of one disk.
+    fn rows(&self, listing: &Listing, id: u64, in_use: bool) -> Vec<DiskRow> {
         let sector = sector(&self.whole);
-        let table = read_table(&self.whole);
-        let gpt = table.as_ref().and_then(divisible);
+        let table = listing.table.as_ref();
+        let gpt = table.and_then(divisible);
         let mounted = |part: u32| self.volumes.iter().find(|v| v.part == part);
         let row = |kind: u64, start: u64, len: u64| DiskRow {
             media_id: id,
@@ -250,10 +293,9 @@ impl Medium {
         disk.flags = flags;
         put(&mut disk.name, if self.model.is_empty() { &self.name } else { &self.model });
         put(&mut disk.volume, &self.name);
-        match table.as_ref().map(Table::table) {
-            Some(PartitionTable::Gpt(gpt)) => disk.guid = gpt.disk_guid().to_bytes(),
-            Some(PartitionTable::Hybrid(hybrid)) => disk.guid = hybrid.gpt().disk_guid().to_bytes(),
-            _ => {}
+        disk.guid = disk_guid(table).unwrap_or_default();
+        if table.is_none() {
+            disk.content = listing.content(0);
         }
 
         for p in table.iter().flat_map(|table| table.partitions()) {
@@ -263,6 +305,7 @@ impl Medium {
             }
             let mut part = row(fs::FS_DISK_PART, p.start(), p.len());
             part.partition = p.slot() as u32 + 1;
+            part.content = listing.content(p.start());
             part.guid = p.unique_guid().map_or([0; 16], |guid| guid.to_bytes());
             match p.kind() {
                 PartitionKind::Gpt(guid) => part.type_guid = guid.to_bytes(),
@@ -324,7 +367,8 @@ impl Medium {
             };
             let mut format = fs::FormatFrame { uuid, partition: vol.part, label: [0; 16] };
             put(&mut format.label, label);
-            make(&mut vol.slice.clone(), engine, &format, now_ms)?;
+            // Its GUID is new: no volume here had it (`Media::install`).
+            make(&mut vol.slice.clone(), engine, &format, now_ms, true)?;
         }
         for part in parts {
             self.mount(vfs, Vec::new(), Some(part))?;
@@ -338,14 +382,10 @@ impl Medium {
 impl Media {
     /// The running system's own disk: its root volume is there, or it was
     /// started from it.
-    fn in_use(&self, vfs: &Vfs, id: u64, medium: &Medium) -> bool {
+    fn in_use(started_from: Option<[u8; 16]>, vfs: &Vfs, id: u64, medium: &Medium, table: Option<&Table>) -> bool {
         id == fs::FS_MEMORY_MEDIA_ID
             || vfs.root_backend().is_some_and(|root| medium.volumes.iter().any(|v| v.backend == Some(root)))
-            || self.started_from.is_some_and(|guid| match read_table(&medium.whole).as_ref().map(Table::table) {
-                Some(PartitionTable::Gpt(gpt)) => gpt.disk_guid().to_bytes() == guid,
-                Some(PartitionTable::Hybrid(hybrid)) => hybrid.gpt().disk_guid().to_bytes() == guid,
-                _ => false,
-            })
+            || started_from.is_some() && started_from == disk_guid(table)
     }
 
     /// See [`Self::started_from`].
@@ -354,26 +394,17 @@ impl Media {
     }
 
     /// `room` rows from `cursor` on, and the cursor of the next (0: no more).
-    pub fn disks(&self, vfs: &Vfs, cursor: u64, room: usize) -> (Vec<DiskRow>, u64) {
-        let rows: Vec<DiskRow> = self
-            .entries
-            .iter()
-            .flat_map(|(&id, medium)| medium.rows(id, self.in_use(vfs, id, medium)))
-            .collect();
+    pub fn disks(&mut self, vfs: &Vfs, cursor: u64, room: usize) -> (Vec<DiskRow>, u64) {
+        let started_from = self.started_from;
+        let mut rows = Vec::new();
+        for (&id, medium) in &mut self.entries {
+            medium.listing();
+            let Some(listing) = &medium.listing else { continue };
+            rows.extend(medium.rows(listing, id, Self::in_use(started_from, vfs, id, medium, listing.table.as_ref())));
+        }
         let from = usize::try_from(cursor).unwrap_or(usize::MAX).min(rows.len());
         let to = from.saturating_add(room).min(rows.len());
-        let mut page = rows[from..to].to_vec();
-        for row in page.iter_mut().filter(|row| u64::from(row.kind) != fs::FS_DISK_FREE) {
-            let Some(medium) = self.entries.get(&row.media_id) else { continue };
-            let sector = sector(&medium.whole);
-            row.content = match medium.whole.sub(row.start / sector, row.bytes / sector) {
-                // The disk of a table holds partitions, not a file system.
-                Some(_) if row.flags & fs::FS_DISK_TABLE as u32 != 0 => 0,
-                Some(slice) => content(&slice),
-                None => 0,
-            };
-        }
-        (page, if to < rows.len() { to as u64 } else { 0 })
+        (rows[from..to].to_vec(), if to < rows.len() { to as u64 } else { 0 })
     }
 
     /// Makes the place `frame` describes on disk `id` (see the module's
@@ -384,7 +415,9 @@ impl Media {
             return Err(fs::FS_E_BAD_PATH);
         }
         let medium = self.entries.get(&id).ok_or(fs::FS_E_NOT_FOUND)?;
-        if medium.media_ro || self.in_use(vfs, id, medium) {
+        // As the disk is now, not as it was listed.
+        let table = read_table(&medium.whole);
+        if medium.media_ro || Self::in_use(self.started_from, vfs, id, medium, table.as_ref()) {
             return Err(fs::FS_E_READ_ONLY);
         }
         // Two root volumes with one GUID, and the system takes the first.
@@ -392,13 +425,14 @@ impl Media {
         if new.iter().any(|guid| known(guid) || vfs.is_root_guid(guid)) {
             return Err(fs::FS_E_EXISTS);
         }
-        let plan = plan(&medium.whole, flags, frame)?;
+        let plan = plan(&medium.whole, table, flags, frame)?;
         // What an installer that ended left behind.
         for medium in self.entries.values_mut().filter(|m| m.claim.is_some()) {
             medium.release(vfs)?;
         }
         let medium = self.medium(id)?;
         medium.unmount(vfs, true)?;
+        medium.changed();
         medium.claim = Some(Claim { badge, extents: plan.extents });
         match medium.fill(vfs, flags, frame, &plan, now_ms) {
             Ok([boot, root]) => Ok((boot, root)),
