@@ -62,6 +62,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__nomad__)
+extern "C" const GiraffaDatatypeVTable *giraffa_datatype_ppm(void);
+#endif
+
 namespace {
 
 using namespace giraffa;
@@ -278,6 +282,10 @@ int main(int argc, char **argv) {
   std::shared_ptr<const objects::IDynamicLibraryLoader> lib_loader =
       objects::create_posix_library_loader();
   objects::DatatypeRegistry datatype_registry(lib_loader);
+#if defined(__nomad__)
+  // Its programs are static: the datatypes are parts of this one.
+  (void)datatype_registry.register_vtable(giraffa_datatype_ppm());
+#endif
   {
     const std::filesystem::path dt_dir(GIRAFFA_DEFAULT_DATATYPES_DIR);
     std::error_code ec;

@@ -254,3 +254,12 @@ giraffa_add_module(wallpaper_source_test EXECUTABLE
         Giraffa::wm_core
 )
 add_test(NAME wallpaper_source_test COMMAND wallpaper_source_test)
+
+giraffa_add_module(foundation_test EXECUTABLE
+    SOURCES
+        foundation_test.cxx
+    DEPENDS
+        Giraffa::foundation
+)
+
+add_test(NAME foundation_test COMMAND foundation_test)

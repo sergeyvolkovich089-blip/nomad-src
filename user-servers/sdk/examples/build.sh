@@ -15,10 +15,13 @@ clang=$sdk/bin/nomad-clang
 CARGO_TARGET_DIR=$out/rust "$sdk/bin/nomad-cargo" build --release --offline --manifest-path "$here/rust/Cargo.toml"
 cp "$out/rust/x86_64-unknown-nomad/release/hello-rust" "$out/hello-rust"
 if [ -d "$sdk/lib/cmake/Giraffa" ]; then
-    cmake -S "$here/window" -B "$out/window" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_TOOLCHAIN_FILE="$sdk/share/cmake/nomad.cmake"
-    cmake --build "$out/window"
+    for example in window foundation; do
+        cmake -S "$here/$example" -B "$out/$example" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$sdk/share/cmake/nomad.cmake"
+        cmake --build "$out/$example"
+    done
     "$sdk/bin/nomad-bundle" manifest "$out/hello-window.mf" hello_window --grant wayland
+    "$sdk/bin/nomad-bundle" manifest "$out/describe.mf" describe --grant fs --grant net
 fi
 "$sdk/bin/nomad-bundle" manifest "$out/hello.mf" hello --grant fs
 "$sdk/bin/nomad-bundle" manifest "$out/hello-rust.mf" hello-rust --grant fs --grant net

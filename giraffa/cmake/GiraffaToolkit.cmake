@@ -1,7 +1,7 @@
 # The part of this project that other programs build on, for the Nomad SDK:
 #   cmake --install <build> --component toolkit --prefix <dir>
 # leaves headers, static libraries and the CMake package `Giraffa` there.
-set(_toolkit protocol ipc i18n objects config libdisplay)
+set(_toolkit protocol ipc i18n objects config foundation libdisplay)
 
 foreach(_module ${_toolkit})
     get_target_property(_dir ${_module} SOURCE_DIR)

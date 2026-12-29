@@ -33,6 +33,7 @@ giraffa_add_module(window_manager EXECUTABLE
 
 if(NOMAD)
     set(_datatypes_dir "${GIRAFFA_RUNTIME_ROOT}/datatypes")
+    target_link_libraries(window_manager PRIVATE ppm_datatype)
 else()
     set(_datatypes_dir "${CMAKE_BINARY_DIR}/datatypes")
 endif()

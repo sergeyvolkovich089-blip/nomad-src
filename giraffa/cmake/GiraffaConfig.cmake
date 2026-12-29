@@ -1,6 +1,7 @@
 # find_package(Giraffa): the client side of the desktop, as cmake/GiraffaToolkit.cmake
 # installed it into the Nomad SDK.
 #
+#   Giraffa::foundation — the system without windows (foundation/foundation.hxx)
 #   Giraffa::libdisplay — windows (connection.hxx, surface.hxx)
 #   Giraffa::config     — an app's settings and the themes
 #   Giraffa::ipc, Giraffa::i18n, Giraffa::objects, Giraffa::protocol — what they stand on
@@ -28,4 +29,5 @@ set_target_properties(Giraffa::ipc PROPERTIES INTERFACE_COMPILE_DEFINITIONS GIRA
 _giraffa_library(i18n Giraffa::protocol)
 _giraffa_library(objects)
 _giraffa_library(config)
+_giraffa_library(foundation Giraffa::config Giraffa::i18n Giraffa::objects "${_giraffa_root}/lib/libnomad.a")
 _giraffa_library(libdisplay Giraffa::protocol Giraffa::ipc Giraffa::i18n Giraffa::objects)

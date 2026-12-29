@@ -26,7 +26,7 @@ import disk
 import fetch
 import libcxx
 import ports
-from common import BOOTLOADER, USER, BuildError, clean_env, sync_tree, write_if_changed
+from common import BOOTLOADER, ROOT, USER, BuildError, clean_env, sync_tree, write_if_changed
 
 
 def quiet(command, cwd, env, outputs):
@@ -189,6 +189,10 @@ def sdk_rust(args):
     return files
 
 
+# An example that is also a command of the desktop's shell: one source.
+SDK_DESCRIBE = ROOT / "giraffa/examples/describe/main.cxx"
+
+
 def full_sdk(args):
     """The SDK for another machine: the graph's own one, the tool that
     writes manifests, Rust, the examples and what the ports add (`toolkit`).
@@ -197,6 +201,7 @@ def full_sdk(args):
     files = {str(path.relative_to(args.base)): path for path in sorted(args.base.rglob("*")) if path.is_file()}
     files |= {f"share/{path.relative_to(source)}": path
               for path in sorted((source / "examples").rglob("*")) if path.is_file()}
+    files["share/examples/foundation/main.cxx"] = SDK_DESCRIBE
     files["README.md"] = source / "README.md"
     files["bin/nomad-bundle"] = args.bundle
     files["share/zig-version"] = f"{args.zig_version}\n".encode()

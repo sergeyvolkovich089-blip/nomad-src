@@ -282,7 +282,7 @@ class Build:
         # The system's own client layer for native programs built outside
         # this graph (ports). Programs of the tree compile it themselves.
         self.native = g.build(lib / "libnomad.a", "ar", [*self.flavored(
-            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "stream")]})], order_only=[stamp])
+            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "net", "stream")]})], order_only=[stamp])
         # Text and tables in the shell's window.
         self.pad = g.build(lib / "libpad.a", "ar", [*self.flavored(
             {"flavor": "utility", "sources": [*(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "console")),
@@ -496,7 +496,8 @@ class Build:
                    "--bundle", self.bundle, "--zig", self.zig, "--zig-version", toolchain.VERSIONS["zig"]["version"],
                    "--rust", rel(rust), "--rust-version", f"{version['version']} {version['commit']}",
                    *(w for part in parts for w in ("--toolkit", part))], "SDK целиком, с примерами",
-                  implicit=[stamp, *libs, self.bundle, std, *parts, *files_in(USER / "sdk"), *crates])
+                  implicit=[stamp, *libs, self.bundle, std, *parts, *files_in(USER / "sdk"),
+                            ROOT / "giraffa/examples/describe/main.cxx", *crates])
         self.g.phony("sdk-full", done)
 
     def port_apps(self, name):

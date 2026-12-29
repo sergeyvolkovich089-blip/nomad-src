@@ -4,9 +4,10 @@
 
 | Где | Что |
 | --- | --- |
-| `include`, `lib` | libc (ISO C23), `libmalloc`, `libc++` и `libposix`; `libnomad.a` — двери системы, файлы, запуск программ; `libpad.a` — текст и таблицы в окне оболочки; `libconsole.a` — сама консоль для `nsh` |
+| `include`, `lib` | libc (ISO C23), `libmalloc`, `libc++` и `libposix`; `libnomad.a` — двери системы, файлы, сеть, запуск программ; `libpad.a` — текст и таблицы в окне оболочки; `libconsole.a` — сама консоль для `nsh` |
 | `posix/include`, `lib/pkgconfig`, `nomad-posix.cross` | мир POSIX и Wayland, файл кросс-сборки Meson |
-| `include/giraffa`, `lib/giraffa`, `lib/cmake/Giraffa` | окна GiraffaDesktop: пакет CMake `Giraffa` |
+| `include/foundation` | Foundation — основа для программ на C++20: значения и JSON, объекты со свойствами, файлы, настройки, HTTP, DataTypes |
+| `include/giraffa`, `lib/giraffa`, `lib/cmake/Giraffa` | окна GiraffaDesktop; Foundation и окна вместе — пакет CMake `Giraffa` |
 | `bin` | компиляторы и `nomad-bundle`, который пишет манифест программы |
 | `rust`, `share/rust` | готовая `std` Rust для Nomad; крейты `nomad-pad` (окно оболочки) и `ring` (порт для TLS) |
 | `share/cmake/nomad.cmake` | файл инструментов CMake |
@@ -38,6 +39,10 @@ $SDK/bin/nomad-cargo build --release --manifest-path rust/Cargo.toml
 # Окно на рабочем столе
 cmake -S window -B /tmp/window -G Ninja -DCMAKE_TOOLCHAIN_FILE=$SDK/share/cmake/nomad.cmake
 cmake --build /tmp/window
+
+# Foundation: файлы, форматы и сеть в программе для оболочки
+cmake -S foundation -B /tmp/foundation -G Ninja -DCMAKE_TOOLCHAIN_FILE=$SDK/share/cmake/nomad.cmake
+cmake --build /tmp/foundation
 ```
 
 `sh $SDK/share/examples/build.sh КАТАЛОГ` собирает их все.
@@ -53,6 +58,24 @@ cmake --build /tmp/window
 - Без окна (серверы, программы из плана загрузки) вывод идёт в системный журнал. Туда же пишут сообщение проваленного `assert` и нативная программа, запущенная через `!`.
 
 Программе POSIX, которая сама управляет экраном, нужен терминал: `!list /system` открывает его в том же окне. Он закрывается вместе с программой, а при ненулевом коде возврата ждёт клавиши. `fork` в программе с терминалом пока отвечает `ENOSYS`.
+
+## Foundation
+
+Библиотека играет ту же роль, что Foundation у Apple: берёт на себя всё, что нужно программе, кроме окон. Подключается так: `find_package(Giraffa)`, `Giraffa::foundation`, `#include <foundation/foundation.hxx>`. Она не зависит от рабочего стола и работает в программах для оболочки.
+
+| Заголовок | Что в нём |
+| --- | --- |
+| `value`, `json` | `Value`, `Dict`, `Array`, `Data`; чтение и запись JSON |
+| `object`, `archive` | классы, свойства которых видны по именам: чтение и запись по пути `a.b.c`, наблюдение за изменениями, сохранение объектов вместе со связями |
+| `datatypes` | файл любого известного системе формата открывается как объект: `TextObject`, `PictureObject`, `SoundObject`, `RecordObject` |
+| `result` | `Result<T>`: значение или `Error`. Исключений библиотека не бросает |
+| `files`, `preferences`, `bundle` | файлы и папки пользователя, настройки программы (их же показывает приложение «Настройки»), ресурсы и переводы |
+| `run_loop`, `notifications` | цикл событий, таймеры, работа в других потоках, известия внутри программы |
+| `net`, `http`, `url` | TCP, HTTP/1.1, загрузка файлов. HTTPS пока нет: такой адрес вернёт `Unsupported` |
+| `date`, `locale` | даты, числа и размеры на языке пользователя |
+| `process`, `log` | запуск программ, журнал |
+
+Для сети программе нужен сервис `net`, для файлов — `fs`. Подробнее — `giraffa/toolkit/foundation/README.md` в дереве Nomad.
 
 ## Rust
 

@@ -1,4 +1,9 @@
-if(NOMAD)  # разборщики форматов — плагины, а программы здесь статические
+if(NOMAD)
+    # Программы здесь статические, плагины загрузить нельзя: разборщик входит
+    # в саму программу, под именем своего формата.
+    add_library(ppm_datatype STATIC ppm_datatype.c)
+    target_link_libraries(ppm_datatype PRIVATE Giraffa::objects)
+    target_compile_definitions(ppm_datatype PRIVATE giraffa_datatype_query=giraffa_datatype_ppm)
     return()
 endif()
 add_library(ppm_datatype MODULE ppm_datatype.c)
