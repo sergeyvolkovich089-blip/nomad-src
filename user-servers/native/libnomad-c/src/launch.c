@@ -42,21 +42,71 @@ static void blob_put(struct blob *b, const char *text) {
     }
 }
 
+static bool is_file(struct nm_fs *fs, const char *path) {
+    uint64_t file;
+    if (nm_fs_open(fs, nullptr, path, strlen(path), &file) != NM_FS_OK)
+        return false;
+    nm_fs_close(fs, file);
+    return true;
+}
+
+bool nm_script(struct nm_fs *fs, const char *path, struct nm_script *script) {
+    uint64_t file;
+    size_t n = 0;
+    if (nm_fs_open(fs, nullptr, path, strlen(path), &file) != NM_FS_OK)
+        return false;
+    const bool read = nm_fs_read_page(fs, file, 0, &n) == NM_FS_OK;
+    nm_fs_close(fs, file);
+    if (!read || n < 3 || fs->page[0] != '#' || fs->page[1] != '!')
+        return false;
+    const char *text = (const char *)fs->page + 2;
+    const char *end = memchr(text, '\n', n - 2);
+    if (!end || (size_t)(end - text) >= sizeof script->line)
+        return false;
+    memcpy(script->line, text, (size_t)(end - text));
+    script->line[end - text] = '\0';
+    char *name = script->line + strspn(script->line, " \t"), *rest = name + strcspn(name, " \t\r");
+    if (*rest)
+        *rest++ = '\0';
+    rest += strspn(rest, " \t\r");
+    for (size_t k = strlen(rest); k && strchr(" \t\r", rest[k - 1]);)
+        rest[--k] = '\0';
+    script->argument = *rest ? rest : nullptr;
+    static const char posix[] = "/system/posix/bin/";
+    const char *base = strncmp(name, "/bin/", 5) == 0       ? name + 5
+                       : strncmp(name, "/usr/bin/", 9) == 0 ? name + 9
+                                                            : nullptr;
+    if (*name != '/' || strlen(name) + sizeof posix > sizeof script->interpreter)
+        return false;
+    script->interpreter[0] = '\0';
+    if (base && !is_file(fs, name)) {
+        strcpy(script->interpreter, posix);
+        name = (char *)base;
+    }
+    strcat(script->interpreter, name);
+    return true;
+}
+
 int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const struct nm_launch_request *what) {
     uint64_t image, sidecar, out[2], sender = what->sender;
     uint64_t seat = what->op == NM_PM_OP_LAUNCH_DESKTOP ? what->seat : NM_VOID_CAP;
     int64_t result = -7; /* PM_E_RESOURCES */
     int64_t session = -1, purse = -1;
-    if (nm_fs_open(fs, nullptr, what->image, strlen(what->image), &image) != NM_FS_OK) {
+    struct nm_script script;
+    const char *const *argv = what->argv, *path = what->image;
+    const bool scripted = nm_script(fs, path, &script);
+    if (scripted)
+        path = script.interpreter;
+    if (nm_fs_open(fs, nullptr, path, strlen(path), &image) != NM_FS_OK) {
         result = -3; /* PM_E_BAD_HANDLE */
         goto spend;
     }
     /* The manifest is the image's fork; a boot pack has it beside. */
     char beside[256];
-    size_t n = strlen(what->image);
+    size_t n = strlen(path);
     sidecar = image;
     if (n + sizeof ".mf" <= sizeof beside) {
-        memcpy(beside, what->image, n);
+        memcpy(beside, path, n);
         memcpy(beside + n, ".mf", sizeof ".mf");
         if (nm_fs_open(fs, nullptr, beside, n + 3, &sidecar) != NM_FS_OK)
             sidecar = image;
@@ -72,7 +122,14 @@ int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const st
             goto close;
     }
     struct blob b = {.pm = pm};
-    for (const char *const *a = what->argv; *a; a++)
+    if (scripted) {
+        blob_put(&b, path);
+        if (script.argument)
+            blob_put(&b, script.argument);
+        blob_put(&b, what->image);
+        argv += *argv != nullptr;
+    }
+    for (const char *const *a = argv; *a; a++)
         blob_put(&b, *a);
     blob_put(&b, "");
     for (const char *const *e = what->envp; *e; e++)

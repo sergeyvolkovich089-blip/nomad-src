@@ -17,6 +17,7 @@
 #include <nomad.h>
 #include <nomad/fsc.h>
 #include <nomad/fsfile.h>
+#include <nomad/launch.h>
 #include <nomad/nm.h>
 #include <nomad/pad.h>
 #include <nomad/padconsole.h>
@@ -516,10 +517,13 @@ static int job_command(void *ctx, int verb, const char *arg) {
 }
 
 /* Why a program did not start: -1 for "not found", else 126. */
-static int not_started(const char *name, int64_t error) {
+static int not_started(const char *name, const char *path, int64_t error) {
     switch (-error) {
     case PM_E_BAD_HANDLE:
-        return -1;
+        if (!is_file(nullptr, path))
+            return -1;
+        pad_text(&S.out, PAD_ERROR, "nsh: %s: not started, it has no manifest (%s.mf, see nomad-bundle)", name, name);
+        break;
     case PM_E_NO_AUTHORITY:
     case PM_E_NO_SERVICE:
         pad_text(&S.out, PAD_ERROR, "nsh: %s: denied, the account does not hold a service it needs", name);
@@ -538,11 +542,14 @@ static int not_started(const char *name, int64_t error) {
 
 /* The ported fullscreen programs use a terminal; "!name" asks for one.
  * (Until manifests say which console a program wants.) */
-static bool wants_terminal(const char *path) {
+static bool wants_terminal(const char *path, int argc) {
     static const char *const terminal[] = {
         "/games/nethack/nethack", "/apps/jove/jove", "/apps/lynx/lynx", "/system/binaries/visuedit",
-        "/system/binaries/policyedit", "/system/binaries/vistaskmgr",
+        "/system/binaries/policyedit", "/system/binaries/vistaskmgr", "/system/posix/bin/vi", "/system/posix/bin/less",
     };
+    /* A shell with nothing to run asks for commands. */
+    if (argc == 1 && (!strcmp(path, "/system/posix/bin/sh") || !strcmp(path, "/system/posix/bin/ash")))
+        return true;
     for (size_t i = 0; i < sizeof terminal / sizeof *terminal; i++)
         if (!strcmp(path, terminal[i]))
             return true;
@@ -553,13 +560,15 @@ static bool wants_terminal(const char *path) {
  * '!') and whether it wants a terminal. -1: not found. */
 struct stage {
     char path[NSH_PATH_MAX];
-    char *argv[NSH_MAX_ARGS + 1];
+    char script[NSH_PATH_MAX]; /* what `interpreter` reads, if anything */
+    struct nm_script interpreter;
+    char *argv[NSH_MAX_ARGS + 3];
     char *typed;
     bool terminal;
 };
 
 static int resolve_stage(struct nsh *sh, const struct nsh_cmd *cmd, struct stage *st) {
-    memcpy(st->argv, cmd->argv, sizeof st->argv);
+    memcpy(st->argv, cmd->argv, sizeof cmd->argv);
     const char *name = st->argv[0];
     st->terminal = name[0] == '!';
     if (st->terminal)
@@ -571,8 +580,18 @@ static int resolve_stage(struct nsh *sh, const struct nsh_cmd *cmd, struct stage
         return -1;
     if (nsh_resolve(sh, name, st->path, sizeof st->path) != 0 || !is_file(nullptr, st->path))
         return -1;
-    st->terminal = st->terminal || wants_terminal(st->path);
+    st->terminal = st->terminal || wants_terminal(st->path, cmd->argc);
     st->argv[0] = st->typed;
+    if (nm_script(&S.fs, st->path, &st->interpreter)) {
+        int extra = st->interpreter.argument ? 2 : 1;
+        memmove(st->argv + 1 + extra, st->argv + 1, (size_t)cmd->argc * sizeof *st->argv);
+        strcpy(st->script, st->path);
+        strcpy(st->path, st->interpreter.interpreter);
+        st->argv[0] = st->path;
+        if (st->interpreter.argument)
+            st->argv[1] = (char *)st->interpreter.argument;
+        st->argv[extra] = st->script;
+    }
     return 0;
 }
 
@@ -604,7 +623,7 @@ static int64_t start_stage(struct stage *st, uint64_t in, uint64_t out, int64_t 
     int64_t pid = launch(st->path, blob, blob_len, st->terminal, (uint64_t)sender, group, passes);
     if (pid < 0) {
         pad_console_child_end(&S.out, *session, 0);
-        *why = not_started(st->typed, pid);
+        *why = not_started(st->typed, st->path, pid);
         return -1;
     }
     return pid;
@@ -790,7 +809,7 @@ int main(int argc, char **argv, char **envp) {
         pad_text(&S.out, PAD_ERROR, "nsh: no file session");
     if (argc > 1 && !strcmp(argv[1], "-l")) {
         login_scripts();
-        pad_text(&S.out, PAD_STRONG, "welcome, %s. Try help, ld, path, env, tasks, load or nethack.", S.user);
+        pad_text(&S.out, PAD_STRONG, "welcome, %s. Try help, ld, path, env, tasks or load.", S.user);
     }
 
     static char line[NM_PAD_ANSWER_MAX + 1];

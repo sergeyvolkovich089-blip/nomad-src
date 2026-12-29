@@ -214,6 +214,29 @@ fn open(path: &str) -> Result<Handle, Error> {
     Ok(h)
 }
 
+/// The first line of a script, `#!INTERPRETER [ARGUMENT]`.
+fn script_line(head: &[u8]) -> Option<(&str, Option<&str>)> {
+    let line = head.strip_prefix(b"#!")?;
+    let line = core::str::from_utf8(&line[..line.iter().position(|&b| b == b'\n')?]).ok()?.trim();
+    let (interpreter, argument) = line.split_once([' ', '\t']).map_or((line, ""), |(name, rest)| (name, rest.trim()));
+    interpreter.starts_with('/').then_some((interpreter, (!argument.is_empty()).then_some(argument)))
+}
+
+/// What to start instead of a script: its interpreter and the words that go
+/// before the script's own arguments. /bin and /usr/bin are /system/posix/bin
+/// (libnomad-c's nm_script, libposix's exec.c).
+fn interpreter(image: &str) -> Option<(heap::string::String, heap::vec::Vec<heap::string::String>)> {
+    use heap::string::{String, ToString};
+    let mut head = [0; 256];
+    let file = open(image).ok()?;
+    let n = fs::with(|c| c.read(file.0, 0, &mut head)).ok()?;
+    let (name, argument) = script_line(&head[..n])?;
+    let posix = name.strip_prefix("/usr/bin/").or(name.strip_prefix("/bin/")).filter(|_| open(name).is_err());
+    let path = posix.map_or(name.to_string(), |base| ["/system/posix/bin/", base].concat());
+    let words: [Option<String>; 3] = [Some(path.clone()), argument.map(String::from), Some(image.to_string())];
+    Some((path, words.into_iter().flatten().collect()))
+}
+
 /// Spawn using absolute paths and a native birth context. Resolve all
 /// file handles before touching the launch conveyor. Manifest fork wins;
 /// the caller may supply the sidecar used by ConstFS deployments.
@@ -221,6 +244,14 @@ pub fn spawn(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], 
     spawn_with_stdio(image, sidecar, args, env, cwd, [Stdio::Default; 3])
 }
 pub fn spawn_with_stdio(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], cwd: &str, streams: [Stdio; 3]) -> Result<u32, Error> {
+    if let Some((path, words)) = interpreter(image) {
+        let mut all: heap::vec::Vec<&[u8]> = words.iter().map(|w| w.as_bytes()).collect();
+        all.extend(args.iter().skip(1));
+        return spawn_program(&path, None, &all, env, cwd, streams);
+    }
+    spawn_program(image, sidecar, args, env, cwd, streams)
+}
+fn spawn_program(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8]], cwd: &str, streams: [Stdio; 3]) -> Result<u32, Error> {
     let streams = crate::stdio::lend(streams);
     // Too large for the stack of a small thread.
     let mut blob = heap::vec![0; BIRTH_MAX];

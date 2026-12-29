@@ -35,6 +35,16 @@ struct nm_launch_request {
  * either way. */
 int64_t nm_launch(struct nm_pm *pm, struct nm_fs *fs, uint64_t fs_door, const struct nm_launch_request *what);
 
+/* A script: a text file whose first line is `#!INTERPRETER [ARGUMENT]`. The
+ * interpreter is the program to start, with ARGUMENT, the script's path and
+ * the script's own arguments. nm_launch does so by itself. */
+struct nm_script {
+    char line[256];
+    char interpreter[256]; /* its path; /bin and /usr/bin are /system/posix/bin */
+    const char *argument;  /* or a null pointer */
+};
+bool nm_script(struct nm_fs *fs, const char *path, struct nm_script *script);
+
 /* The services this program has itself, bits as in `withheld`. srv-exec
  * refuses a program whose manifest asks for more than its launcher has; with
  * `withheld = ~nm_services_held()` it starts, without them. */

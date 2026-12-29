@@ -317,6 +317,7 @@ parts = [{ flavor = "utility", sources = [
     "native/nsh/src/main.c",
     "native/libnomad-c/src/nm.c",
     "native/libnomad-c/src/fsc.c",
+    "native/libnomad-c/src/launch.c",
     "native/libpad/src/pad.c",
     "native/libpad/src/wire.c",
     "native/libpad/src/console.c",
