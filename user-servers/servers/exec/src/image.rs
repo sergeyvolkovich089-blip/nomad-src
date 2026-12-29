@@ -39,14 +39,23 @@ const SHARE_MIN_PAGES: usize = 512;
 /// runs out of scratch pages.
 const HEADROOM_PAGES: usize = 1024;
 
-/// The most pages a program may be given: `memory` is its manifest's word
-/// (MiB, 0 — none). A desktop's share serves its programs too.
+/// The most pages a program and all it starts may hold: `memory` is its
+/// manifest's word (MiB, 0 — none). A desktop's ceiling is its launcher's.
 pub fn most_pages(memory: u32, desktop: bool) -> usize {
     if desktop { usize::MAX } else { SHARE_PAGES.max((memory as usize) << 8) }
 }
 
-/// A program's share of the `left` pages of its launcher: up to `most`, and
-/// never more than half. `None`: the launcher is too poor to split.
+/// What a program leaves its launcher of the `left` pages there are, however
+/// much it and those under it want: a 64th, 4 to 64 MiB. Each launch down the
+/// line adds its own, so the shell outlives the compiler that took the rest.
+/// `None`: the launcher is too poor to have others under it.
+pub fn keep(left: usize) -> Option<usize> {
+    (left >= HEADROOM_PAGES + SHARE_MIN_PAGES).then(|| (left / 64).clamp(HEADROOM_PAGES, 16 * HEADROOM_PAGES))
+}
+
+/// A desktop's program gets pages of its own of the `left`: up to `most`, and
+/// never more than half. One window's compiler does not starve the others.
+/// `None`: the launcher is too poor to split.
 pub fn share(left: usize, most: usize) -> Option<usize> {
     let spare = left.saturating_sub(HEADROOM_PAGES);
     (spare >= SHARE_MIN_PAGES).then(|| (spare / 2).min(most).max(SHARE_MIN_PAGES))
@@ -86,6 +95,14 @@ mod tests {
         assert_eq!(left(0, &[]), []);
         assert_eq!(left(10, &[6..8, 1..3]), [(0, 1), (3, 6), (8, 10)]);
         assert_eq!(left(10, &[0..4, 4..10]), []);
+    }
+
+    #[test]
+    fn a_launcher_keeps_enough_to_go_on() {
+        assert_eq!(keep(HEADROOM_PAGES + SHARE_MIN_PAGES - 1), None);
+        assert_eq!(keep(HEADROOM_PAGES + SHARE_MIN_PAGES), Some(HEADROOM_PAGES));
+        assert_eq!(keep(1 << 19), Some(1 << 13), "of 2 GiB, 32 MiB");
+        assert_eq!(keep(usize::MAX), Some(16 * HEADROOM_PAGES));
     }
 
     #[test]

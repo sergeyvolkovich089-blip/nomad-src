@@ -326,12 +326,17 @@ pub trait LaunchSeam {
     fn fs_end_session(&mut self, fs_cap: u64) {
         let _ = fs_cap;
     }
-    /// Carves a memory sub-pool of at most `most` pages for one app from
-    /// `parent_pool` (`POOL_SPLIT`, [`crate::image::share`]). `None` falls
-    /// back to direct delegation.
-    fn pool_split(&mut self, parent_pool: u64, most: usize) -> Option<u64> {
-        let _ = (parent_pool, most);
+    /// A memory sub-pool of at most `most` pages for one app under
+    /// `parent_pool` (`POOL_SPLIT`): a ceiling ([`crate::image::keep`]), or
+    /// with `own` pages taken from it at once ([`crate::image::share`]).
+    /// `None` falls back to direct delegation.
+    fn pool_split(&mut self, parent_pool: u64, most: usize, own: bool) -> Option<u64> {
+        let _ = (parent_pool, most, own);
         None
+    }
+    /// Holds the program in `proc` itself to `most` pages, whatever its pool has.
+    fn memory_limit(&mut self, proc: u64, most: usize) {
+        let _ = (proc, most);
     }
     /// Reserve the lazy portion of the stack against the child's runtime pool.
     fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64>;
@@ -506,7 +511,7 @@ pub(crate) fn fork<S: LaunchSeam>(
     desk_door: u64,
 ) -> Result<App, (u64, u64)> {
     let resource = |detail| (permabi::PM_E_RESOURCES, detail);
-    let pool = seam.pool_split(parent.app_pool, crate::image::SHARE_PAGES).filter(|pool| *pool != 0).ok_or(resource(0))?;
+    let pool = seam.pool_split(parent.app_pool, usize::MAX, false).filter(|pool| *pool != 0).ok_or(resource(0))?;
     let proc = match seam.fork_space(parent.proc_cap, pool, linked) {
         Ok(proc) => proc,
         Err(error) => {
@@ -602,6 +607,10 @@ pub struct Limits {
     /// A respawn (`execve`): the old session's advisory locks move to the
     /// new one (POSIX keeps them across exec).
     pub move_locks: bool,
+    /// A respawn from the caller's own pool: the image goes on with it.
+    pub keep_pool: bool,
+    /// The caller is a desktop: the child gets pages of its own.
+    pub own_pages: bool,
     /// v18: the only directories the child sees, as (handle in the FS
     /// session the launch takes, to read only); none: all it shows.
     pub scopes: [(u64, bool); permabi::PM_SCOPES_MAX],
@@ -640,6 +649,7 @@ impl Limits {
         ceiling: u64::MAX, withhold: 0, fd_grants: [None; FD_GRANTS_MAX],
         files: [0; permabi::PM_FILE_PASSES_MAX], nfiles: 0,
         socks: [0; permabi::PM_SOCK_PASSES_MAX], nsocks: 0, keep_socks: false, move_locks: false,
+        keep_pool: false, own_pages: false,
         scopes: [(0, false); permabi::PM_SCOPES_MAX], nscopes: 0,
         desk_door: 0,
     };
@@ -801,7 +811,13 @@ fn launch_with<S: LaunchSeam>(
     //    any cloned FS session, pool, and owned service channel.
     let mut app_fs_session: u64 = 0;
     let most = crate::image::most_pages(manifest.memory, desktop);
-    let app_pool = seam.pool_split(req.caps[1], most).unwrap_or(0);
+    // What a failure gives back; a respawn's pool is still the old image's.
+    let app_pool = if limits.keep_pool {
+        seam.memory_limit(app_proc, most);
+        0
+    } else {
+        seam.pool_split(req.caps[1], most, limits.own_pages).unwrap_or(0)
+    };
     let pool_src = if app_pool != 0 { app_pool } else { req.caps[1] };
     if let Err(e) = seam.reserve_stack(app_proc, pool_src, stack_top) {
         rollback_launch(seam, app_proc, app_fs_session, app_pool, 0);
@@ -1064,7 +1080,7 @@ fn launch_with<S: LaunchSeam>(
             exit: None,
             name: crate::registry::app_name(blob),
             fs_session: app_fs_session,
-            app_pool,
+            app_pool: if limits.keep_pool { req.caps[1] } else { app_pool },
             desk_door: *desk_door,
             desktop: if desktop { pid } else { 0 },
             ..Default::default()

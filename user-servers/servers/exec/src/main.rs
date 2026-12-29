@@ -1392,7 +1392,7 @@ impl LaunchSeam for RealSeam {
         let _ = self.cap_drop(fs_cap);
     }
 
-    fn pool_split(&mut self, parent_pool: u64, most: usize) -> Option<u64> {
+    fn pool_split(&mut self, parent_pool: u64, most: usize, own: bool) -> Option<u64> {
         if parent_pool == 0 || parent_pool == VOID_CAP {
             return None;
         }
@@ -1402,10 +1402,22 @@ impl LaunchSeam for RealSeam {
             SysResult::Ok(p) => p,
             SysResult::Err(_) => return None,
         };
+        if !own
+            && let Some(keep) = srv_exec::image::keep(left)
+            && let SysResult::Ok(h) = nomad::mem::pool_ceiling(handle, kind, most, keep)
+        {
+            return Some(nomad::caps::Cap::owned(h).word());
+        }
         let quota = srv_exec::image::share(left, most)?;
         match nomad::mem::pool_split(handle, kind, quota, usize::MAX) {
             SysResult::Ok(h) => Some(nomad::caps::Cap::owned(h).word()),
             SysResult::Err(_) => None,
+        }
+    }
+
+    fn memory_limit(&mut self, proc: u64, most: usize) {
+        if let Some(group) = tasks::group_of(proc) {
+            let _ = nomad::task_group::task_group_limit(group, CapKind::Owned, nomad::abi::TG_QUOTA_MEM, most as u64);
         }
     }
 

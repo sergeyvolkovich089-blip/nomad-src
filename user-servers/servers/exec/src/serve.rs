@@ -995,7 +995,9 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                     }
                     req.caps[0] = p.fs_session;
                     req.caps[1] = p.app_pool;
+                    limits.keep_pool = displace.is_some();
                 }
+                limits.own_pages = p.desktop == p.pid;
                 limits.ceiling = p.granted_mask;
                 limits.desk_door = state.registry.desk_door(&p);
             }
@@ -1130,15 +1132,15 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                             proc_cap: old.proc_cap,
                             service: old.service,
                             fs_session: old.fs_session,
-                            app_pool: old.app_pool,
+                            app_pool: if limits.keep_pool { 0 } else { old.app_pool },
                         };
                         if !state.registry.retire(gone) {
                             let _ = seam.cap_drop(old.service);
                             if old.fs_session != 0 {
                                 seam.fs_end_session(old.fs_session);
                             }
-                            if old.app_pool != 0 {
-                                seam.pool_drop(old.app_pool);
+                            if gone.app_pool != 0 {
+                                seam.pool_drop(gone.app_pool);
                             }
                         }
                         Reply::launched(
@@ -1724,6 +1726,10 @@ mod tests {
         /// v17: the last split was a desktop's; the senders of a desktop's
         /// door (door, brand) and the login screen's doors granted.
         split_most: usize,
+        split_own: bool,
+        /// The pools dropped, and the programs held to less than theirs.
+        pool_drops: Vec<u64>,
+        memory_limits: Vec<(u64, usize)>,
         desk_senders: Vec<(u64, u64)>,
         desk_services: Vec<u64>,
     }
@@ -1768,6 +1774,9 @@ mod tests {
                 split_from: Vec::new(),
                 consoles: Vec::new(),
                 split_most: 0,
+                split_own: false,
+                pool_drops: Vec::new(),
+                memory_limits: Vec::new(),
                 desk_senders: Vec::new(),
                 desk_services: Vec::new(),
             }
@@ -1807,10 +1816,17 @@ mod tests {
             self.desk_services.push(sender);
             Ok(())
         }
-        fn pool_split(&mut self, parent_pool: u64, most: usize) -> Option<u64> {
+        fn pool_split(&mut self, parent_pool: u64, most: usize, own: bool) -> Option<u64> {
             self.split_from.push(parent_pool);
             self.split_most = most;
+            self.split_own = own;
             self.app_pool
+        }
+        fn pool_drop(&mut self, pool: u64) {
+            self.pool_drops.push(pool);
+        }
+        fn memory_limit(&mut self, proc: u64, most: usize) {
+            self.memory_limits.push((proc, most));
         }
         fn reserve_stack(&mut self, proc: u64, pool: u64, stack_top: u64) -> Result<(), u64> {
             if self.fail_step == Some("reserve") {
@@ -2281,6 +2297,7 @@ mod tests {
             let c = serve(&mut perm, &mut seam, Request { caps: void, ..launch_req() }, by);
             assert_eq!(c.status, PM_OK);
             assert_eq!(seam.split_most, crate::image::SHARE_PAGES);
+            assert_eq!(seam.split_own, by == desktop.pid, "a window has pages of its own, what it starts does not");
             assert_eq!(seam.desk_senders, [(desktop.desk_door, permabi::wayland_app_brand(c.word0))]);
             by = c.word0;
         }
@@ -3116,6 +3133,45 @@ mod tests {
         };
         let reply = serve(&mut perm, &mut seam, wait, 0xAA);
         assert_eq!(reply, Reply::waited(4, 1, (1 << 60) | 5));
+    }
+
+    /// An `execve` changes the image, not what the program may hold: the pool
+    /// stays, whether the new image runs or not.
+    #[test]
+    fn a_respawn_goes_on_with_its_pool() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let seam_for = |pool: Option<u64>| {
+            let mut seam = FakeSeam::new();
+            seam.files.push((9, signed_sidecar(b"<app name=\"c\"><grant service=\"fs\"/></app>", b"image bytes")));
+            seam.images.push((7, image_digest(b"image bytes")));
+            seam.fs_clone = Some(0x800);
+            seam.app_pool = pool;
+            seam
+        };
+        let pid = serve(&mut perm, &mut seam_for(Some(0x900)), launch_req(), 0xAA).word0;
+        let void = [permabi::VOID_CAP; 4];
+        let arm = Request { opcode: PM_OP_RESPAWN, tag: 3, arg: pid, arg2: 0, caps: void };
+        let again = Request { caps: void, ..launch_req() };
+
+        let mut refused = seam_for(Some(0x910));
+        refused.fail_step = Some("reserve");
+        assert_eq!(serve(&mut perm, &mut refused, arm, pid).status, PM_OK);
+        assert_ne!(serve(&mut perm, &mut refused, again, pid).status, PM_OK);
+        assert!(refused.split_from.is_empty() && refused.pool_drops.is_empty());
+        assert_eq!(perm.registry.by_pid(pid).unwrap().app_pool, 0x900);
+
+        let mut seam = seam_for(Some(0x910));
+        assert_eq!(serve(&mut perm, &mut seam, arm, pid).status, PM_OK);
+        assert_eq!(serve(&mut perm, &mut seam, again, pid).word0, pid);
+        let row = perm.registry.by_pid(pid).unwrap();
+        assert_eq!(row.app_pool, 0x900);
+        assert!(seam.split_from.is_empty() && seam.pool_drops.is_empty());
+        assert_eq!(seam.memory_limits, [(row.proc_cap, crate::image::SHARE_PAGES)]);
+        assert_eq!(seam.stack_reserves[0].1, 0x900);
+        assert_eq!(perm.registry.pop_retired(pid).unwrap().app_pool, 0, "the old image leaves the pool alone");
     }
 
     /// v13: an execve'd net app keeps the sockets it passed (KEEP each,
