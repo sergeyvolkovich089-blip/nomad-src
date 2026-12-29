@@ -336,6 +336,7 @@ static void test_places(void) {
     CHECK(nm_install_places(disk_rows, disk_count, 1000 * GB, p, NM_INSTALL_PLACES) == 0);
     CHECK(strcmp(nm_install_content(&disk_rows[2]), "Windows (NTFS)") == 0);
     CHECK(strcmp(nm_install_content(&disk_rows[1]), "loaders (EFI)") == 0);
+    CHECK(strcmp(nm_install_content(&disk_rows[4]), "Nomad, loader") == 0);
     CHECK(strcmp(nm_install_content(&disk_rows[5]), "Nomad") == 0);
     char size[16];
     static const struct {

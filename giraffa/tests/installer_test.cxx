@@ -230,6 +230,7 @@ void failures() {
     CHECK(w.click("again") == Kind::Look && w.settle());
     if (where == "disk") continue;
     w.choose(NM_PLACE_NOMAD);
+    CHECK(w.shows("Nomad, loader") && w.shows("Loaders (EFI)"));
     CHECK(w.click("agree") == Kind::Redraw && w.click("install") == Kind::Install && w.settle() && w.state().phase == Phase::Done);
   }
   DemoSystem demo;

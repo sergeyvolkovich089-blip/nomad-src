@@ -98,6 +98,8 @@ const char *nm_install_content(const struct nm_fs_disk_row *row) {
         return "Windows recovery";
     if (is(row, type_nomad))
         return "Nomad";
+    if (our_boot(row)) /* not the one other systems start from */
+        return "Nomad, loader";
     switch (row->content) {
     case NM_FS_FORMAT_HLFS: return "Nomad (HLFS)";
     case NM_FS_FORMAT_FAT: return is(row, type_efi) ? "loaders (EFI)" : "FAT";
