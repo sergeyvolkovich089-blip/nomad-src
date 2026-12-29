@@ -435,9 +435,20 @@ pub struct Native {
     pub children: fn() -> Option<u64>,
     /// Waits until what the children wrote is shown.
     pub drain: fn(),
-    /// Runs the launch of `execve`, which gets the window's door for the
-    /// next image, and answers whether it succeeded.
-    pub hand_over: fn(&mut dyn FnMut(Option<nomad::cap::CapHandle>) -> bool),
+    /// Runs the launch of `execve`, which gets for the next image the
+    /// window's door or the pipe this program's words go to, and answers
+    /// whether it succeeded.
+    pub hand_over: fn(&mut dyn FnMut(Option<nomad::cap::CapHandle>, Option<u64>) -> bool),
+    /// Before a fork: leaves the program one thread.
+    pub before_fork: fn(),
+    /// After it, in the parent, or if there was no fork.
+    pub after_fork: fn(),
+    /// First thing in the child: the pipe of the parent's that shows its
+    /// words, whose reading end it does not need.
+    ///
+    /// # Safety
+    /// The child has one thread and its own tranche in the parent's place.
+    pub forked: unsafe fn() -> Option<u64>,
     /// Reads what the user types in the window; `None` — not yet. Without
     /// a window that is the end.
     pub read: fn(&mut [u8]) -> Option<usize>,

@@ -508,6 +508,8 @@ pub(crate) fn fork<S: LaunchSeam>(
     tls: u64,
     linked: bool,
     grants: &[FdGrant],
+    // The sender of the terminal the child shares, or void.
+    terminal: u64,
     desk_door: u64,
 ) -> Result<App, (u64, u64)> {
     let resource = |detail| (permabi::PM_E_RESOURCES, detail);
@@ -548,6 +550,10 @@ pub(crate) fn fork<S: LaunchSeam>(
         seam.manager_grant(proc, auth.service_ep, pid).map_err(resource)?;
         for grant in grants {
             seam.fd_cap_grant(proc, grant).map_err(resource)?;
+        }
+        if terminal != VOID_CAP {
+            seam.console_grant(proc, terminal, nomad::tranche::ROLE_TERMINAL)
+                .map_err(|detail| (permabi::PM_E_NO_AUTHORITY, detail))?;
         }
         seam.fork_start(proc, entry, frame, tls, auth.death_ep, pid).map_err(resource)?;
         Ok(App {

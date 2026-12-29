@@ -44,6 +44,13 @@ fn with_table<T>(f: impl FnOnce(&mut [Option<Waiting>]) -> T) -> T {
     result
 }
 
+/// # Safety
+/// In the child of a fork, whose only thread waits for nothing.
+pub(crate) unsafe fn reset_after_fork() {
+    unsafe { *TABLE.entries.get() = [None; 64] };
+    TABLE.locked.store(false, Ordering::Release);
+}
+
 pub fn futex_wait(futex: &Futex, expected: u32, timeout: Option<Duration>) -> bool {
     let address = futex.as_ptr().addr();
     let Some(deadline) = deadline(timeout) else {

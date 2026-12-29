@@ -794,7 +794,7 @@ pub fn serve<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
     let reply = serve_one(state, seam, req, brand);
     // What a launch conveyed was the source of the child's own caps: the
     // manager keeps none of it, launched or refused.
-    if permabi::launch_opcode(req.opcode) {
+    if permabi::launch_opcode(req.opcode) || req.opcode == permabi::PM_OP_FORK {
         for cap in req.caps {
             if cap != VOID_CAP {
                 let _ = seam.cap_drop(cap);
@@ -882,7 +882,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
         permabi::PM_OP_FORK => {
             let (blob, displace, withhold, attrs) = state.pending.consume(brand);
             if blob.len() != 16 || displace.is_some() || withhold != 0 || attrs != LaunchAttrs::NONE
-                || req.caps.iter().any(|cap| *cap != VOID_CAP)
+                || req.caps[1..].iter().any(|cap| *cap != VOID_CAP)
             {
                 return Reply::err(req.tag, PM_E_ARGS);
             }
@@ -912,7 +912,7 @@ fn serve_one<S: LaunchSeam>(state: &mut Perm<'_>, seam: &mut S, req: Request, br
                 .flatten().collect();
             let child = match crate::launch::fork(
                 seam, &state.authority, parent, pid, req.arg, req.arg2, tls, flags & 1 != 0, &grants,
-                state.registry.desk_door(&parent),
+                req.caps[0], state.registry.desk_door(&parent),
             ) {
                 Ok(child) => child,
                 Err((code, detail)) => return Reply::err_detail(req.tag, code, detail),
@@ -1814,6 +1814,17 @@ mod tests {
                 return Err(77);
             }
             self.desk_services.push(sender);
+            Ok(())
+        }
+        fn fork_space(&mut self, _source: u64, _pool: u64, _linked: bool) -> Result<u64, (u64, u64)> {
+            Ok(0x40)
+        }
+        fn fork_fs(&mut self, _source: u64) -> Result<u64, u64> {
+            Ok(0x810)
+        }
+        fn fork_start(
+            &mut self, _proc: u64, _entry: u64, _frame: u64, _tls: u64, _death: u64, _pid: u64,
+        ) -> Result<(), u64> {
             Ok(())
         }
         fn pool_split(&mut self, parent_pool: u64, most: usize, own: bool) -> Option<u64> {
@@ -3172,6 +3183,38 @@ mod tests {
         assert_eq!(seam.memory_limits, [(row.proc_cap, crate::image::SHARE_PAGES)]);
         assert_eq!(seam.stack_reserves[0].1, 0x900);
         assert_eq!(perm.registry.pop_retired(pid).unwrap().app_pool, 0, "the old image leaves the pool alone");
+    }
+
+    /// v20: the child of a fork shares the terminal its parent sent along,
+    /// and the manager keeps no door of it.
+    #[test]
+    fn a_fork_shares_the_terminal() {
+        let mut apps = Apps::new();
+        let mut pending = ArgvStore::new();
+        let mut waits = PendingWaits::new();
+        let mut perm = state(&mut apps, &mut pending, &mut waits);
+        let mut seam = FakeSeam::new();
+        seam.files.push((9, signed_sidecar(b"<app name=\"c\"><grant service=\"fs\"/></app>", b"image bytes")));
+        seam.images.push((7, image_digest(b"image bytes")));
+        seam.fs_clone = Some(0x800);
+        seam.app_pool = Some(0x900);
+        let pid = serve(&mut perm, &mut seam, launch_req(), 0xAA).word0;
+        perm.registry.update(pid, |a| a.runtime = permabi::PM_RUNTIME_POSIX);
+        let void = [permabi::VOID_CAP; 4];
+        let mut fork = |seam: &mut FakeSeam, caps| {
+            let blob = Request { opcode: PM_OP_ARGV, tag: 1, arg: 0x7000, arg2: 0, caps: void };
+            assert_eq!(serve(&mut perm, seam, blob, pid).status, PM_OK);
+            seam.drops.clear();
+            serve(&mut perm, seam, Request { opcode: permabi::PM_OP_FORK, tag: 2, arg: 0x5000, arg2: 0x6000, caps }, pid).status
+        };
+        assert_eq!(fork(&mut seam, void), PM_OK);
+        assert!(seam.consoles.is_empty());
+        assert_eq!(fork(&mut seam, [0x77, permabi::VOID_CAP, permabi::VOID_CAP, permabi::VOID_CAP]), PM_OK);
+        assert_eq!(seam.consoles, [(0x77, nomad::tranche::ROLE_TERMINAL)]);
+        assert_eq!(seam.drops, [0x77]);
+        // One terminal and nothing else; what came is dropped all the same.
+        assert_eq!(fork(&mut seam, [0x77, 0x78, permabi::VOID_CAP, permabi::VOID_CAP]), PM_E_ARGS);
+        assert_eq!((seam.consoles.len(), seam.drops.as_slice()), (1, &[0x77, 0x78][..]));
     }
 
     /// v13: an execve'd net app keeps the sockets it passed (KEEP each,

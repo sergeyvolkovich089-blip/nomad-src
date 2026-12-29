@@ -35,6 +35,11 @@ struct Manager {
     broken: bool,
 }
 static MANAGER: Lock<Option<Manager>> = Lock::new(None);
+/// # Safety
+/// In the child of a fork: the session is the parent's, and is not closed.
+pub(crate) unsafe fn reset_after_fork() {
+    unsafe { MANAGER.renew(None) };
+}
 /// `RIGHT_*` that no child gets any more.
 static WITHHELD: AtomicU64 = AtomicU64::new(0);
 

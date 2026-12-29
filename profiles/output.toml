@@ -2,4 +2,4 @@ description = "вывод программ в окне оболочки: кон�
 inherits = "pkg"
 
 commands = ["date", "netcfg", "say-c", "say-cxx", "say-posix", "say-rust", "zig-smoke"]
-ports = ["gnu-hello"]
+ports = ["gnu-hello", "busybox"]

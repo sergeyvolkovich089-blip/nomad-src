@@ -177,7 +177,8 @@
 /// v17: `LAUNCH_DESKTOP`; the `wayland` grant is the door of the desktop
 /// the app runs in. v18 (2026-12-26): the launch attributes `SCOPE_READ`
 /// and `SCOPE_FULL`, a child that sees only the directories named.
-pub const PM_VERSION: u64 = 19;
+/// v20 (2026-12-29): `FORK` conveys a terminal for the child.
+pub const PM_VERSION: u64 = 20;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -348,6 +349,7 @@ pub const PM_OP_PIPE_PASS: u64 = 26;
 /// Snapshot the calling app. The arguments are child bootstrap IP and saved
 /// frame VA. The pending 16-byte blob carries the caller's TLS base and
 /// a flag word (bit 0 includes the startup linker's library/TLS ranges).
+/// `caps[0]` (v20) is the sender of the terminal the child shares, or void.
 pub const PM_OP_FORK: u64 = 27;
 /// Return the caller's living parent, or 1 after reparenting.
 pub const PM_OP_GETPPID: u64 = 28;
@@ -1364,7 +1366,7 @@ mod tests {
         assert_eq!(PM_ARGV_MAX, 64 * 1024);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 19, "a program ended by any of its threads");
+        assert_eq!(PM_VERSION, 20, "a fork with a terminal");
         assert_eq!(PM_OP_LAUNCH_DESKTOP, 40);
         assert_eq!(PM_OP_EXIT, 41);
         let (a, b) = memfd_map_words(0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000);

@@ -3,7 +3,7 @@
 extern crate alloc as heap;
 use self::heap::sync::Arc;
 use crate::{exec, SysResult};
-use core::{sync::atomic::{AtomicU64, Ordering}, time::Duration};
+use core::{sync::atomic::{AtomicBool, AtomicU64, Ordering}, time::Duration};
 use nomad::{cap::{self, CapHandle, CapKind, Rights}, ipc, mem, sleep, time};
 use pipeabi::ring::{Done, Fault, Ring};
 use exec::wire as w;
@@ -11,6 +11,9 @@ use exec::wire as w;
 const BASE: usize = 0x0000_4003_0000_0000;
 const SPAN: usize = 4096 << pipeabi::PIPE_RING_ORDER;
 static SLOTS: AtomicU64 = AtomicU64::new(0);
+
+/// In the child of a fork: no pipe is mapped there.
+pub(crate) fn reset_after_fork() { SLOTS.store(0, Ordering::Release); }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Manager(exec::Error), Transport, Resources, Invalid, Broken }
@@ -112,7 +115,11 @@ impl Pipe {
         Ok(Self::end(map, direction))
     }
 
-    fn transfer(&self, read: bool, mut op: impl FnMut(Ring) -> Result<Done, Fault>) -> Result<usize, Error> {
+    /// `stop`: ends a wait with [`Error::Invalid`] once it is set and
+    /// [`Pipe::nudge`] was called.
+    fn transfer(
+        &self, read: bool, stop: Option<&AtomicBool>, mut op: impl FnMut(Ring) -> Result<Done, Fault>,
+    ) -> Result<usize, Error> {
         if read != self.is_reader() { return Err(Error::Invalid); }
         let m = &self.0.map;
         let to_wait = m.caps.0[if read { 1 } else { 2 }];
@@ -141,6 +148,7 @@ impl Pipe {
             }
             // Clear queued hints so future sends can ring the notification.
             for _ in 0..4 { if !matches!(ipc::ipc_try_recv(to_wait, CapKind::Ref).0, SysResult::Ok(_)) { break; } }
+            if stop.is_some_and(|stop| stop.load(Ordering::SeqCst)) { return Err(Error::Invalid); }
             // The condition was checked after setting wanted on the prior
             // iteration. The timeout covers any lost/shared notification.
             wait.as_ref().unwrap().park();
@@ -148,11 +156,29 @@ impl Pipe {
     }
     pub fn read(&self, out: &mut [u8]) -> Result<usize, Error> {
         if out.is_empty() && self.is_reader() { return Ok(0); }
-        self.transfer(true, |r| r.read(out, exec::id()))
+        self.transfer(true, None, |r| r.read(out, exec::id()))
+    }
+    /// [`Pipe::read`] that `stop` interrupts; what is there is read first.
+    pub(crate) fn read_until(&self, stop: &AtomicBool, out: &mut [u8]) -> Result<usize, Error> {
+        self.transfer(true, Some(stop), |r| r.read(out, exec::id()))
+    }
+    /// Lets who waits for this pipe's bytes look again.
+    pub(crate) fn nudge(&self) {
+        let _ = ipc::ipc_try_send(self.0.map.caps.0[1], CapKind::Ref, pipeabi::PIPE_WAKE_WORD as usize);
+    }
+    /// Writes it all, or answers what nobody reads any more.
+    pub(crate) fn write_all<'a>(&self, mut bytes: &'a [u8]) -> Result<(), &'a [u8]> {
+        while !bytes.is_empty() {
+            match self.transfer(false, None, |r| r.write(bytes, exec::id())) {
+                Ok(n) => bytes = &bytes[n..],
+                Err(_) => return Err(bytes),
+            }
+        }
+        Ok(())
     }
     pub fn write(&self, bytes: &[u8]) -> Result<usize, Error> {
         if bytes.is_empty() && !self.is_reader() { return Ok(0); }
-        match self.transfer(false, |r| r.write(bytes, exec::id())) {
+        match self.transfer(false, None, |r| r.write(bytes, exec::id())) {
             // Whoever showed this program's words is gone.
             Err(Error::Broken) if self.0.map.ring().shown() => {
                 crate::window::write(bytes);

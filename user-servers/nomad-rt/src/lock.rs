@@ -27,6 +27,14 @@ impl<T> Lock<T> {
         }
         Some(self.locked(f))
     }
+    /// Forgets who held it and what was in it.
+    ///
+    /// # Safety
+    /// No other thread uses it: in the child of a fork.
+    pub(crate) unsafe fn renew(&self, data: T) {
+        unsafe { self.data.get().write(data) };
+        self.word.store(0, Ordering::Release);
+    }
     fn locked<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         struct Guard<'a>(&'a AtomicU32);
         impl Drop for Guard<'_> {

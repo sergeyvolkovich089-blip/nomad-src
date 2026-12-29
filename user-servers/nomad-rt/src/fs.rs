@@ -276,6 +276,13 @@ static SESSION: crate::lock::Lock<SessionSlot> = crate::lock::Lock::new(SessionS
     base: RING_VA, session: None,
 });
 
+/// # Safety
+/// In the child of a fork: the session is the parent's, and is not closed.
+pub(crate) unsafe fn reset_after_fork() {
+    let base = SESSION.with_for(core::time::Duration::ZERO, |s| s.base).unwrap_or(RING_VA);
+    unsafe { SESSION.renew(SessionSlot { base, session: None }) };
+}
+
 #[doc(hidden)]
 pub fn set_base(base: usize) {
     SESSION.with(|s| {

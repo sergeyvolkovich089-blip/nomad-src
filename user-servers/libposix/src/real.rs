@@ -2055,6 +2055,15 @@ fn pm_errno(status: u64) -> Result<(), Errno> {
     }
 }
 
+/// The console's door for a child, which may pass it on in turn (MINT).
+fn console_copy(door: CapHandle) -> Option<CapHandle> {
+    let rights = Rights::WRITE.union(Rights::TRANSFER).union(Rights::MINT);
+    match nomad::cap::cap_mint(door, CapKind::Ref, rights, 0) {
+        SysResult::Ok(h) => Some(CapHandle(h)),
+        SysResult::Err(_) => None,
+    }
+}
+
 impl RealTask {
     /// The birth over the tranche's words: the doorbell badge (the
     /// pid), the pm door (None without the process birthright), the fs
@@ -2108,7 +2117,7 @@ impl RealTask {
     /// Send the startup blob, image and sidecar handles, and the purse
     /// to `LAUNCH` and return the new pid.
     fn do_spawn(&mut self, req: &crate::task::SpawnRequest, terminal: Option<(CapHandle, u64)>) -> Result<u64, Errno> {
-        self.do_spawn_inner(req, terminal, None, None)
+        self.do_spawn_inner(req, terminal, None, (None, None))
     }
 
     fn do_spawn_inner(
@@ -2116,11 +2125,12 @@ impl RealTask {
         req: &crate::task::SpawnRequest,
         terminal: Option<(CapHandle, u64)>,
         respawn_pid: Option<u64>,
-        // The shell's window goes to the next image (`execve`) alone.
-        window: Option<CapHandle>,
+        // The shell's window goes to the next image (`execve`) alone, and
+        // so does the pipe of whoever shows this program's words.
+        (window, lent): (Option<CapHandle>, Option<u64>),
     ) -> Result<u64, Errno> {
         // The controlling terminal goes on unless the child starts a
-        // session of its own (it may pass it on in turn: MINT).
+        // session of its own.
         let minted = terminal.is_none();
         let terminal = terminal.or_else(|| {
             let (door, opcode) = match (self.terminal, window) {
@@ -2131,23 +2141,19 @@ impl RealTask {
             if matches!(req.group, crate::task::SpawnGroup::NewSession) {
                 return None;
             }
-            match nomad::cap::cap_mint(
-                door,
-                CapKind::Ref,
-                Rights::WRITE.union(Rights::TRANSFER).union(Rights::MINT),
-                0,
-            ) {
-                SysResult::Ok(h) => Some((CapHandle(h), opcode)),
-                SysResult::Err(_) => None,
-            }
+            Some((console_copy(door)?, opcode))
         });
         // Without a terminal a child has no place for its words: they come
         // back through a pipe, and this program's runtime shows them. Not
-        // after `execve`: the runtime goes with the old image.
+        // after `execve`: the runtime goes with the old image, and only
+        // the pipe it had for itself stays.
         let mut fd_map = req.fd_map.clone();
-        if terminal.is_none() && respawn_pid.is_none() {
+        if terminal.is_none() {
             crate::task::lend_console(&mut fd_map, || {
-                let id = (crate::stdio::native()?.children)()?;
+                let id = match respawn_pid {
+                    None => (crate::stdio::native()?.children)()?,
+                    Some(_) => lent?,
+                };
                 self.pm_word(permabi::PM_OP_PIPE_PASS, id, permabi::PM_PIPE_WRITE).ok().map(|_| id)
             });
         }
@@ -2239,11 +2245,11 @@ impl RealTask {
     /// may exit (the server suppresses the relay's own death word).
     fn do_respawn(&mut self, pid: u64, req: &crate::task::SpawnRequest) -> Result<(), Errno> {
         let Some(native) = crate::stdio::native() else {
-            return self.do_spawn_inner(req, None, Some(pid), None).map(|_| ());
+            return self.do_spawn_inner(req, None, Some(pid), (None, None)).map(|_| ());
         };
         let mut launched = Err(Errno::NoSys);
-        (native.hand_over)(&mut |window| {
-            launched = self.do_spawn_inner(req, None, Some(pid), window).map(|_| ());
+        (native.hand_over)(&mut |window, lent| {
+            launched = self.do_spawn_inner(req, None, Some(pid), (window, lent)).map(|_| ());
             launched.is_ok()
         });
         launched
@@ -2364,11 +2370,15 @@ impl crate::task::TaskPlane for RealTask {
         let linked = u64::from(tranche.first(nomad::tranche::ROLE_STARTUP_LINK).is_some());
         args[8..].copy_from_slice(&linked.to_le_bytes());
         pm.send_blob(&args)?;
+        let mut caps = [CapHandle(VOID_CAP as usize); 4];
+        if let Some(door) = self.terminal {
+            caps[0] = console_copy(door).ok_or(Errno::NoMem)?;
+        }
         let reply = pm.call(
             permabi::PM_OP_FORK,
             c::posix_fork_child as *const () as u64,
             continuation.frame as *const _ as u64,
-            [CapHandle(VOID_CAP as usize); 4],
+            caps,
         )?;
         if reply.status == permabi::PM_E_BAD_OPCODE {
             return Err(Errno::NoSys);
@@ -6382,17 +6392,23 @@ pub mod c {
             set_errno(Errno::Again.code());
             return -1;
         }
-        if st.planes().task.pm.is_none() || !fork_tranche().is_some_and(|t| {
-            t.first(nomad::tranche::ROLE_TERMINAL).is_none()
-                && t.first(nomad::tranche::ROLE_PAD).is_none()
-        }) || !st.planes().sessions.is_empty()
+        // A terminal two processes draw on is one that both share.
+        let own_terminal = st.planes().task.terminal.is_some() && !st.shares_terminal();
+        if st.planes().task.pm.is_none() || own_terminal || !st.planes().sessions.is_empty()
             || st.planes().task.fs_service != st.planes().task.boot_fs
         {
             set_errno(Errno::NoSys.code());
             return -1;
         }
         let continuation = crate::task::ForkContinuation { frame, resume };
-        match answer(st.prepare_fork_descriptors().and_then(|()| st.fork(continuation))) {
+        let native = crate::stdio::native();
+        let forked = st.prepare_fork_descriptors().and_then(|()| {
+            native.inspect(|native| (native.before_fork)());
+            let forked = st.fork(continuation);
+            native.inspect(|native| (native.after_fork)());
+            forked
+        });
+        match answer(forked) {
             Ok(pid) => pid as i64,
             Err(_) => -1,
         }
@@ -6442,6 +6458,8 @@ pub mod c {
             return Err(Errno::Io);
         }
         nomad::window::set_pool(pool);
+        // SAFETY: the child has this thread alone, and its tranche.
+        let shown_by = crate::stdio::native().and_then(|native| unsafe { (native.forked)() });
 
         let mut st = state().map_err(|_| Errno::Io)?;
         let old = st.vfs_mut();
@@ -6457,11 +6475,20 @@ pub mod c {
         if let Some(va) = planes.take_va(fs::FS_DATA_MAX_PAGES as usize * PAGE) {
             let _ = vfs.bind_data(pool, va);
         }
-        let console = if old.dev_armed() {
-            Some(planes.claim_console()?)
-        } else {
-            None
-        };
+        if let Some(id) = shown_by {
+            // The parent reads it, and nobody when the parent is gone.
+            let _ = planes.task.pm_word(permabi::PM_OP_PIPE_CLOSE, id, permabi::PM_PIPE_READ);
+        }
+        let console: Option<alloc::boxed::Box<dyn crate::stdio::Console>> =
+            if let Some(entry) = tranche.first(termabi::TERM_ROLE_TERMINAL) {
+                let terminal = CapHandle(entry.handle as usize);
+                planes.task.terminal = Some(terminal);
+                Some(alloc::boxed::Box::new(crate::terminal::Terminal::open(terminal, aspace, door.badge)?))
+            } else if old.dev_armed() {
+                Some(planes.claim_console()?)
+            } else {
+                None
+            };
         st.reconnect_after_fork(vfs, planes, console);
         pipes::reset_after_fork();
         st.rebind_fork_pipes()?;

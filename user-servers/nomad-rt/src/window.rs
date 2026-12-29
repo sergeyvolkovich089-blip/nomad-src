@@ -1,6 +1,7 @@
 //! Where the program's words go when its launcher named no place for them:
 //! into its window in the shell, or into the system's log if it has none.
 //! Its input comes from there too, a line at a time.
+use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 use core::time::Duration;
 
@@ -8,7 +9,7 @@ pub use nomad::pad::{Window, ring, wire};
 use nomad::cap::CapHandle;
 use nomad::pad::{Line, QUESTION_MAX, ring::Taken};
 
-use crate::{lock::Lock, relay::{AT_THE_END, Relay, Sink}};
+use crate::{lock::Lock, pipe::Pipe, relay::{AT_THE_END, Relay, Sink}};
 
 /// Takes one line, without its newline.
 pub type Client = extern "C" fn(text: *const u8, len: usize);
@@ -19,6 +20,8 @@ enum Place {
     Own(Window),
     /// A C program opened the window with libpad: the session is there.
     Client(Client),
+    /// The child of a fork writes to the pipe of its parent's children.
+    Lent(Pipe),
 }
 
 struct Out {
@@ -47,6 +50,12 @@ impl Out {
         match &self.place {
             Place::Own(window) => self.line.feed(bytes, |line| text(window, line)),
             Place::Client(client) => self.line.feed(bytes, |line| client(line.as_ptr(), line.len())),
+            Place::Lent(pipe) => {
+                if let Err(rest) = pipe.write_all(bytes) {
+                    crate::console_write(rest);
+                    self.place = Place::Log;
+                }
+            }
             Place::Unknown | Place::Log => return false,
         }
         true
@@ -56,7 +65,7 @@ impl Out {
         match &self.place {
             Place::Own(window) => self.line.finish(|line| text(window, line)),
             Place::Client(client) => self.line.finish(|line| client(line.as_ptr(), line.len())),
-            Place::Unknown | Place::Log => {}
+            Place::Lent(_) | Place::Unknown | Place::Log => {}
         }
     }
 }
@@ -81,17 +90,19 @@ pub fn window() -> Option<&'static Window> {
     })
 }
 
-/// Replaces the program (`execve`). `launch` gets the window's door for the
-/// next image and says whether that one runs now; until then nobody prints.
-pub fn hand_over(launch: &mut dyn FnMut(Option<CapHandle>) -> bool) {
+/// Replaces the program (`execve`). `launch` gets for the next image the
+/// window's door or the pipe the words go to, and says whether that image
+/// runs now; until then nobody prints.
+pub fn hand_over(launch: &mut dyn FnMut(Option<CapHandle>, Option<u64>) -> bool) {
     crate::relay::drain();
     OUT.with(|out| {
         out.finish();
-        let door = match out.place() {
-            Place::Own(window) => Some(window.door()),
-            _ => None,
+        let (door, pipe) = match out.place() {
+            Place::Own(window) => (Some(window.door()), None),
+            Place::Lent(pipe) => (None, Some(pipe.id())),
+            _ => (None, None),
         };
-        out.left = launch(door);
+        out.left = launch(door, pipe);
     });
 }
 
@@ -283,6 +294,47 @@ impl Sink for Shown {
 /// The pipe whose writing end a child gets for its words, if this program
 /// shows them.
 pub fn children_pipe() -> Option<u64> {
-    let shown = crate::stdio::hooked() || OUT.with(|out| matches!(out.place(), Place::Own(_) | Place::Client(_)));
-    if shown { CHILDREN.pipe(&Shown) } else { None }
+    let (shown, lent) = OUT.with(|out| match out.place() {
+        Place::Own(_) | Place::Client(_) => (true, None),
+        Place::Lent(pipe) => (false, Some(pipe.id())),
+        _ => (false, None),
+    });
+    if shown || crate::stdio::hooked() { CHILDREN.pipe(&Shown) } else { lent }
+}
+
+// fork, which is libposix's (`Native`). A window has one program, so the
+// child is like any other one this program started, and its input is empty.
+
+/// The pipe the child of the fork under way writes to; 0: the log.
+static LENT: AtomicU64 = AtomicU64::new(0);
+
+/// Before a fork, whatever comes of it: [`after_fork`] follows.
+pub fn before_fork() {
+    LENT.store(children_pipe().unwrap_or(0), Ordering::Release);
+    crate::relay::pause();
+}
+
+/// In the parent, or when there is no child.
+pub fn after_fork() {
+    crate::relay::resume();
+}
+
+/// First thing in the child: nothing here is the parent's any more. The
+/// pipe it writes to now.
+///
+/// # Safety
+/// The child has one thread and its own tranche in the parent's place.
+pub unsafe fn forked() -> Option<u64> {
+    unsafe {
+        crate::futex::reset_after_fork();
+        crate::exec::reset_after_fork();
+        crate::fs::reset_after_fork();
+        crate::pipe::reset_after_fork();
+        crate::relay::reset_after_fork();
+        let id = Some(LENT.load(Ordering::Acquire)).filter(|id| *id != 0);
+        let pipe = id.and_then(|id| Pipe::adopt(id, false, &[]).ok());
+        OUT.renew(Out { place: pipe.map_or(Place::Log, Place::Lent), left: false, line: Line::new() });
+        IN.renew(In { typed: Typed::Nothing, lent: false, line: [0; _], at: 0, len: 0 });
+        id
+    }
 }

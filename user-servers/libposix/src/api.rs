@@ -3096,6 +3096,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn shares_terminal(&mut self) -> bool {
+        self.console.shared_termios().is_some()
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub(crate) fn prepare_fork_descriptors(&mut self) -> Result<(), Errno> {
         if (0..self.table.span()).filter_map(|fd| self.table.slot(fd)).any(|file| {
             file.ops.inherit_word().is_none() && file.ops.pipe_end().is_none()
