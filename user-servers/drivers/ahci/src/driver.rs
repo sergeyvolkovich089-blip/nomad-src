@@ -215,7 +215,7 @@ pub fn run(arg0: usize, read_only: bool) -> ! {
     let controller = Controller::start(registers, area, window.base + window.len - bar)
         .unwrap_or_else(|error| fail(&format!("start: {error:?}")));
     let start = nomad::random::u64().unwrap_or_else(|_| checked(time::time_now(), "clock") as u64);
-    let mut disks = Vec::new();
+    let (mut disks, mut places) = (Vec::new(), Vec::new());
     for (port, found) in controller.disks(read_only) {
         let disk = match found {
             Ok(disk) => disk,
@@ -227,10 +227,12 @@ pub fn run(arg0: usize, read_only: bool) -> ! {
         let info = disk.info();
         let access = if info.media_ro { ", read-only" } else { "" };
         say(&format!("port {port}: {} ({} x {}{access})", disk.model(), info.lba_count, info.block_size));
+        let model = disk.model();
         let volume = Volume::new(disk).unwrap_or_else(|_| fail("an impossible disk"));
         // Never 0, and below the badges the server loop gives connections.
         let badge = (start & (u64::MAX >> 3) | 1 << 60) ^ u64::from(port) << 8;
         disks.push(Served { badge, port, volume });
+        places.push((port, badge, model));
     }
     if disks.is_empty() {
         say("no disks");
@@ -241,7 +243,6 @@ pub fn run(arg0: usize, read_only: bool) -> ! {
         .unwrap_or_else(|_| fail("bind the service door"));
     let lane = Lane { fs_door, door_mint, pool, as_cap, ring_va: FS_RING_VA };
     let mut session = lane.connect().unwrap_or_else(|| fail("connect to SRV.FS"));
-    let places: Vec<_> = disks.iter().map(|disk| (disk.port, disk.badge, disk.model())).collect();
     let resolver = FrameResolverReal::with_window(as_cap, FRAME_WINDOW, FRAME_WINDOW + FRAMES_BYTES);
     let mut handler = Disks { controller, disks, resolver };
     for (port, badge, model) in places {
