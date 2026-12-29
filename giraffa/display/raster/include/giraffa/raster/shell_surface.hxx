@@ -181,13 +181,6 @@ struct ShellDesktopPin {
   bool running = false;
 };
 
-struct ShellFilerSyncWidget {
-  std::string folder_label = "GiraffaDesktop";
-  std::string status_line = "VFS indexed · Ready";
-  std::string last_sync_time = "Just now";
-  std::uint64_t sync_epoch = 1;
-};
-
 struct ShellHitInfo {
   RectF rect;
   std::string id;
@@ -243,10 +236,7 @@ struct ShellModel {
   std::string keyboard_label;
   std::string keyboard_name;
 
-  // Desktop stage widgets (Clock, Filer Sync, Pinned Desktop shortcuts)
-  /// Built-in desktop widgets to paint, in order ("shell.filer-sync").
-  std::vector<std::string> desktop_widgets;
-  ShellFilerSyncWidget filer_sync;
+  // Shortcuts pinned to the desktop
   std::vector<ShellDesktopPin> desktop_pins;
 
   // Global Search & Command Launcher (Ctrl+K)

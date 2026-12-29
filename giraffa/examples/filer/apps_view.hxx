@@ -88,11 +88,6 @@ struct AppsCommand {
   std::string slot;
 };
 
-/// The shell's own widgets (no manifest), listed next to installed widgets
-/// so they can be placed from the same window. Ids match the shell's
-/// built-in providers ("shell.filer-sync").
-[[nodiscard]] std::vector<apps::AppManifest> builtin_widget_manifests();
-
 /// The slots a widget card offers buttons for (rail / desktop, in manifest
 /// order; rail+desktop when the manifest lists none).
 [[nodiscard]] std::vector<std::string> placeable_slots(const apps::AppManifest &app);

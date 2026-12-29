@@ -72,7 +72,6 @@ SessionManager::SessionManager(config::SessionConfig cfg,
   }
   m_StatusText = "Loaded " + m_Theme.tokens.title + " (" +
                  std::to_string(window_theme().titlebar_height) + "px header)";
-  m_FilerSync.last_sync_time = current_hhmm();
 }
 
 const SessionWindowInfo *
@@ -513,7 +512,6 @@ SessionManager::build_shell_model() const {
 
   m->quick = m_Quick;
   m->notifications = m_Notifications;
-  m->desktop_widgets = m_DesktopBuiltins;
   for (const auto &si : m_ShellItems) {
     raster::ShellExternalItem it;
     it.hit_id = "ext-item:" + std::to_string(si.serial);
@@ -523,7 +521,6 @@ SessionManager::build_shell_model() const {
     it.active = si.data.active;
     (si.data.quick_settings ? m->quick_items : m->tray_items).push_back(std::move(it));
   }
-  m->filer_sync = m_FilerSync;
   m->desktop_pins = m_DesktopPins;
   for (auto &dp : m->desktop_pins) {
     dp.running = is_app_running(dp.app_id);
@@ -1007,20 +1004,6 @@ SessionManager::handle_shell_click(std::string_view tid,
                          }),
           m_Notifications.end());
     }
-    return actions;
-  }
-  if (tid == "btn-desktop-filer-sync") {
-    ++m_FilerSync.sync_epoch;
-    m_FilerSync.last_sync_time = current_hhmm();
-    m_FilerSync.status_line = "Synced · Up to date";
-    push_notification("Filer Sync",
-                      "Synchronized " + m_FilerSync.folder_label,
-                      "giraffa-filer");
-    actions.push_back(SessionActionTriggerFilerSync{m_FilerSync.sync_epoch});
-    return actions;
-  }
-  if (tid == "btn-desktop-open-filer") {
-    actions.push_back(SessionActionLaunchApp{"giraffa-filer"});
     return actions;
   }
   if (tid.starts_with("desktop-pin-")) {
@@ -2589,7 +2572,6 @@ SessionManager::compute_search_results() const {
       {"cmd:night-light", "Toggle Night Light", "Warm screen filter"},
       {"cmd:focus", "Toggle Focus Mode", "Mute notification distractions"},
       {"cmd:rail", "Toggle Side Panel", "Quick settings & notifications"},
-      {"cmd:sync", "Filer Sync Now", "Refresh workspace directory"},
       {"cmd:theme", "Next Visual Theme", "Cycle installed theme packs"},
       {"cmd:settings", "Settings", "Theme, windows, keyboard and app settings"},
   };
@@ -2657,8 +2639,6 @@ SessionManager::execute_search_result(const raster::ShellSearchResult &res,
     return handle_shell_click("qs-focus");
   } else if (res.id == "cmd:rail") {
     return handle_shell_click("btn-toggle-rail");
-  } else if (res.id == "cmd:sync") {
-    return handle_shell_click("btn-desktop-filer-sync");
   } else if (res.id == "cmd:theme") {
     return handle_shell_click("btn-cycle-theme");
   }

@@ -37,13 +37,10 @@ struct WidgetDescriptor {
   [[nodiscard]] bool supports(WidgetSlot slot) const noexcept;
 };
 
-/// Built-in widget ids painted by the shell. (The time lives in the top
-/// panel; the "Clock & Date" app is the clock widget.)
-inline constexpr std::string_view kBuiltinFilerSyncWidget = "shell.filer-sync";
-
 class WidgetRegistry {
 public:
-  /// Registry pre-filled with the shell's built-in widgets.
+  /// Registry pre-filled with the shell's built-in widgets: none now. (The
+  /// time lives in the top panel; the "Clock & Date" app is the clock widget.)
   [[nodiscard]] static WidgetRegistry with_builtins();
 
   /// Adds or replaces (by id) a descriptor. Returns false for an empty id.

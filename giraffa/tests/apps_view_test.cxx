@@ -173,16 +173,6 @@ void test_keyboard_and_clicks() {
   CHECK(filer::apps_handle_click(st, r, all, ctx, "widget-9-desktop", 0).kind ==
         AppsCommandKind::None);
 
-  // The shell's built-in widgets are listed too, desktop-only, with a monogram.
-  auto with_builtins = all;
-  for (auto &b : filer::builtin_widget_manifests()) with_builtins.push_back(b);
-  r = filer::build_apps_html(with_builtins, st, ctx);
-  CHECK(r.html.find("Filer sync") != std::string::npos);
-  CHECK(r.html.find("Clock (shell)") == std::string::npos); // the shell has no clock widget
-  CHECK(r.html.find("app://shell.filer-sync/icon") == std::string::npos); // no broken icon
-  CHECK(r.html.find("builtin-icon") != std::string::npos);
-  const auto builtins = filer::builtin_widget_manifests();
-  CHECK(filer::placeable_slots(builtins[0]) == std::vector<std::string>{"desktop"});
   auto small = app("w", "W", "Widgets", true);
   small.slots = {"tray", "desktop", "rail", "desktop"};
   CHECK((filer::placeable_slots(small) == std::vector<std::string>{"desktop", "rail"}));

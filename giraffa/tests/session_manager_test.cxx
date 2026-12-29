@@ -1761,16 +1761,16 @@ void test_apps_window_args_recents_and_shell_uris() {
 }
 
 void test_widget_registry_slots_and_builtins() {
-  // Registry basics. The only built-in widget is Filer sync: the time is in
-  // the top panel and "Clock & Date" is the clock widget.
+  // Registry basics. The shell paints no widget of its own now.
   auto reg = wm::WidgetRegistry::with_builtins();
-  CHECK_W(reg.is_builtin(wm::kBuiltinFilerSyncWidget));
-  CHECK_W(!reg.is_builtin("shell.clock"));
-  CHECK_W(reg.find(wm::kBuiltinFilerSyncWidget)->supports(wm::WidgetSlot::Desktop));
-  CHECK_W(!reg.find(wm::kBuiltinFilerSyncWidget)->supports(wm::WidgetSlot::Rail));
+  CHECK_W(reg.all().empty());
+  CHECK_W(reg.add({"shell.mine", "Mine", wm::WidgetProvider::Builtin, {wm::WidgetSlot::Desktop}}));
+  CHECK_W(reg.is_builtin("shell.mine") && !reg.is_builtin("shell.clock"));
+  CHECK_W(reg.for_slot(wm::WidgetSlot::Desktop).size() == 1 && reg.for_slot(wm::WidgetSlot::Rail).empty());
+  reg.clear_external();
+  CHECK_W(reg.find("shell.mine") != nullptr);
   CHECK_W(wm::parse_widget_slot("quick-settings") == wm::WidgetSlot::QuickSettings);
   CHECK_W(!wm::parse_widget_slot("ceiling"));
-  CHECK_W(reg.for_slot(wm::WidgetSlot::Desktop).size() == 1);
 
   auto sm = make_test_session();
   sm.set_installed_apps({
@@ -1778,7 +1778,6 @@ void test_widget_registry_slots_and_builtins() {
                           {"rail", "desktop"}, "small"},
       wm::SessionAppEntry{"giraffa-widget-tray", "Tray thing", "Widgets", true,
                           {"tray", "bogus"}, "large"},
-      wm::SessionAppEntry{"shell.filer-sync", "Fake", "Widgets", true, {"rail"}, ""},
       wm::SessionAppEntry{"shell.clock", "Old id", "Widgets", true, {"rail"}, ""},
       wm::SessionAppEntry{"giraffa-build", "Build", "Development", false, {}, ""},
   });
@@ -1788,26 +1787,10 @@ void test_widget_registry_slots_and_builtins() {
   CHECK_W(w.find("giraffa-widget-clock")->size == wm::WidgetSize::Small);
   const auto *tray = w.find("giraffa-widget-tray");
   CHECK_W(tray && tray->slots.size() == 1 && tray->supports(wm::WidgetSlot::Tray));
-  CHECK_W(w.is_builtin("shell.filer-sync"));             // manifest cannot shadow it
-  CHECK_W(!w.find("shell.filer-sync")->supports(wm::WidgetSlot::Rail));
-  CHECK_W(w.find("shell.clock") == nullptr);             // nor take a shell.* id
-
-  // Built-ins start on the desktop and are painted from the model.
-  CHECK_W(sm.is_widget_placed(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
-  auto model = sm.build_shell_model();
-  CHECK_W(model->desktop_widgets == std::vector<std::string>{"shell.filer-sync"});
-
-  // Remove / place through the generic API.
-  CHECK_W(sm.remove_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
-  CHECK_W(!sm.remove_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
-  CHECK_W(!sm.is_on_desktop(wm::kBuiltinFilerSyncWidget));
-  CHECK_W(sm.place_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop).empty());
-  model = sm.build_shell_model();
-  CHECK_W(model->desktop_widgets.back() == "shell.filer-sync");
-  CHECK_W(sm.handle_shell_click("btn-desktop-toggle-clock").empty()); // gone
+  CHECK_W(w.find("shell.clock") == nullptr);             // a manifest cannot take a shell.* id
 
   // Unsupported slot or unknown id: refused, nothing launched.
-  CHECK_W(sm.place_widget(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Rail).empty());
+  CHECK_W(sm.place_widget("giraffa-widget-tray", wm::WidgetSlot::Rail).empty());
   CHECK_W(sm.place_widget("nope", wm::WidgetSlot::Desktop).empty());
 
   // The external Clock app is its own widget now: placing it launches it.
@@ -1816,25 +1799,6 @@ void test_widget_registry_slots_and_builtins() {
           std::get_if<wm::SessionActionLaunchApp>(&acts[0]) != nullptr &&
           std::get_if<wm::SessionActionLaunchApp>(&acts[0])->app_id ==
               "giraffa-widget-clock");
-  CHECK_W(sm.is_widget_placed(wm::kBuiltinFilerSyncWidget, wm::WidgetSlot::Desktop));
-
-  // shell:// requests reach built-ins too (they have no manifest).
-  CHECK_W(sm.handle_shell_uri("shell://unpin/shell.filer-sync").has_value());
-  CHECK_W(!sm.is_on_desktop(wm::kBuiltinFilerSyncWidget));
-  CHECK_W(sm.handle_shell_uri("shell://widget/shell.filer-sync").has_value());
-  CHECK_W(sm.is_on_desktop(wm::kBuiltinFilerSyncWidget));
-
-  // Ctrl+K lists built-in widgets.
-  sm.open_search();
-  std::vector<wm::SessionAction> typed;
-  (void)sm.handle_global_input(input::TextInputEvent{"filer sync", 0}, typed);
-  bool found = false;
-  const auto search_model = sm.build_shell_model();
-  for (const auto &r : search_model->search_results) {
-    found = found || r.app_id == "shell.filer-sync";
-  }
-  sm.close_search();
-  CHECK_W(found);
 }
 
 void test_maximized_tab_handoff_keeps_merged_header() {

@@ -32,13 +32,7 @@ bool WidgetDescriptor::supports(WidgetSlot slot) const noexcept {
   return std::find(slots.begin(), slots.end(), slot) != slots.end();
 }
 
-WidgetRegistry WidgetRegistry::with_builtins() {
-  WidgetRegistry r;
-  r.add(WidgetDescriptor{std::string(kBuiltinFilerSyncWidget), "Filer sync",
-                         WidgetProvider::Builtin, {WidgetSlot::Desktop},
-                         WidgetSize::Medium});
-  return r;
-}
+WidgetRegistry WidgetRegistry::with_builtins() { return {}; }
 
 bool WidgetRegistry::add(WidgetDescriptor d) {
   if (d.id.empty()) {

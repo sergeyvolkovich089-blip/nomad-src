@@ -815,7 +815,7 @@ struct ShellSurfaceContent::Painter {
     }
   }
 
-  // ---- Desktop Stage & Desktop Widgets (Clock + Filer Sync + Pins) --------
+  // ---- Desktop Stage & Desktop Widgets (pins) ----------------------------
 
   void info_card(RectF r, const ShellInfoCard &ic) {
     card_frame(r, st.border);
@@ -833,34 +833,6 @@ struct ShellSurfaceContent::Painter {
            ic.action_id, ic.action_label, st.surface_low_bg, st.fg, true, 700,
            ic.action_label);
     }
-  }
-
-  void desktop_filer_sync_widget(RectF r) {
-    card_frame(r, st.border);
-    icon_folder_mini(RectF{r.x + 12.0f, r.y + 11.0f, 16.0f, 16.0f}, st.accent);
-    text(r.x + 32.0f, r.y + 19.0f, "Filer Sync", 12.0f, st.fg, 700, r.width - 105.0f);
-
-    text(r.x + 14.0f, r.y + 40.0f, m.filer_sync.folder_label, 11.5f, st.fg, 700,
-         r.width - 28.0f);
-    text(r.x + 14.0f, r.y + 56.0f,
-         m.filer_sync.status_line + " · " + m.filer_sync.last_sync_time, 10.0f,
-         st.muted_fg, 500, r.width - 28.0f);
-
-    // Action buttons: Open Filer + primary yellow Sync button
-    chip(r.x + 14.0f, r.y + r.height - 17.0f, 64.0f, 22.0f,
-         "btn-desktop-open-filer", "Open", st.surface_low_bg, st.fg, true, 700,
-         "Open Filer");
-
-    const float sw = 74.0f;
-    const RectF sync_r{r.x + r.width - sw - 12.0f, r.y + r.height - 28.0f, sw, 22.0f};
-    const std::string sid = "btn-desktop-filer-sync";
-    Color sfill = st.accent;
-    if (is_down(sid)) sfill = mix(sfill, Color{0, 0, 0, 255}, 0.18f);
-    else if (is_hover(sid)) sfill = mix(sfill, Color{255, 255, 255, 255}, 0.10f);
-    c.fill_rect(sync_r, Radii{5, 5, 5, 5}, sfill);
-    icon_sync(sync_r.x + 16.0f, sync_r.y + 11.0f, on_accent());
-    text(sync_r.x + 27.0f, sync_r.y + 11.0f, "Sync", 11.0f, on_accent(), 700);
-    add_hit(sync_r, sid, "Sync workspace files", false);
   }
 
   void stage_body(RectF s) {
@@ -883,14 +855,6 @@ struct ShellSurfaceContent::Painter {
     const float w_card = 228.0f;
     const float wx = std::max(s.x + 16.0f, s.x + s.width - w_card - 18.0f);
     float wy = s.y + 18.0f;
-
-    // Built-in widget providers, in the order the session placed them.
-    for (const auto &wid : m.desktop_widgets) {
-      if (wid == "shell.filer-sync" && wy + 104.0f < s.y + s.height - 16.0f) {
-        desktop_filer_sync_widget(RectF{wx, wy, w_card, 100.0f});
-        wy += 112.0f;
-      }
-    }
 
     // Pinned desktop app/widget shortcuts
     for (std::size_t i = 0; i < m.desktop_pins.size(); ++i) {

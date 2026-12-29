@@ -222,10 +222,6 @@ struct SessionActionToggleTiling {};
 /// The keyboard goes to its next layout.
 struct SessionActionNextLayout {};
 
-struct SessionActionTriggerFilerSync {
-  std::uint64_t epoch = 0;
-};
-
 using SessionAction = std::variant<
     SessionActionGroupWindow, SessionActionDetachTab,
     SessionActionSwitchBoard, SessionActionSetWorkarea,
@@ -237,7 +233,7 @@ using SessionAction = std::variant<
     SessionActionOpenProjectFile, SessionActionFocusWindow,
     SessionActionLaunchApp, SessionActionOpenUri, SessionActionConfigureBoards,
     SessionActionToggleOverview, SessionActionToggleTiling, SessionActionNextLayout,
-    SessionActionTriggerFilerSync, SessionActionNotifyAppStatus,
+    SessionActionNotifyAppStatus,
     SessionActionActivateShellItem, SessionActionNotifySettingsChanged,
     SessionActionFilePicked, SessionActionMoveWindow>;
 
@@ -562,9 +558,6 @@ public:
   void set_desktop_pins(std::vector<raster::ShellDesktopPin> pins) {
     m_DesktopPins = std::move(pins);
   }
-  void set_filer_sync_folder(std::string folder_label) {
-    m_FilerSync.folder_label = std::move(folder_label);
-  }
   void set_available_wallpapers(std::vector<std::string> paths) {
     m_AvailableWallpapers = std::move(paths);
   }
@@ -681,8 +674,7 @@ private:
   std::uint64_t m_NextNotifId = 1;
   WidgetRegistry m_Widgets = WidgetRegistry::with_builtins();
   /// Built-in widgets on the desktop, in display order.
-  std::vector<std::string> m_DesktopBuiltins{std::string(kBuiltinFilerSyncWidget)};
-  raster::ShellFilerSyncWidget m_FilerSync;
+  std::vector<std::string> m_DesktopBuiltins;
   std::vector<raster::ShellDesktopPin> m_DesktopPins;
   bool m_SearchOpen = false;
   std::string m_SearchQuery;

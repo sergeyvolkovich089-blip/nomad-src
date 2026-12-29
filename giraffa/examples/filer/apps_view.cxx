@@ -169,20 +169,6 @@ constexpr std::string_view kAppsCss = R"(
 
 // ---------------------------------------------------------------------------
 
-std::vector<apps::AppManifest> builtin_widget_manifests() {
-  auto make = [](const char *id, const char *name) {
-    apps::AppManifest m;
-    m.id = id;
-    m.name = name;
-    m.category = "Widgets";
-    m.is_widget = true;
-    m.slots = {"desktop"};
-    m.size = "medium";
-    return m;
-  };
-  return {make("shell.filer-sync", "Filer sync")};
-}
-
 std::vector<std::string> placeable_slots(const apps::AppManifest &app) {
   std::vector<std::string> out;
   for (const auto &s : app.slots) {
