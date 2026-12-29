@@ -85,7 +85,8 @@ static int install(struct pad *out, const struct nm_install_place *place, int by
         status = nm_install_step(&engine);
     }
     if (status != NM_FS_OK) {
-        pad_text(out, PAD_ERROR, "sysinst: %s: %s", engine.path, why(status));
+        pad_text(out, PAD_ERROR, "sysinst: %s: %s (%llu)", engine.path, why(status),
+                 (unsigned long long)status);
         return 1;
     }
     pad_text(out, PAD_NORMAL, "Done. Restart the machine and leave the stick in: it enters");
@@ -126,7 +127,8 @@ int sysinst(struct pad *out, int argc, char **argv) {
     if (status == NM_FS_OK)
         status = nm_install_disks(&engine, rows, &count);
     if (status != NM_FS_OK) {
-        pad_text(out, PAD_ERROR, "sysinst: %s: %s", engine.path, why(status));
+        pad_text(out, PAD_ERROR, "sysinst: %s: %s (%llu)", engine.path, why(status),
+                 (unsigned long long)status);
     } else {
         unsigned n = nm_install_places(rows, count, nm_install_least(&engine), places, NM_INSTALL_PLACES);
         if (!wanted) {

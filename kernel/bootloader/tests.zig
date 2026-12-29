@@ -13,6 +13,7 @@ test {
     _ = @import("modules/console/tee.zig");
     // Compile-check firmware-модулей на хосте (реальные EFI-вызовы — QEMU).
     _ = @import("modules/firmware/uefi.zig");
+    _ = @import("modules/firmware/boot_entry.zig");
     _ = @import("modules/acpi.zig");
     _ = @import("modules/elf.zig");
     _ = @import("modules/frames.zig");

@@ -24,7 +24,7 @@ static const struct {
 #define PACK 2u
 #define LOADER 3u
 /* What asks the loader to enter this system in the firmware's list
- * (kernel/bootloader, entry.zig). */
+ * (kernel/bootloader, modules/firmware/boot_entry.zig). */
 #define REQUEST "/nomad/boot-entry.req"
 
 static uint64_t le(const unsigned char *p, unsigned n) {
@@ -216,6 +216,12 @@ uint64_t nm_install_choose(struct nm_install *in, const struct nm_fs_disk_row *r
     if (new_guid(in, in->frame.boot_guid) != 0 || new_guid(in, in->frame.root_guid) != 0 ||
         (in->flags && new_guid(in, in->frame.new_disk) != 0))
         return NM_FS_E_IO;
+    /* What the firmware's list has for the loaders' partitions that go. */
+    in->gone_count = 0;
+    unsigned end = place->kind == NM_PLACE_WHOLE ? place->end : place->row + place->count;
+    for (unsigned i = place->row; i < end && in->gone_count < NM_INSTALL_GONE; i++)
+        if (nm_install_loaders(&rows[i]))
+            memcpy(in->gone[in->gone_count++], rows[i].guid, 16);
     /* Its volumes will be called by its name. */
     snprintf(in->volume[0], sizeof in->volume[0], "/%.*s", (int)sizeof disk->volume, (const char *)disk->volume);
     at_path(in, in->volume[0]);
@@ -356,8 +362,13 @@ static uint64_t name_the_root(struct nm_install *in, const char *path) {
 }
 
 static uint64_t write_request(struct nm_install *in) {
-    static const char request[2][32] = {"nomad-boot-entry 1 last\n", "nomad-boot-entry 1 first\n"};
-    const char *text = request[in->by_default != 0];
+    char text[32 + NM_INSTALL_GONE * 42];
+    size_t len = (size_t)snprintf(text, sizeof text, "nomad-boot-entry 1 %s\n", in->by_default ? "first" : "last");
+    for (unsigned i = 0; i < in->gone_count; i++) {
+        char guid[37];
+        nm_install_guid_text(guid, in->gone[i]);
+        len += (size_t)snprintf(text + len, sizeof text - len, "gone %s\n", guid);
+    }
     char path[sizeof in->volume[0] + sizeof REQUEST];
     uint64_t file;
     snprintf(path, sizeof path, "%s%s", in->volume[0], REQUEST);
@@ -365,7 +376,7 @@ static uint64_t write_request(struct nm_install *in) {
     uint64_t status = in->io.create(in->io.self, path, NM_FS_KIND_FILE, &file);
     if (status != NM_FS_OK)
         return status;
-    status = in->io.write(in->io.self, file, 0, text, strlen(text));
+    status = in->io.write(in->io.self, file, 0, text, len);
     in->io.close(in->io.self, file);
     return status;
 }

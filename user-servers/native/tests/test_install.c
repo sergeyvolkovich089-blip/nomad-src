@@ -421,6 +421,40 @@ static void test_run(void) {
     CHECK(holds("/sata0a.4/EFI/BOOT/BOOTX64.EFI", "loader", 6));
     CHECK(strcmp(loader_seen_with, "12") == 0); /* the pack was there, both volumes flushed */
     CHECK(holds("/sata0a.4/nomad/boot-entry.req", "nomad-boot-entry 1 first\n", 25));
+    /* The firmware's entries for the loaders' partitions that go: a whole
+     * disk's, or the replaced Nomad's own. */
+    static const struct {
+        unsigned place, gone, first;
+    } goes[] = {{0, 1, 3}, {1, 0, 0}, {2, 0, 0}, {3, 2, 1}, {4, 0, 0}};
+    struct nm_install_place p[NM_INSTALL_PLACES];
+    CHECK(nm_install_places(rows, disk_count, nm_install_least(&in), p, NM_INSTALL_PLACES) == 5);
+    for (size_t i = 0; i < sizeof goes / sizeof *goes; i++) {
+        static struct nm_install other;
+        fresh();
+        CHECK(nm_install_init(&other, &model) == NM_FS_OK);
+        CHECK(nm_install_choose(&other, rows, &p[goes[i].place], 0) == NM_FS_OK);
+        CHECK(other.gone_count == goes[i].gone && (goes[i].gone == 0 || other.gone[0][0] == goes[i].first));
+        if (goes[i].gone) {
+            CHECK(nm_install_step(&other) == NM_FS_OK); /* the place */
+            add("/sata0a.4/nomad", true, nullptr, 0);
+            other.stage = NM_INSTALL_BOOT;
+            other.file = 3; /* all but the loader: the request is next */
+            CHECK(nm_install_step(&other) == NM_FS_OK && other.stage == NM_INSTALL_LOADER);
+            size_t got;
+            uint64_t file;
+            char path[sizeof other.volume[0] + 32];
+            snprintf(path, sizeof path, "%s/nomad/boot-entry.req", other.volume[0]);
+            CHECK(m_open(nullptr, path, &file) == NM_FS_OK);
+            char back[256] = {0};
+            CHECK(m_read(nullptr, file, 0, back, sizeof back - 1, &got) == NM_FS_OK);
+            m_close(nullptr, file);
+            CHECK(strncmp(back, "nomad-boot-entry 1 last\ngone ", 29) == 0);
+            CHECK(got == 24 + 42 * goes[i].gone && back[got - 1] == '\n');
+        }
+        nm_install_abandon(&other);
+    }
+    fresh();
+    CHECK(run() == NM_FS_OK);
     char guid[37];
     nm_install_guid_text(guid, seen.root_guid);
     memcpy(pack + GUID_AT, guid, 36);

@@ -17,6 +17,10 @@ static bool is(const struct nm_fs_disk_row *row, const uint8_t type[16]) {
     return row->kind == NM_FS_DISK_PART && memcmp(row->type_guid, type, 16) == 0;
 }
 
+bool nm_install_loaders(const struct nm_fs_disk_row *row) {
+    return is(row, type_efi);
+}
+
 static bool named(const struct nm_fs_disk_row *row, const char *name) {
     return strncmp((const char *)row->name, name, sizeof row->name) == 0;
 }
@@ -46,12 +50,13 @@ unsigned nm_install_places(const struct nm_fs_disk_row *rows, unsigned count, ui
         for (enum nm_place_kind kind = NM_PLACE_NOMAD; kind <= NM_PLACE_WHOLE; kind++) {
             if (kind == NM_PLACE_WHOLE) {
                 if (head->bytes >= least && n < max)
-                    out[n++] = (struct nm_install_place){.kind = kind, .disk = disk, .row = disk, .bytes = head->bytes};
+                    out[n++] = (struct nm_install_place){.kind = kind, .disk = disk, .end = end, .row = disk, .bytes = head->bytes};
                 continue;
             }
             for (unsigned i = disk + 1; i < end && head->flags & NM_FS_DISK_DIVIDES; i++) {
                 const struct nm_fs_disk_row *row = &rows[i];
-                struct nm_install_place place = {.kind = kind, .disk = disk, .row = i, .start = row->start, .bytes = row->bytes};
+                struct nm_install_place place = {
+                    .kind = kind, .disk = disk, .end = end, .row = i, .start = row->start, .bytes = row->bytes};
                 bool pair = our_boot(row) && i + 1 < end && is(&rows[i + 1], type_nomad) &&
                             rows[i + 1].start == row->start + row->bytes;
                 bool second = i > disk + 1 && our_boot(&rows[i - 1]) && is(row, type_nomad) &&

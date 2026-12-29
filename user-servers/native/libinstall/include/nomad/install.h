@@ -25,6 +25,7 @@ extern "C" {
 #define NM_INSTALL_ROWS 256
 #define NM_INSTALL_PLACES 64
 #define NM_INSTALL_PATH 512
+#define NM_INSTALL_GONE 16
 
 /* --- Where it can go ---------------------------------------------------- */
 
@@ -38,6 +39,7 @@ enum nm_place_kind {
 struct nm_install_place {
     enum nm_place_kind kind;
     unsigned disk; /* the row of the disk */
+    unsigned end;  /* the row after the disk's last */
     unsigned row;  /* the row of the space, or of the first partition replaced */
     uint64_t start, bytes;
     unsigned count;
@@ -48,6 +50,9 @@ struct nm_install_place {
  * disk, the harmless ones first. How many. */
 unsigned nm_install_places(const struct nm_fs_disk_row *rows, unsigned count, uint64_t least,
                            struct nm_install_place *out, unsigned max);
+
+/* A partition for loaders (EFI): the firmware's list may point at it. */
+bool nm_install_loaders(const struct nm_fs_disk_row *row);
 
 /* "Windows (NTFS)", "Linux", ...: what a partition holds, for people. */
 const char *nm_install_content(const struct nm_fs_disk_row *row);
@@ -97,6 +102,8 @@ struct nm_install {
     struct nm_fs_install_frame frame;
     int claimed, by_default;
     char volume[2][88]; /* the new volumes in the file tree */
+    unsigned gone_count; /* the loaders' partitions this one replaces */
+    uint8_t gone[NM_INSTALL_GONE][16];
     uint64_t list, list_at;
     size_t have, used;
     uint64_t from, to, offset, size;

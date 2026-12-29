@@ -11,6 +11,7 @@ const serial_mod = @import("../modules/console/serial.zig");
 const efi_text_mod = @import("../modules/console/efi_text.zig");
 const tee_mod = @import("../modules/console/tee.zig");
 const firmware_mod = @import("../modules/firmware/uefi.zig");
+const boot_entry = @import("../modules/firmware/boot_entry.zig");
 const policy_mod = @import("../policy/builtin.zig");
 const pipeline = @import("../core/pipeline.zig");
 const smp = @import("../modules/smp/x86.zig");
@@ -91,6 +92,7 @@ pub fn main() uefi.Error!void {
         l.write("FATAL: boot_services = null\n");
         hang();
     }
+    boot_entry.run(fw_state.bs, l);
     const source = bootSource(fw_state.bs, l) catch |err| {
         l.print("boot: source unavailable: {any}\n", .{err});
         return error.DeviceError;

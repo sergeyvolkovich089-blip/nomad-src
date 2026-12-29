@@ -45,9 +45,10 @@ static uint64_t sys_install(void *self, uint64_t media_id, uint64_t flags, const
                             uint64_t parts[2]) {
     (void)self;
     uint8_t bytes[NM_FS_INSTALL_FRAME_LEN];
-    if (nm_fs_install_frame_encode(frame, bytes, sizeof bytes) != sizeof bytes)
+    size_t len = nm_fs_install_frame_encode(frame, bytes, sizeof bytes);
+    if (len == 0)
         return NM_FS_E_BAD_PATH;
-    return plane(NM_FS_OP_INSTALL, media_id, flags, bytes, sizeof bytes, parts);
+    return plane(NM_FS_OP_INSTALL, media_id, flags, bytes, len, parts);
 }
 
 static uint64_t sys_installed(void *self, uint64_t media_id) {
