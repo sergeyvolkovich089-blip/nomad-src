@@ -139,7 +139,7 @@ fn boot_pack(plan: &str, files: &[&str]) -> Result<Vec<u8>, String> {
                 names.extend(list.split(',').filter(|m| !m.is_empty()));
             } else if let Some(disk) = option.strip_prefix("disk=") {
                 names.push(disk);
-            } else {
+            } else if !option.starts_with("doors=") { // `doors=` names no file
                 return Err(format!("{option}: an unknown plan option"));
             }
         }
@@ -569,6 +569,7 @@ mod tests {
         let pack = boot_pack("# plan\nx x 1 srv-x facts=facts-x.bin\ny y 1 srv-x\n", &given).unwrap();
         let holds = |needle: &[u8]| pack.windows(needle.len()).any(|w| w == needle);
         assert!(holds(b"facts-x.bin") && !holds(b"unused"));
+        assert!(boot_pack("x x 1 srv-x doors=install\n", &given).is_ok(), "doors name no file");
         assert!(boot_pack("x x 1 srv-y\n", &given).unwrap_err().contains("srv-y"));
         assert!(boot_pack("x x 1\n", &given).is_err());
         assert!(boot_pack("x x 1 srv-x fact=facts-x.bin\n", &given).is_err());
