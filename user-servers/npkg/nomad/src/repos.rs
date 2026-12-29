@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use npkg_format::archive::PackageKind;
 use npkg_format::hex_encode;
 use npkg_format::index::{Entry, INDEX_MAX, Index, compare_versions};
 use npkg_format::sha256;
@@ -206,12 +207,14 @@ impl Offers {
     /// A library of another version is another library: a program is tied to
     /// one by its hash.
     fn missing(&self, name: &str, installed: &BTreeMap<String, String>) -> bool {
-        installed.get(name).is_none_or(|version| self.0.get(name).is_some_and(|(_, e)| e.version != *version))
+        let other = |e: &Entry, version: &String| e.kind == PackageKind::Library && e.version != *version;
+        installed.get(name).is_none_or(|version| self.0.get(name).is_some_and(|(_, e)| other(e, version)))
     }
 
-    /// The installed packages that have a later version here.
+    /// The installed packages that have a later version here. A library is not
+    /// among them: its new version comes with a program that wants it.
     pub fn updates(&self, installed: &BTreeMap<String, String>) -> Vec<&(usize, Entry)> {
-        let later = |e: &Entry| installed.get(&e.name).is_some_and(|v| compare_versions(v, &e.version) == Ordering::Less);
+        let later = |e: &Entry| e.kind != PackageKind::Library && installed.get(&e.name).is_some_and(|v| compare_versions(v, &e.version) == Ordering::Less);
         self.iter().filter(|(_, e)| later(e)).collect()
     }
 }
@@ -231,15 +234,19 @@ pub fn fingerprint(key: &[u8; 32]) -> String {
     hex.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ")
 }
 
+/// Whether `said` is that key, in whole or as its fingerprint without spaces.
+pub fn is_key(key: &[u8; 32], said: &str) -> bool {
+    said == hex_encode(key) || said == fingerprint(key).replace(' ', "")
+}
+
 #[cfg(test)]
 mod tests {
-    use npkg_format::archive::PackageKind;
-
     use super::*;
 
     fn index(entries: &[(&str, &str, &[&str])]) -> Index {
         let entry = |(name, version, needs): &(&str, &str, &[&str])| {
-            let mut entry = Entry::new(name, version, PackageKind::App);
+            let kind = if *name == "lib" { PackageKind::Library } else { PackageKind::App };
+            let mut entry = Entry::new(name, version, kind);
             entry.needs = needs.iter().map(|n| n.to_string()).collect();
             entry.title = name.to_uppercase();
             entry
@@ -265,11 +272,13 @@ mod tests {
         // Another edition of a library is fetched, the same one is not.
         assert_eq!(names(offers.plan(&["app"], &installed(&[("lib", "2")]))), want(&[(1, "app-1.1")]));
         assert_eq!(names(offers.plan(&["app"], &installed(&[("lib", "1"), ("base", "1")]))), want(&[(0, "lib-2"), (1, "app-1.1")]));
+        // One that is no library may be of any version.
+        assert_eq!(names(offers.plan(&["lib"], &installed(&[("base", "0.1")]))), want(&[(0, "lib-2")]));
         // Two that need each other.
         assert_eq!(offers.plan(&["loop", "pool", "loop"], &installed(&[])).unwrap().len(), 2);
         assert!(offers.plan(&["none"], &installed(&[])).is_err());
 
-        let later = offers.updates(&installed(&[("app", "1.0"), ("lib", "2"), ("other", "1")]));
+        let later = offers.updates(&installed(&[("app", "1.0"), ("lib", "1"), ("other", "1")]));
         assert_eq!(later.iter().map(|(_, e)| e.name.as_str()).collect::<Vec<_>>(), ["app"]);
         assert_eq!(offers.search(&["AP"]).len(), 1);
         assert_eq!(offers.search(&["p", "l"]).len(), 2);
@@ -299,7 +308,9 @@ mod tests {
     fn addresses_of_files() {
         assert_eq!(address("http://h/r/", "a b/c.npk"), "http://h/r/a%20b/c.npk");
         assert_eq!(address("/disk/r", "a b/c.npk"), "/disk/r/a b/c.npk");
-        assert_eq!(fingerprint(&[0; 32]).len(), 8 * 5 - 1);
+        assert_eq!(fingerprint(&[0; 32]), "6668 7aad f862 bd77 6c8f c18b 8e9f 8e20");
+        assert!(is_key(&[0; 32], "66687aadf862bd776c8fc18b8e9f8e20") && is_key(&[0; 32], &"0".repeat(64)));
+        assert!(!is_key(&[0; 32], "66687aad") && !is_key(&[0; 32], "") && !is_key(&[1; 32], &"0".repeat(64)));
     }
 
     #[test]

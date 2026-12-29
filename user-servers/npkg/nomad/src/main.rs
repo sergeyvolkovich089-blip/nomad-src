@@ -19,7 +19,7 @@ use pkgabi::*;
 const USAGE: &str = "usage: npkg list | info <package> | files <package> | owner <path> | \
 install <package or file.npk>... | remove <package>... | run [!]<program>[/<executable>] [args...] | \
 verify [package] | audit | generations | rollback <generation> | gc [keep] | jobs | cancel <job>
-repositories: npkg sources | source add <address> [key] | source remove <name> | \
+repositories: npkg sources | source add <address> [fingerprint] | source remove <name> | \
 update | search [words...] | upgrade";
 
 fn number(arg: &str) -> Result<u64, String> {
@@ -90,10 +90,16 @@ fn command(pkg: &mut NomadPkg, args: &[&str]) -> Result<u8, String> {
             println!("{}, {} packages. Its key is", index.name, index.entries.len());
             println!("    {}", fingerprint(&index.key));
             println!("If that is what the repository's owner tells, add it:");
-            println!("    npkg source add {url} {}", hex_encode(&index.key));
+            println!("    npkg source add {url} {}", fingerprint(&index.key));
             return Ok(0);
         }
-        ["source", "add", url, key] => return take_index(pkg, url, key),
+        ["source", "add", url, ref said @ ..] => {
+            let key = repos::fetch_index(url)?.1.key;
+            if !repos::is_key(&key, &said.concat()) {
+                return Err(format!("{url} has another key, {}", fingerprint(&key)));
+            }
+            return take_index(pkg, url, &hex_encode(&key));
+        }
         ["source", "remove", name] => {
             let sources = sources(pkg)?;
             let found: Vec<&Source> = sources.iter().filter(|s| s.name == name || s.url == name || s.key == name).collect();

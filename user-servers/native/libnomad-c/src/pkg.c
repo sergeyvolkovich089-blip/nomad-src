@@ -88,7 +88,8 @@ int64_t nm_pkg_text(struct nm_pkg *p, uint64_t op, uint64_t a, const char *query
     /* A text that changes again and again is not worth waiting for. */
     for (unsigned stale = 0; stale < 100;) {
         uint64_t out[2];
-        const int64_t status = nm_pkg_call(p, op, a, at, query, out);
+        /* The answer comes in the page, so there is one always. */
+        const int64_t status = nm_pkg_call(p, op, a, at, query ? query : "", out);
         if (status == NM_PKG_E_STALE) {
             stale++;
             have = 0;
