@@ -2,8 +2,9 @@ description = "GiraffaDesktop на диске: то, что ставит про�
 inherits = "desktop-common"
 
 drivers = ["ahci"]
-# For those who write programs on it: the agent, manifests.
+# For those who write programs on it: the agent, manifests, Unix's commands.
 commands = ["agent", "nomad-bundle"]
+ports = ["busybox", "make"]
 
 # No account: the first start asks for the owner's name and password.
 [facts]

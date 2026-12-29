@@ -1,0 +1,93 @@
+--- a/coreutils/nproc.c
++++ b/coreutils/nproc.c
+@@ -51,15 +51,7 @@
+ 	} else
+ #endif
+ 	{
+-		int i;
+-		unsigned sz = 2 * 1024;
+-		unsigned long *mask = get_malloc_cpu_affinity(0, &sz);
+-		sz /= sizeof(long);
+-		for (i = 0; i < sz; i++) {
+-			if (mask[i] != 0) /* most mask[i] are usually 0 */
+-				count += bb_popcnt_long(mask[i]);
+-		}
+-		IF_FEATURE_CLEAN_UP(free(mask);)
++		count = sysconf(_SC_NPROCESSORS_ONLN);
+ 	}
+ 
+ 	IF_LONG_OPTS(count -= ignore;)
+--- a/include/platform.h
++++ b/include/platform.h
+@@ -448,6 +448,15 @@
+ # endif
+ #endif
+ 
++#if defined(__nomad__)
++# undef HAVE_MNTENT_H
++# undef HAVE_NET_ETHERNET_H
++# undef HAVE_SYS_STATFS_H
++# undef HAVE_PRINTF_PERCENTM
++# undef HAVE_UNLOCKED_STDIO
++# undef HAVE_UNLOCKED_LINE_OPS
++#endif
++
+ #if defined(__WATCOMC__)
+ # undef HAVE_DPRINTF
+ # undef HAVE_GETLINE
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -10,7 +10,6 @@
+ 
+ INSERT
+ 
+-lib-y += alloc_affinity.o
+ lib-y += appletlib.o
+ lib-y += ask_confirmation.o
+ lib-y += bb_askpass.o
+@@ -44,7 +43,6 @@
+ lib-y += get_line_from_file.o
+ lib-y += getpty.o
+ lib-y += get_volsize.o
+-lib-y += herror_msg.o
+ lib-y += human_readable.o
+ lib-y += inet_common.o
+ lib-y += inode_hash.o
+@@ -111,7 +109,6 @@
+ lib-y += wfopen_input.o
+ lib-y += write.o
+ lib-y += xatonum.o
+-lib-y += xconnect.o
+ lib-y += xfuncs.o
+ lib-y += xfuncs_printf.o
+ lib-y += xfunc_die.o
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -33,7 +33,7 @@
+ #include "busybox.h"
+ 
+ #if !(defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) \
+-    || defined(__APPLE__) \
++    || defined(__APPLE__) || defined(__nomad__) \
+     )
+ # include <malloc.h> /* for mallopt */
+ #endif
+--- a/libbb/dump.c
++++ b/libbb/dump.c
+@@ -360,7 +360,15 @@
+ 		if (fname) {
+ 			dumper->argv++;
+ 			if (NOT_LONE_DASH(fname)) {
+-				if (!freopen(fname, "r", stdin)) {
++				/* No freopen here. The stream is at its file's
++				 * end and holds nothing, so the next file may
++				 * take the descriptor over.
++				 */
++				int fd = open(fname, O_RDONLY);
++				if (fd >= 0) {
++					xmove_fd(fd, STDIN_FILENO);
++					clearerr(stdin);
++				} else {
+ 					bb_simple_perror_msg(fname);
+ 					dumper->exitval = 1;
+ 					dumper->next__done = 1;

@@ -1,0 +1,57 @@
+# BusyBox 1.38.0: the everyday Unix commands and the shell, over libposix.
+# One program; under each of `names` lies a line that starts it. The system's
+# own commands (/system/binaries) come first in a shell of Nomad, these in a
+# shell of BusyBox and in make.
+version = "1.38.0"
+prefix = "system/posix/bin"
+grants = ["fs"]
+# For all it starts, compilers too.
+memory = 32768
+files = ["busybox", "busybox-LICENSE"]
+names = [
+    "[", "[[", "ar", "ash", "awk", "base64", "basename", "bc", "bunzip2", "bzcat", "bzip2", "cat", "chmod", "cksum",
+    "cmp", "comm", "cp", "cpio", "crc32", "cut", "date", "dc", "dd", "diff", "dirname", "dos2unix", "du", "echo", "ed",
+    "egrep", "env", "expand", "expr", "false", "fgrep", "find", "fold", "grep", "gunzip", "gzip", "hd", "head",
+    "hexdump", "install", "less", "ln", "ls", "md5sum", "mkdir", "mktemp", "mv", "nl", "nproc", "od", "paste", "patch",
+    "printenv", "printf", "pwd", "readlink", "realpath", "rev", "rm", "rmdir", "sed", "seq", "sh", "sha1sum",
+    "sha256sum", "sha512sum", "shuf", "sleep", "sort", "split", "stat", "strings", "sum", "tac", "tail", "tar", "tee",
+    "test", "time", "timeout", "touch", "tr", "true", "truncate", "uname", "unexpand", "uniq", "unix2dos", "unlink",
+    "unlzma", "unxz", "unzip", "vi", "wc", "which", "whoami", "xargs", "xxd", "xz", "xzcat", "yes", "zcat",
+]
+tools = ["make", "cc", "ld", "ar", "patch", "sed"]
+
+[[source]]
+dir = "busybox"
+url = ["https://busybox.net/downloads/busybox-1.38.0.tar.bz2"]
+sha256 = "34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2"
+
+[[prepare]]
+in = "busybox"
+patch = "nomad.patch"
+
+# An option BusyBox does not know, or one that lacks another, is an error.
+[[prepare]]
+in = "busybox"
+run = '''
+make allnoconfig HOSTCC=cc
+sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=.*/\/^\1=\/d;\/^# \1 is not set\/d/p' "$PORT/nomad.config" > options.sed
+sed -i -f options.sed .config
+grep '^CONFIG_' "$PORT/nomad.config" >> .config
+yes '' | make oldconfig HOSTCC=cc
+grep '^CONFIG_' "$PORT/nomad.config" | while read -r option; do
+    grep -qxF "$option" .config || { echo "busybox: $option did not hold"; exit 1; }
+done
+'''
+
+[[build]]
+in = "busybox"
+run = '''
+make clean HOSTCC=cc
+make -j"$JOBS" HOSTCC=cc CC="$CC" AR=ar LD="ld -m elf_x86_64" SKIP_STRIP=y busybox_unstripped busybox.links
+sed 's:.*/::' busybox.links | sort > built
+python3 -c 'import sys, tomllib; print(*sorted(tomllib.load(open(sys.argv[1], "rb"))["names"]), sep="\n")' \
+    "$PORT/recipe.toml" | sort > named
+diff named built
+cp busybox_unstripped "$DEST/busybox"
+cp LICENSE "$DEST/busybox-LICENSE"
+'''

@@ -4,6 +4,7 @@ inherits = "desktop-common"
 drivers = ["ahci"]
 # Besides its own program, what desktop-disk adds: it installs the files it has.
 commands = ["sysinst", "agent", "nomad-bundle"]
+ports = ["busybox", "make"]
 
 # srv-exec hands out the file server's installer plane (abi/permabi).
 doors = ["install"]
