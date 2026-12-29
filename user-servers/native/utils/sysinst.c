@@ -16,19 +16,6 @@
 
 #define VA UINT64_C(0x650000000000)
 
-static const char *why(uint64_t status) {
-    switch (status) {
-    case NM_FS_E_NOT_FOUND: return "it is not there any more (has the disk changed?)";
-    case NM_FS_E_BUSY: return "the disk is in use: close what has its files open";
-    case NM_FS_E_READ_ONLY: return "the disk cannot be written, or this system runs from it";
-    case NM_FS_E_PERM: return "not permitted";
-    case NM_FS_E_NOSPC: return "too little space";
-    case NM_FS_E_UNSUPPORTED: return "the installer's files are damaged, or the disk's table is";
-    case NM_FS_E_IO: return "the disk failed";
-    default: return "the file server refused";
-    }
-}
-
 static struct nm_install engine;
 static struct nm_fs_disk_row rows[NM_INSTALL_ROWS];
 static struct nm_install_place places[NM_INSTALL_PLACES];
@@ -85,7 +72,7 @@ static int install(struct pad *out, const struct nm_install_place *place, int by
         status = nm_install_step(&engine);
     }
     if (status != NM_FS_OK) {
-        pad_text(out, PAD_ERROR, "sysinst: %s: %s (%llu)", engine.path, why(status),
+        pad_text(out, PAD_ERROR, "sysinst: %s: %s (%llu)", engine.path, nm_install_why(status),
                  (unsigned long long)status);
         return 1;
     }
@@ -127,7 +114,7 @@ int sysinst(struct pad *out, int argc, char **argv) {
     if (status == NM_FS_OK)
         status = nm_install_disks(&engine, rows, &count);
     if (status != NM_FS_OK) {
-        pad_text(out, PAD_ERROR, "sysinst: %s: %s (%llu)", engine.path, why(status),
+        pad_text(out, PAD_ERROR, "sysinst: %s: %s (%llu)", engine.path, nm_install_why(status),
                  (unsigned long long)status);
     } else {
         unsigned n = nm_install_places(rows, count, nm_install_least(&engine), places, NM_INSTALL_PLACES);

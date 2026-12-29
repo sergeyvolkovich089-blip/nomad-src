@@ -49,10 +49,12 @@ def load(name):
         raise BuildError(f"{path}: [data] — это «путь на томе» = «путь в tree»")
     apps = recipe.get("apps", {})
     if not isinstance(apps, dict) or not all(
-        isinstance(a, list) or isinstance(a, dict) and isinstance(a.get("grants"), list) and a.keys() <= {"grants", "memory"}
+        isinstance(a, list) or isinstance(a, dict) and isinstance(a.get("grants"), list)
+        and a.keys() <= {"grants", "memory", "door", "files"} and ("door" in a or "files" not in a)
         for a in apps.values()
     ):
-        raise BuildError(f"{path}: [apps] — это «файл» = [права] или {{ grants = [права], memory = МиБ }}")
+        raise BuildError(f"{path}: [apps] — это «файл» = [права] или {{ grants = [права], memory = МиБ, "
+                         "door = «дверь», files = [файлы, что едут только с ней] }")
     if not isinstance(recipe.get("toolkit", ""), str):
         raise BuildError(f"{path}: toolkit — это tar в $DEST, часть полного SDK")
     for source in recipe["source"]:
@@ -67,7 +69,15 @@ def load(name):
 def outputs(recipe):
     """What the steps leave in $DEST: the files, the programs of `[apps]`
     and the port's part of the SDK."""
-    return [*recipe["files"], *recipe.get("apps", {}), *([recipe["toolkit"]] if "toolkit" in recipe else ())]
+    own = [f for about in recipe.get("apps", {}).values() if isinstance(about, dict) for f in about.get("files", ())]
+    return [*recipe["files"], *recipe.get("apps", {}), *own, *([recipe["toolkit"]] if "toolkit" in recipe else ())]
+
+
+def apps(recipe, doors):
+    """{file: about} of `[apps]` for an image with these doors: a program
+    that is of use behind one door alone is only where that door is."""
+    every = {f: a if isinstance(a, dict) else {"grants": a} for f, a in recipe.get("apps", {}).items()}
+    return {f: a for f, a in every.items() if a.get("door") is None or a["door"] in doors}
 
 
 def tree(recipe):

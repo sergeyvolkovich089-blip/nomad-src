@@ -129,6 +129,7 @@ endfunction()
 #     [ACCEPTS <type>...]
 #     [STATE_PERSISTENCE]
 #     [SINGLE_INSTANCE]
+#     [AUTOSTART]              # сеанс открывает её сам, когда начинается
 #     [WIDGET [SLOTS <rail|desktop|tray|quick-settings>...] [SIZE small|medium|large]])
 #
 # Генерирует ${GIRAFFA_APPS_DIR}/<app_id>.giraffa-app с exec = путь к собранному
@@ -138,7 +139,7 @@ endfunction()
 set(GIRAFFA_APPS_DIR "${CMAKE_BINARY_DIR}/apps" CACHE INTERNAL "Generated .giraffa-app dir")
 
 function(giraffa_add_app_manifest target)
-    cmake_parse_arguments(ARG "STATE_PERSISTENCE;SINGLE_INSTANCE;WIDGET" "ID;NAME;ICON;CATEGORY;SIZE" "ACCEPTS;SLOTS" ${ARGN})
+    cmake_parse_arguments(ARG "STATE_PERSISTENCE;SINGLE_INSTANCE;AUTOSTART;WIDGET" "ID;NAME;ICON;CATEGORY;SIZE" "ACCEPTS;SLOTS" ${ARGN})
     if(NOT ARG_ID OR NOT ARG_NAME)
         message(FATAL_ERROR "giraffa_add_app_manifest(${target}): ID and NAME are required")
     endif()
@@ -157,6 +158,10 @@ function(giraffa_add_app_manifest target)
     set(single false)
     if(ARG_SINGLE_INSTANCE)
         set(single true)
+    endif()
+    set(autostart "")
+    if(ARG_AUTOSTART)
+        set(autostart "autostart = true\n")
     endif()
     set(role "app")
     if(ARG_WIDGET)
@@ -205,7 +210,7 @@ exec = [\"${exec}\"]
 accepts = [${accepts}]
 state_persistence = ${persist}
 single_instance = ${single}
-${widget_section}")
+${autostart}${widget_section}")
 endfunction()
 
 # giraffa_add_app_settings(

@@ -128,3 +128,16 @@ void nm_install_size(char *out, size_t cap, uint64_t bytes) {
     else
         snprintf(out, cap, "%llu %s", (unsigned long long)((tenths + 5) / 10), units[unit]);
 }
+
+const char *nm_install_why(uint64_t status) {
+    switch (status) {
+    case NM_FS_E_NOT_FOUND: return "it is not there any more (has the disk changed?)";
+    case NM_FS_E_BUSY: return "the disk is in use: close what has its files open";
+    case NM_FS_E_READ_ONLY: return "the disk cannot be written, or this system runs from it";
+    case NM_FS_E_PERM: return "not permitted";
+    case NM_FS_E_NOSPC: return "too little space";
+    case NM_FS_E_UNSUPPORTED: return "the installer's files are damaged, or the disk's table is";
+    case NM_FS_E_IO: return "the disk failed";
+    default: return "the file server refused";
+    }
+}

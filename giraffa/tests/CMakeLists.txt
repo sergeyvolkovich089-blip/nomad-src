@@ -277,6 +277,22 @@ giraffa_add_module(store_test EXECUTABLE
 target_include_directories(store_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/store)
 add_test(NAME store_test COMMAND store_test)
 
+# The installer: Nomad's engine over disks in memory.
+giraffa_add_module(installer_test EXECUTABLE
+    SOURCES
+        installer_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/installer/installer.cxx
+        ${CMAKE_SOURCE_DIR}/examples/installer/installer_view.cxx
+        ${CMAKE_SOURCE_DIR}/examples/installer/system_demo.cxx
+    DEPENDS
+        Giraffa::foundation
+        Giraffa::raster
+        Giraffa::ui
+        nomad_install
+)
+target_include_directories(installer_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/installer)
+add_test(NAME installer_test COMMAND installer_test)
+
 # Real-GPU regression test for NanoVG's Vulkan backend (skips without a GPU).
 if(TARGET nanovg::vk)
     add_executable(nanovg_vk_atlas_test nanovg_vk_atlas_test.cxx)

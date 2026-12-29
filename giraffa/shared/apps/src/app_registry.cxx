@@ -27,6 +27,7 @@ std::optional<AppManifest> AppManifest::parse(std::string_view text,
   m.accepts = doc.get_string_list("app", "accepts");
   m.state_persistence = doc.get_bool_or("app", "state_persistence", false);
   m.single_instance = doc.get_bool_or("app", "single_instance", false);
+  m.autostart = doc.get_bool_or("app", "autostart", false);
   m.is_widget = (doc.get_string_or("app", "role", "app") == "widget");
   m.category = doc.get_string_or(
       "app", "category",
@@ -116,6 +117,17 @@ AppRegistry::apps_for_type(std::string_view type) const {
   for (const auto &m : m_Apps) {
     if (std::find(m.accepts.begin(), m.accepts.end(), type) !=
         m.accepts.end()) {
+      out.push_back(&m);
+    }
+  }
+  return out;
+}
+
+std::vector<const AppManifest *> AppRegistry::autostart(std::string_view dir) const {
+  std::vector<const AppManifest *> out;
+  for (const auto &m : m_Apps) {
+    const auto slash = m.source_path.rfind('/');
+    if (m.autostart && slash != std::string::npos && std::string_view(m.source_path).substr(0, slash) == dir) {
       out.push_back(&m);
     }
   }

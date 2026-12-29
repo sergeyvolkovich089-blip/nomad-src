@@ -109,7 +109,7 @@ constexpr Right kRights[] = {
     {128, "The list of programs", "Sees what is installed", false},
     {16, "Disks", "Reads and writes disks past their files", true},
     {32, "Devices", "Talks to the devices of this computer", true},
-    {256, "Installing programs", "Puts programs in and takes them out", true},
+    {256, "Installing a system", "Rewrites whole disks, where the system lets it", true},
     {512, "Network settings", "Changes the address of this computer", true},
     {1024, "Accounts", "Proposes changes to who may log in", true},
     {8, "Logging in", "Checks passwords", true},

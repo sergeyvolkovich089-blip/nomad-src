@@ -60,6 +60,9 @@ const char *nm_install_content(const struct nm_fs_disk_row *row);
 /* "512 GB", "1.8 TB": as disks are sold. */
 void nm_install_size(char *out, size_t cap, uint64_t bytes);
 
+/* What a status of the engine means, for people: "the disk failed". */
+const char *nm_install_why(uint64_t status);
+
 /* --- The work ------------------------------------------------------------ */
 
 enum nm_install_stage {

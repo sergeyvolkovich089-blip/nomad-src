@@ -98,6 +98,16 @@ void test_manifest_parse_and_registry() {
 
   apps::AppRegistry reg;
   CHECK(reg.load_dir(*v, "/apps") == 2);
+
+  // What opens with the session: only from the system's own directory.
+  CHECK(v->mkdir_p("/packages"));
+  const std::string eager = "exec = [\"x\"]\nautostart = true\n";
+  write_text(*v, "/apps/d-setup.giraffa-app", "[app]\nid = \"setup\"\n" + eager);
+  write_text(*v, "/packages/pushy.giraffa-app", "[app]\nid = \"pushy\"\n" + eager);
+  apps::AppRegistry both;
+  CHECK(both.load_dir(*v, "/apps") == 3 && both.load_dir(*v, "/packages") == 1);
+  const auto opened = both.autostart("/apps");
+  CHECK(opened.size() == 1 && opened[0]->id == "setup" && both.autostart("/app").empty());
   CHECK(reg.load_dir(*v, "/missing") == 0);
   const auto *filer = reg.find("giraffa-filer");
   CHECK(filer != nullptr);

@@ -1890,6 +1890,16 @@ int main(int argc, char **argv) {
     open_project_locked(resolve_project_path(open_project_path));
   }
 
+  if (ipc_server && app_launcher) {
+    std::lock_guard lock(state_mutex);
+    for (const auto *app : app_registry.autostart(apps_dir.string())) {
+      const auto rq = apps::plan_object_open("app://" + app->id, "", app->id, app_registry, socket_path);
+      if (!rq || !app_launcher->launch(*rq)) {
+        std::cerr << "[WM] Failed to open " << app->id << " with the session\n";
+      }
+    }
+  }
+
   // 6) Main Presentation Loop
   input::InputQueue host_input(static_cast<float>(session.viewport_width()),
                                static_cast<float>(session.viewport_height()));

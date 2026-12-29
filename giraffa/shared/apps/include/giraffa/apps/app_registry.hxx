@@ -38,6 +38,9 @@ struct AppManifest {
   bool state_persistence = false;
   /// Relaunching a project starts at most one process for this app.
   bool single_instance = false;
+  /// The session opens the app when it begins. Only for the system's own apps
+  /// (AppRegistry::autostart): a package cannot ask for it.
+  bool autostart = false;
   /// True when `[app] role = "widget"` (desktop/rail widget rather than app).
   bool is_widget = false;
   /// Widgets only: shell slots the widget may be placed in (`[widget] slots`),
@@ -85,6 +88,10 @@ public:
   [[nodiscard]] const std::vector<AppManifest> &all() const noexcept {
     return m_Apps;
   }
+
+  /// The apps that open with the session: those of `dir` (the system's own
+  /// directory of manifests) that say `autostart = true`.
+  [[nodiscard]] std::vector<const AppManifest *> autostart(std::string_view dir) const;
 
   /// All registered manifests with `is_widget == true`, in registration order.
   [[nodiscard]] std::vector<const AppManifest *> widgets() const;

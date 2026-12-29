@@ -504,19 +504,18 @@ class Build:
                             ROOT / "giraffa/examples/describe/main.cxx", *crates])
         self.g.phony("sdk-full", done)
 
-    def port_apps(self, name):
-        """[(directory, file, manifest)]: the programs of a port's `[apps]`."""
+    def port_apps(self, name, doors):
+        """[(directory, file, manifest)]: the programs of a port's `[apps]`
+        that an image with these doors has."""
         recipe, built = self.port(name)
         found = []
-        for app, about in recipe.get("apps", {}).items():
+        for app, about in ports.apps(recipe, doors).items():
             file = Path(app)
-            if isinstance(about, list):
-                about = {"grants": about}
             found.append((str(Path(recipe["prefix"]) / file.parent), self.trimmed(file.name, built[app]),
                           self.app_manifest(file.name, about["grants"], memory=about.get("memory"))))
         return found
 
-    def port_data(self, name):
+    def port_data(self, name, doors):
         """{path on the volume: file}: what a port's steps left beside its
         program, and what it takes from its tree as it is."""
         recipe, built = self.port(name)
@@ -524,7 +523,8 @@ class Build:
             path = ports.tree(recipe) / source
             if path.is_dir():
                 self.sources += [path, *(p for p in sorted(path.rglob("*")) if p.is_dir())]
-        return {f"{recipe['prefix']}/{f}": built[f] for f in recipe["files"][1:]} | {
+        beside = [*recipe["files"][1:], *(f for a in ports.apps(recipe, doors).values() for f in a.get("files", ()))]
+        return {f"{recipe['prefix']}/{f}": built[f] for f in beside} | {
             f"{recipe['prefix']}/{dest}": str(path) for dest, path in ports.data(recipe).items()}
 
     # --- profiles ----------------------------------------------------------------
@@ -715,8 +715,9 @@ class Build:
         # A port may also be a boot image: its program rides in the boot pack.
         booted = [e["image"] for e in profile.get("boot", ()) if e["image"] in ports.names()]
         for port in dict.fromkeys([*profile.get("ports", ()), *booted]):
-            files |= self.port_data(port)
-            for place, file, manifest in self.port_apps(port):
+            doors = profile.get("doors", ())
+            files |= self.port_data(port, doors)
+            for place, file, manifest in self.port_apps(port, doors):
                 app(place, file, manifest)
         def placed(path):
             top, _, rest = path.partition("/")
