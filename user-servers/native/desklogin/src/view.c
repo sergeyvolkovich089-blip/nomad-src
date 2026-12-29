@@ -202,6 +202,11 @@ static void menu_page(struct gfx_surface *s, const struct layout *l, const struc
     }
 }
 
+struct gfx_rect dl_card(const struct gfx_surface *s, const struct dl_view *v) {
+    const struct layout l = layout_of(s, v);
+    return (struct gfx_rect){l.card_x, l.card_y, l.card_w, l.card_h};
+}
+
 static struct gfx_rect draw_card(struct gfx_surface *s, const struct layout *l, const struct dl_view *v) {
     const struct gfx_rect r = {l->card_x, l->card_y, l->card_w, l->card_h};
     background(s, r); /* under the round corners */

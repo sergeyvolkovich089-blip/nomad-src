@@ -37,6 +37,10 @@ enum dl_part {
     DL_TIME,  /* the clock above it */
 };
 
+/* Where the panel is on this page. One of another size leaves its edges
+ * behind: then all is drawn. */
+struct gfx_rect dl_card(const struct gfx_surface *s, const struct dl_view *v);
+
 /* Draws a part and returns the rectangle to show. */
 struct gfx_rect dl_draw(struct gfx_surface *s, const struct dl_view *v, enum dl_part part);
 

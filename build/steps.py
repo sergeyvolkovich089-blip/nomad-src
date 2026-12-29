@@ -299,13 +299,18 @@ def memory_disk(args):
 
 
 def iso(args):
-    """The ESP partition as the El Torito EFI boot image."""
+    """The ESP as the partition of a GPT disk and, the same bytes, as the El
+    Torito boot image: for a stick written with dd, a CD and Ventoy."""
     stage = args.out.with_name(".iso")
     shutil.rmtree(stage, ignore_errors=True)
-    stage.mkdir()
-    (stage / "efiboot.img").write_bytes(disk.esp_partition(args.esp.read_bytes()))
-    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "NOMAD", "-e", "efiboot.img", "-no-emul-boot",
-                    "-isohybrid-gpt-basdat", "--gpt_disk_guid", str(disk.STICK_GUID), "-o", args.out, stage], check=True)
+    (stage / "tree").mkdir(parents=True)
+    (stage / "esp.img").write_bytes(disk.esp_partition(args.esp.read_bytes()))
+    # No -isohybrid-gpt-basdat: without an MBR's boot code it makes no table,
+    # and neither the firmware nor srv-fs (fs.boot.disk) knows the stick.
+    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "NOMAD", "-partition_offset", "16",
+                    "-append_partition", "2", str(disk.ESP_TYPE), stage / "esp.img", "-appended_part_as_gpt",
+                    "-e", "--interval:appended_partition_2:all::", "-no-emul-boot",
+                    "--gpt_disk_guid", str(disk.STICK_GUID), "-o", args.out, stage / "tree"], check=True)
     shutil.rmtree(stage)
 
 

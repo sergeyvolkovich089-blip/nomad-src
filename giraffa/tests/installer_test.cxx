@@ -87,6 +87,7 @@ void the_places() {
   Window w(demo);
   CHECK(w.state().phase == Phase::Choice && w.state().disks.places.size() == 5);
   CHECK(w.shows("Aurora NVMe 1000") && w.shows("Unused space") && w.shows("Instead of Linux (ext) \u00b7 projects") && w.shows("Instead of Windows (NTFS)<"));
+  CHECK(w.shows(">removable, 32 GB<") && w.shows(">240 GB<"));
   CHECK(w.shows("It cannot be written to.") && w.shows("this system runs from it: Nomad Stick"));
   // Nothing is chosen for the user, and nothing leads on until they do.
   CHECK(!w.shows("in-ring on") && !w.offers("next") && w.click("next") == Kind::None && w.click("install") == Kind::None);

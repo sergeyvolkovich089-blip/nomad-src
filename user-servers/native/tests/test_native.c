@@ -740,6 +740,13 @@ static void test_desklogin_view(void) {
     lw_login_again(&l, "refused");
     struct gfx_rect card = dl_draw(&s, &v, DL_CARD);
     CHECK(card.w > 0 && card.w < W && card.h > 0 && card.h < H);
+    /* The menu's panel is another: over it the form's would not do. */
+    struct gfx_rect where = dl_card(&s, &v);
+    CHECK(memcmp(&where, &card, sizeof card) == 0);
+    v.page = DL_MENU;
+    where = dl_card(&s, &v);
+    CHECK(where.h > card.h);
+    v.page = DL_LOGIN;
     bool outside = false, within = false;
     for (int y = 0; y < H; y++)
         for (int x = 0; x < W; x++)

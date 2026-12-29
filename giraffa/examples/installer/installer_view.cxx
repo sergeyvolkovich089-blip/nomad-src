@@ -91,6 +91,11 @@ template <std::size_t N> std::string text(const std::uint8_t (&field)[N]) {
 
 constexpr char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
 
+/// The size of a disk, and whether it is a stick or the like.
+std::string disk_size(const nm_fs_disk_row &row) {
+  return ((row.flags & NM_FS_DISK_BUILT_IN) != 0 ? "" : "removable, ") + size(row.bytes);
+}
+
 std::string disk_name(const nm_fs_disk_row &row) {
   auto name = text(row.name);
   return name.empty() ? "Disk" : name;
@@ -217,7 +222,7 @@ struct InstallerView::Drawing {
 
   /// What a place's disk is called, for a sentence.
   [[nodiscard]] std::string disk_of(const nm_install_place &p) const {
-    return escape_html(disk_name(row(p.disk))) + " (" + size(row(p.disk).bytes) + ")";
+    return escape_html(disk_name(row(p.disk))) + " (" + disk_size(row(p.disk)) + ")";
   }
 };
 
@@ -325,7 +330,7 @@ void InstallerView::choice(Drawing &d) const {
       continue;
     }
     h << "<div class=\"in-disk\"><div class=\"in-head\"><div class=\"in-sub\">" << escape_html(disk_name(disk)) << "</div><div class=\"in-size\">"
-      << size(disk.bytes) << "</div></div>";
+      << disk_size(disk) << "</div></div>";
     std::vector<std::size_t> here;
     for (std::size_t n = 0; n < disks.places.size(); ++n) {
       if (disks.places[n].disk == i) here.push_back(n);

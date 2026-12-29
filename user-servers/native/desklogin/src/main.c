@@ -94,6 +94,7 @@ static struct {
     const char *line; /* a word above the menu, or what is going on */
     struct lw_clock clock;
     bool screen_changed; /* its size or its server: ask and draw again */
+    struct gfx_rect card; /* where the panel was drawn last */
 
     /* The open session: the user's name, the desktop's pid (0: none). */
     char user[LW_LOGIN_MAX + 1];
@@ -154,6 +155,10 @@ static void draw(enum dl_part part, bool waiting) {
             .page = waiting ? DL_WAIT : pages[me.at], .form = &me.form, .user = me.user, .line = me.line,
             .chosen = me.chosen, .ask = &me.proposal.told, .clock = me.clock,
         };
+        const struct gfx_rect card = dl_card(&s, &view);
+        if (part == DL_CARD && memcmp(&card, &me.card, sizeof card) != 0)
+            part = DL_ALL;
+        me.card = card;
         const struct gfx_rect r = dl_draw(&s, &view, part);
         if (r.w <= 0 || r.h <= 0)
             return;
