@@ -2042,10 +2042,11 @@ fn pm_errno(status: u64) -> Result<(), Errno> {
         s if s == permabi::PM_OK => Ok(()),
         s if s == permabi::PM_E_NO_TASK => Err(Errno::Srch),
         s if s == permabi::PM_E_FORK_UNSUPPORTED => Err(Errno::NoSys),
-        s if s == permabi::PM_E_FORK_BUSY => Err(Errno::Again),
+        // As many programs as there may be is over by itself.
+        s if s == permabi::PM_E_FORK_BUSY || s == permabi::PM_E_TABLE_FULL => Err(Errno::Again),
         s if s == permabi::PM_E_ARGS => Err(Errno::InVal),
         s if s == permabi::PM_E_SIGNATURE => Err(Errno::Acces),
-        s if s == permabi::PM_E_RESOURCES || s == permabi::PM_E_TABLE_FULL => Err(Errno::NoMem),
+        s if s == permabi::PM_E_RESOURCES => Err(Errno::NoMem),
         s if s == permabi::PM_E_NO_AUTHORITY => Err(Errno::Perm),
         s if s == permabi::PM_E_NO_SERVICE => Err(Errno::NoEnt),
         s if s == permabi::PM_E_EXECD => Err(Errno::Acces),
@@ -4765,10 +4766,9 @@ pub mod c {
                 CapHandle(entry.handle as usize), CapHandle(aspace.handle as usize), pid,
             ) {
                 Ok(terminal) => st.attach_terminal(alloc::boxed::Box::new(terminal)),
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
+                // It is on its way out. A program without a screen still has
+                // its arguments and files.
+                Err(_) => nomad::log::log(b"posix: no terminal"),
             }
         }
         let Some(entry) = tranche.first(nomad::tranche::ROLE_ARGV) else {

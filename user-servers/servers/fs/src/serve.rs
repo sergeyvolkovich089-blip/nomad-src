@@ -2486,7 +2486,7 @@ impl<K: KernelSeam> FsServer<K> {
             f if f & fs::FS_CLONE_HISTORY != 0 => R_HISTORY,
             _ => 0,
         };
-        if self.link_sessions.len() >= LINK_SESSIONS_MAX {
+        if self.link_sessions.len() >= link_sessions_for(self.vfs.handle_budget().0) {
             return Reply::err(tag, FS_E_BUSY);
         }
         // A full session, including a managed native app's cloned view,
@@ -2524,7 +2524,7 @@ impl<K: KernelSeam> FsServer<K> {
         let Ok(uid) = u32::try_from(uid) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
-        if self.link_sessions.len() >= LINK_SESSIONS_MAX {
+        if self.link_sessions.len() >= link_sessions_for(self.vfs.handle_budget().0) {
             return Reply::err(tag, FS_E_BUSY);
         }
         let Some(brand) = self.link_brand() else {
@@ -3123,14 +3123,19 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
 
 /// The ops that never stamp a time (the read plane): `handle` skips the
 /// clock for them. Anything not listed gets the clock.
-/// How many quota-counted operations one brand gets in one window.
-const FS_BRAND_OPS_PER_WINDOW: u32 = 65_536;
+/// How many quota-counted operations one brand gets in one window: more
+/// than a program with a thread on each processor asks for in earnest, since
+/// past them it is refused, not slowed.
+const FS_BRAND_OPS_PER_WINDOW: u32 = 1 << 18;
 /// The quota window.
 const FS_BRAND_WINDOW_MS: u64 = 1_000;
 
-/// The most link sessions (per-program clones, users) at once: each
-/// dies with its last connection.
-pub const LINK_SESSIONS_MAX: usize = 1024;
+/// The most link sessions (per-program clones, users) at once, each of
+/// which dies with its last connection: one for 16 KiB of the handles'
+/// budget, five for each program the memory has room for.
+fn link_sessions_for(handle_budget: u64) -> usize {
+    (handle_budget >> 14).clamp(1024, 1 << 15) as usize
+}
 
 fn reads_no_clock(opcode: u64) -> bool {
     matches!(
