@@ -206,6 +206,7 @@ pub const TIMEOUT_BADGE: usize = 1 << 63;
 /// супервизор без разбора — честный `QUEUE_EXHAUSTED`, повтор после
 /// drain. Содержимое — TaskId + слово смерти (сработает EXIT_BIND).
 pub mod kill_flow {
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use ksync::Mutex;
     use system_types::task::TaskId;
 
@@ -221,6 +222,10 @@ pub mod kill_flow {
 
     struct KillQueue {
         slots: Mutex<[Slot; QUEUE_LIMIT]>,
+        /// How many slots are armed. Every CPU looks into the queue after
+        /// each system call, and it is empty nearly always: the lock would
+        /// go round the CPUs for nothing.
+        armed: AtomicUsize,
     }
 
     /// A place in the queue: [`Self::arm`]ed with a victim, or given back.
@@ -238,13 +243,17 @@ pub mod kill_flow {
 
     impl Drop for Reserved<'_> {
         fn drop(&mut self) {
-            self.queue.slots.lock()[self.index] = self.leaves;
+            let mut slots = self.queue.slots.lock();
+            slots[self.index] = self.leaves;
+            if matches!(self.leaves, Slot::Armed { .. }) {
+                self.queue.armed.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
 
     impl KillQueue {
         const fn new() -> Self {
-            Self { slots: Mutex::new([Slot::Free; QUEUE_LIMIT]) }
+            Self { slots: Mutex::new([Slot::Free; QUEUE_LIMIT]), armed: AtomicUsize::new(0) }
         }
 
         fn reserve(&self) -> Option<Reserved<'_>> {
@@ -260,11 +269,15 @@ pub mod kill_flow {
         /// across the kill (which may wake other CPUs).
         fn drain(&self, mut execute: impl FnMut(TaskId, usize) -> bool) -> bool {
             let mut retry = false;
+            if self.armed.load(Ordering::SeqCst) == 0 {
+                return false;
+            }
             for index in 0..QUEUE_LIMIT {
                 let (tid, word) = {
                     let mut slots = self.slots.lock();
                     let Slot::Armed { tid, word } = slots[index] else { continue };
                     slots[index] = Slot::Taken;
+                    self.armed.fetch_sub(1, Ordering::SeqCst);
                     (tid, word)
                 };
                 let mut place = Reserved { queue: self, index, leaves: Slot::Free };
@@ -324,6 +337,7 @@ pub mod kill_flow {
             let mut seen = alloc::vec::Vec::new();
             assert!(!queue.drain(|tid, _| { seen.push(tid); true }));
             assert_eq!(seen, ids[..QUEUE_LIMIT]);
+            assert_eq!(queue.armed.load(Ordering::SeqCst), 0);
             assert!(queue.reserve().is_some());
         }
 
