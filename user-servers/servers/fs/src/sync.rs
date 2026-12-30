@@ -2,8 +2,8 @@
 //!
 //! The front thread and the media workers (`serve::Lanes`) meet at a
 //! medium's backend and its disk. A holder may sit in a disk round trip
-//! (an IPC call to the provider), so a waiter briefly sleeps after
-//! spinning. The holder may have lower scheduling priority.
+//! (an IPC call to the provider) and may have lower scheduling priority,
+//! so a waiter spins a little and then sleeps until the holder wakes it.
 //!
 //! Single-threaded worlds (the host tests, a server without workers)
 //! never contend; there a busy lock is a re-entry bug, and
@@ -14,7 +14,7 @@ extern crate std;
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(target_os = "none")]
 use core::sync::atomic::AtomicUsize;
 
@@ -25,6 +25,9 @@ static THREADED: AtomicBool = AtomicBool::new(false);
 static BACKOFF_HANDLE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "none")]
 static BACKOFF_TICKS: AtomicUsize = AtomicUsize::new(1);
+/// Where the waiters of all the locks sleep.
+#[cfg(target_os = "none")]
+static LOCK_QUEUE: AtomicUsize = AtomicUsize::new(0);
 
 /// Marks the process multi-threaded (the composition root, before it
 /// starts the first worker).
@@ -35,6 +38,9 @@ pub fn set_threaded() {
     {
         BACKOFF_TICKS.store((frequency / 1000).max(1), Ordering::Relaxed);
         BACKOFF_HANDLE.store(handle, Ordering::Release);
+        if let nomad::SysResult::Ok(queue) = nomad::sleep::sleep_handle_create() {
+            LOCK_QUEUE.store(queue, Ordering::Release);
+        }
     }
     THREADED.store(true, Ordering::Release);
 }
@@ -92,9 +98,91 @@ pub fn relax() {
     }
 }
 
-/// A mutual-exclusion cell: short spins, then sleeps between attempts.
+/// The states of a [`RawLock`]; `AWAITED`: held, and somebody may sleep.
+const FREE: u32 = 0;
+const HELD: u32 = 1;
+const AWAITED: u32 = 2;
+
+/// Tries before a waiter sleeps.
+const SPINS: u32 = 64;
+
+/// A lock without a value: the heap's, which a [`Lock`] would not fit.
+pub struct RawLock(AtomicU32);
+
+impl RawLock {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(FREE))
+    }
+
+    pub fn try_lock(&self) -> bool {
+        self.0.compare_exchange(FREE, HELD, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    }
+
+    /// Waits for the lock while `stop` says no; `false` — it said yes.
+    pub fn lock_unless(&self, stop: &dyn Fn() -> bool) -> bool {
+        for _ in 0..SPINS {
+            if self.try_lock() {
+                return true;
+            }
+            if stop() {
+                return false;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(threaded(), "srv-fs: lock re-entered on its own thread");
+        // Who gets it here leaves it AWAITED: others may still sleep.
+        while self.0.swap(AWAITED, Ordering::Acquire) != FREE {
+            if stop() {
+                return false;
+            }
+            self.sleep();
+        }
+        true
+    }
+
+    pub fn lock(&self) {
+        while !self.lock_unless(&|| false) {}
+    }
+
+    /// Only the holder may.
+    pub fn unlock(&self) {
+        if self.0.swap(FREE, Ordering::Release) == AWAITED {
+            #[cfg(target_os = "none")]
+            {
+                let queue = nomad::cap::CapHandle(LOCK_QUEUE.load(Ordering::Acquire));
+                let _ = nomad::sleep::futex_wake(queue, nomad::cap::CapKind::Owned, usize::MAX);
+            }
+        }
+    }
+
+    /// Until an unlock, or a millisecond: the queue is one for all the
+    /// locks, so a wake may go to another one's waiter.
+    fn sleep(&self) {
+        #[cfg(target_os = "none")]
+        {
+            let queue = LOCK_QUEUE.load(Ordering::Acquire);
+            if queue != 0 && let nomad::SysResult::Ok(now) = nomad::time::time_now() {
+                let deadline = now.saturating_add(BACKOFF_TICKS.load(Ordering::Relaxed));
+                let queue = nomad::cap::CapHandle(queue);
+                let _ = nomad::sleep::futex_wait(
+                    self.0.as_ptr().addr(), AWAITED as usize, queue, nomad::cap::CapKind::Owned, deadline,
+                );
+                return;
+            }
+        }
+        relax();
+    }
+}
+
+impl Default for RawLock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A mutual-exclusion cell.
 pub struct Lock<T: ?Sized> {
-    held: AtomicBool,
+    raw: RawLock,
     value: UnsafeCell<T>,
 }
 
@@ -104,12 +192,9 @@ unsafe impl<T: ?Sized + Send> Send for Lock<T> {}
 // SAFETY: as above: `&Lock` gives no access to `T` without the flag.
 unsafe impl<T: ?Sized + Send> Sync for Lock<T> {}
 
-/// Spins this many times before yielding.
-const SPINS: u32 = 64;
-
 impl<T> Lock<T> {
     pub const fn new(value: T) -> Self {
-        Self { held: AtomicBool::new(false), value: UnsafeCell::new(value) }
+        Self { raw: RawLock::new(), value: UnsafeCell::new(value) }
     }
 
     pub fn into_inner(self) -> T {
@@ -125,10 +210,7 @@ impl<T: Default> Default for Lock<T> {
 
 impl<T: ?Sized> Lock<T> {
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        self.held
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-            .then(|| Guard { lock: self })
+        self.raw.try_lock().then(|| Guard { lock: self })
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
@@ -141,22 +223,7 @@ impl<T: ?Sized> Lock<T> {
 
     /// Waits for the lock while `stop` says no; `None` — it said yes.
     pub fn lock_unless(&self, stop: &dyn Fn() -> bool) -> Option<Guard<'_, T>> {
-        let mut spins = 0u32;
-        loop {
-            if let Some(guard) = self.try_lock() {
-                return Some(guard);
-            }
-            if stop() {
-                return None;
-            }
-            assert!(threaded(), "srv-fs: lock re-entered on its own thread");
-            if spins < SPINS {
-                spins += 1;
-                core::hint::spin_loop();
-            } else {
-                relax();
-            }
-        }
+        self.raw.lock_unless(stop).then(|| Guard { lock: self })
     }
 }
 
@@ -181,7 +248,7 @@ impl<T: ?Sized> DerefMut for Guard<'_, T> {
 
 impl<T: ?Sized> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        self.lock.held.store(false, Ordering::Release);
+        self.lock.raw.unlock();
     }
 }
 

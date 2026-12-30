@@ -65,7 +65,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use srv_fs::constfs::{ConstFs, ModuleFile};
 use srv_fs::disk::{DiskError, Sectors};
@@ -148,30 +147,21 @@ unsafe impl talc::source::Source for PoolHeap {
 /// The heap and its lock: the front and the media workers allocate
 /// (2026-12-10; the heap was the single-threaded loop's alone).
 struct HeapAlloc {
-    held: AtomicBool,
+    held: srv_fs::sync::RawLock,
     heap: UnsafeCell<Option<talc::TalcCell<PoolHeap>>>,
 }
 
 impl HeapAlloc {
-    /// Runs `f` on the heap under the lock. A waiter spins briefly,
-    /// then yields (the holder may be growing the heap: system calls).
+    /// Runs `f` on the heap under the lock.
     fn with<R>(&self, f: impl FnOnce(&talc::TalcCell<PoolHeap>) -> R, unarmed: R) -> R {
-        let mut spins = 0u32;
-        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            spins += 1;
-            if spins < 64 {
-                core::hint::spin_loop();
-            } else {
-                srv_fs::sync::relax();
-            }
-        }
-        // SAFETY: the flag makes this thread the heap's only user; the
+        self.held.lock();
+        // SAFETY: the lock makes this thread the heap's only user; the
         // cell is armed once, before the first allocation.
         let result = match unsafe { (&*self.heap.get()).as_ref() } {
             Some(heap) => f(heap),
             None => unarmed,
         };
-        self.held.store(false, Ordering::Release);
+        self.held.unlock();
         result
     }
 }
@@ -192,7 +182,7 @@ unsafe impl GlobalAlloc for HeapAlloc {
 }
 
 #[global_allocator]
-static HEAP_ALLOC: HeapAlloc = HeapAlloc { held: AtomicBool::new(false), heap: UnsafeCell::new(None) };
+static HEAP_ALLOC: HeapAlloc = HeapAlloc { held: srv_fs::sync::RawLock::new(), heap: UnsafeCell::new(None) };
 
 /// Fail-fast: a capability server has nothing to unwind into. The
 /// panic's voice rides the log ring (the honest nomad v1 — no `SYS_LOG`
