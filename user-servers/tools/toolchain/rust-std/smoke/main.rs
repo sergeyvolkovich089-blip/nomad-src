@@ -13,6 +13,11 @@ fn files() -> std::io::Result<()> {
     let root = if std::env::var_os("NOMAD_SMOKE_CONTEXT").is_some() { "/tmp/rust-std-birth-smoke" } else { "/tmp/rust-std-smoke" };
     println!("RUST-STD-FS-BEGIN");
     fs::create_dir_all(format!("{root}/sub"))?;
+    // The root, a volume, a folder of the system.
+    for there in ["/", "/tmp", "/system"] {
+        assert_eq!(fs::create_dir(there).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists, "{there}");
+        fs::create_dir_all(there)?;
+    }
     println!("RUST-STD-FS-MKDIR-OK");
     let path = format!("{root}/sub/file");
     let copy = format!("{root}/copy");

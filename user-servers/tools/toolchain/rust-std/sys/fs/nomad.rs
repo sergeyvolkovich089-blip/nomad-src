@@ -465,7 +465,16 @@ impl DirBuilder {
         Self
     }
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
-        create(p, w::FS_KIND_DIR, None).map(drop)
+        create(p, w::FS_KIND_DIR, None).map(drop).map_err(|refused| {
+            // What is there already says so, whatever else forbids it: the
+            // root, a mounted volume, a folder of the system.
+            // `create_dir_all` goes through them all.
+            match refused.kind() {
+                ErrorKind::NotFound | ErrorKind::AlreadyExists => refused,
+                _ if lstat(p).is_ok() => other(ErrorKind::AlreadyExists),
+                _ => refused,
+            }
+        })
     }
 }
 pub struct ReadDir {
