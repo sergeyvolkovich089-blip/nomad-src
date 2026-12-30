@@ -14,6 +14,7 @@ static inline struct group *getgrgid(gid_t gid) {
 }
 static inline void endgrent(void) {}
 /* Nobody's groups can be changed. */
+int getgrouplist(const char *user, gid_t group, gid_t *groups, int *count);
 int initgroups(const char *user, gid_t group);
 int setgroups(size_t n, const gid_t *groups);
 static inline struct group *getgrnam(const char *name) {

@@ -2,6 +2,7 @@
  * over descriptors, commands for the shell, times, limits. What Nomad does
  * not have is refused, not pretended. Regular expressions, glob, getopt and
  * nftw are musl's (vendor/musl). */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -460,6 +461,16 @@ int getgroups(int size, gid_t groups[]) {
     (void)size, (void)groups;
     return 0;
 }
+/* A user is in the group of their own alone. */
+int getgrouplist(const char *user, gid_t group, gid_t *groups, int *count) {
+    (void)user;
+    const int room = *count;
+    *count = 1;
+    if (room < 1)
+        return -1;
+    *groups = group;
+    return 1;
+}
 int initgroups(const char *user, gid_t group) {
     (void)user, (void)group;
     return refuse(EPERM);
@@ -486,8 +497,24 @@ int mknod(const char *path, mode_t mode, dev_t device) {
     return refuse(ENOSYS);
 }
 int mkfifo(const char *path, mode_t mode) { return mknod(path, mode | S_IFIFO, 0); }
-/* Every written file is on its way to the disk already; fsync waits for it. */
-void sync(void) {}
+/* Volumes are mounted in the root, and fsync of any directory of a volume
+   makes the whole of it durable. */
+void sync(void) {
+    const int saved = errno;
+    DIR *root = opendir("/");
+    for (struct dirent *entry; root && (entry = readdir(root));) {
+        char path[sizeof entry->d_name + 1] = "/";
+        strcat(path, entry->d_name);
+        const int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd >= 0) {
+            fsync(fd);
+            close(fd);
+        }
+    }
+    if (root)
+        closedir(root);
+    errno = saved;
+}
 
 int ttyname_r(int fd, char *name, size_t size) {
     static const char tty[] = "/dev/tty";
