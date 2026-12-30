@@ -81,11 +81,23 @@ fn pair(word: &str) -> Result<(&str, &str), String> {
     word.split_once('=').ok_or_else(|| format!("{word}: expected NAME=FILE"))
 }
 
+/// The name for the manifest of the program at `path`. srv-exec takes 31
+/// letters of `[a-z0-9._-]` and starts nothing under another name.
+fn app_name(path: &str) -> Result<String, String> {
+    let file = Path::new(path).file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{path:?}: not a program's name"))?;
+    let letter = |c: char| match c.to_ascii_lowercase() {
+        c @ ('a'..='z' | '0'..='9' | '.' | '_' | '-') => c,
+        _ => '-',
+    };
+    Ok(file.chars().take(31).map(letter).collect())
+}
+
 /// An app manifest with an empty signature (the stand's development
 /// gate: `perm.signcheck off`). A library is pinned by the hash of the
 /// file the image serves.
 fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
+    let name = app_name(name)?;
     let mut grants = String::new();
     let mut libs = String::new();
     let mut root = "";
@@ -628,6 +640,10 @@ mod tests {
         let text = app_manifest("cc", &["--memory", "1024", "--fs-root", "posix"]).unwrap();
         assert!(text.starts_with(b"<app name=\"cc\" fs-root=\"posix\" memory=\"1024\"></app>"));
         assert!(app_manifest("cc", &["--memory", "0"]).is_err());
+        let text = app_manifest("target/debug/My App+1", &[]).unwrap();
+        assert!(text.starts_with(b"<app name=\"my-app-1\"></app>"));
+        assert_eq!(app_name(&"x".repeat(40)).unwrap().len(), 31);
+        assert!(app_manifest("", &[]).is_err());
         assert!(app_manifest("lynx", &["--grant", ""]).is_err());
         assert!(app_manifest("lynx", &["--grant", "fs history"]).is_err());
     }
