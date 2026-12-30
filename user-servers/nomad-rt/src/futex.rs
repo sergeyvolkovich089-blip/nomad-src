@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 
 use nomad::abi::{FUTEX_TIMEOUT_BADGE, SLEEP_DEADLINE_FOREVER};
-use nomad::cap::{CapHandle, CapKind, cap_destroy_owned};
+use nomad::cap::{CapHandle, CapKind};
 use nomad::sleep::{self, sleep_handle_create};
 
 use crate::{SysResult, task, time};
@@ -15,6 +15,10 @@ pub type SmallFutex = AtomicU32;
 pub type Primitive = u32;
 pub type SmallPrimitive = u32;
 
+/// A kernel queue and the address its `users` wait for. Without users it is
+/// kept for the next wait: making one and dropping it, a system call each,
+/// would come with every wait for a busy lock. A wake that came too late for
+/// the last user may end the next one's wait early, which a futex may do.
 #[derive(Clone, Copy)]
 struct Waiting {
     address: usize,
@@ -22,9 +26,43 @@ struct Waiting {
     users: usize,
 }
 
+/// Addresses waited for at once; past them a wait is a yield.
+const QUEUES: usize = 256;
+
+struct Entries {
+    queues: [Option<Waiting>; QUEUES],
+    /// The queues ever made; the places after them are empty.
+    made: usize,
+}
+
+impl Entries {
+    const NONE: Self = Self { queues: [None; QUEUES], made: 0 };
+
+    fn waited(&mut self, address: usize) -> Option<(usize, &mut Waiting)> {
+        let mut made = self.queues[..self.made].iter_mut().flatten().enumerate();
+        made.find(|(_, wait)| wait.users > 0 && wait.address == address)
+    }
+
+    /// A queue nobody waits in, for `address`.
+    fn take(&mut self, address: usize) -> Option<(usize, CapHandle)> {
+        let idle = self.queues[..self.made].iter().flatten().position(|wait| wait.users == 0);
+        let (index, cap) = match idle {
+            Some(index) => (index, self.queues[index]?.cap),
+            None if self.made == QUEUES => return None,
+            None => {
+                let SysResult::Ok(handle) = sleep_handle_create() else { return None };
+                self.made += 1;
+                (self.made - 1, CapHandle(handle))
+            }
+        };
+        self.queues[index] = Some(Waiting { address, cap, users: 1 });
+        Some((index, cap))
+    }
+}
+
 struct Table {
     locked: AtomicBool,
-    entries: UnsafeCell<[Option<Waiting>; 64]>,
+    entries: UnsafeCell<Entries>,
 }
 
 // SAFETY: entries are only accessed under the acquire/release lock.
@@ -32,10 +70,10 @@ unsafe impl Sync for Table {}
 
 static TABLE: Table = Table {
     locked: AtomicBool::new(false),
-    entries: UnsafeCell::new([None; 64]),
+    entries: UnsafeCell::new(Entries::NONE),
 };
 
-fn with_table<T>(f: impl FnOnce(&mut [Option<Waiting>]) -> T) -> T {
+fn with_table<T>(f: impl FnOnce(&mut Entries) -> T) -> T {
     while TABLE.locked.swap(true, Ordering::Acquire) {
         let _ = task::task_yield();
     }
@@ -47,7 +85,7 @@ fn with_table<T>(f: impl FnOnce(&mut [Option<Waiting>]) -> T) -> T {
 /// # Safety
 /// In the child of a fork, whose only thread waits for nothing.
 pub(crate) unsafe fn reset_after_fork() {
-    unsafe { *TABLE.entries.get() = [None; 64] };
+    unsafe { *TABLE.entries.get() = Entries::NONE };
     TABLE.locked.store(false, Ordering::Release);
 }
 
@@ -60,25 +98,11 @@ pub fn futex_wait(futex: &Futex, expected: u32, timeout: Option<Duration>) -> bo
         if futex.load(Ordering::Relaxed) != expected {
             return None;
         }
-        if let Some((index, wait)) = entries.iter_mut().enumerate().find_map(|(index, slot)| {
-            slot.as_mut()
-                .filter(|wait| wait.address == address)
-                .map(|wait| (index, wait))
-        }) {
+        if let Some((index, wait)) = entries.waited(address) {
             wait.users += 1;
             return Some((index, wait.cap));
         }
-        let index = entries.iter().position(Option::is_none)?;
-        let SysResult::Ok(handle) = sleep_handle_create() else {
-            return None;
-        };
-        let cap = CapHandle(handle);
-        entries[index] = Some(Waiting {
-            address,
-            cap,
-            users: 1,
-        });
-        Some((index, cap))
+        entries.take(address)
     });
     let Some((index, cap)) = wait else {
         // Resource pressure is a spurious wake; callers can retry their predicate.
@@ -87,19 +111,7 @@ pub fn futex_wait(futex: &Futex, expected: u32, timeout: Option<Duration>) -> bo
     };
 
     let outcome = sleep::futex_wait(address, expected as usize, cap, CapKind::Owned, deadline);
-    let last = with_table(|entries| {
-        let record = entries[index].as_mut().expect("live futex registration");
-        record.users -= 1;
-        if record.users == 0 {
-            entries[index] = None;
-            true
-        } else {
-            false
-        }
-    });
-    if last {
-        let _ = cap_destroy_owned(cap);
-    }
+    with_table(|entries| entries.queues[index].as_mut().expect("live futex registration").users -= 1);
     !matches!(outcome, SysResult::Ok(FUTEX_TIMEOUT_BADGE))
 }
 
@@ -137,13 +149,7 @@ pub fn futex_wake_all(futex: &Futex) {
 fn wake(futex: &Futex, count: usize) -> bool {
     let address = futex.as_ptr().addr();
     with_table(|entries| {
-        let Some(wait) = entries
-            .iter()
-            .flatten()
-            .find(|wait| wait.address == address)
-        else {
-            return false;
-        };
+        let Some((_, wait)) = entries.waited(address) else { return false };
         matches!(sleep::futex_wake(wait.cap, CapKind::Owned, count), SysResult::Ok(n) if n > 0)
     })
 }
