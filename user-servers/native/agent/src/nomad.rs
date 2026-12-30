@@ -2,7 +2,7 @@
 use std::fmt::Write;
 use std::os::nomad::rt::{exec, nomad};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use nomad::SysResult;
 use nomad_pad::{Answer, Pad};
@@ -42,7 +42,7 @@ pub fn screen() -> Option<Arc<dyn Screen>> {
 }
 
 /// What a program needs to run, to read only: the installed programs with
-/// their libraries and settings, no user's files and no /tmp.
+/// their libraries and settings, no user's files.
 const INSTALLED: [&str; 11] = [
     "/system/binaries",
     "/system/configs",
@@ -65,13 +65,38 @@ fn sdk(cwd: &Path) -> Option<PathBuf> {
     (sdk.is_dir() && !sdk.starts_with(cwd)).then_some(sdk)
 }
 
+/// The folder for the temporary files of the programs started here:
+/// compilers do not work without one. It is this agent's own, of /tmp they
+/// see nothing else.
+static SCRATCH: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn scratch() -> Option<&'static Path> {
+    SCRATCH.get().map(PathBuf::as_path)
+}
+
+fn new_scratch() -> std::io::Result<PathBuf> {
+    let mut n = std::process::id();
+    loop {
+        let dir = PathBuf::from(format!("/tmp/agent-{n}"));
+        match std::fs::create_dir(&dir) {
+            // One that an agent before this left is not ours to open.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n = n.wrapping_add(1),
+            made => return made.map(|()| dir),
+        }
+    }
+}
+
 /// From here on the programs this one starts, and all they start, have no
-/// network and see `cwd` and the installed programs alone. The system
-/// holds them to it: nothing may be started if it does not take the order.
+/// network and see `cwd`, their temporary folder and the installed programs
+/// alone. The system holds them to it: nothing may be started if it does not
+/// take the order.
 pub fn fence(cwd: &Path) -> Result<(), String> {
     exec::withhold(exec::wire::RIGHT_NET);
     let scope = |dir: &str, read_only| exec::scope(dir, read_only).map_err(|e| format!("{dir}: {e:?}"));
     scope(cwd.to_str().ok_or("its name is not UTF-8")?, false)?;
+    let dir = new_scratch().map_err(|e| format!("no temporary folder: {e}"))?;
+    let dir = SCRATCH.get_or_init(|| dir);
+    scope(dir.to_str().ok_or("the temporary folder's name is not UTF-8")?, false)?;
     if let Some(sdk) = sdk(cwd) {
         scope(sdk.to_str().ok_or("the SDK's name is not UTF-8")?, true)?;
     }

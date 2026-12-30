@@ -118,7 +118,12 @@ fn main() -> ExitCode {
         }
         Order::Talk(options) => {
             let (ui, answers) = Ui::new(screen);
-            block_on(talk(options, User::new(ui, answers)))
+            let code = block_on(talk(options, User::new(ui, answers)));
+            if let Some(dir) = platform::scratch() {
+                // It is in memory: what stays goes at the restart.
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            code
         }
     }
 }

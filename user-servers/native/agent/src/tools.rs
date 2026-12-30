@@ -649,6 +649,9 @@ fn run(
     command.args(args).current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
     command.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     command.env_remove("ANTHROPIC_API_KEY");
+    if let Some(dir) = crate::platform::scratch() {
+        command.env("TMPDIR", dir);
+    }
     let mut child = command.spawn().map_err(|e| {
         let long = args.iter().map(|a| a.len() + 1).sum::<usize>() > 1024;
         let hint = if long && cfg!(target_os = "nomad") {

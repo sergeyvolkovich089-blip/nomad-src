@@ -43,6 +43,11 @@ pub fn fence(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// They keep /tmp as well.
+pub fn scratch() -> Option<&'static Path> {
+    None
+}
+
 pub fn status() -> String {
     "a Linux host: no Nomad state to show".into()
 }
