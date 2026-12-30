@@ -362,12 +362,25 @@ int access(const char *path, int mode) {
     struct stat st;
     return posix_stat(path, &st) < 0 ? fail() : 0;
 }
-int chdir(const char *path) { CHECK(posix_chdir(path)); }
+
+/* fopen, remove and rename are the C library's: it has a directory of its
+ * own, which moves along. */
+uint64_t __nomad_native_chdir(const char *path);
+int chdir(const char *path) {
+    char now[PATH_MAX];
+    if (posix_chdir(path) < 0)
+        return fail();
+    if (posix_getcwd(now, sizeof now))
+        __nomad_native_chdir(now);
+    return 0;
+}
+/* Without a buffer the name comes in one of its own, for free(). */
 char *getcwd(char *buf, size_t size) {
-    char *r = posix_getcwd(buf, size);
+    char own[PATH_MAX];
+    char *r = buf ? posix_getcwd(buf, size) : posix_getcwd(own, sizeof own);
     if (!r)
         errno = posix_errno();
-    return r;
+    return r && !buf ? strdup(own) : r;
 }
 int dup(int fd) { CHECK(posix_dup(fd)); }
 int dup2(int fd, int to) { CHECK(posix_dup2(fd, to)); }

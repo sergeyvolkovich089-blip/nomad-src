@@ -472,6 +472,37 @@ static int check_file_kinds(void) {
   return bad;
 }
 
+/* A relative name is one file for descriptors and for the C library's
+ * streams, wherever chdir went; in a forked child as well. */
+static int check_chdir(void) {
+  int bad = 0;
+  char was[256], text[8] = "";
+  FILE *f = NULL;
+  int st = -1;
+  mkdir("/tmp/posix-cd", 0755);
+  CHECK(getcwd(was, sizeof was) && chdir("/tmp/posix-cd") == 0);
+  char *own = getcwd(NULL, 0);
+  CHECK(own && strcmp(own, "/tmp/posix-cd") == 0);
+  free(own);
+  int fd = open("here", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0 && write(fd, "yes", 3) == 3 && close(fd) == 0);
+  CHECK((f = fopen("here", "r")) && fgets(text, sizeof text, f) && strcmp(text, "yes") == 0);
+  if (f)
+    fclose(f);
+  pid_t child = fork();
+  if (child == 0)
+    _exit((f = fopen("here", "r")) ? 7 : 8);
+  CHECK(child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 7);
+  int dir = open("..", O_RDONLY | O_DIRECTORY);
+  CHECK(dir >= 0 && fchdir(dir) == 0 && close(dir) == 0);
+  CHECK((f = fopen("posix-cd/here", "r")) && fclose(f) == 0);
+  CHECK(chdir("posix-cd") == 0 && remove("here") == 0 && access("here", F_OK) < 0);
+  CHECK(chdir(was) == 0 && rmdir("/tmp/posix-cd") == 0);
+  if (!bad)
+    puts("posix-smoke: chdir ok");
+  return bad;
+}
+
 extern unsigned posix_alarm(unsigned seconds);
 extern int posix_pipe(int ends[2]);
 
@@ -2415,6 +2446,7 @@ int main(int argc, char **argv) {
   puts("posix-smoke: reserve part done");
   failures += check_errno();
   failures += check_file_kinds();
+  failures += check_chdir();
   failures += check_waits();
   failures += check_border();
   failures += check_threads();
