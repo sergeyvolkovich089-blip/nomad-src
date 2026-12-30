@@ -166,83 +166,15 @@ static HEAP: libmalloc::global::System = libmalloc::global::System;
 // independently, from 0, so a number never said which table it named.
 // Every cap word carries its kind from birth (`nomad::caps`).
 
-/// The birthright grant log: every `CAP_MINT_INTO` the launch pipeline
-/// drove into one child, in order — the tranche page `task_start`
-/// bakes (the loader's own discipline: the child discovers its caps by
-/// role, never by enumeration).
-mod grant_log {
-    use core::cell::UnsafeCell;
-
-    const GRANTS: usize = nomad::tranche::MAX_ENTRIES;
-
-    #[derive(Clone, Copy)]
-    pub struct Entry {
-        pub receiver: u64,
-        pub role: u64,
-        pub handle: u64,
-        pub badge: u64,
-        pub aux: u64,
-    }
-
-    const HOLE: Entry = Entry { receiver: 0, role: 0, handle: 0, badge: 0, aux: 0 };
-
-    struct Log {
-        slots: UnsafeCell<[Option<Entry>; GRANTS]>,
-    }
-
-    // SAFETY: single-threaded (the owned-caps twin's contract).
-    unsafe impl Sync for Log {}
-
-    static LOG: Log = Log { slots: UnsafeCell::new([None; GRANTS]) };
-
-    pub fn push(entry: Entry) {
-        // SAFETY: the single writer.
-        unsafe {
-            let slots = &mut *LOG.slots.get();
-            if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
-                *free = Some(entry);
-            }
-        }
-    }
-
-    /// The grants minted into `receiver`, in mint order (the answer
-    /// rides the caller's stack — the kill path allocates nothing).
-    pub fn take_for(receiver: u64) -> ([Entry; GRANTS], usize) {
-        let mut out = [HOLE; GRANTS];
-        let mut n = 0;
-        // SAFETY: the single writer's program order.
-        unsafe {
-            for slot in (*LOG.slots.get()).iter().flatten() {
-                if slot.receiver == receiver && n < GRANTS {
-                    out[n] = *slot;
-                    n += 1;
-                }
-            }
-        }
-        (out, n)
-    }
-
-    /// Drops the grants of `receiver` (the lift consumed them, or the
-    /// abort never wants them again).
-    pub fn clear_for(receiver: u64) {
-        // SAFETY: the single writer.
-        unsafe {
-            for slot in (*LOG.slots.get()).iter_mut() {
-                if slot.as_ref().is_some_and(|e| e.receiver == receiver) {
-                    *slot = None;
-                }
-            }
-        }
-    }
-}
-
 /// The child task table: the AS cap → the scheduling context the lift
-/// created (the kill path's lever — nomad kills contexts, not spaces).
+/// created (the kill path's lever — nomad kills contexts, not spaces), and
+/// what the child was given.
 mod tasks {
     extern crate alloc;
     use alloc::vec::Vec;
     use core::cell::UnsafeCell;
     use nomad::cap::{CapHandle, CapKind};
+    use nomad::tranche::Entry;
     use nomad::SysResult;
 
     /// Every live child's row (grows with the children; the old fixed
@@ -256,6 +188,9 @@ mod tasks {
         space: u64,
         pub group: CapHandle,
         pub ctx: Option<u64>,
+        /// What was put into its space, in order, until it starts: its boot
+        /// tranche, by which it finds its caps.
+        given: Vec<Entry>,
     }
 
     // SAFETY: single-threaded (the run loop's world).
@@ -269,7 +204,7 @@ mod tasks {
     }
 
     pub fn born(space: u64, group: CapHandle) {
-        rows().push(Row { space, group, ctx: None });
+        rows().push(Row { space, group, ctx: None, given: Vec::new() });
     }
 
     fn of(space: u64) -> Option<&'static mut Row> {
@@ -280,6 +215,17 @@ mod tasks {
         if let Some(row) = of(space) {
             row.ctx = Some(ctx);
         }
+    }
+
+    pub fn gave(space: u64, entry: Entry) {
+        if let Some(row) = of(space) {
+            row.given.push(entry);
+        }
+    }
+
+    /// Takes the child's tranche; the child is about to start.
+    pub fn given(space: u64) -> Vec<Entry> {
+        of(space).map(|row| core::mem::take(&mut row.given)).unwrap_or_default()
     }
 
     /// Drops the task's row (the caller destroys the context's cap and
@@ -734,13 +680,7 @@ impl LaunchSeam for RealSeam {
             srv_exec::launch::FdCapKind::Channel => Rights::READ.union(Rights::WRITE),
         };
         let handle = self.mint_into(receiver, grant.src, rights, 0)?;
-        grant_log::push(grant_log::Entry {
-            receiver,
-            role: pipeabi::PIPE_ROLE_FD_CAP,
-            handle,
-            badge: grant.badge,
-            aux: grant.aux,
-        });
+        tasks::gave(receiver, tranche::Entry { kind: pipeabi::PIPE_ROLE_FD_CAP, handle, badge: grant.badge, aux: grant.aux });
         Ok(())
     }
 
@@ -977,7 +917,7 @@ impl LaunchSeam for RealSeam {
         } else {
             tranche::ROLE_MMIO
         };
-        grant_log::push(grant_log::Entry { receiver, role, handle, badge: 0, aux: 0 });
+        tasks::gave(receiver, tranche::Entry { kind: role, handle, badge: 0, aux: 0 });
         Ok(handle)
     }
 
@@ -993,13 +933,7 @@ impl LaunchSeam for RealSeam {
         //   the session's cap, never more), the `ROLE_SERVICE` grant.
         if nomad::caps::Cap::from_word(conveyed).is_owned() {
             let handle = self.mint_into(receiver, conveyed, Rights::READ, brand)?;
-            grant_log::push(grant_log::Entry {
-                receiver,
-                role: tranche::ROLE_DOORBELL,
-                handle,
-                badge: brand,
-                aux: 0,
-            });
+            tasks::gave(receiver, tranche::Entry { kind: tranche::ROLE_DOORBELL, handle, badge: brand, aux: 0 });
             return Ok(handle);
         }
         let handle = self.mint_into(
@@ -1008,21 +942,13 @@ impl LaunchSeam for RealSeam {
             Rights::WRITE.union(Rights::TRANSFER),
             brand,
         )?;
-        grant_log::push(grant_log::Entry {
-            receiver,
-            role: tranche::ROLE_SERVICE,
-            handle,
-            badge: brand,
-            aux: 0,
-        });
+        tasks::gave(receiver, tranche::Entry { kind: tranche::ROLE_SERVICE, handle, badge: brand, aux: 0 });
         Ok(handle)
     }
 
     fn manager_grant(&mut self, receiver: u64, sender: u64, pid: u64) -> Result<u64, u64> {
         let handle = self.mint_into(receiver, sender, Rights::WRITE, pid)?;
-        grant_log::push(grant_log::Entry {
-            receiver, role: tranche::ROLE_SERVICE, handle, badge: permabi::PM_SERVICE_BRAND, aux: 0,
-        });
+        tasks::gave(receiver, tranche::Entry { kind: tranche::ROLE_SERVICE, handle, badge: permabi::PM_SERVICE_BRAND, aux: 0 });
         Ok(handle)
     }
 
@@ -1041,15 +967,13 @@ impl LaunchSeam for RealSeam {
         // allowed. WRITE is the session's one need.
         let passable = Rights((words[1] as u32) & (Rights::TRANSFER.0 | Rights::MINT.0));
         let handle = self.mint_into(receiver, sender, Rights::WRITE.union(passable), words[2])?;
-        grant_log::push(grant_log::Entry {
-            receiver, role, handle, badge: words[2], aux: 0,
-        });
+        tasks::gave(receiver, tranche::Entry { kind: role, handle, badge: words[2], aux: 0 });
         Ok(())
     }
 
     fn desk_sender_grant(&mut self, receiver: u64, door: u64, brand: u64) -> Result<u64, u64> {
         let handle = self.mint_into(receiver, door, Rights::WRITE.union(Rights::TRANSFER), brand)?;
-        grant_log::push(grant_log::Entry { receiver, role: tranche::ROLE_SERVICE, handle, badge: brand, aux: 0 });
+        tasks::gave(receiver, tranche::Entry { kind: tranche::ROLE_SERVICE, handle, badge: brand, aux: 0 });
         Ok(handle)
     }
 
@@ -1058,9 +982,7 @@ impl LaunchSeam for RealSeam {
         let handle = self.mint_into(receiver, sender, Rights::WRITE, badge)?;
         // The high half of the badge tells one desktop's door from the login
         // screen's; the program looks its services up by the brand.
-        grant_log::push(grant_log::Entry {
-            receiver, role: tranche::ROLE_SERVICE, handle, badge: badge & 0xFFFF_FFFF, aux: 0,
-        });
+        tasks::gave(receiver, tranche::Entry { kind: tranche::ROLE_SERVICE, handle, badge: badge & 0xFFFF_FFFF, aux: 0 });
         Ok(())
     }
 
@@ -1121,13 +1043,7 @@ impl LaunchSeam for RealSeam {
             // The pages are fresh and zeroed: only the live bytes move.
             dst[..bytes.len()].copy_from_slice(bytes);
         })?;
-        grant_log::push(grant_log::Entry {
-            receiver,
-            role: tranche::ROLE_ARGV,
-            handle: 0, // no cap: the window is pure data
-            badge: blob.len() as u64,
-            aux: layout::ARGV_VA,
-        });
+        tasks::gave(receiver, tranche::Entry { kind: tranche::ROLE_ARGV, handle: 0, badge: blob.len() as u64, aux: layout::ARGV_VA });
         Ok(())
     }
 
@@ -1175,10 +1091,7 @@ impl LaunchSeam for RealSeam {
     fn fork_start(
         &mut self, proc: u64, entry: u64, frame: u64, tls: u64, death: u64, pid: u64,
     ) -> Result<(), u64> {
-        let (grants, n) = grant_log::take_for(proc);
-        let entries: alloc::vec::Vec<_> = grants[..n].iter().map(|g| tranche::Entry {
-            kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux,
-        }).collect();
+        let entries = tasks::given(proc);
         self.bake_tranche(proc, &entries)?;
         let ctx = self.create_context(proc)?;
         if let SysResult::Err(code) = task::task_tls(ctx, CapKind::Owned, tls as usize) {
@@ -1212,10 +1125,7 @@ impl LaunchSeam for RealSeam {
         //    enumeration). `arg` (the old first-granted-id word) and
         //    `tls` (always 0 on this pipeline) are superseded by the
         //    start registers below.
-        let (grants, n) = grant_log::take_for(proc);
-        let entries: alloc::vec::Vec<_> = grants[..n].iter().map(|g| tranche::Entry {
-            kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux,
-        }).collect();
+        let entries = tasks::given(proc);
         let self_as_handle = entries.iter().find(|e| e.kind == tranche::ROLE_SELF_AS)
             .map_or(0, |e| e.handle);
         self.bake_tranche(proc, &entries)?;
@@ -1223,12 +1133,8 @@ impl LaunchSeam for RealSeam {
         // The FS base (2026-12-07): the main thread's TCB, from the
         // load's ROLE_TLS word (a child loaded before it has none and
         // keeps the zero base).
-        let tls = grants
-            .iter()
-            .take(n)
-            .find(|g| g.role == tranche::ROLE_TLS)
-            .and_then(|g| nomad::tls::from_entry(&tranche::Entry { kind: g.role, handle: g.handle, badge: g.badge, aux: g.aux }));
-        let tls_region = if entries[..n].iter().any(|e| e.kind == tranche::ROLE_STARTUP_LINK) {
+        let tls = entries.iter().find(|e| e.kind == tranche::ROLE_TLS).and_then(nomad::tls::from_entry);
+        let tls_region = if entries.iter().any(|e| e.kind == tranche::ROLE_STARTUP_LINK) {
             libshared::entry::START_TLS_VA
         } else {
             self.tls_region
@@ -1255,7 +1161,6 @@ impl LaunchSeam for RealSeam {
             SysResult::Ok(_) => {}
             SysResult::Err(c) => return Err(c as u64),
         }
-        grant_log::clear_for(proc);
         Ok(())
     }
 
@@ -1654,13 +1559,7 @@ impl LaunchSeam for RealSeam {
             })
             .map(|_| ())?;
             let word = nomad::tls::tranche_entry(&template);
-            grant_log::push(grant_log::Entry {
-                receiver: nomad::caps::owned_word(child.0),
-                role: word.kind,
-                handle: 0, // no cap: the word is pure data
-                badge: word.badge,
-                aux: word.aux,
-            });
+            tasks::gave(nomad::caps::owned_word(child.0), tranche::Entry { kind: word.kind, handle: 0, badge: word.badge, aux: word.aux });
             if dynamic {
                 let startup = unsafe {
                     libshared::entry::prepare(
@@ -1669,13 +1568,7 @@ impl LaunchSeam for RealSeam {
                     )
                 }
                 .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;
-                grant_log::push(grant_log::Entry {
-                    receiver: nomad::caps::owned_word(child.0),
-                    role: startup.kind,
-                    handle: startup.handle,
-                    badge: startup.badge,
-                    aux: startup.aux,
-                });
+                tasks::gave(nomad::caps::owned_word(child.0), tranche::Entry { kind: startup.kind, handle: startup.handle, badge: startup.badge, aux: startup.aux });
                 let mut pin_refs = alloc::vec::Vec::with_capacity(libs.len());
                 for p in libs {
                     pin_refs.push((p.name(), &p.pin));
@@ -1693,13 +1586,7 @@ impl LaunchSeam for RealSeam {
                     &|dst: &mut [u8]| dst[..pin_len].copy_from_slice(&pin_page[..pin_len]),
                 )
                 .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;
-                grant_log::push(grant_log::Entry {
-                    receiver: nomad::caps::owned_word(child.0),
-                    role: tranche::ROLE_LIB_PINS,
-                    handle: 0,
-                    badge: pin_len as u64,
-                    aux: layout::LIB_PINS_VA,
-                });
+                tasks::gave(nomad::caps::owned_word(child.0), tranche::Entry { kind: tranche::ROLE_LIB_PINS, handle: 0, badge: pin_len as u64, aux: layout::LIB_PINS_VA });
             } else if let Some(relro) = parsed.relro.as_ref().filter(|range| !range.is_empty()) {
                 if let SysResult::Err(_) = mem::mem_protect(
                     child, (base + relro.start) as usize, (relro.end - relro.start) as usize, Rights::READ,
@@ -1734,6 +1621,9 @@ impl LaunchSeam for RealSeam {
     }
 }
 
+/// How many programs there is room for ([`srv_exec::registry::apps_for`]).
+static PROGRAMS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(srv_exec::registry::APPS_MIN);
+
 /// A child's space, in a group of its own under the applications'
 /// (`group`): the name all its threads die by.
 fn new_space(group: u64) -> Result<CapHandle, u32> {
@@ -1743,6 +1633,11 @@ fn new_space(group: u64) -> Result<CapHandle, u32> {
         SysResult::Ok(h) => CapHandle(h),
         SysResult::Err(code) => return Err(code),
     };
+    // The machine has eight channels for each program it has room for, and
+    // 4096 threads: no program takes them from all the others.
+    let channels = PROGRAMS.load(core::sync::atomic::Ordering::Relaxed) as u64;
+    let _ = nomad::task_group::task_group_limit(own, CapKind::Owned, nomad::abi::TG_QUOTA_CHANNELS, channels);
+    let _ = nomad::task_group::task_group_limit(own, CapKind::Owned, nomad::abi::TG_QUOTA_WORKERS, 1024);
     match mem::as_create(own, CapKind::Owned) {
         SysResult::Ok(h) => {
             tasks::born(nomad::caps::owned_word(h), own);
@@ -1775,7 +1670,6 @@ fn release_child(proc: u64) {
         tasks::bury(Some(row.group));
     }
     // The child's memory is anonymous: it dies with its space.
-    grant_log::clear_for(proc);
 }
 
 
@@ -2326,7 +2220,14 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         }
     };
 
-    let mut apps = Apps::new();
+    let pages = match nomad::mem::pool_query(nomad::window::pool(), CapKind::Ref) {
+        SysResult::Ok(left) => Some(left as u64),
+        SysResult::Err(_) => None,
+    };
+    let most = srv_exec::registry::apps_for(pages);
+    nomad::log::log(alloc::format!("exec: room for {most} programs").as_bytes());
+    PROGRAMS.store(most, core::sync::atomic::Ordering::Relaxed);
+    let mut apps = Apps::new(most);
     let mut pending = ArgvStore::new();
     let mut waits = srv_exec::serve::PendingWaits::new();
     let mut watches = srv_exec::watch::Watches::new();

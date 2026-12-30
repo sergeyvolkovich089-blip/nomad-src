@@ -200,9 +200,8 @@ pub const PM_OP_STATUS: u64 = 3;
 /// `ARGV`: append 16 bytes (`word0`, `word1` little-endian) to the
 /// calling brand's pending **birth blob** — the argv/envp/fd-map
 /// conveyor the next `LAUNCH` of the brand bakes into the child (the
-/// process round's W2). The first append claims the pending slot for
-/// the brand; a foreign brand's append while a blob is pending
-/// refuses `PM_E_ARGS` (the launches are sequential — one slot).
+/// process round's W2). Each caller's blob is its own; past the budget
+/// it refuses `PM_E_ARGS`.
 pub const PM_OP_ARGV: u64 = 4;
 /// `RESPAWN`: arm the exec relay — the NEXT `LAUNCH` of this brand
 /// relaunches its image **under the same pid** (the registry row
@@ -464,7 +463,7 @@ pub const PM_PIPE_WRITE: u64 = 2;
 /// Pipes one app may hold at once.
 pub const PM_PIPES_PER_APP: usize = 32;
 /// Pipes the manager keeps at once.
-pub const PM_PIPES_MAX: usize = 256;
+pub const PM_PIPES_MAX: usize = 1024;
 
 /// `LAUNCH_ATTR` attributes. `SIGNALS`: the child's ignored signals in
 /// the low 32 bits, its blocked ones in the high 32 (sigset words: bit
@@ -638,10 +637,9 @@ pub const PM_E_TABLE_FULL: u64 = 8;
 pub const PM_E_NO_TASK: u64 = 9;
 /// Reserved flag bits in a `LAUNCH`.
 pub const PM_E_BAD_FLAGS: u64 = 10;
-/// The birth blob's refusal: an append past [`PM_ARGV_MAX`], a
-/// foreign brand's append over a pending blob, or a blob a launch
-/// was asked to bake with none pending (the detail word is the
-/// pending length, or the budget).
+/// The birth blob's refusal: an append past [`PM_ARGV_MAX`], or a blob a
+/// launch was asked to bake with none pending (the detail word is the
+/// budget).
 pub const PM_E_ARGS: u64 = 11;
 /// 14 (v10) — `SETPGID` on a child that has exec'd (POSIX's `EACCES`).
 pub const PM_E_EXECD: u64 = 14;

@@ -42,19 +42,21 @@
 //!
 //! # Budgets
 //!
-//! Fixed tables (the manager's allocation-free discipline). Tickets are
-//! capped per pid so one app cannot starve the table; they retire with
-//! the pid's death or exec, and ids are never reused (a stale ticket
-//! reference redeems nothing).
+//! Tickets and watches are bounded per pid, so there are as many as the
+//! programs need and one of them cannot fill the manager's memory. Tickets
+//! retire with the pid's death or exec, and ids are never reused (a stale
+//! ticket reference redeems nothing).
+
+extern crate alloc;
+
+use alloc::vec::Vec;
 
 use permabi::{PM_DEATH_KILL, PM_WATCH_SINK_BADGE, pm_watch_exec_word};
 
-/// Outstanding (issued, not yet redeemed) tickets, system-wide.
-pub const TICKETS_MAX: usize = 64;
-/// Outstanding tickets per pid.
+/// Outstanding (issued, not yet redeemed) tickets per pid.
 pub const TICKETS_PER_PID: usize = 4;
-/// Live watches, system-wide.
-pub const WATCHES_MAX: usize = 64;
+/// Live watches on one pid: one for each server that keeps state for it.
+pub const WATCHES_PER_PID: usize = 16;
 
 /// The kill path's death word (`PM_OP_KILL`, `SIGKILL`): the kernel's
 /// own `TASK_DEATH_KILL` shape, payload zero.
@@ -63,7 +65,7 @@ pub const KILL_WORD: u64 = PM_DEATH_KILL;
 /// Why the plane refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WatchRefusal {
-    /// The table (or the pid's ticket budget) is full.
+    /// The pid has as many as it may.
     Full,
     /// The ticket id is unknown: never issued, already redeemed, or
     /// retired with its pid.
@@ -113,8 +115,8 @@ struct Watch {
 /// The watch plane's state: the ticket and watch tables.
 #[derive(Debug)]
 pub struct Watches {
-    tickets: [Option<Ticket>; TICKETS_MAX],
-    watches: [Option<Watch>; WATCHES_MAX],
+    tickets: Vec<Ticket>,
+    watches: Vec<Watch>,
     next_ticket: u64,
     next_watch: u64,
     /// How many rows hold an undelivered event (the flush fast path:
@@ -125,8 +127,8 @@ pub struct Watches {
 impl Watches {
     pub const fn new() -> Self {
         Self {
-            tickets: [None; TICKETS_MAX],
-            watches: [None; WATCHES_MAX],
+            tickets: Vec::new(),
+            watches: Vec::new(),
             next_ticket: 1,
             next_watch: 1,
             pending: 0,
@@ -136,39 +138,27 @@ impl Watches {
     /// Issues a ticket id for `pid` (the caller checked the pid is a
     /// live app and is the caller itself).
     pub fn issue(&mut self, pid: u64) -> Result<u64, WatchRefusal> {
-        let mine = self.tickets.iter().flatten().filter(|t| t.pid == pid).count();
+        let mine = self.tickets.iter().filter(|t| t.pid == pid).count();
         if mine >= TICKETS_PER_PID {
             return Err(WatchRefusal::Full);
         }
-        let slot = self.tickets.iter_mut().find(|t| t.is_none()).ok_or(WatchRefusal::Full)?;
         let id = self.next_ticket;
         // Ids are never reused (a stale reference redeems nothing); the
         // badge is a full word, the counter cannot wrap in practice.
         self.next_ticket += 1;
-        *slot = Some(Ticket { id, pid });
+        self.tickets.push(Ticket { id, pid });
         Ok(id)
     }
 
     /// Undoes an issue whose reference could not be minted.
     pub fn cancel(&mut self, id: u64) {
-        for t in self.tickets.iter_mut() {
-            if t.is_some_and(|t| t.id == id) {
-                *t = None;
-            }
-        }
+        self.tickets.retain(|t| t.id != id);
     }
 
     /// Consumes ticket `id`: the issuer's pid, once.
     pub fn redeem(&mut self, id: u64) -> Result<u64, WatchRefusal> {
-        for t in self.tickets.iter_mut() {
-            if let Some(row) = *t {
-                if row.id == id {
-                    *t = None;
-                    return Ok(row.pid);
-                }
-            }
-        }
-        Err(WatchRefusal::BadTicket)
+        let at = self.tickets.iter().position(|t| t.id == id).ok_or(WatchRefusal::BadTicket)?;
+        Ok(self.tickets.swap_remove(at).pid)
     }
 
     /// Arms a watch on `pid` for `owner`, delivering to `sink` (whose
@@ -178,27 +168,21 @@ impl Watches {
         if sink_badge & PM_WATCH_SINK_BADGE == 0 {
             return Err(WatchRefusal::BadSink);
         }
-        let slot = self.watches.iter_mut().find(|w| w.is_none()).ok_or(WatchRefusal::Full)?;
+        if self.watches.iter().filter(|w| w.pid == pid).count() >= WATCHES_PER_PID {
+            return Err(WatchRefusal::Full);
+        }
         let id = self.next_watch;
         self.next_watch += 1;
-        *slot = Some(Watch { id, pid, owner, sink, pending: None });
+        self.watches.push(Watch { id, pid, owner, sink, pending: None });
         Ok(id)
     }
 
     /// Drops watch `id` if `owner` created it: the sink to release.
     pub fn remove(&mut self, owner: u64, id: u64) -> Result<u64, WatchRefusal> {
-        for w in self.watches.iter_mut() {
-            if let Some(row) = *w {
-                if row.id == id && row.owner == owner {
-                    if row.pending.is_some() {
-                        self.pending -= 1;
-                    }
-                    *w = None;
-                    return Ok(row.sink);
-                }
-            }
-        }
-        Err(WatchRefusal::NoWatch)
+        let at = self.watches.iter().position(|w| w.id == id && w.owner == owner).ok_or(WatchRefusal::NoWatch)?;
+        let row = self.watches.swap_remove(at);
+        self.pending -= usize::from(row.pending.is_some());
+        Ok(row.sink)
     }
 
     /// The pid died (any path: exit, fault, kill): every watch of it
@@ -215,12 +199,8 @@ impl Watches {
     }
 
     fn post(&mut self, pid: u64, word: u64) {
-        for t in self.tickets.iter_mut() {
-            if t.is_some_and(|t| t.pid == pid) {
-                *t = None;
-            }
-        }
-        for w in self.watches.iter_mut().flatten() {
+        self.tickets.retain(|t| t.pid != pid);
+        for w in &mut self.watches {
             // The first event is final (a death after an undelivered
             // exec is still the end of the same sessions).
             if w.pid == pid && w.pending.is_none() {
@@ -237,28 +217,25 @@ impl Watches {
         if self.pending == 0 {
             return;
         }
-        for w in self.watches.iter_mut() {
-            let Some(row) = *w else { continue };
-            let Some(word) = row.pending else { continue };
-            match port.send(row.sink, word) {
-                SinkSend::Full => continue,
-                SinkSend::Sent | SinkSend::Dead => {
-                    self.pending -= 1;
-                    *w = None;
-                    port.release(row.sink);
-                }
+        self.watches.retain(|row| {
+            let Some(word) = row.pending else { return true };
+            if port.send(row.sink, word) == SinkSend::Full {
+                return true;
             }
-        }
+            self.pending -= 1;
+            port.release(row.sink);
+            false
+        });
     }
 
     /// Live watch rows (the verification surface).
     pub fn watch_count(&self) -> usize {
-        self.watches.iter().flatten().count()
+        self.watches.len()
     }
 
     /// Outstanding tickets.
     pub fn ticket_count(&self) -> usize {
-        self.tickets.iter().flatten().count()
+        self.tickets.len()
     }
 
     /// Rows holding an undelivered event.

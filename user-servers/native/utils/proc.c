@@ -114,8 +114,6 @@ int load(struct pad *out, int argc, char **argv) {
 
 /* --- tasks ----------------------------------------------------------- */
 
-#define TASKS_MAX 64
-
 struct row {
     uint64_t pid;
     uint64_t flags;
@@ -124,22 +122,38 @@ struct row {
     bool cpu_valid;
 };
 
-/* One walk of the process view: pid, flags, name, CPU ticks. */
-static unsigned snapshot(struct nm_pm *pm, struct row *rows, unsigned max, bool *complete) {
-    unsigned n = 0;
+struct table {
+    struct row *rows;
+    unsigned n, room;
+};
+
+/* A row more, or NULL: the memory is spent. */
+static struct row *add_row(struct table *t) {
+    if (t->n == t->room) {
+        unsigned room = t->room ? t->room * 2 : 64;
+        struct row *rows = realloc(t->rows, room * sizeof *rows);
+        if (!rows)
+            return nullptr;
+        t->rows = rows;
+        t->room = room;
+    }
+    return &t->rows[t->n++];
+}
+
+/* One walk of the process view into `t`: pid, flags, name, CPU ticks.
+ * False: some of it is missing. */
+static bool snapshot(struct nm_pm *pm, struct table *t) {
+    t->n = 0;
     uint64_t reply[2];
     uint64_t cursor = 0;
-    if (complete)
-        *complete = true;
-    while (n < max) {
-        if (nm_pm_call(pm, NM_PM_OP_LIST, cursor, 0, reply) != 0) {
-            if (complete)
-                *complete = false;
-            break;
-        }
+    for (;;) {
+        if (nm_pm_call(pm, NM_PM_OP_LIST, cursor, 0, reply) != 0)
+            return false;
         if (reply[0] == 0)
-            break;
-        struct row *r = &rows[n++];
+            return true;
+        struct row *r = add_row(t);
+        if (!r)
+            return false;
         *r = (struct row){.pid = reply[0], .flags = reply[1]};
         cursor = reply[1] & UINT64_C(0xFFFFFFFF);
         if (nm_pm_call(pm, NM_PM_OP_INFO, r->pid, NM_PM_INFO_NAME, reply) == 0)
@@ -150,7 +164,6 @@ static unsigned snapshot(struct nm_pm *pm, struct row *rows, unsigned max, bool 
         if (r->cpu_valid)
             r->cpu0 = reply[0];
     }
-    return n;
 }
 
 static void state_text(char *state, size_t cap, const struct row *r) {
@@ -177,8 +190,10 @@ int pst(struct pad *out, int argc, char **argv) {
         pad_text(out, PAD_ERROR, "pst: cannot connect to the process manager");
         return 1;
     }
-    static struct row rows[TASKS_MAX];
-    unsigned n = snapshot(&pm, rows, TASKS_MAX, nullptr);
+    struct table table = {0};
+    snapshot(&pm, &table);
+    struct row *rows = table.rows;
+    unsigned n = table.n;
     nm_pm_close(&pm);
     uint64_t freq = (uint64_t)nomad_time_freq();
     if (freq == 0)
@@ -196,6 +211,7 @@ int pst(struct pad *out, int argc, char **argv) {
         pad_table_row(out, (const char *[]){pid, r->name, state, time});
     }
     pad_table_end(out);
+    free(rows);
     if (n == 0)
         pad_text(out, PAD_DIM, "no apps");
     return 0;
@@ -212,8 +228,10 @@ int tasks(struct pad *out, int argc, char **argv) {
         pad_text(out, PAD_ERROR, "tasks: cannot connect to the process manager");
         return 1;
     }
-    static struct row rows[TASKS_MAX];
-    unsigned n = snapshot(&pm, rows, TASKS_MAX, nullptr);
+    struct table table = {0};
+    snapshot(&pm, &table);
+    struct row *rows = table.rows;
+    unsigned n = table.n;
     uint64_t reply[2];
     /* The share column: a second reading half a second later. */
     uint64_t t0 = (uint64_t)nomad_time_now();
@@ -243,20 +261,21 @@ int tasks(struct pad *out, int argc, char **argv) {
         pad_table_row(out, (const char *[]){pid, r->name, state, time, share});
     }
     pad_table_end(out);
+    free(rows);
     if (n == 0)
         pad_text(out, PAD_DIM, "no apps");
     return 0;
 }
 
 struct monitor {
-    struct row rows[TASKS_MAX];
+    struct table apps;
     struct sample cores;
     int load[MAX_CPUS];
     int average;
     uint64_t memory_used, memory_total;
     int memory_load;
     int64_t stamp;
-    unsigned n, cpus;
+    unsigned cpus;
     bool complete;
 };
 
@@ -311,14 +330,14 @@ static void refresh(struct monitor *now, const struct monitor *prev, struct nm_p
     now->memory_used = has_memory ? total - (uint64_t)free : 0;
     now->memory_total = has_memory ? total : 0;
     now->memory_load = has_memory ? (int)permille(now->memory_used, total) : -1;
-    now->n = snapshot(pm, now->rows, TASKS_MAX, &now->complete);
-    for (unsigned i = 0; i < now->n; ++i) {
-        struct row *r = &now->rows[i];
+    now->complete = snapshot(pm, &now->apps);
+    for (unsigned i = 0; i < now->apps.n; ++i) {
+        struct row *r = &now->apps.rows[i];
         r->cpu1 = UINT64_MAX;
         if (!r->cpu_valid || window <= 0 || prev->stamp <= 0 || !(r->flags & NM_PM_LIST_ALIVE))
             continue;
-        for (unsigned j = 0; j < prev->n; ++j) {
-            const struct row *old = &prev->rows[j];
+        for (unsigned j = 0; j < prev->apps.n; ++j) {
+            const struct row *old = &prev->apps.rows[j];
             if (old->pid == r->pid && old->cpu_valid && r->cpu0 >= old->cpu0) {
                 r->cpu1 = permille(r->cpu0 - old->cpu0, (uint64_t)window);
                 break;
@@ -410,7 +429,7 @@ static unsigned draw_monitor(const struct monitor *view, const struct load_histo
         return 1;
     }
     char title[80];
-    snprintf(title, sizeof title, " vistaskmgr  |  %u apps  |  %s", view->n,
+    snprintf(title, sizeof title, " vistaskmgr  |  %u apps  |  %s", view->apps.n,
              sort_order == SORT_CPU ? "CPU" : sort_order == SORT_PID ? "PID" : "Name");
     visual_text(title, cols);
     visual_row(2, VIS_DIM);
@@ -445,14 +464,14 @@ static unsigned draw_monitor(const struct monitor *view, const struct load_histo
     visual_text("       PID   CPU %    STATE      CPU TIME  NAME", cols);
 
     unsigned page = (unsigned)(rows - row);
-    unsigned last = view->n > page ? view->n - page : 0;
+    unsigned last = view->apps.n > page ? view->apps.n - page : 0;
     if (*offset > last)
         *offset = last;
     for (unsigned i = 0; i < page; ++i) {
         visual_row(row + (int)i, VIS_BODY);
-        if (i + *offset >= view->n)
+        if (i + *offset >= view->apps.n)
             continue;
-        const struct row *task = &view->rows[i + *offset];
+        const struct row *task = &view->apps.rows[i + *offset];
         char cpu[16] = "--", time[32] = "--";
         if (task->cpu1 != UINT64_MAX)
             snprintf(cpu, sizeof cpu, "%llu.%llu",
@@ -493,7 +512,7 @@ int vistaskmgr(int argc, char **argv) {
     refresh(view, previous, &pm);
     record_load(&history, view);
     for (;;) {
-        qsort(view->rows, view->n, sizeof view->rows[0], compare_rows);
+        qsort(view->apps.rows, view->apps.n, sizeof view->apps.rows[0], compare_rows);
         unsigned page = draw_monitor(view, &history, &offset, frequency);
         int64_t now = nomad_time_now();
         bool timed = frequency > 0 && view->stamp > 0 && now >= view->stamp;
@@ -510,9 +529,9 @@ int vistaskmgr(int argc, char **argv) {
         case 'p': case 'P': sort_order = SORT_PID; offset = 0; break;
         case 'n': case 'N': sort_order = SORT_NAME; offset = 0; break;
         case VIS_UP: if (offset) --offset; break;
-        case VIS_DOWN: if (offset < view->n) ++offset; break;
+        case VIS_DOWN: if (offset < view->apps.n) ++offset; break;
         case VIS_HOME: offset = 0; break;
-        case VIS_END: offset = view->n; break;
+        case VIS_END: offset = view->apps.n; break;
         case VIS_PAGE_UP: offset = offset > page ? offset - page : 0; break;
         case VIS_PAGE_DOWN: offset += page; break;
         }

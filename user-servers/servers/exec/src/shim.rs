@@ -63,6 +63,21 @@ pub struct LoopWorld<'a> {
     pub memfds: &'a mut crate::memfds::Memfds,
 }
 
+impl LoopWorld<'_> {
+    fn perm(&mut self) -> Perm<'_> {
+        Perm {
+            registry: self.registry,
+            pending: self.pending,
+            waits: self.waits,
+            watches: self.watches,
+            authority: self.authority,
+            gate: self.gate,
+            pipes: self.pipes,
+            memfds: self.memfds,
+        }
+    }
+}
+
 /// Auth's callback uses a badge outside the PID range and a word routed
 /// by ServerLoop to Handler::notify.
 pub const AUTH_BADGE: u64 = 0x61757468_00000000;
@@ -109,7 +124,7 @@ pub fn on_delivery<S: LaunchSeam>(
                 let first = app.exit.is_none();
                 world.registry.set_exit(app.pid, word);
                 world.watches.on_death(app.pid, word);
-                wake_waiters(world, seam, app.pid);
+                crate::serve::wake_waiters(world.registry, world.waits, seam, app.pid);
                 if first {
                     let (code, status) = crate::serve::death_event(word);
                     crate::serve::tell_parent(world.registry, seam, &app, code, status);
@@ -134,12 +149,9 @@ pub fn on_delivery<S: LaunchSeam>(
                 crate::launch::drop_doors(seam, &app);
                 if app.fs_session != 0 { seam.fs_end_session(app.fs_session); }
                 if app.app_pool != 0 { seam.pool_drop(app.app_pool); }
-                crate::serve::net_drop(world.authority.net_door, seam, &app);
-                if let Some(ms) = seam.memfd_seam() {
-                    world.memfds.on_death(ms, app.pid);
-                }
+                crate::serve::let_go(&mut world.perm(), seam, &app);
                 world.watches.on_death(app.pid, crate::watch::KILL_WORD);
-                wake_waiters(world, seam, app.pid);
+                crate::serve::wake_waiters(world.registry, world.waits, seam, app.pid);
                 world.registry.remove_by_pid(app.pid);
             }
             if stopped != 0 {
@@ -202,7 +214,7 @@ pub fn on_delivery<S: LaunchSeam>(
                     crate::serve::tell_parent(world.registry, seam, &app, code, status);
                 }
             }
-            wake_waiters(world, seam, brand);
+            crate::serve::wake_waiters(world.registry, world.waits, seam, brand);
             if let Some(app) = row.filter(|_| !ended) {
                 sweep(world, seam, &app);
             }
@@ -216,42 +228,9 @@ pub fn on_delivery<S: LaunchSeam>(
 
 /// The orphaned-group sweep after a death ([`crate::serve::orphan_sweep`]).
 fn sweep<S: LaunchSeam>(world: &mut LoopWorld<'_>, seam: &mut S, gone: &crate::registry::App) {
-    let mut perm = Perm {
-        registry: world.registry,
-        pending: world.pending,
-        waits: world.waits,
-        watches: world.watches,
-        authority: world.authority,
-        gate: world.gate,
-        pipes: world.pipes,
-        memfds: world.memfds,
-    };
+    let mut perm = world.perm();
     crate::serve::orphan_sweep(&mut perm, seam, gone);
-    if let Some(ps) = seam.pipe_seam() {
-        perm.pipes.on_death(ps, gone.pid);
-    }
-    if let Some(ms) = seam.memfd_seam() {
-        perm.memfds.on_death(ms, gone.pid);
-    }
-    crate::serve::net_drop(world.authority.net_door, seam, gone);
-}
-
-/// The parked waiters' wake (the death branch's own second half): the
-/// rows a death of `pid` wakes — the badge the dead pid, one wake one
-/// row. The any-child rows (`pid == 0`) wake only when the dead pid
-/// belongs to THEIR brand (a foreign session's child is nobody's wake
-/// — the brand's own registry word).
-fn wake_waiters<S: LaunchSeam>(world: &mut LoopWorld<'_>, seam: &mut S, pid: u64) {
-    let dead_brand = world.registry.brand_of(pid);
-    for (wake, badge) in world.waits.wakees_of(pid) {
-        let _ = seam.wake(wake, badge);
-        world.waits.retire(wake);
-        let _ = seam.cap_drop(wake);
-    }
-    // The any-child rows: the wake scan answers them too (wakees_of's
-    // pid==0 filter); a foreign-brand death retires nothing — the
-    // waiter keeps its park (the brand's own children only).
-    let _ = dead_brand;
+    crate::serve::let_go(&mut perm, seam, gone);
 }
 
 /// The run loop over the shared transport: park on the service
@@ -413,7 +392,7 @@ mod tests {
 
     #[test]
     fn ending_one_login_stops_only_its_live_programs() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         for (pid, id) in [(7, 42), (8, 0), (9, 43), (10, 42)] {
             apps.add(App { brand: 12, pid, task_id: pid, proc_cap: pid, auth_session: id,
                            service: 99, granted_mask: 0, exit: None, name: [0; 16],
@@ -438,7 +417,7 @@ mod tests {
 
     #[test]
     fn a_death_zombies_by_badge_and_a_suppressed_word_dies_quietly() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         apps.add(App {
             brand: 0xAA,
             pid: 7,
@@ -477,7 +456,7 @@ mod tests {
         assert_eq!(row.exit, Some((1 << 60) | 3));
         // A parked waiter under pid 7 wakes at the death — the badge
         // the dead pid (the re-poll's own word).
-        world.waits.register(0xAA, 7, 0x55).unwrap();
+        world.waits.register(0xAA, 7, 0x55);
         on_delivery(&mut world, &mut seam, OPC_NOTIFY, 7, &[3, (1 << 60) | 3, 0, 0]);
         assert_eq!(seam.woken, std::vec![(0x55, 7)]);
         assert_eq!(seam.destroyed.len(), 1, "released once");
@@ -485,7 +464,7 @@ mod tests {
         // The suppressed relay-exit: the badge rides the high bit — no
         // death for the row, but the displaced image's parked levers
         // (an execve's old proc cap) are released now.
-        assert!(world.registry.retire(crate::registry::Retired { pid: 7, proc_cap: 0x66, service: 0x67, fs_session: 0, app_pool: 0 }));
+        world.registry.retire(crate::registry::Retired { pid: 7, proc_cap: 0x66, service: 0x67, fs_session: 0, app_pool: 0 });
         on_delivery(&mut world, &mut seam, OPC_NOTIFY, 7 | PM_DEATH_SUPPRESS, &[0, 0, 0, 0]);
         assert_eq!(world.registry.by_pid(7).unwrap().exit, Some((1 << 60) | 3));
         assert_eq!(seam.destroyed, std::vec![0x66], "the husk of the displaced image");
@@ -497,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_fault_zombies_the_row_under_its_task() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         apps.add(App {
             brand: 0xAA,
             pid: 8,
@@ -535,7 +514,7 @@ mod tests {
 
     #[test]
     fn a_keeper_death_fans_out_to_the_watchers_and_a_suppressed_one_does_not() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         apps.add(App { brand: 0xAA, pid: 9, service: 0x90, task_id: 0x91, proc_cap: 0x92, auth_session: 0, granted_mask: 1, exit: None, name: [0; 16], fs_session: 0, app_pool: 0, ..Default::default() })
             .unwrap();
         let mut pending = ArgvStore::new();
