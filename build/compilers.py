@@ -123,8 +123,10 @@ HEADERS = ("c++/include", "c++/platform", "include", "posix/include")
 # What Unix's makefiles name and libposix has already.
 EMPTY = ("libm.a", "libpthread.a", "libdl.a", "librt.a", "libutil.a", "libcrypt.a")
 # The words of `nomad-clang` that clang decides itself: by the file's name,
-# by its own triple, by its own headers.
-OWN_WORDS = {"-c", "-x", "c++", "-nostdinc", f"--target={TRIPLE}"}
+# by its own triple, by its own headers. And what is not true of a program for
+# a system with a libc: a freestanding `main` without a `return` ends with any
+# number, not 0.
+OWN_WORDS = {"-c", "-x", "c++", "-nostdinc", "-ffreestanding", f"--target={TRIPLE}"}
 
 
 def options_file(zig, language="--cxx"):

@@ -35,3 +35,18 @@
  char *getcwd (void);
  #  endif
  # else
+--- a/src/job.c
++++ b/src/job.c
+@@ -2439,6 +2439,12 @@
+           }
+       }
+ 
++#ifdef __nomad__
++    /* /bin/sh is no file here: posix_spawn knows where it is.  */
++    if (strchr (argv[0], '/'))
++      cmd = argv[0];
++    else
++#endif
+     cmd = (char *)find_in_given_path (argv[0], p, NULL, 0);
+   }
+ 
