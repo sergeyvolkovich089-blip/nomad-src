@@ -118,7 +118,7 @@ struct lw_terminal *lw_terminal_create(const struct gfx_surface *surface, uint64
     size_t count = (size_t)term->cols * term->rows;
     term->saved = calloc(count, sizeof *term->saved);
     term->scratch = malloc(count * sizeof *term->scratch);
-    int64_t door = nomad_ipc_channel_create(16);
+    int64_t door = nomad_ipc_channel_create(64);
     int64_t grid = nm_frame_alloc(NM_TERM_GRID_ORDER);
     int64_t input = nm_frame_alloc(NM_TERM_INPUT_RING_ORDER);
     int64_t state = nm_frame_alloc(NM_TERM_STATE_ORDER);

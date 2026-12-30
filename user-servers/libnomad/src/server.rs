@@ -66,6 +66,7 @@
 //! then drivers poll on request boundaries — the GIO stream
 //! discipline already allows it.
 
+use crate::grow::GrowTable;
 use crate::abi::CapKind;
 use crate::cap::{CapHandle, Rights};
 use crate::ipc;
@@ -243,13 +244,9 @@ struct PendingConnect {
     reply_sender: CapHandle,
 }
 
-/// Pending connections held at once.
-const PENDING: usize = 32;
-
 /// Frees the pending rows (of `principal`, or all) whose client is gone:
 /// one that died between CONNECT and CONNECT_REPLY sends neither the ring
-/// nor a BYE. Kept, 32 of them refused every later client for good
-/// (2026-12-19).
+/// nor a BYE.
 fn drop_dead_pending(
     pending: &mut [Option<PendingConnect>],
     principal: Option<u64>,
@@ -283,6 +280,12 @@ fn ridden(buf: &[usize; 5]) -> impl Iterator<Item = u64> + '_ {
 fn say_bye(lane: CapHandle) {
     let word = wire::doorbell(wire::door::BYE, 0, 0, 0);
     let _ = ipc::ipc_try_send(lane, CapKind::Ref, word as usize);
+}
+
+/// Whether a send was refused for the lane's sake, not for the cap it carried.
+fn lane_refused(code: u32) -> bool {
+    use crate::abi::code;
+    matches!(code, code::IPC_WOULD_BLOCK | code::IPC_CLOSED)
 }
 
 /// Where a loop's connection ids start: random, not 1. A restarted
@@ -352,13 +355,15 @@ pub struct ServerLoop {
     #[allow(dead_code)]
     self_sender: CapHandle,
     table: SessionTable,
-    pending: [Option<PendingConnect>; PENDING],
+    /// As many as the pool carries: a build's programs all connect at once
+    /// (2026-12-30; past 32 a client was refused).
+    pending: GrowTable<Option<PendingConnect>>,
     windows: WindowManager<RealWindowSys>,
     /// The authority to mint connection senders of our own door
     /// (`None`: one connection per identity, the service sender's
     /// badge keys the table).
     door_mint: Option<(CapHandle, CapKind)>,
-    /// The next connection id (the low 62 bits of CONN_BADGE badges).
+    /// Counts the connections, from a random start ([`Self::fresh_conn`]).
     next_conn: u64,
     /// Connections accepted since the last liveness sweep.
     accepted: u32,
@@ -387,7 +392,7 @@ impl ServerLoop {
             doorbell_kind: CapKind::Owned,
             self_sender,
             table: SessionTable::new(as_cap),
-            pending: [None; PENDING],
+            pending: GrowTable::new(as_cap, None),
             windows: WindowManager::new(
                 RealWindowSys { as_cap },
                 ring_lo,
@@ -435,7 +440,7 @@ impl ServerLoop {
             // as "no lane", not as a real cap id.
             self_sender: CapHandle(0),
             table: SessionTable::new(as_cap),
-            pending: [None; PENDING],
+            pending: GrowTable::new(as_cap, None),
             windows: WindowManager::new(
                 RealWindowSys { as_cap },
                 ring_lo,
@@ -554,6 +559,7 @@ impl ServerLoop {
                     let frame = CapHandle(capbuf[1]);
                     let pending = self
                         .pending
+                        .slots_mut()
                         .iter_mut()
                         .find(|p| p.is_some_and(|p| p.conn == badge))
                         .and_then(|p| p.take());
@@ -668,7 +674,7 @@ impl ServerLoop {
                 wire::door::BYE => {
                     drop_caps(ridden(&capbuf));
                     self.teardown_dead(handler, badge, 0);
-                    for slot in self.pending.iter_mut() {
+                    for slot in self.pending.slots_mut() {
                         if slot.is_some_and(|p| p.conn == badge) {
                             if let Some(pending) = slot.take() {
                                 let _ = crate::cap::cap_destroy(pending.reply_sender);
@@ -772,16 +778,19 @@ impl ServerLoop {
                 },
                 caps: [wire::VOID_CAP; 4],
             };
-            // SAFETY: the slot belongs to the validated
-            // session ring; the server is its only writer
-            // between head and tail.
-            unsafe {
-                let words = core::slice::from_raw_parts_mut(
-                    RingHeader::at(session.ring_va).slot_addr(token.counter) as *mut u64,
-                    wire::SLOT_WORDS,
-                );
+            let publish = |out: &SlotFrame| {
+                // SAFETY: the slot belongs to the validated
+                // session ring; the server is its only writer
+                // between head and tail.
+                let words = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        RingHeader::at(session.ring_va).slot_addr(token.counter) as *mut u64,
+                        wire::SLOT_WORDS,
+                    )
+                };
                 out.encode(words).expect("slot geometry is fixed");
-            }
+            };
+            publish(&out);
             // The DONE word (+ the reply cap train: the first cap rides
             // DONE itself). Try-sends: a lane with no room belongs to a
             // client that does not read, and it goes like a dead one.
@@ -793,31 +802,34 @@ impl ServerLoop {
             } else {
                 let train = wire::doorbell(wire::door::TRAIN, 1, token.seq, token.counter);
                 let mut ok = true;
+                let mut lost = false;
                 for (i, c) in caps.into_iter().filter(|c| *c != wire::VOID_CAP).enumerate() {
                     // Each cap word carries its kind (`crate::caps`): an
                     // owned cap is always copied (ownership never
                     // moves), a reference moves or copies by the reply.
                     let cap = crate::caps::Cap::from_word(c);
                     let copy = copy_caps || cap.is_owned();
-                    ok = ok
-                        && matches!(
-                            ipc::ipc_try_send_cap(
-                                lane,
-                                CapKind::Ref,
-                                if i == 0 { done } else { train } as usize,
-                                cap.handle(),
-                                cap.kind(),
-                                copy,
-                            ),
-                            SysResult::Ok(_)
-                        );
+                    if ok {
+                        let word = if i == 0 { done } else { train } as usize;
+                        let sent = ipc::ipc_try_send_cap(lane, CapKind::Ref, word, cap.handle(), cap.kind(), copy);
+                        ok = matches!(sent, SysResult::Ok(_));
+                        lost = i == 0 && matches!(sent, SysResult::Err(c) if !lane_refused(c));
+                    }
                     // A reference that did not move was minted for this
                     // reply: nobody else will drop it.
                     if !ok && !copy {
                         let _ = crate::cap::cap_destroy(cap.handle());
                     }
                 }
-                ok
+                // What the cap names is gone (a program that ended before its
+                // launch was answered): the answer goes without it.
+                ok || lost && {
+                    let mut out = out;
+                    out.regs.r[5..9].fill(wire::VOID_CAP);
+                    publish(&out);
+                    let done = wire::doorbell(wire::door::DONE, 0, token.seq, token.counter);
+                    matches!(ipc::ipc_try_send(lane, CapKind::Ref, done as usize), SysResult::Ok(_))
+                }
             };
             if !sent {
                 // The client died between REQ and DONE, or does not read
@@ -877,7 +889,11 @@ impl ServerLoop {
         };
         // A free row, or a new page of rows from the pool; neither — the
         // budget is spent and the connection is refused.
-        if !self.table.reserve() {
+        let room = self.pending.slots().iter().any(|p| p.is_none()) || {
+            drop_dead_pending(self.pending.slots_mut(), None, lane_alive);
+            self.pending.slots().iter().any(|p| p.is_none()) || self.pending.grow()
+        };
+        if !room || !self.table.reserve() {
             refuse(reply_sender);
             return;
         }
@@ -894,25 +910,12 @@ impl ServerLoop {
             }
             None => (principal, None),
         };
-        if self.pending.iter().all(|p| p.is_some()) {
-            drop_dead_pending(&mut self.pending, None, lane_alive);
-        }
         // A stale pending of the same connection badge (the no-mint
         // shape's reconnect), else a free slot; never evict another live handshake.
-        let slot = match self.pending.iter().position(|p| p.is_some_and(|p| p.conn == conn)) {
-            Some(i) => i,
-            None => match self.pending.iter().position(|p| p.is_none()) {
-                Some(i) => i,
-                None => {
-                    if let Some(s) = sender {
-                        let _ = crate::cap::cap_destroy(s);
-                    }
-                    refuse(reply_sender);
-                    return;
-                }
-            },
-        };
-        if let Some(old) = self.pending[slot].take() {
+        let rows = self.pending.slots();
+        let slot = rows.iter().position(|p| p.is_some_and(|p| p.conn == conn));
+        let Some(slot) = slot.or_else(|| rows.iter().position(|p| p.is_none())) else { return };
+        if let Some(old) = self.pending.slots_mut()[slot].take() {
             let _ = crate::cap::cap_destroy(old.reply_sender);
         }
         let sent = match sender {
@@ -933,27 +936,25 @@ impl ServerLoop {
             let _ = crate::cap::cap_destroy(reply_sender);
             return;
         }
-        self.pending[slot] = Some(PendingConnect { conn, principal, reply_sender });
+        self.pending.slots_mut()[slot] = Some(PendingConnect { conn, principal, reply_sender });
     }
 
-    /// A connection badge no live or pending connection holds.
+    /// The next connection's badge: the count of them all, and in its low
+    /// bits the row of the table it will take, where every request finds
+    /// it at once ([`SessionTable::get`]).
     fn fresh_conn(&mut self) -> u64 {
-        loop {
-            let conn = wire::CONN_BADGE | (self.next_conn & !wire::CONN_BADGE);
-            self.next_conn = self.next_conn.wrapping_add(1);
-            let taken = self.table.get(conn).is_some()
-                || self.pending.iter().any(|p| p.is_some_and(|p| p.conn == conn));
-            if !taken {
-                return conn;
-            }
-        }
+        let waits = self.pending.slots();
+        let row = self.table.free_row(|row| waits.iter().flatten().any(|p| crate::session::row_of(p.conn) == row));
+        let conn = wire::CONN_BADGE | (self.next_conn << crate::session::ROW_BITS & !wire::CONN_BADGE) | row as u64;
+        self.next_conn = self.next_conn.wrapping_add(1);
+        conn
     }
 
     /// The liveness sweep: a connection whose reply lane is gone belongs
     /// to a dead client (its process ended without BYE) and tears down
     /// like BYE. The handshakes a dead client left half way go too.
     fn sweep<H: Handler>(&mut self, handler: &mut H, principal: Option<u64>) {
-        drop_dead_pending(&mut self.pending, principal, lane_alive);
+        drop_dead_pending(self.pending.slots_mut(), principal, lane_alive);
         // Row by row: a dead row is torn down in place (the walk needs
         // no side list, however many rows the table grew to).
         for i in 0..self.table.rows() {
@@ -1034,6 +1035,24 @@ mod tests {
         assert_eq!(left(&pending), [2, 3], "another principal's row stays");
         drop_dead_pending(&mut pending, None, alive);
         assert_eq!(left(&pending), [2]);
+    }
+
+    #[test]
+    fn a_new_connection_gets_a_row_nobody_else_waits_for() {
+        let mut l = bare_loop();
+        l.next_conn = u64::MAX;
+        let mut conns = std::vec::Vec::new();
+        for i in 0..200 {
+            let conn = l.fresh_conn();
+            assert!(wire::is_conn_badge(conn) && !conns.contains(&conn));
+            assert_eq!(crate::session::row_of(conn), i);
+            conns.push(conn);
+            if l.pending.slots().iter().all(|p| p.is_some()) {
+                l.pending.grow();
+            }
+            let row = l.pending.slots().iter().position(|p| p.is_none()).unwrap();
+            l.pending.slots_mut()[row] = Some(PendingConnect { conn, principal: 7, reply_sender: CapHandle(2) });
+        }
     }
 
     #[test]
@@ -1142,7 +1161,7 @@ mod tests {
             doorbell_kind: CapKind::Ref,
             self_sender: CapHandle(8),
             table: SessionTable::new(CapHandle(7)),
-            pending: [None; PENDING],
+            pending: GrowTable::new(CapHandle(7), None),
             windows: WindowManager::new(RealWindowSys { as_cap: CapHandle(7) }, 0x1000, 0x2000),
             door_mint: None,
             next_conn: 1,

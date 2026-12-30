@@ -76,7 +76,7 @@ impl Window {
         let rights = Rights::WRITE.union(Rights::TRANSFER);
         let sender = CapHandle(ok(cap::cap_mint(reply, CapKind::Owned, rights, 0))?);
         let word = (PAD_OP_OPEN | PAD_VERSION << 8) as usize;
-        if ok(ipc::ipc_try_send_cap(door, CapKind::Ref, word, sender, CapKind::Ref, false)).is_none() {
+        if ok(ipc::ipc_send_cap(door, CapKind::Ref, word, sender, CapKind::Ref, false)).is_none() {
             let _ = cap::cap_destroy(sender);
             return None;
         }
@@ -216,7 +216,7 @@ impl Window {
             let sender = CapHandle(ok(cap::cap_mint(lane, CapKind::Owned, Rights::WRITE.union(Rights::TRANSFER), 0))?);
             let kind = if terminal { PAD_CHILD_TERMINAL } else { PAD_CHILD_PAD };
             let word = (PAD_OP_CHILD | kind << 8) as usize;
-            if ok(ipc::ipc_try_send_cap(self.door, CapKind::Ref, word, sender, CapKind::Ref, false)).is_none() {
+            if ok(ipc::ipc_send_cap(self.door, CapKind::Ref, word, sender, CapKind::Ref, false)).is_none() {
                 let _ = cap::cap_destroy(sender);
                 return None;
             }
@@ -235,7 +235,7 @@ impl Window {
     /// The child of `session` is gone, with this status.
     pub fn child_end(&self, session: u64, status: u8) {
         let word = PAD_OP_CHILD_END | (session & 0xFFFF_FFFF) << 8 | u64::from(status) << 40;
-        let _ = ipc::ipc_try_send(self.door, CapKind::Ref, word as usize);
+        let _ = ipc::ipc_send(self.door, CapKind::Ref, word as usize);
     }
 
     /// How many times Ctrl+C was pressed in front of a child's window.

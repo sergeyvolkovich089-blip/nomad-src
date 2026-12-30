@@ -270,7 +270,11 @@ mod target {
                 0,
             ))?);
             let open = (TERM_OP_OPEN | (version << 8)) as usize;
-            if ok(ipc::ipc_try_send_cap(door, Ref, open, sender, Ref, false)).is_err() {
+            // The provider that goes takes the lane with it: no wait here
+            // is longer than its life. The send waits too, for a build's
+            // programs all come to one door at once.
+            let _ = ipc::ipc_channel_orphan_close(reply);
+            if ok(ipc::ipc_send_cap(door, Ref, open, sender, Ref, false)).is_err() {
                 let _ = cap::cap_destroy(sender);
                 return Err(Errno::Io);
             }
@@ -528,7 +532,7 @@ mod target {
                 (Ok(_), Ok(sender)) => {
                     let sender = CapHandle(sender);
                     let op = TERM_OP_SET_WAKE as usize;
-                    let sent = ok(ipc::ipc_try_send_cap(door, Ref, op, sender, Ref, false)).is_ok();
+                    let sent = ok(ipc::ipc_send_cap(door, Ref, op, sender, Ref, false)).is_ok();
                     if !sent {
                         let _ = cap::cap_destroy(sender);
                     }

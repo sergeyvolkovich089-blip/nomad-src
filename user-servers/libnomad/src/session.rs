@@ -823,6 +823,14 @@ pub struct SessionTable {
     sessions: crate::grow::GrowTable<Option<(u64, ServerSession)>>,
 }
 
+/// How many low bits of a connection's own badge name its row.
+pub(crate) const ROW_BITS: u32 = 16;
+
+/// The row a connection's badge names: where it is if that row was free.
+pub(crate) fn row_of(badge: u64) -> usize {
+    badge as usize & ((1 << ROW_BITS) - 1)
+}
+
 impl SessionTable {
     /// An empty table; the rows map into `as_cap` (the own AS, a ref).
     pub const fn new(as_cap: CapHandle) -> Self {
@@ -834,19 +842,43 @@ impl SessionTable {
     /// caller refuses the connection — never a silent eviction of a
     /// live one).
     pub fn put(&mut self, badge: u64, session: ServerSession) -> bool {
-        if let Some(slot) = self.sessions.slots_mut().iter_mut().flatten().find(|(b, _)| *b == badge) {
-            slot.1 = session;
-            return true;
-        }
-        if !self.reserve() {
+        if self.find(badge).is_none() && !self.reserve() {
             return false;
         }
-        match self.sessions.slots_mut().iter_mut().find(|s| s.is_none()) {
-            Some(slot) => {
-                *slot = Some((badge, session));
-                true
+        let slots = self.sessions.slots();
+        let named = row_of(badge);
+        let row = self
+            .find(badge)
+            .or_else(|| slots.get(named).is_some_and(|s| s.is_none()).then_some(named))
+            .or_else(|| slots.iter().position(|s| s.is_none()));
+        let Some(row) = row else { return false };
+        self.sessions.slots_mut()[row] = Some((badge, session));
+        true
+    }
+
+    /// The connection's row: the one its badge names, or the one it had to
+    /// take instead.
+    fn find(&self, badge: u64) -> Option<usize> {
+        let slots = self.sessions.slots();
+        let here = |s: &Option<(u64, ServerSession)>| s.as_ref().is_some_and(|(b, _)| *b == badge);
+        let named = row_of(badge);
+        if slots.get(named).is_some_and(here) {
+            return Some(named);
+        }
+        slots.iter().position(here)
+    }
+
+    /// A free row not `taken` by somebody still on the way (growing if
+    /// needed); any number past the rows when the budget is spent.
+    pub(crate) fn free_row(&mut self, taken: impl Fn(usize) -> bool) -> usize {
+        loop {
+            let slots = self.sessions.slots();
+            if let Some(row) = (0..slots.len()).find(|&i| slots[i].is_none() && !taken(i)) {
+                return row.min((1 << ROW_BITS) - 1);
             }
-            None => false,
+            if !self.sessions.grow() {
+                return (1 << ROW_BITS) - 1;
+            }
         }
     }
 
@@ -858,23 +890,21 @@ impl SessionTable {
 
     /// Looks the connection up.
     pub fn get(&self, badge: u64) -> Option<ServerSession> {
-        self.sessions
-            .slots()
-            .iter()
-            .find_map(|s| s.filter(|(b, _)| *b == badge).map(|(_, sess)| sess))
+        self.sessions.slots()[self.find(badge)?].map(|(_, session)| session)
     }
 
     /// Sets (or clears) the connection's unfinished cap train.
     pub(crate) fn set_train(&mut self, badge: u64, train: Option<Train>) {
-        if let Some((_, s)) = self.sessions.slots_mut().iter_mut().flatten().find(|(b, _)| *b == badge) {
+        let row = self.find(badge);
+        if let Some((_, s)) = row.and_then(|row| self.sessions.slots_mut()[row].as_mut()) {
             s.train = train;
         }
     }
 
     /// Drops a connection (a BYE or a dead client).
     pub fn remove(&mut self, badge: u64) -> Option<ServerSession> {
-        let slot = self.sessions.slots_mut().iter_mut().find(|s| s.is_some_and(|(b, _)| b == badge))?;
-        slot.take().map(|(_, s)| s)
+        let row = self.find(badge)?;
+        self.sessions.slots_mut()[row].take().map(|(_, session)| session)
     }
 
     /// How many live connections speak for `principal`.
