@@ -101,8 +101,9 @@ struct PoolHeap {
     end: Option<core::ptr::NonNull<u8>>,
 }
 
-/// The heap's ceiling (VA budget, not memory: frames draw on demand).
-const HEAP_LIMIT: usize = 256 * 1024 * 1024;
+/// The heap's ceiling (VA budget, not memory: frames draw on demand). The
+/// volumes' caches, /tmp and the handles live there.
+const HEAP_LIMIT: usize = 4 << 30;
 
 // SAFETY: `acquire` makes system calls only and never allocates.
 unsafe impl talc::source::Source for PoolHeap {
@@ -331,6 +332,9 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // still served — the read plane is live whatever landed).
     let mut kernel = RealKernel::new(br.as_cap, br.pool);
     kernel.set_session_mint(br.session_mint);
+    if let Some(pages) = kernel.pool_left() {
+        srv_fs::media::set_cache_room(pages);
+    }
     // Seed the tranche's geometry (PORT.md — no frame-geometry
     // syscall: the module/config windows' page counts ride the
     // tranche's aux words).

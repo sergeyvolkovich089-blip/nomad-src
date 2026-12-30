@@ -24,6 +24,8 @@
 
 use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Weak, vec, vec::Vec};
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use fs::{FormatFrame, PartitionFrame};
 use hadris_fat::exfat::sync::ExFatFs;
 use hadris_fat::sync::FatFs;
@@ -139,10 +141,21 @@ fn say(line: &str) {
     nomad::log::log(line.as_bytes());
 }
 
+/// Blocks a volume's cache may grow to: a share of the memory the server is
+/// born with ([`set_cache_room`]).
+static CACHE_BLOCKS: AtomicUsize = AtomicUsize::new(hlfs::cache::DEFAULT_CACHE_BLOCKS);
+
+/// A 16th of `pages`, from 4 MiB to 1 GiB: a program started again and the
+/// libraries that each run of a compiler reads should come from memory.
+pub fn set_cache_room(pages: u64) {
+    let blocks = (pages / 16).clamp(hlfs::cache::DEFAULT_CACHE_BLOCKS as u64, 1 << 18);
+    CACHE_BLOCKS.store(blocks as usize, Ordering::Relaxed);
+}
+
 fn open_hlfs(slice: &Slice) -> Option<Backing> {
     // The block cache (2026-12-09): directories, heads and group
     // headers re-read from the cache; sequential reads ride readahead.
-    match Volume::mount(hlfs::cache::CachedDevice::new(slice.clone())) {
+    match Volume::mount(hlfs::cache::CachedDevice::with_capacity(slice.clone(), CACHE_BLOCKS.load(Ordering::Relaxed))) {
         Ok(volume) => {
             if let Some(txn) = volume.log_damaged {
                 say(&format!("fs: hlfs journal damaged at {txn}: what came after is gone"));
