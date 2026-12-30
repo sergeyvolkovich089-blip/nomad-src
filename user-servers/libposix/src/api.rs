@@ -1377,10 +1377,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// the umask is the client's word, the server never sees it).
     pub fn mkdir_mode(&mut self, path: &str, mode: u32) -> Result<(), Errno> {
         let resolved = self.resolve(path, false)?;
-        if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
+        self.mkdir_at(&resolved.abs, mode).map_err(|refused| {
+            // What is there already is EEXIST, whatever else forbids it:
+            // the root, a mounted volume, a directory of the system.
+            // `mkdir -p` goes through them all.
+            if self.lstat(&resolved.abs, &mut Stat::zeroed()).is_ok() { Errno::Exist } else { refused }
+        })
+    }
+
+    fn mkdir_at(&mut self, abs: &str, mode: u32) -> Result<(), Errno> {
+        if Self::is_dev(abs) || Self::is_proc(abs) {
             return Err(Errno::RoFs);
         }
-        let (parent, name) = path::split_parent(&resolved.abs)?;
+        let (parent, name) = path::split_parent(abs)?;
         let (dir, _) = self.open_core(&parent, O_RDONLY | O_DIRECTORY, 0, 0)?;
         let r = self.vfs.create(dir, &name, fs::FS_KIND_DIR).map(|h| {
             // The mode word: applied at creation only, the umask's

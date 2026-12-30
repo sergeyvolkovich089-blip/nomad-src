@@ -550,6 +550,12 @@ fn mkdir_rmdir_unlink_rename() {
     p.mkdir("/dir").unwrap();
     // EEXIST on the second mkdir.
     assert_eq!(p.mkdir("/dir").unwrap_err(), Errno::Exist);
+    // So do the places nobody makes a directory in: `mkdir -p` asks.
+    for there in ["/", "/dev", "/proc", "/dir/."] {
+        assert_eq!(p.mkdir(there).unwrap_err(), Errno::Exist, "{there}");
+    }
+    assert_eq!(p.mkdir("/dev/new").unwrap_err(), Errno::RoFs);
+    assert_eq!(p.mkdir("/none/new").unwrap_err(), Errno::NoEnt);
     // O_DIRECTORY opens it; a plain open of a dir reads EISDIR.
     let fd = p.open("/dir", O_RDONLY | O_DIRECTORY).unwrap();
     let mut st = mimoza_libposix::stat::Stat::zeroed();
