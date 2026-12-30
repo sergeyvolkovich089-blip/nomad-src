@@ -6,6 +6,7 @@
 
 pub const MAX_BLOB: usize = 64 * 1024;
 pub const CONTEXT: &[u8] = b"nomad-context-v1";
+/// The working directory: a row of the context, or of a POSIX fd map.
 const CWD: &[u8] = b"cwd=";
 /// A native standard stream; meaning of Default is determined by its
 /// slot (the console, if the program has one). Pipe IDs are not authority.
@@ -14,13 +15,16 @@ const CWD: &[u8] = b"cwd=";
 pub enum Stdio { Default, Null, Pipe(u64), File(OpenFile) }
 
 /// A handle in the program's own session with srv-fs, and the position in
-/// the file its launcher was at.
+/// the file its launcher was at, or [`SHARED`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenFile {
     pub handle: u64,
     pub at: u64,
     pub append: bool,
 }
+
+/// The position is srv-fs's (`FS_OP_OFD_*`): others move it too.
+pub const SHARED: u64 = u64::MAX;
 
 const STREAM_KEYS: [&[u8]; 3] = [b"stdin=", b"stdout=", b"stderr="];
 
@@ -51,7 +55,7 @@ const PLANE_CONSOLE: u64 = 1;
 const PLANE_NULL: u64 = 2;
 const PLANE_PIPE: u64 = 5;
 /// `O_APPEND` of libposix, in the row's flags.
-const APPEND: u64 = 0o2000;
+pub const APPEND: u64 = 0o2000;
 /// `FS_KIND_FILE`, the row's kind of a plain file.
 const KIND_FILE: u64 = 0;
 
@@ -82,6 +86,11 @@ pub enum Error {
     Invalid,
 }
 
+fn map_cwd(map: &[u8]) -> Option<&str> {
+    let path = rows(map).skip(1).find_map(|row| row.strip_prefix(CWD))?;
+    core::str::from_utf8(path).ok().filter(|path| valid_cwd(path))
+}
+
 /// The two legacy rows plus optional native context. Rows include their
 /// terminating NUL but not the empty row that terminates the section.
 #[derive(Clone, Copy)]
@@ -89,6 +98,7 @@ pub struct Birth<'a> {
     argv: &'a [u8],
     env: &'a [u8],
     cwd: Option<&'a str>,
+    native: bool,
     stdio: [Stdio; 3],
 }
 
@@ -125,17 +135,19 @@ impl<'a> Birth<'a> {
             return Err(Error::Bounds);
         }
         if blob.is_empty() {
-            return Ok(Self { argv: &[], env: &[], cwd: None, stdio: [Stdio::Default; 3] });
+            return Ok(Self { argv: &[], env: &[], cwd: None, native: false, stdio: [Stdio::Default; 3] });
         }
         let (argv, tail) = section(blob).ok_or(Error::Invalid)?;
         // Older launchers conveyed only argv (with a section close).
         let (env, tail) = if tail.is_empty() { (&[][..], &[][..]) }
             else { section(tail).ok_or(Error::Invalid)? };
         let mut cwd = None;
+        let mut native = false;
         let mut stdio = [Stdio::Default; 3];
         if tail.starts_with(CONTEXT) && tail.get(CONTEXT.len()) == Some(&0) {
-            let (native, rest) = section(tail).ok_or(Error::Invalid)?;
-            let mut data = rows(native);
+            let (context, rest) = section(tail).ok_or(Error::Invalid)?;
+            native = true;
+            let mut data = rows(context);
             let _ = data.next();
             let row = data.next().ok_or(Error::Invalid)?;
             let path = core::str::from_utf8(row.strip_prefix(CWD).ok_or(Error::Invalid)?)
@@ -157,8 +169,9 @@ impl<'a> Birth<'a> {
             for (slot, stream) in rows(map).skip(1).filter_map(mapped) {
                 stdio[slot] = stream;
             }
+            cwd = map_cwd(map);
         }
-        Ok(Self { argv, env, cwd, stdio })
+        Ok(Self { argv, env, cwd, native, stdio })
     }
 
     pub fn args(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
@@ -171,8 +184,8 @@ impl<'a> Birth<'a> {
 
     pub fn arg_section(&self) -> &'a [u8] { self.argv }
     pub fn env_section(&self) -> &'a [u8] { self.env }
-    /// The launcher's word on the working directory: its context record,
-    /// or `PWD`, which is all that nsh and the C programs give.
+    /// The launcher's word on the working directory, or `PWD`, which is all
+    /// that nsh and the C programs give.
     pub fn cwd(&self) -> &'a str {
         let pwd = || self.env().find_map(|row| row.strip_prefix(b"PWD="))
             .and_then(|path| core::str::from_utf8(path).ok()).filter(|path| valid_cwd(path));
@@ -181,7 +194,7 @@ impl<'a> Birth<'a> {
     pub fn stdio(&self) -> [Stdio; 3] { self.stdio }
     /// The working directory of a native launcher's context record; `None`:
     /// the launcher gave none.
-    pub fn context(&self) -> Option<&'a str> { self.cwd }
+    pub fn context(&self) -> Option<&'a str> { self.cwd.filter(|_| self.native) }
 }
 
 /// Encode the native context, retaining the legacy first two sections.
@@ -309,6 +322,12 @@ mod tests {
         let blob = b"p\0\0\0map\x000:3:0:0:0:0\x001:9:1025:0:0:7\x002:9:1025:0:0:7\0\0";
         let input = Stdio::File(OpenFile { handle: 3, at: 0, append: false });
         assert_eq!(Birth::parse(blob).unwrap().stdio(), [input, log, log]);
+        // The place in the first file is srv-fs's; the launcher's own word
+        // on the directory goes before `PWD`.
+        let blob = b"p\0\0PWD=/old\0\0map\0cwd=/home/a\x000:3:0:0:0:18446744073709551615\0\0";
+        let birth = Birth::parse(blob).unwrap();
+        assert_eq!(birth.stdio()[0], Stdio::File(OpenFile { handle: 3, at: SHARED, append: false }));
+        assert_eq!((birth.cwd(), birth.context()), ("/home/a", None));
         for row in [&b"0:3:0:1:0:0"[..], b"0:12:2:2:9:0", b"junk", b"0:3:0:0"] {
             let blob = [b"p\0\0\0map\0", row, b"\0\0"].concat();
             assert_eq!(Birth::parse(&blob).unwrap().stdio(), [Stdio::Null, Stdio::Default, Stdio::Default]);

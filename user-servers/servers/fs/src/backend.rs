@@ -552,8 +552,9 @@ pub trait FsBackend {
 
     /// The node's fixed attribute row — mode/uid/gid/nlink/three
     /// times/size/ino, the GETATTR answer. Default: the backing's own
-    /// `stat`, and the mode by [`Self::writable`]: dirs 0555, files
-    /// 0444, symlinks 0777 — and `w` for the owner where one can write.
+    /// `stat`, and the mode by [`Self::writable`]: 0555, symlinks 0777 —
+    /// and `w` for the owner where one can write. Files too: whether one
+    /// starts is its manifest's word or its `#!`, not a mode's.
     fn attr_row(&self, node: NodeId) -> Option<AttrRow> {
         let st = self.stat(node)?;
         // The kind's `S_IF*` bits (the wire's kind byte does not map
@@ -565,9 +566,8 @@ pub trait FsBackend {
             Kind::File => 0x8000,
         };
         let perms = match st.kind {
-            Kind::Dir => 0o555,
+            Kind::Dir | Kind::File => 0o555,
             Kind::Symlink => 0o777,
-            Kind::File => 0o444,
         } | if self.writable(node) { 0o200 } else { 0 };
         let (sec, ms) = (st.mtime_ms / 1000, st.mtime_ms % 1000);
         Some(AttrRow {

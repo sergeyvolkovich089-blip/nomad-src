@@ -1799,7 +1799,7 @@ mod tests {
         let (view, twin) = (b.view(doc, "-1").unwrap(), b.view(doc, "-1").unwrap());
         assert!(view != twin && view & VIEW_NODE != 0);
         let mode = |b: &HlfsBackend<_>, node| b.attr_row(node).unwrap().mode & 0o777;
-        assert_eq!([mode(&b, doc), mode(&b, root), mode(&b, view)], [0o644, 0o755, 0o444]);
+        assert_eq!([mode(&b, doc), mode(&b, root), mode(&b, view)], [0o755, 0o755, 0o555]);
         let mut out = [0; 4];
         assert_eq!(b.read(view, 0, &mut out), Ok(3));
         assert_eq!(&out[..3], b"one");
@@ -1813,7 +1813,7 @@ mod tests {
         assert!(b.view(doc, "-1").unwrap() > twin);
 
         b.read_only = true;
-        assert_eq!([mode(&b, doc), mode(&b, root)], [0o444, 0o555]);
+        assert_eq!([mode(&b, doc), mode(&b, root)], [0o555, 0o555]);
         let gone = b.trash(root).unwrap()[0].id;
         assert_eq!(b.states(doc).unwrap().len(), 2);
         let ro = FsError::ReadOnly;

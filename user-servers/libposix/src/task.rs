@@ -234,6 +234,9 @@ pub struct SharedPipe {
 /// map IS the child's whole fd table (an empty authoritative map is a
 /// child with nothing open).
 pub const BIRTH_MAP_MARK: &str = "map";
+/// The row after the marker that names the child's working directory. `PWD`
+/// is the environment's and need not be true.
+pub const BIRTH_CWD: &str = "cwd=";
 
 // -- the wait status encoding (musl's own row) ---------------------------
 
@@ -379,6 +382,8 @@ pub struct SpawnRequest {
     /// carries it to the child under the `map` marker); the fake
     /// world ignores it (the actions are its own word).
     pub fd_map: Vec<FdRow>,
+    /// The working directory of the new image; empty: not said.
+    pub cwd: String,
     /// The signal state of the new image ([`BirthSignals`]).
     pub signals: BirthSignals,
     /// `fexecve`: a srv-fs handle of the caller's own session, the
@@ -412,10 +417,8 @@ pub struct FdRow {
     /// console slot, [`PLANE_NULL`]/[`PLANE_ZERO`]/[`PLANE_RANDOM`]
     /// the wells. The old 4-field rows decode as [`PLANE_FS`].
     pub plane: u8,
-    /// The cursor snapshot (v5): the parent's client cursor at the
-    /// row — the child's adopted description resumes from it (the
-    /// server keeps no per-handle offset; the snapshot is the honest
-    /// QNX word, not a live share).
+    /// Where the parent is in the file: the child goes on from there. Or
+    /// [`nomad::birth::SHARED`]: srv-fs holds one position for both.
     pub cursor: u64,
 }
 
@@ -453,19 +456,21 @@ pub struct WaitWord {
 /// parse's own word). The marker rides even with no fd rows: an empty
 /// map is an authoritative word too (a child with nothing open).
 pub fn encode_birth_blob(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec<u8> {
-    encode_birth_blob_signals(argv, envp, fds, &BirthSignals::default())
+    encode_birth_blob_signals(argv, envp, fds, "", &BirthSignals::default())
 }
 
-/// [`encode_birth_blob`] with the signal state: a fourth section
+/// [`encode_birth_blob`] with the working directory, a row `cwd=` before
+/// the descriptors' unless it is empty, and the signal state: a fourth section
 /// (`sig`, then `mask=`, `ign=`, `pend=` in hex) when it is not the
 /// born one.
 pub fn encode_birth_blob_signals(
     argv: &[String],
     envp: &[String],
     fds: &[FdRow],
+    cwd: &str,
     sig: &BirthSignals,
 ) -> Vec<u8> {
-    let mut out = encode_birth_sections(argv, envp, fds);
+    let mut out = encode_birth_sections(argv, envp, fds, cwd);
     if *sig != BirthSignals::default() {
         for row in [
             String::from(BIRTH_SIG_MARK),
@@ -481,7 +486,7 @@ pub fn encode_birth_blob_signals(
     out
 }
 
-fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec<u8> {
+fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow], cwd: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for a in argv {
         out.extend_from_slice(a.as_bytes());
@@ -495,6 +500,11 @@ fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec
     out.push(0);
     out.extend_from_slice(BIRTH_MAP_MARK.as_bytes());
     out.push(0);
+    if !cwd.is_empty() {
+        out.extend_from_slice(BIRTH_CWD.as_bytes());
+        out.extend_from_slice(cwd.as_bytes());
+        out.push(0);
+    }
     for r in fds {
         let row = format!(
             "{}:{}:{}:{}:{}:{}",
@@ -514,6 +524,8 @@ pub struct BirthBlob {
     pub argv: Vec<String>,
     /// The envp rows (`NAME=VALUE`).
     pub envp: Vec<String>,
+    /// The working directory, if the launcher said it.
+    pub cwd: Option<String>,
     /// The fd rows to adopt.
     pub fds: Vec<FdRow>,
     /// The authoritative-map word (v5): the fd section led with the
@@ -580,7 +592,16 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
     // The marker word: the section's first row decides the shape and
     // the authority (the loader's old sections carry no marker).
     let map = fd_rows.first().map(|r| r.as_str()) == Some(BIRTH_MAP_MARK);
-    let body: &[String] = if map { &fd_rows[1..] } else { &fd_rows[..] };
+    let mut body: &[String] = if map { &fd_rows[1..] } else { &fd_rows[..] };
+    let mut cwd = None;
+    if map && let [row, rest @ ..] = body && let Some(path) = row.strip_prefix(BIRTH_CWD) {
+        cwd = Some(path.to_string());
+        body = rest;
+    }
+    // nsh and the C programs have only this to say it with.
+    let cwd = cwd.or_else(|| {
+        sections.get(1)?.iter().find_map(|row| row.strip_prefix("PWD=")).map(ToString::to_string)
+    });
     let mut fds = Vec::new();
     for row in body {
         // The 2026-12-06 fix: the adoption battery's own rows carry
@@ -623,6 +644,7 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
     Ok(BirthBlob {
         argv: sections.first().cloned().unwrap_or_default(),
         envp: sections.get(1).cloned().unwrap_or_default(),
+        cwd,
         fds,
         map,
         signals,
@@ -645,7 +667,7 @@ fn native_birth(cwd: &str, birth: &nomad::birth::Birth) -> BirthBlob {
         FdRow { fd, handle, flags, kind, plane, cursor: 0 }
     };
     let fds = birth.stdio().into_iter().enumerate().map(row).collect();
-    BirthBlob { argv: birth.args().filter_map(text).collect(), envp, fds, map: true, signals: None }
+    BirthBlob { argv: birth.args().filter_map(text).collect(), envp, cwd: Some(cwd.into()), fds, map: true, signals: None }
 }
 
 /// Compiles the child's fd map (the fdmap round's own pure half): the
@@ -1302,6 +1324,7 @@ mod tests {
                 SpawnAction::Close { fd: 9 },
             ],
             fd_map: vec![],
+            cwd: String::new(),
             signals: Default::default(),
             image: None,
             group: SpawnGroup::Inherit,
@@ -1424,6 +1447,12 @@ mod tests {
         assert_eq!(parsed.envp, envp);
         assert_eq!(parsed.fds, fds);
         assert!(parsed.map, "the encoder's sections are authoritative");
+        assert_eq!(parsed.cwd, None);
+        // nsh says it in the environment; the row knows better.
+        let pwd = vec!["PWD=/old".to_string()];
+        assert_eq!(parse_birth_blob(&encode_birth_blob(&argv, &pwd, &fds)).unwrap().cwd.as_deref(), Some("/old"));
+        let both = encode_birth_blob_signals(&argv, &pwd, &fds, "/new", &BirthSignals::default());
+        assert_eq!(parse_birth_blob(&both).unwrap().cwd.as_deref(), Some("/new"));
         // The empty-section word: no fds rides as the marker alone (an
         // empty authoritative map — a child with nothing open).
         let bare = encode_birth_blob(&argv, &envp, &[]);
@@ -1442,8 +1471,9 @@ mod tests {
         // Process model B: the signal section rides fourth; the born
         // state writes none, and a zero-padded tail is no section.
         let sig = BirthSignals { mask: 1 << 10, ignored: (1 << 13) | (1 << 2), pending: 1 << 15 };
-        let with = encode_birth_blob_signals(&argv, &envp, &fds, &sig);
+        let with = encode_birth_blob_signals(&argv, &envp, &fds, "/home/a b", &sig);
         let parsed = parse_birth_blob(&with).unwrap();
+        assert_eq!(parsed.cwd.as_deref(), Some("/home/a b"));
         assert_eq!(parsed.signals, Some(sig));
         assert_eq!(parsed.fds, fds);
         let mut padded = encode_birth_blob(&argv, &envp, &fds);

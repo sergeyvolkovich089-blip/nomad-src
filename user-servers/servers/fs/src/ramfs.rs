@@ -435,15 +435,14 @@ impl RamFs {
             target,
             version: 0,
             mtime_ms: now_ms,
-            // The POSIX birth row (v4): the create discipline's own
-            // defaults — dirs 0777, files 0666, links 0777 — which the
-            // CLIENT'S umask narrows (POSIX's own rule: the server never
-            // sees the mask, the create's mode word does).
+            // POSIX clients set the mode of what they make (`open`'s, less
+            // the umask). The others know of none: what they write may
+            // well be a program.
             attrs: NodeAttrs {
                 mode: match kind {
                     Kind::Dir => 0o777,
                     Kind::Symlink => 0o777,
-                    Kind::File => 0o666,
+                    Kind::File => 0o777,
                 },
                 uid: 0,
                 gid: 0,
@@ -1002,7 +1001,7 @@ use super::*;
         let f = fs.create(docs, "a.txt", Kind::File, "root", 2_000).unwrap();
         fs.write(f, 0, b"hey", 3_000).unwrap();
 
-        // The born row: dir 0777 + S_IFDIR, file 0666 + S_IFREG, the
+        // The born row: dir 0777 + S_IFDIR, file 0777 + S_IFREG, the
         // times stamped at the mutations, the dir's nlink counts its
         // subdirs (none yet — 2).
         let row = fs.attr_row(docs).unwrap();
@@ -1010,7 +1009,7 @@ use super::*;
         assert_eq!(row.nlink, 2);
         assert_eq!(row.atime_sec, 1);
         let frow = fs.attr_row(f).unwrap();
-        assert_eq!(frow.mode, 0x8000 | 0o666);
+        assert_eq!(frow.mode, 0x8000 | 0o777);
         assert_eq!(frow.nlink, 1);
         assert_eq!(frow.size, 3);
         assert_eq!(frow.mtime_sec, 3);

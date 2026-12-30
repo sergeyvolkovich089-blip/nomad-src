@@ -3399,6 +3399,22 @@ mod tests {
     }
 
     #[test]
+    fn a_given_file_keeps_the_place_its_holders_share() {
+        let mut srv = world();
+        let caps = [VOID_CAP; 4];
+        let handle = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        let ask = |srv: &mut FsServer<FakeKernel>, who, op, value| call(srv, who, [op, 1, handle, value], caps);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_INIT, 13).status, fs::FS_OK);
+        let child = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 0, 0], caps).result0;
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_GIVE, child).status, fs::FS_OK);
+        assert_eq!(ask(&mut srv, child, fs::FS_OP_OFD_BEGIN, 0).result0, 13);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0).status, fs::FS_E_BUSY);
+        assert_eq!(ask(&mut srv, child, fs::FS_OP_OFD_END, 20).status, fs::FS_OK);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0).result0, 20);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_END, 20).status, fs::FS_OK);
+    }
+
+    #[test]
     fn ending_an_uncommitted_exec_clone_restores_its_sources_locks() {
         let mut srv = world();
         let caps = [VOID_CAP; 4];
@@ -5544,7 +5560,7 @@ mod tests {
     assert_eq!(r.result0, fs::FS_ATTR_ROW_FIXED as u64);
     assert_eq!(r.result1, srv.vfs.handle_backend(brand, file).unwrap() as u64 + 1);
     let (row, _) = fs::AttrRow::decode(srv.kernel.frame_bytes(rframe).unwrap()).unwrap();
-    assert_eq!(row.mode, 0x8000 | 0o666);
+    assert_eq!(row.mode, 0x8000 | 0o777);
     assert_eq!(row.nlink, 1);
 
     // SETATTR: chmod 0600 through the request record (the frame

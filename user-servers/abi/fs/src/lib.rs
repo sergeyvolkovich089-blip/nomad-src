@@ -306,7 +306,8 @@ pub const FS_OP_SESSION_LIMITS: u64 = 194;
 /// conveys. With handle 1, result0 is the auth session ID (0 for system sessions).
 pub const FS_OP_SESSION_USER: u64 = 195;
 /// Publish a POSIX open file description before cloning handles. The offset
-/// argument is the current byte offset (or directory cookie).
+/// argument is the current byte offset (or directory cookie). `GIVE` and the
+/// session's clones carry it along.
 pub const FS_OP_OFD_INIT: u64 = 201;
 /// Claim the open file description and return its position and status flags.
 pub const FS_OP_OFD_BEGIN: u64 = 202;

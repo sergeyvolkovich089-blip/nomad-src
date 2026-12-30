@@ -3,8 +3,8 @@
 //! created.
 extern crate alloc as heap;
 use self::heap::{boxed::Box, vec::Vec};
-use core::{ptr::null_mut, sync::atomic::{AtomicPtr, Ordering}};
-use nomad::birth::OpenFile;
+use core::{ptr::null_mut, sync::atomic::{AtomicPtr, Ordering}, time::Duration};
+use nomad::birth::{APPEND, OpenFile, SHARED};
 use crate::{exec::Stdio, fs, lock::Lock, pipe::{Error, Pipe}, relay::{Relay, Sink}};
 #[derive(Clone, Debug)]
 pub enum Stream { Default, Null, Pipe(Pipe), File(&'static File) }
@@ -13,7 +13,8 @@ pub enum Stream { Default, Null, Pipe(Pipe), File(&'static File) }
 /// handle; it is open until the program ends.
 pub struct File {
     opened: OpenFile,
-    /// Where the next byte goes, for all the streams of this file.
+    /// Where the next byte goes, for all the streams of this file. Of a
+    /// shared position ([`SHARED`]), what this program knew last.
     at: Lock<u64>,
     children: Relay,
 }
@@ -37,8 +38,32 @@ impl File {
         Some(Box::leak(Box::new(Self { opened, at: Lock::new(opened.at), children: Relay::new() })))
     }
 
-    fn read(&self, out: &mut [u8]) -> Result<usize, Error> {
+    /// Runs an operation at the file's position, which it moves; the second
+    /// word is whether to write at the end.
+    fn placed<T>(&self, run: impl FnOnce(&mut u64, bool) -> Result<T, Error>) -> Result<T, Error> {
+        let word = |op, value| fs::with(|c| c.call(op, self.opened.handle, value, false));
         self.at.with(|at| {
+            if self.opened.at != SHARED {
+                return run(at, self.opened.append);
+            }
+            let flags = loop {
+                match word(fs::wire::FS_OP_OFD_BEGIN, 0) {
+                    Ok(now) => {
+                        *at = now.result0;
+                        break now.result1;
+                    }
+                    Err(fs::wire::FS_E_BUSY) => crate::thread::sleep(Duration::from_millis(1)),
+                    Err(_) => return Err(Error::Transport),
+                }
+            };
+            let done = run(at, flags & APPEND != 0);
+            let _ = word(fs::wire::FS_OP_OFD_END, *at);
+            done
+        })
+    }
+
+    fn read(&self, out: &mut [u8]) -> Result<usize, Error> {
+        self.placed(|at, _| {
             let n = fs::with(|c| c.read(self.opened.handle, *at, out)).map_err(|_| Error::Transport)?;
             *at += n as u64;
             Ok(n)
@@ -47,10 +72,10 @@ impl File {
 
     /// Writes it all: the words of two threads do not mix.
     fn write(&self, bytes: &[u8]) -> Result<usize, Error> {
-        self.at.with(|at| {
+        self.placed(|at, append| {
             let mut done = 0;
             while done < bytes.len() {
-                let wrote = fs::with(|c| c.write(self.opened.handle, *at, &bytes[done..], self.opened.append));
+                let wrote = fs::with(|c| c.write(self.opened.handle, *at, &bytes[done..], append));
                 match wrote {
                     Ok((n @ 1.., end)) => {
                         done += n;

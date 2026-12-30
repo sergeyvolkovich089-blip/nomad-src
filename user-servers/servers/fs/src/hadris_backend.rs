@@ -409,7 +409,7 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
         let (kind_bits, perms) = match st.kind {
             Kind::Dir => (0x4000, 0o755),
             Kind::Symlink => (0xA000, 0o777),
-            Kind::File => (0x8000, 0o644),
+            Kind::File => (0x8000, 0o755),
         };
         let perms = if self.read_only { perms & 0o555 } else { perms };
         let (sec, ms) = (st.mtime_ms / 1000, st.mtime_ms % 1000);

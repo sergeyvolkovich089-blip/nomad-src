@@ -2163,7 +2163,7 @@ impl RealTask {
             }
             return Err(Errno::NoSys); // no psrv grant: the honest word
         };
-        let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &fd_map, &req.signals);
+        let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &fd_map, &req.cwd, &req.signals);
         // The session's handles are its brand's, whatever connection
         // carries them: `fexecve`'s copy of its descriptor's handle is
         // good on this one too, and closes with the launch below.

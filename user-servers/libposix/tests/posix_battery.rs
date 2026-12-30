@@ -710,6 +710,18 @@ fn dotdot_after_a_symlink_resolves_physically() {
     let mut st = mimoza_libposix::stat::Stat::zeroed();
     p.stat("/x/up", &mut st).unwrap();
     assert_eq!(st.st_mode & 0xF000, mimoza_libposix::stat::S_IFDIR);
+    // What is made through the pair lands there too; a missing directory
+    // on the way is still missing.
+    p.mkdir("/x/link/../made").unwrap();
+    p.chdir("/a/made").unwrap();
+    let fd = p.open("../new", O_RDWR | O_CREAT).unwrap();
+    p.close(fd).unwrap();
+    p.rename("../new", "../made/moved").unwrap();
+    p.unlink("/a/made/moved").unwrap();
+    assert_eq!(p.open("../none/new", O_RDWR | O_CREAT).unwrap_err(), Errno::NoEnt);
+    assert_eq!(p.open("../none", O_RDONLY).unwrap_err(), Errno::NoEnt);
+    assert_eq!(p.realpath("../none", &mut out).unwrap_err(), Errno::NoEnt);
+    p.chdir("/x").unwrap();
     // unlink through the pair removes the PHYSICAL name only.
     p.unlink("/x/link/../f").unwrap();
     assert_eq!(p.open("/a/f", O_RDONLY).unwrap_err(), Errno::NoEnt);

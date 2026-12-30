@@ -385,6 +385,26 @@ fn the_compiled_map_and_the_marker_adoption() {
     assert_eq!(child.state.write(4, b"zzz").unwrap_or(0), 3);
 }
 
+/// A child starts where its parent stands, whatever `PWD` says; a place it
+/// does not have is the root.
+#[test]
+fn the_working_directory_goes_to_the_child() {
+    let mut parent = world();
+    parent.state.chdir("/dev").unwrap();
+    parent.state.posix_spawn("kid", &vec![String::from("kid")], &vec![String::from("PWD=/else")], &vec![]).unwrap();
+    let req = parent.state.planes().task.last.borrow().clone().unwrap();
+    assert_eq!(req.cwd, "/dev");
+    let born = |cwd: &str| {
+        let mut child = world();
+        let blob = mimoza_libposix::task::encode_birth_blob_signals(&req.argv, &req.envp, &req.fd_map, cwd, &req.signals);
+        child.state.adopt_birth_blob(&blob).unwrap();
+        let mut path = [0; 64];
+        let n = child.state.getcwd(&mut path).unwrap();
+        String::from_utf8(path[..n].to_vec()).unwrap().trim_end_matches('\0').to_string()
+    };
+    assert_eq!((born(&req.cwd), born("/dev/none")), (String::from("/dev"), String::from("/")));
+}
+
 /// The marker's empty word: an authoritative map with no rows is a
 /// child with NOTHING open — the born trio frees (the loader's old
 /// marker-less blobs keep it, the earlier adoption test's word).

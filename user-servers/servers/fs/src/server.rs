@@ -3117,11 +3117,14 @@ impl Vfs {
         if self.session(target)?.fids.contains_key(&handle) {
             return Err(fs::FS_E_BUSY);
         }
-        let cost = fid.cost();
+        // A published description is one for all that hold it.
+        let description = self.session(source)?.descriptions.get(&handle).cloned();
+        let cost = fid.cost() + description.as_ref().map_or(0, |_| DESCRIPTION_BYTES);
         self.charge_handle(target, cost)?;
         let key = (fid.backend, fid.node);
         let session = self.sessions.get_mut(&target).ok_or(FS_E_BAD_HANDLE)?;
         session.fids.insert(handle, fid);
+        session.descriptions.extend(description.map(|d| (handle, d)));
         session.next_handle = session.next_handle.max(handle.saturating_add(1));
         session.charge += cost;
         self.handle_spent += cost;
@@ -4138,6 +4141,21 @@ mod tests {
         assert_eq!(names(&v, 13, home), ["anna"]);
         assert_eq!(v.openat(13, home, "bob/file"), Err(FS_E_NOT_FOUND));
         assert_eq!(v.create(13, home, "new", fs::FS_KIND_FILE as u64, 0), Err(FS_E_PERM));
+    }
+
+    #[test]
+    fn a_given_description_is_paid_for_and_paid_back() {
+        let mut v = scoped();
+        let note = v.open(7, "/home/anna/work/sub/note").unwrap().0;
+        v.description_call(7, note, fs::FS_OP_OFD_INIT, 5).unwrap();
+        v.clone_session(7, 13, 0).unwrap();
+        let before = v.handle_spent;
+        v.give(7, note, 13).unwrap();
+        assert!(v.handle_spent >= before + DESCRIPTION_BYTES);
+        assert_eq!(v.description_call(13, note, fs::FS_OP_OFD_BEGIN, 0), Ok((5, 0)));
+        v.close(13, note).unwrap();
+        assert_eq!(v.handle_spent, before);
+        assert_eq!(v.description_call(7, note, fs::FS_OP_OFD_BEGIN, 0), Ok((5, 0)), "a closed one holds no claim");
     }
 
     #[test]

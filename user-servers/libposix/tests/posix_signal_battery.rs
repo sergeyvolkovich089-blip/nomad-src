@@ -227,6 +227,7 @@ impl TaskPlane for RecTask {
             envp: req.envp.clone(),
             actions: req.actions.clone(),
             fd_map: req.fd_map.clone(),
+            cwd: req.cwd.clone(),
             signals: req.signals,
             image: req.image,
             group: req.group,
