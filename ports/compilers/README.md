@@ -65,7 +65,10 @@ compiled std in `lib/rustlib`:
 * `rust/example` is a package of two crates. The profile `rust` lays it into
   `~/hello`, beside `~/rust-std-smoke.rs`, one of the system's own programs.
 * `cargo` has no git and no network: path dependencies and vendored crates.
-  A `build.rs` is a program and needs a manifest to be started.
+* It writes a manifest beside every program it makes, a `build.rs` too: files,
+  up to 1 GiB. One that is there already stays as it is. A child gets no more
+  than its parent has, and cargo has files alone: a program whose manifest
+  lists more (`net`) is started by itself, not by `cargo run`.
 * An incremental build takes `File::lock`: a lock of one open handle in srv-fs
   (`FS_LOCK_OWNER_HANDLE`).
 
@@ -77,7 +80,8 @@ the agent look there. The manifests travel as they are, in `.forks`.
 * `cc` is clang for a Unix program in C (`bin/posix.cfg`: libposix and its
   headers), `clang++` for one of Nomad's own in C++. Both are scripts of `sh`
   (the port `busybox`) and write the manifest of what they link.
-* `clang` alone writes none: `nomad-bundle manifest NAME.mf NAME --grant fs`.
+* `clang` and `rustc` alone write none:
+  `nomad-bundle manifest NAME.mf NAME --grant fs`.
 
 ## What they need from the system
 

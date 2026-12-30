@@ -735,6 +735,34 @@
      unsafe {
          git2::opts::set_verify_owner_validation(false)
              .expect("set_verify_owner_validation should never fail");
+--- a/src/tools/cargo/src/compiler/mod.rs
++++ b/src/tools/cargo/src/compiler/mod.rs
+@@ -110,6 +110,7 @@ use crate::util::OnceExt;
+ use crate::util::errors::{CargoResult, VerboseError};
+ use crate::util::interning::InternedString;
+ use crate::util::machine_message::{self, Message};
++use crate::util::nomad;
+ use crate::util::{add_path_args, internal, path_args};
+ use crate::workspace::Feature;
+ use crate::workspace::PackageId;
+@@ -724,6 +725,17 @@ fn link_targets(
+             }
+         }
+ 
++        if target.is_executable() || target.is_custom_build() || unit_mode.is_any_test() {
++            let programs = outputs.iter().filter(|o| o.flavor == FileFlavor::Normal);
++            for program in programs.flat_map(|o| [Some(o.bin_dst()), o.export_path.as_ref()]) {
++                if let Some(program) = program.filter(|p| p.exists())
++                    && let Err(e) = nomad::write_manifest(program)
++                {
++                    state.warning(format!("`{}` has no manifest: {e:#}", program.display()));
++                }
++            }
++        }
++
+         if json_messages {
+             let debuginfo = match profile.debuginfo.into_inner() {
+                 TomlDebugInfo::None => machine_message::ArtifactDebuginfo::Int(0),
 --- a/src/tools/cargo/src/context/mod.rs
 +++ b/src/tools/cargo/src/context/mod.rs
 @@ -82,7 +82,9 @@ use crate::sources::CRATES_IO_REGISTRY;
@@ -853,6 +881,37 @@
      if let Ok(repo) = git2::Repository::discover(gctx.cwd()) {
          let mut repo_opts = git2::StatusOptions::new();
          repo_opts.include_ignored(false);
+--- a/src/tools/cargo/src/ops/cargo_install.rs
++++ b/src/tools/cargo/src/ops/cargo_install.rs
+@@ -12,6 +12,7 @@ use crate::ops::{FilterRule, common_for_install_and_uninstall::*};
+ use crate::sources::source::Source;
+ use crate::sources::{GitSource, PathSource, SourceConfigMap};
+ use crate::util::errors::CargoResult;
++use crate::util::nomad;
+ use crate::util::{Filesystem, GlobalContext, Rustc};
+ use crate::workspace::{Dependency, Edition, Package, PackageId, SourceId, Target, Workspace};
+ use crate::{drop_println, ops};
+@@ -573,6 +574,12 @@ impl<'gctx> InstallablePackage<'gctx> {
+             }
+         }
+ 
++        if !dry_run {
++            for &(bin, src) in binaries.iter() {
++                nomad::copy_manifest(src, &dst.join(bin))?;
++            }
++        }
++
+         // Reaching here means all actions have succeeded. Clean up.
+         installed.success();
+         if needs_cleanup {
+@@ -1000,6 +1007,7 @@ fn remove_orphaned_bins(
+                 if !dry_run {
+                     paths::remove_file(&full_path)
+                         .with_context(|| format!("failed to remove {:?}", full_path))?;
++                    nomad::remove_manifest(&full_path)?;
+                 }
+             }
+         }
 --- a/src/tools/cargo/src/ops/cargo_new.rs
 +++ b/src/tools/cargo/src/ops/cargo_new.rs
 @@ -734,6 +734,7 @@ fn mk(gctx: &GlobalContext, opts: &MkOptions<'_>) -> CargoResult<()> {
@@ -894,6 +953,24 @@
 +) -> CargoResult<Option<VcsInfo>> {
 +    Ok(None)
 +}
+--- a/src/tools/cargo/src/ops/common_for_install_and_uninstall.rs
++++ b/src/tools/cargo/src/ops/common_for_install_and_uninstall.rs
+@@ -21,6 +21,7 @@ use crate::sources::source::{QueryKind, Source, SourceMap};
+ use crate::util::GlobalContext;
+ use crate::util::cache_lock::CacheLockMode;
+ use crate::util::errors::CargoResult;
++use crate::util::nomad;
+ use crate::util::{FileLock, Filesystem};
+ use crate::workspace::{Dependency, FeatureValue, Package, PackageId, SourceId};
+ use crate::workspace::{PackageSet, Target};
+@@ -330,6 +331,7 @@ impl InstallTracker {
+         bin_path: &PathBuf,
+     ) -> CargoResult<()> {
+         paths::remove_file(bin_path)?;
++        nomad::remove_manifest(bin_path)?;
+         self.v1.remove_bin(pkg_id, bin);
+         self.v2.remove_bin(pkg_id, bin);
+         self.save()?;
 --- a/src/tools/cargo/src/sources/git/mod.rs
 +++ b/src/tools/cargo/src/sources/git/mod.rs
 @@ -7,14 +7,25 @@
@@ -1127,7 +1204,15 @@
  mod counter;
  pub mod cpu;
  pub mod credential;
-@@ -69,6 +71,7 @@ pub mod restricted_names;
+@@ -61,6 +63,7 @@ pub mod log_message;
+ pub mod logger;
+ pub mod machine_message;
+ pub mod network;
++pub mod nomad;
+ mod once;
+ pub mod open;
+ mod progress;
+@@ -69,6 +72,7 @@ pub mod restricted_names;
  pub mod rustc;
  mod semver_eval_ext;
  mod semver_ext;
@@ -1262,6 +1347,55 @@
              return true;
          }
      }
+--- /dev/null
++++ b/src/tools/cargo/src/util/nomad.rs
+@@ -0,0 +1,46 @@
++//! Manifests: Nomad starts a program only if one lies beside it.
++
++use std::ffi::OsString;
++use std::path::{Path, PathBuf};
++
++use cargo_util::{ProcessBuilder, paths};
++
++use crate::util::CargoResult;
++
++fn beside(program: &Path) -> PathBuf {
++    let mut name = OsString::from(program);
++    name.push(".mf");
++    name.into()
++}
++
++/// Writes the manifest of a program made here: files, up to 1 GiB, as
++/// `cc` does. One that is there already stays as it is.
++pub fn write_manifest(program: &Path) -> CargoResult<()> {
++    let manifest = beside(program);
++    if cfg!(target_os = "nomad") && !manifest.exists() {
++        ProcessBuilder::new("nomad-bundle")
++            .arg("manifest")
++            .arg(manifest)
++            .arg(program)
++            .args(&["--grant", "fs", "--memory", "1024"])
++            .exec_with_output()?;
++    }
++    Ok(())
++}
++
++/// An installed program has the manifest of the built one.
++pub fn copy_manifest(built: &Path, installed: &Path) -> CargoResult<()> {
++    if cfg!(target_os = "nomad") {
++        paths::copy(beside(built), beside(installed))?;
++    }
++    Ok(())
++}
++
++/// The manifest goes with the program.
++pub fn remove_manifest(program: &Path) -> CargoResult<()> {
++    let manifest = beside(program);
++    if cfg!(target_os = "nomad") && manifest.exists() {
++        paths::remove_file(manifest)?;
++    }
++    Ok(())
++}
 --- a/src/tools/cargo/src/util/vcs.rs
 +++ b/src/tools/cargo/src/util/vcs.rs
 @@ -9,6 +9,11 @@ use std::path::Path;
