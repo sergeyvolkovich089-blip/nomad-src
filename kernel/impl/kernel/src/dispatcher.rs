@@ -1438,6 +1438,11 @@ pub unsafe fn maybe_preempt(frame: &mut PreemptFrame, came: i64) {
         // кадр — контракт iretq-эпилога, он же вернёт fs_base.
         unsafe {
             seal_syscall_frame(ctx);
+            // A kick that waited for the thread to come home: this is its
+            // way out, and it may end before another safe point.
+            if kick_ready_of(cpu, tid) {
+                deliver_into_ctx(cpu, tid, ctx);
+            }
             syscall::iretq_epilogue(ctx);
         }
     }
