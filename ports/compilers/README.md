@@ -70,7 +70,7 @@ compiled std in `lib/rustlib`:
 * rustc writes the manifest of a program it links, cargo that of the copy in
   `target/debug`. A child gets no more than its parent has, and cargo has files
   alone, as `sh` and `make`: a program whose manifest lists more (`net`) is
-  started from the shell, not by `cargo run`.
+  started from the Terminal's own prompt, not by `cargo run` or a script.
 * `cargo test` starts every test as a program of its own: nothing unwinds, and
   one that fails would end the others. There is no rustdoc, so the tests in
   documentation are left out, with a warning.
@@ -94,9 +94,9 @@ their manifests (MiB) is a ceiling for the program and all it starts, not a
 share put aside: cargo's rustc, their linkers and the driver's own second half
 draw on the same free pages.
 
-One job of cargo takes up to 450 MiB: rustc and its libraries, then the linker
-with the same libraries again. 4 GiB are enough for four at once, 2.5 GiB are
-not (`Cannot allocate memory`): then `-j2`.
+One job of cargo takes about 350 MiB (looked at once a second, small crates).
+4 GiB of memory are enough for four at once, 2.5 GiB are not (`Cannot allocate
+memory`): then `-j2`.
 
 ## Not there yet
 
