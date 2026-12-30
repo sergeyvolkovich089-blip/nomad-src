@@ -2050,8 +2050,10 @@ fn pm_errno(status: u64) -> Result<(), Errno> {
         s if s == permabi::PM_E_NO_AUTHORITY => Err(Errno::Perm),
         s if s == permabi::PM_E_NO_SERVICE => Err(Errno::NoEnt),
         s if s == permabi::PM_E_EXECD => Err(Errno::Acces),
-        // No manifest fork on the image, or one that does not parse.
-        s if s == permabi::PM_E_BAD_HANDLE || s == permabi::PM_E_BAD_MANIFEST => Err(Errno::NoExec),
+        // No manifest fork on the image, or one that does not parse: nobody
+        // allowed the program anything. Not ENOEXEC, at which a shell runs
+        // the file as a script.
+        s if s == permabi::PM_E_BAD_HANDLE || s == permabi::PM_E_BAD_MANIFEST => Err(Errno::Acces),
         _ => Err(Errno::Io),
     }
 }

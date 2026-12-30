@@ -20,7 +20,8 @@ puts it into `~/sdk`:
 ~/sdk/bin/clang -std=c++20 -O2 cxx-smoke.cpp cxx-throw.cpp -o cxx-smoke
 ```
 
-A program needs a manifest beside it (`cxx-smoke.mf`) to be started.
+A program needs a manifest beside it (`cxx-smoke.mf`) to be started; without
+one `sh` says `Permission denied`, `nsh` that there is no such program.
 
 ## How it is put together
 
