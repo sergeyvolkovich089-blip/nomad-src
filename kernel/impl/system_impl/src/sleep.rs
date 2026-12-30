@@ -28,6 +28,7 @@ use system_types::capability::{
     decode_object_index, decode_object_type, CapabilityData, KernelObjectIndex, Rights,
 };
 use system_types::kobject::{IRQKObj, SyncKObj};
+use system_types::task_group::TG_QUOTA_CHANNELS;
 use system_types::traits::arch::Arch;
 use system_types::traits::irq::{CpuId, IrqId, Polarity, TriggerMode};
 use system_types::userptr::{Read as UserRead, UserSlice};
@@ -54,19 +55,20 @@ pub(crate) fn irq_from_object_id(object_id: usize) -> Option<IrqId> {
 impl<'a, A: Arch> Syscall<'a, A> {
     /// `SLEEP_HANDLE_CREATE() -> owned_handle`.
     ///
-    /// Известный пробел: очередь ожидания не освобождается — ни при отказе
-    /// `insert_owned`, ни при последующем `CAP_DESTROY_OWNED`, потому что API
-    /// освобождения очередей в `NotificationTable` пока нет. Единственная
-    /// граница числа хендлов в этой итерации — `max_queues` таблицы нотификаций;
-    /// per-process квота придёт вместе с полями sleep-объекта в
-    /// `NotificationTable` (MSGPool исключён из модели — шаг 9, 2026-12-01).
+    /// Charged to the caller's group with the channels
+    /// (`TG_QUOTA_CHANNELS`): both take wait queues, and those are the whole
+    /// machine's. Given back when the owner drops the handle or dies.
     pub fn sleep_handle_create(
         &self,
         ctx: &SyscallCtx<'a>,
         args: &[usize; 6],
     ) -> Result<usize, SysError> {
         let _ = args;
-        let qid = self.nt.alloc_queue().ok_or(SysError::QueueExhausted)?;
+        self.group_charge_of_proc(ctx.proc, TG_QUOTA_CHANNELS, 1)?;
+        let Some(qid) = self.nt.alloc_queue() else {
+            self.group_refund_of_proc(ctx.proc, TG_QUOTA_CHANNELS, 1);
+            return Err(SysError::QueueExhausted);
+        };
         let object_id = NotificationTable::<A>::sync_object_id(qid);
         let inserted = self.procs.with_process(ctx.proc, |p| {
             p.insert_owned::<SyncKObj>(CapabilityData::new(object_id))
@@ -76,10 +78,12 @@ impl<'a, A: Arch> Syscall<'a, A> {
             // Кап не встал: очередь никто не видел — вернуть.
             Ok(Err(e)) => {
                 let _ = self.nt.free_queue(qid);
+                self.group_refund_of_proc(ctx.proc, TG_QUOTA_CHANNELS, 1);
                 Err(e.into())
             }
             Err(e) => {
                 let _ = self.nt.free_queue(qid);
+                self.group_refund_of_proc(ctx.proc, TG_QUOTA_CHANNELS, 1);
                 Err(e.into())
             }
         }
@@ -458,6 +462,22 @@ mod tests {
             err(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]),
             code::QUEUE_EXHAUSTED
         );
+    }
+
+    /// One group's handles are bounded, and each comes back when dropped.
+    #[test]
+    fn a_sleep_handle_is_charged_like_a_channel() {
+        let c = setup();
+        let used = || c.env.groups.record_of(c.env.root_group).unwrap().usage[TG_QUOTA_CHANNELS];
+        let (first, _) = (new_handle(&c), new_handle(&c));
+        assert_eq!(used(), 2);
+        c.env.groups.set_limit(c.env.root_group, TG_QUOTA_CHANNELS, 2).unwrap();
+        assert_eq!(err(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]), code::TASK_GROUP_QUOTA);
+        ok(&c, abi::SYS_CAP_DESTROY_OWNED, [first, 0, 0, 0, 0, 0]);
+        assert_eq!(used(), 1);
+        c.env.procs.with_process(c.pid, |p| p.set_cap_quota(0)).unwrap();
+        assert_eq!(err(&c, abi::SYS_SLEEP_HANDLE_CREATE, [0; 6]), code::CAP_LIMIT);
+        assert_eq!(used(), 1, "a refused one is not charged");
     }
 
     #[test]

@@ -730,13 +730,6 @@ fn retire_owned_objects<A, P>(
             retired += 1;
         }
     }
-    // Квота каналов — группе умершего (заряд — его IPC_CHANNEL_CREATE).
-    if retired != 0
-        && let Some(g) = gone.group()
-        && let Some(groups) = crate::boot::TASK_GROUPS.get()
-    {
-        groups.refund(g, system_types::task_group::TG_QUOTA_CHANNELS, retired as u64);
-    }
     let mut queues = 0usize;
     for oid in gone.owned_object_ids_iter::<SyncKObj>() {
         let _ = revoke_refs_of_dead_owner(procs, SyncKObj::OBJID, oid);
@@ -745,6 +738,14 @@ fn retire_owned_objects<A, P>(
         {
             queues += 1;
         }
+    }
+    // Квота каналов — группе умершего (заряд — его IPC_CHANNEL_CREATE и
+    // SLEEP_HANDLE_CREATE).
+    if retired + queues != 0
+        && let Some(g) = gone.group()
+        && let Some(groups) = crate::boot::TASK_GROUPS.get()
+    {
+        groups.refund(g, system_types::task_group::TG_QUOTA_CHANNELS, (retired + queues) as u64);
     }
     if retired != 0 || queues != 0 {
         ktrace!(

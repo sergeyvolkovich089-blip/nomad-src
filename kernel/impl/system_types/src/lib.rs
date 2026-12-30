@@ -16,6 +16,7 @@ pub mod kobject;
 pub mod objlock;
 pub mod pool;
 pub mod requesters;
+pub mod room;
 pub mod process_table;
 pub mod reserve;
 pub mod tcb;

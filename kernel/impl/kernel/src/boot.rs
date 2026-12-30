@@ -370,19 +370,20 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     ));
 
     // 6. Глобальные таблицы ядра.
-    FRAMES.call_once(|| FrameTable::new(4096));
-    POOLS.call_once(|| PoolTable::new(512));
-    SPACES.call_once(|| AddressSpaceTable::new(1024));
+    let room = system_types::room::Room::new(pager.usable_frames(), MAX_TASKS);
+    say(&alloc::format!("nomad kernel: {room:?}"));
+    FRAMES.call_once(|| FrameTable::new(room.frames));
+    POOLS.call_once(|| PoolTable::new(room.pools));
+    SPACES.call_once(|| AddressSpaceTable::new(room.spaces));
     // Шаг 20: программы (TCB) для task-группы — как AS, монотонные
     // индексы, квоты не нужны (контейнер — не ресурс).
-    TCBS.call_once(|| TcbTable::new(1024));
+    TCBS.call_once(|| TcbTable::new(room.tcbs));
     // Шаг 22: группы задач. Корневая группа заводится ЗДЕСЬ (create(None)
     // без сисколла: безродительские группы — привилегия boot); init — её
     // член и держатель root-капа: дальше init строит подгруппы сервисов и
     // раздаёт их капы загрузчикам (mint с сужением, план 3.3).
-    // Every program has a group of its own (srv-exec, srv-dev): room for one
-    // per process, the services' groups and those of the dying.
-    TASK_GROUPS.call_once(|| system_types::task_group::TaskGroupTable::new(512));
+    // Every program has a group of its own (srv-exec, srv-dev).
+    TASK_GROUPS.call_once(|| system_types::task_group::TaskGroupTable::new(room.groups));
     let root_group = TASK_GROUPS
         .get()
         .unwrap()
@@ -413,9 +414,9 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             core::sync::atomic::Ordering::Acquire,
         );
     }
-    CHANNELS.call_once(|| system_types::channel::ChannelTable::new(1024));
+    CHANNELS.call_once(|| system_types::channel::ChannelTable::new(room.channels));
     PROCS.call_once(|| {
-        let t = ProcessTable::new(256);
+        let t = ProcessTable::new(room.procs);
         match TASK_GROUPS.get() {
             // Рост кап-таблиц из бюджета памяти групп (правка 2026-12-08).
             Some(g) => t.with_cap_budget(g),
@@ -430,7 +431,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     NOTIFICATIONS.call_once(|| {
         NotificationTable::new_with_task_limit(
             core_count,
-            256,
+            room.queues,
             64,
             (system_types::traits::irq::MSI_IRQ_BASE + system_types::traits::irq::MSI_IRQ_COUNT)
                 as usize,

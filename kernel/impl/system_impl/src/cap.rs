@@ -1047,8 +1047,9 @@ impl<'a, A: Arch> Syscall<'a, A> {
         // копии id в привязках IRQ/EXIT_BIND).
         if O::OBJID == SyncKObj::OBJID
             && let Some(qid) = task_manager::notification::NotificationTable::<A>::qid_from_sync_cap(object_id)
+            && crate::retire::drain_and_free_queue(self.nt, self.reg, qid, ctx.cpu, queue)
         {
-            let _ = crate::retire::drain_and_free_queue(self.nt, self.reg, qid, ctx.cpu, queue);
+            self.group_refund_of_proc(ctx.proc, system_types::task_group::TG_QUOTA_CHANNELS, 1);
         }
         // Шаг 20: ревокация TCB гасит запись программы (ссылки уже
         // погашены фазой 2). Созданные контексты НЕ убиваются: их

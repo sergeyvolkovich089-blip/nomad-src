@@ -96,8 +96,9 @@ pub const TG_QUOTA_TCBS: usize = 2;
 /// Процессы: члены группы (заряд — `AS_CREATE`, возврат — смерть
 /// последней задачи процесса в kill-пути).
 pub const TG_QUOTA_PROCS: usize = 3;
-/// IPC-каналы: записи реестра каналов (заряд — `IPC_CHANNEL_CREATE`,
-/// возврат — ревокация капа канала; graceful-close запись НЕ снимает).
+/// IPC-каналы и sleep-хендлы — всё, что держит очереди ожидания машины
+/// (заряд — `IPC_CHANNEL_CREATE`, `SLEEP_HANDLE_CREATE`; возврат —
+/// ревокация капа; graceful-close запись канала НЕ снимает).
 pub const TG_QUOTA_CHANNELS: usize = 4;
 /// Дочерние группы: вложенность (заряд — `TASK_GROUP_CREATE`,
 /// возврат — `TASK_GROUP_DESTROY`).
