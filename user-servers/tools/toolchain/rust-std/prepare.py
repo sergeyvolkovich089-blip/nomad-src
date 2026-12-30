@@ -232,6 +232,8 @@ def build(args, core_only=False, sysroot=None, kind="sdk"):
     elif kind == "native":
         command[command.index("--target") + 1] = "x86_64-unknown-nomad"
         env["RUST_TARGET_PATH"] = str(HERE.parent)
+        # `cargo test` there: a test program links with libtest.
+        command[command.index("-Zbuild-std=std,panic_abort")] += ",test"
     # Other flags, other libraries: beside those of the programs.
     env["CARGO_TARGET_DIR"] = str(parent / f"{kind}-std")
     command.append("--message-format=json-render-diagnostics")

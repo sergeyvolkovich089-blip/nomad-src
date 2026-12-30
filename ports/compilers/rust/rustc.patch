@@ -88,6 +88,27 @@
 +    nomad_c::open_window();
      rustc_driver::main()
  }
+--- a/compiler/rustc_builtin_macros/src/test_harness.rs
++++ b/compiler/rustc_builtin_macros/src/test_harness.rs
+@@ -18,7 +18,7 @@ use rustc_lint_defs::builtin::UNNAMEABLE_TEST_ITEMS;
+ use rustc_session::Session;
+ use rustc_span::hygiene::{AstPass, SyntaxContext, Transparency};
+ use rustc_span::{DUMMY_SP, Ident, Span, Symbol, sym};
+-use rustc_target::spec::PanicStrategy;
++use rustc_target::spec::{Os, PanicStrategy};
+ use smallvec::smallvec;
+ use thin_vec::{ThinVec, thin_vec};
+ use tracing::debug;
+@@ -68,6 +68,9 @@ pub fn inject(
+     if sess.is_test_crate() {
+         let panic_strategy = match (panic_strategy, sess.opts.unstable_opts.panic_abort_tests) {
+             (PanicStrategy::Abort | PanicStrategy::ImmediateAbort, true) => panic_strategy,
++            // Nothing unwinds on Nomad: a test that fails ends its program,
++            // so each has one of its own.
++            (PanicStrategy::Abort, false) if sess.target.os == Os::Nomad => panic_strategy,
+             (PanicStrategy::Abort | PanicStrategy::ImmediateAbort, false) => {
+                 if panic_strategy == platform_panic_strategy {
+                     // Silently allow compiling with panic=abort on these platforms,
 --- a/compiler/rustc_codegen_ssa/src/back/command.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/command.rs
 @@ -137,7 +137,14 @@ impl Command {
@@ -106,6 +127,49 @@
          {
              return false;
          }
+--- a/compiler/rustc_codegen_ssa/src/back/link.rs
++++ b/compiler/rustc_codegen_ssa/src/back/link.rs
+@@ -397,6 +397,10 @@ pub fn link_binary(
+                         path.as_ref(),
+                         codegen_backend,
+                     );
++                    #[cfg(target_os = "nomad")]
++                    if crate_type == CrateType::Executable && !output.is_stdout() {
++                        write_manifest(sess, &out_filename);
++                    }
+                 }
+             }
+             if sess.opts.json_artifact_notifications {
+@@ -1225,6 +1229,29 @@ fn report_linker_output(
+     }
+ }
+ 
++/// Nomad starts a program only if a manifest lies beside it: files, up to
++/// 1 GiB, as `cc` writes it. One that is there already stays as it is.
++#[cfg(target_os = "nomad")]
++fn write_manifest(sess: &Session, program: &Path) {
++    let mut manifest = program.as_os_str().to_owned();
++    manifest.push(".mf");
++    if Path::new(&manifest).exists() {
++        return;
++    }
++    let made = std::process::Command::new("nomad-bundle")
++        .arg("manifest")
++        .arg(manifest)
++        .arg(program)
++        .args(["--grant", "fs", "--memory", "1024"])
++        .output();
++    let error = match made {
++        Ok(output) if output.status.success() => return,
++        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
++        Err(error) => error.to_string(),
++    };
++    sess.dcx().warn(format!("`{}` has no manifest: {error}", program.display()));
++}
++
+ /// Create a dynamic library or executable.
+ ///
+ /// This will invoke the system linker/cc to create the resulting file. This links to all upstream
 --- a/compiler/rustc_codegen_ssa/src/back/linker.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/linker.rs
 @@ -57,6 +57,12 @@ pub(crate) fn get_linker<'a>(
@@ -953,6 +1017,28 @@
 +) -> CargoResult<Option<VcsInfo>> {
 +    Ok(None)
 +}
+--- a/src/tools/cargo/src/ops/cargo_test.rs
++++ b/src/tools/cargo/src/ops/cargo_test.rs
+@@ -1,4 +1,4 @@
+-use crate::compiler::{Compilation, Doctest, Unit, UnitHash, UnitOutput};
++use crate::compiler::{Compilation, Doctest, Unit, UnitHash, UnitOutput, UserIntent};
+ use crate::ops;
+ use crate::util::data_structures::HashMap;
+ use crate::util::errors::CargoResult;
+@@ -177,6 +177,13 @@ fn run_doc_tests(
+     compilation: &Compilation<'_>,
+ ) -> Result<Vec<UnitTestError>, CliError> {
+     let gctx = ws.gctx();
++    if cfg!(target_os = "nomad") && !compilation.to_doc_test.is_empty() {
++        if matches!(options.compile_opts.build_config.intent, UserIntent::Doctest) {
++            return Err(format_err!("there is no rustdoc for Nomad").into());
++        }
++        gctx.shell().warn("doc-tests are left out: there is no rustdoc for Nomad")?;
++        return Ok(Vec::new());
++    }
+     let mut errors = Vec::new();
+     let color = gctx.shell().color_choice();
+ 
 --- a/src/tools/cargo/src/ops/common_for_install_and_uninstall.rs
 +++ b/src/tools/cargo/src/ops/common_for_install_and_uninstall.rs
 @@ -21,6 +21,7 @@ use crate::sources::source::{QueryKind, Source, SourceMap};

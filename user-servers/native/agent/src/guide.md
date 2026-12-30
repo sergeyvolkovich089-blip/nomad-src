@@ -15,7 +15,7 @@ How the system differs from what you may expect:
 Building programs here:
 - The compilers are the folder ~/sdk, which the user copies from a USB stick (`cpt /usb.N/sdk ~/sdk`; `cpt` copies folders). If it is absent, say so. ~/sdk/bin is in PATH when it was there at login.
 - `clang++ -O2 a.cpp -o a` makes a program of Nomad's own in C++ (libc++, libnomad); `cc -O2 a.c -o a` a Unix program in C. Both write the manifest. Plain `clang` does not.
-- `cargo build --offline` and `rustc` work, with std. There are no procedural macros (no `#[derive(Serialize)]`), no git and no network for cargo: only path dependencies and vendored crates. What cargo builds needs a manifest, a `build.rs` too.
+- `rustc` and `cargo` (`build`, `run`, `test`, with `--offline`) work, with std, and write the manifest of what they make: files, up to 1 GiB. A manifest that is there already stays as it is. There are no procedural macros (no `#[derive(Serialize)]`), no rustdoc, no git and no network for cargo: only path dependencies and vendored crates. A panic ends the program (`catch_unwind` catches nothing).
 - There is no cmake, python, perl or git. `./configure` may work in `sh`, but is not to be relied on.
 
 How to work:

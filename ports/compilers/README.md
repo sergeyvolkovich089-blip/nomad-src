@@ -21,7 +21,9 @@ puts it into `~/sdk`:
 ```
 
 A program needs a manifest beside it (`cxx-smoke.mf`) to be started; without
-one `sh` says `Permission denied`, `nsh` that there is no such program.
+one `sh` says `Permission denied`, `nsh` that there is no such program. All but
+plain `clang` write it: files, up to 1 GiB. One that is there already stays as
+it is.
 
 ## How it is put together
 
@@ -65,10 +67,13 @@ compiled std in `lib/rustlib`:
 * `rust/example` is a package of two crates. The profile `rust` lays it into
   `~/hello`, beside `~/rust-std-smoke.rs`, one of the system's own programs.
 * `cargo` has no git and no network: path dependencies and vendored crates.
-* It writes a manifest beside every program it makes, a `build.rs` too: files,
-  up to 1 GiB. One that is there already stays as it is. A child gets no more
-  than its parent has, and cargo has files alone: a program whose manifest
-  lists more (`net`) is started by itself, not by `cargo run`.
+* rustc writes the manifest of a program it links, cargo that of the copy in
+  `target/debug`. A child gets no more than its parent has, and cargo has files
+  alone, as `sh` and `make`: a program whose manifest lists more (`net`) is
+  started from the shell, not by `cargo run`.
+* `cargo test` starts every test as a program of its own: nothing unwinds, and
+  one that fails would end the others. There is no rustdoc, so the tests in
+  documentation are left out, with a warning.
 * An incremental build takes `File::lock`: a lock of one open handle in srv-fs
   (`FS_LOCK_OWNER_HANDLE`).
 
@@ -80,8 +85,7 @@ the agent look there. The manifests travel as they are, in `.forks`.
 * `cc` is clang for a Unix program in C (`bin/posix.cfg`: libposix and its
   headers), `clang++` for one of Nomad's own in C++. Both are scripts of `sh`
   (the port `busybox`) and write the manifest of what they link.
-* `clang` and `rustc` alone write none:
-  `nomad-bundle manifest NAME.mf NAME --grant fs`.
+* `clang` alone writes none: `nomad-bundle manifest NAME.mf NAME --grant fs`.
 
 ## What they need from the system
 
@@ -90,6 +94,10 @@ their manifests (MiB) is a ceiling for the program and all it starts, not a
 share put aside: cargo's rustc, their linkers and the driver's own second half
 draw on the same free pages.
 
+One job of cargo takes up to 450 MiB: rustc and its libraries, then the linker
+with the same libraries again. 4 GiB are enough for four at once, 2.5 GiB are
+not (`Cannot allocate memory`): then `-j2`.
+
 ## Not there yet
 
-Procedural macros, cargo's registry, Unix programs in C++.
+Procedural macros, rustdoc, cargo's registry, Unix programs in C++.
