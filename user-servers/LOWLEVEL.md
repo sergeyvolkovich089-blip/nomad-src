@@ -98,7 +98,7 @@ x86-64, инструкция `syscall`:
 | `ROLE_IRQ`, `ROLE_MMIO`, `ROLE_IOPORT` | 4, 5, 6 | ресурсы устройства |
 | `ROLE_PARENT` | 7 | канал к родителю; бейдж — идентичность ребёнка |
 | `ROLE_SERVICE` | 8 | дверь сервиса; бейдж — **бренд** (`"fses"` для FS, `"tsrv"` для таймера, `"nsrv"` для сети, …) |
-| `ROLE_MODULE`, `ROLE_CONFIG` | 9, 10 | модуль и страница фактов |
+| `ROLE_MODULE`, `ROLE_CONFIG` | 9, 10 | модуль и факты; `aux` — число страниц (у фактов больше одной бывает только у `srv-fs`) |
 | `ROLE_GROUP`, `ROLE_DEVICE` | 11, 12 | группа задач и устройство |
 | `ROLE_ARGV` | 13 | без капа: `aux` — VA birth blob, `badge` — его длина |
 | `ROLE_MEMORY_DISK` | 25 | образ диска внутри `boot.pak`, только чтение: `badge` — длина, `aux` — страницы |
