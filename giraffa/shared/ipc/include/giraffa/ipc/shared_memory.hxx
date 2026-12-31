@@ -8,6 +8,8 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace giraffa::ipc {
 
@@ -20,8 +22,14 @@ public:
   SharedMemoryRegion() noexcept = default;
 
   SharedMemoryRegion(std::uint8_t *data, std::size_t size, OsHandle handle,
-                     UnmapFn unmap_fn) noexcept
-      : m_Data(data), m_Size(size), m_Handle(std::move(handle)),
+                     UnmapFn unmap_fn)
+      : m_Data(data), m_Size(size), m_UnmapFn(std::move(unmap_fn)) {
+    m_Handles.push_back(std::move(handle));
+  }
+  /// `handles`: the memory's parts, one after another.
+  SharedMemoryRegion(std::uint8_t *data, std::size_t size,
+                     std::vector<OsHandle> handles, UnmapFn unmap_fn) noexcept
+      : m_Data(data), m_Size(size), m_Handles(std::move(handles)),
         m_UnmapFn(std::move(unmap_fn)) {}
 
   ~SharedMemoryRegion() { reset(); }
@@ -32,7 +40,7 @@ public:
   SharedMemoryRegion(SharedMemoryRegion &&other) noexcept
       : m_Data(std::exchange(other.m_Data, nullptr)),
         m_Size(std::exchange(other.m_Size, 0)),
-        m_Handle(std::move(other.m_Handle)),
+        m_Handles(std::move(other.m_Handles)),
         m_UnmapFn(std::move(other.m_UnmapFn)) {}
 
   SharedMemoryRegion &operator=(SharedMemoryRegion &&other) noexcept {
@@ -40,7 +48,7 @@ public:
       reset();
       m_Data = std::exchange(other.m_Data, nullptr);
       m_Size = std::exchange(other.m_Size, 0);
-      m_Handle = std::move(other.m_Handle);
+      m_Handles = std::move(other.m_Handles);
       m_UnmapFn = std::move(other.m_UnmapFn);
     }
     return *this;
@@ -62,10 +70,21 @@ public:
     return {m_Data, m_Size};
   }
 
-  [[nodiscard]] const OsHandle &handle() const noexcept { return m_Handle; }
-
+  /// Invalid for memory in several parts: see duplicate_handles().
   [[nodiscard]] OsHandle duplicate_handle() const noexcept {
-    return m_Handle.duplicate();
+    return m_Handles.size() == 1 ? m_Handles.front().duplicate() : OsHandle{};
+  }
+
+  /// A handle for every part, in order; empty if one could not be made.
+  [[nodiscard]] std::vector<OsHandle> duplicate_handles() const {
+    std::vector<OsHandle> out;
+    for (const auto &handle : m_Handles) {
+      out.push_back(handle.duplicate());
+      if (!out.back().valid()) {
+        return {};
+      }
+    }
+    return out;
   }
 
   void reset() noexcept {
@@ -75,13 +94,13 @@ public:
     m_Data = nullptr;
     m_Size = 0;
     m_UnmapFn = nullptr;
-    m_Handle.reset();
+    m_Handles.clear();
   }
 
 private:
   std::uint8_t *m_Data = nullptr;
   std::size_t m_Size = 0;
-  OsHandle m_Handle;
+  std::vector<OsHandle> m_Handles;
   UnmapFn m_UnmapFn;
 };
 
@@ -98,6 +117,21 @@ public:
   [[nodiscard]] virtual SharedMemoryRegion map(OsHandle handle,
                                                std::size_t size,
                                                bool writable = false) = 0;
+
+  /// The two for memory that may be larger than one handle stands for, such as
+  /// the pixels of a window: `max_parts` handles at most, in one run of
+  /// addresses here and there. A system whose handles have no such limit makes
+  /// one.
+  [[nodiscard]] virtual SharedMemoryRegion
+  allocate_parts(std::size_t size, std::size_t max_parts,
+                 std::string_view debug_name = "giraffa-shm") {
+    return max_parts == 0 ? SharedMemoryRegion{} : allocate(size, debug_name);
+  }
+  [[nodiscard]] virtual SharedMemoryRegion
+  map_parts(std::vector<OsHandle> handles, std::size_t size, bool writable = false) {
+    return handles.size() == 1 ? map(std::move(handles.front()), size, writable)
+                               : SharedMemoryRegion{};
+  }
 };
 
 /// Pure C++ in-process shared memory allocator (no OS syscalls).

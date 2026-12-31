@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -786,6 +787,7 @@ bool RasterEngine::handle_client_packet_impl(
       }
     } else if (desc->kind() == protocol::BufferKind::Shm) {
       const std::int32_t hidx = desc->handle_index();
+      const std::size_t hcount = desc->handle_count();
       const std::uint64_t row_min = static_cast<std::uint64_t>(w) * 4ULL;
       const std::uint64_t px_bytes =
           static_cast<std::uint64_t>(stride) * static_cast<std::uint64_t>(h);
@@ -794,15 +796,17 @@ bool RasterEngine::handle_client_packet_impl(
                            px_bytes <= 256ULL * 1024ULL * 1024ULL &&
                            desc->offset() <=
                                std::numeric_limits<std::uint64_t>::max() - px_bytes;
-      if (dims_ok && hidx >= 0 &&
+      if (dims_ok && hidx >= 0 && hcount > 0 &&
           static_cast<std::size_t>(hidx) < packet.handles.size() &&
+          hcount <= packet.handles.size() - static_cast<std::size_t>(hidx) &&
           m_ShmAllocator != nullptr) {
         const std::uint64_t map_len64 = desc->offset() + px_bytes;
         if (map_len64 <= std::numeric_limits<std::size_t>::max()) {
           const auto map_len = static_cast<std::size_t>(map_len64);
-          auto mapped = m_ShmAllocator->map(
-              std::move(packet.handles[static_cast<std::size_t>(hidx)]), map_len,
-              /*writable=*/false);
+          const auto first = packet.handles.begin() + hidx;
+          auto mapped = m_ShmAllocator->map_parts(
+              {std::make_move_iterator(first), std::make_move_iterator(first + static_cast<std::ptrdiff_t>(hcount))},
+              map_len, /*writable=*/false);
           if (mapped.valid() && mapped.size() >= map_len) {
             raw_bytes.assign(mapped.data() + desc->offset(),
                              mapped.data() + map_len);

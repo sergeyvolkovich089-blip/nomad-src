@@ -1,6 +1,8 @@
 #include <giraffa/display/connection.hxx>
 #include <giraffa/display/surface.hxx>
+#include <giraffa/protocol/codec.hxx>
 
+#include <algorithm>
 #include <limits>
 #include <utility>
 
@@ -402,7 +404,7 @@ Surface::allocate_pixel_buffer(std::uint32_t width, std::uint32_t height,
   if (!alloc) {
     return std::nullopt;
   }
-  auto region = alloc->allocate(total_bytes, "giraffa-surface-buf");
+  auto region = alloc->allocate_parts(total_bytes, protocol::kMaxHandlesPerPacket, "giraffa-surface-buf");
   if (!region.valid()) {
     return std::nullopt;
   }
@@ -423,20 +425,27 @@ Surface::attach_buffer(const PixelBuffer &buffer,
   if (!valid() || !buffer.valid()) {
     return ipc::TransportStatus::Error;
   }
-  auto dup_handle = buffer.memory.duplicate_handle();
-  if (!dup_handle.valid()) {
-    return ipc::TransportStatus::Error;
-  }
   return attach_shm_buffer(buffer.id, buffer.width, buffer.height,
-                           buffer.stride, buffer.format, std::move(dup_handle),
-                           0, damage);
+                           buffer.stride, buffer.format,
+                           buffer.memory.duplicate_handles(), 0, damage);
 }
 
 ipc::TransportStatus Surface::attach_shm_buffer(
     BufferId buffer_id, std::uint32_t width, std::uint32_t height,
     std::uint32_t stride, protocol::PixelFormat format, ipc::OsHandle handle,
     std::uint64_t offset, std::span<const protocol::Rect> damage) {
-  if (!valid() || !handle.valid()) {
+  std::vector<ipc::OsHandle> handles;
+  handles.push_back(std::move(handle));
+  return attach_shm_buffer(buffer_id, width, height, stride, format, std::move(handles), offset, damage);
+}
+
+ipc::TransportStatus Surface::attach_shm_buffer(
+    BufferId buffer_id, std::uint32_t width, std::uint32_t height,
+    std::uint32_t stride, protocol::PixelFormat format,
+    std::vector<ipc::OsHandle> handles, std::uint64_t offset,
+    std::span<const protocol::Rect> damage) {
+  if (!valid() || handles.empty() || handles.size() > protocol::kMaxHandlesPerPacket ||
+      !std::all_of(handles.begin(), handles.end(), [](const auto &h) { return h.valid(); })) {
     return ipc::TransportStatus::Error;
   }
 
@@ -444,15 +453,13 @@ ipc::TransportStatus Surface::attach_shm_buffer(
   const auto desc = protocol::CreatePixelBufferDesc(
       builder, buffer_id, protocol::BufferKind::Shm, width, height, stride,
       offset, format, /*handle_index=*/0, /*modifier=*/0,
-      /*inline_data=*/0);
+      /*inline_data=*/0, static_cast<std::uint32_t>(handles.size()));
   const auto damage_vec =
       damage.empty()
           ? flatbuffers::Offset<flatbuffers::Vector<const protocol::Rect *>>{}
           : builder.CreateVectorOfStructs(damage.data(), damage.size());
   const auto req = protocol::CreateAttachBuffer(builder, m_Id, desc, damage_vec);
 
-  std::vector<ipc::OsHandle> handles;
-  handles.push_back(std::move(handle));
   return m_Connection->send_client_envelope(
       builder, protocol::ClientMessage::AttachBuffer, req.Union(),
       std::move(handles));

@@ -132,6 +132,12 @@ public:
       std::uint32_t stride, protocol::PixelFormat format,
       ipc::OsHandle handle, std::uint64_t offset = 0,
       std::span<const protocol::Rect> damage = {});
+  /// Memory in several parts, one after another.
+  [[nodiscard]] ipc::TransportStatus attach_shm_buffer(
+      BufferId buffer_id, std::uint32_t width, std::uint32_t height,
+      std::uint32_t stride, protocol::PixelFormat format,
+      std::vector<ipc::OsHandle> handles, std::uint64_t offset = 0,
+      std::span<const protocol::Rect> damage = {});
 
   [[nodiscard]] ipc::TransportStatus attach_inline_buffer(
       BufferId buffer_id, std::uint32_t width, std::uint32_t height,

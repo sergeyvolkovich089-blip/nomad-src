@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace giraffa::ipc {
@@ -137,68 +139,143 @@ OsHandle::NativeValue dup_cap(OsHandle::NativeValue raw) noexcept {
   return ref < 0 ? OsHandle::kInvalid : static_cast<OsHandle::NativeValue>(ref);
 }
 
-class NomadSharedMemory final : public ISharedMemoryAllocator {
+/// Frames mapped one after another into a span of their own.
+class Run {
 public:
-  /// At most 4 MiB: a handle is one run of pages.
-  SharedMemoryRegion allocate(std::size_t size, std::string_view) override {
-    unsigned order = 0;
-    while (order <= kMaxOrder && (kPage << order) < size) {
-      ++order;
+  explicit Run(std::size_t bytes) : m_Address(take_span(bytes)), m_Bytes(bytes) {}
+  Run(const Run &) = delete;
+  Run &operator=(const Run &) = delete;
+  ~Run() {
+    if (m_Address != 0) {
+      give(m_Address, m_Bytes, m_Parts);
     }
-    if (size == 0 || order > kMaxOrder) {
-      return {};
-    }
-    const std::int64_t frame = nm_frame_alloc(order);
-    if (frame < 0) {
-      return {};
-    }
-    OsHandle handle = wrap_cap(static_cast<std::uint64_t>(frame) | kOwnedTag);
-    const std::uint64_t address = take_span(kPage << order);
-    if (address == 0 ||
-        nm_map(static_cast<std::uint64_t>(frame), 1, address, NOMAD_MAP_CACHE_DEFAULT) < 0) {
-      give_span(address, kPage << order);
-      return {};
-    }
-    return region(address, size, kPage << order, std::move(handle));
   }
 
-  SharedMemoryRegion map(OsHandle handle, std::size_t size, bool writable) override {
-    if (!handle.valid() || size == 0) {
-      return {};
+  explicit operator bool() const { return m_Address != 0; }
+  /// `map(address)` puts `bytes` there.
+  template <class Map> bool add(std::size_t bytes, Map map) {
+    if (m_Address == 0 || bytes > m_Bytes - m_Used || map(m_Address + m_Used) < 0) {
+      return false;
     }
-    const Cap cap(handle.raw());
-    nomad_cap_info_t info{};
-    if (nomad_cap_info(cap.handle, cap.kind, &info, sizeof(info)) < 0 ||
-        info.object_type != NOMAD_KOBJ_FRAME_RANGE) {
-      return {};
-    }
-    // The kernel's word for the size, never the peer's.
-    const std::size_t bytes = static_cast<std::size_t>(info.status >> 32) * kPage;
-    const nm_entry *self = nm_tranche_find(NM_ROLE_SELF_AS, 0, 0);
-    if (bytes < size || bytes > (kPage << kMaxOrder) || self == nullptr) {
-      return {};
-    }
-    const std::uint64_t address = take_span(bytes);
-    const std::uint64_t rights = NOMAD_RIGHT_READ | (writable ? NOMAD_RIGHT_WRITE : 0U);
-    // Pinned: the pages stay when their owner takes them back or dies.
-    if (address == 0 ||
-        nomad_syscall6(NOMAD_SYS_MEM_MAP, cap.handle, cap.kind, self->handle, NOMAD_CAP_REF, address,
-                       rights | NOMAD_MAP_PIN) < 0) {
-      give_span(address, bytes);
-      return {};
-    }
-    return region(address, size, bytes, std::move(handle));
+    m_Parts.push_back(bytes);
+    m_Used += bytes;
+    return true;
+  }
+  SharedMemoryRegion region(std::size_t size, std::vector<OsHandle> handles) && {
+    return SharedMemoryRegion(reinterpret_cast<std::uint8_t *>(std::exchange(m_Address, 0)), size, std::move(handles),
+                              [bytes = m_Bytes, parts = std::move(m_Parts)](std::uint8_t *at, std::size_t) {
+                                give(reinterpret_cast<std::uint64_t>(at), bytes, parts);
+                              });
   }
 
 private:
-  static SharedMemoryRegion region(std::uint64_t address, std::size_t size, std::size_t mapped,
-                                   OsHandle handle) {
-    return SharedMemoryRegion(reinterpret_cast<std::uint8_t *>(address), size, std::move(handle),
-                              [mapped](std::uint8_t *at, std::size_t) {
-                                const auto va = reinterpret_cast<std::uint64_t>(at);
-                                nm_unmap(va, mapped);
-                                give_span(va, mapped);
-                              });
+  static void give(std::uint64_t address, std::size_t bytes, const std::vector<std::size_t> &parts) {
+    std::uint64_t at = address;
+    for (const auto part : parts) {
+      nm_unmap(at, part);
+      at += part;
+    }
+    give_span(address, bytes);
+  }
+
+  std::uint64_t m_Address;
+  std::size_t m_Bytes, m_Used = 0;
+  std::vector<std::size_t> m_Parts;
+};
+
+/// A handle is one run of pages, of 4 MiB at most.
+class NomadSharedMemory final : public ISharedMemoryAllocator {
+public:
+  SharedMemoryRegion allocate(std::size_t size, std::string_view name) override {
+    return allocate_parts(size, 1, name);
+  }
+
+  SharedMemoryRegion allocate_parts(std::size_t size, std::size_t max_parts, std::string_view) override {
+    if (size == 0 || size > std::numeric_limits<std::size_t>::max() / 2) {
+      return {};
+    }
+    std::vector<OsHandle> handles;
+    std::vector<std::size_t> sizes;
+    std::size_t got = 0;
+    unsigned most = kMaxOrder;
+    while (got < size) {
+      unsigned order = 0;
+      while (order < most && (kPage << order) < size - got) {
+        ++order;
+      }
+      // Not in so few parts: the ones to come are no larger than this.
+      if (got + (max_parts - handles.size()) * (kPage << order) < size) {
+        return {};
+      }
+      const std::int64_t frame = nm_frame_alloc(order);
+      if (frame < 0) {
+        if (order == 0) {
+          return {};
+        }
+        most = order - 1; // memory in small pieces is memory too
+        continue;
+      }
+      handles.push_back(wrap_cap(static_cast<std::uint64_t>(frame) | kOwnedTag));
+      sizes.push_back(kPage << order);
+      got += kPage << order;
+    }
+    Run run(got);
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+      const Cap cap(handles[i].raw());
+      if (!run.add(sizes[i], [&](std::uint64_t at) { return nm_map(cap.handle, 1, at, NOMAD_MAP_CACHE_DEFAULT); })) {
+        return {};
+      }
+    }
+    return std::move(run).region(size, std::move(handles));
+  }
+
+  SharedMemoryRegion map(OsHandle handle, std::size_t size, bool writable) override {
+    std::vector<OsHandle> one;
+    one.push_back(std::move(handle));
+    return map_parts(std::move(one), size, writable);
+  }
+
+  SharedMemoryRegion map_parts(std::vector<OsHandle> handles, std::size_t size, bool writable) override {
+    const nm_entry *self = nm_tranche_find(NM_ROLE_SELF_AS, 0, 0);
+    if (size == 0 || self == nullptr) {
+      return {};
+    }
+    std::vector<std::size_t> sizes;
+    std::size_t bytes = 0;
+    for (const auto &handle : handles) {
+      if (!handle.valid()) {
+        return {};
+      }
+      const Cap cap(handle.raw());
+      nomad_cap_info_t info{};
+      if (nomad_cap_info(cap.handle, cap.kind, &info, sizeof(info)) < 0 ||
+          info.object_type != NOMAD_KOBJ_FRAME_RANGE) {
+        return {};
+      }
+      // The kernel's word for the size, never the peer's.
+      const std::size_t part = static_cast<std::size_t>(info.status >> 32) * kPage;
+      if (part == 0 || part > (kPage << kMaxOrder)) {
+        return {};
+      }
+      sizes.push_back(part);
+      bytes += part;
+    }
+    if (bytes < size) {
+      return {};
+    }
+    const std::uint64_t rights = NOMAD_RIGHT_READ | (writable ? NOMAD_RIGHT_WRITE : 0U);
+    Run run(bytes);
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+      const Cap cap(handles[i].raw());
+      // Pinned: the pages stay when their owner takes them back or dies.
+      if (!run.add(sizes[i], [&](std::uint64_t at) {
+            return nomad_syscall6(NOMAD_SYS_MEM_MAP, cap.handle, cap.kind, self->handle, NOMAD_CAP_REF, at,
+                                  rights | NOMAD_MAP_PIN);
+          })) {
+        return {};
+      }
+    }
+    return std::move(run).region(size, std::move(handles));
   }
 };
 

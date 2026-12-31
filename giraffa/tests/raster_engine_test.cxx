@@ -991,6 +991,100 @@ void test_live_theme_switch() {
   CHECK(fills(late, dark) == 1 && fills(late, light) == 0);
 }
 
+/// Memory whose handles stand for 1000 bytes at most, as Nomad's do for 4 MiB.
+class PartedShm final : public ipc::ISharedMemoryAllocator {
+public:
+  static constexpr std::size_t kPart = 1000;
+
+  ipc::SharedMemoryRegion allocate(std::size_t size, std::string_view name) override {
+    return size <= kPart ? m_Memory->allocate(size, name) : ipc::SharedMemoryRegion{};
+  }
+  ipc::SharedMemoryRegion map(ipc::OsHandle handle, std::size_t size, bool writable) override {
+    return size <= kPart ? m_Memory->map(std::move(handle), size, writable) : ipc::SharedMemoryRegion{};
+  }
+  ipc::SharedMemoryRegion map_parts(std::vector<ipc::OsHandle> handles, std::size_t size, bool writable) override {
+    auto whole = std::make_shared<std::vector<std::uint8_t>>();
+    for (auto &handle : handles) {
+      const auto part = m_Memory->map(std::move(handle), std::min(kPart, size - whole->size()), writable);
+      if (!part.valid()) return {};
+      whole->insert(whole->end(), part.data(), part.data() + part.size());
+    }
+    if (whole->size() != size) return {};
+    ++maps;
+    return ipc::SharedMemoryRegion(whole->data(), size, std::vector<ipc::OsHandle>{}, [whole](std::uint8_t *, std::size_t) {});
+  }
+  int maps = 0;
+
+private:
+  std::shared_ptr<ipc::ISharedMemoryAllocator> m_Memory = ipc::create_in_memory_shm_allocator();
+};
+
+void test_buffer_in_parts() {
+  std::cout << "6d) A window whose pixels lie in several handles...\n";
+  constexpr std::uint32_t kW = 30, kH = 20; // 2400 bytes: 1000 + 1000 + 400
+  auto shm = std::make_shared<PartedShm>();
+  auto pair = ipc::create_in_memory_transport_pair();
+  raster::RasterEngine engine(shm);
+  display::Connection conn(std::move(pair.client), shm);
+  int released = 0, errors = 0;
+  conn.callbacks().on_buffer_release = [&](const display::BufferReleaseInfo &) { ++released; };
+  conn.callbacks().on_error = [&](const display::ErrorInfo &) { ++errors; };
+  auto surf = conn.create_pixel_surface(kW, kH, "Px");
+  CHECK(surf.has_value());
+  const auto pump = [&] {
+    ipc::Packet p;
+    std::vector<raster::RoutedPacket> out;
+    while (pair.server->recv(p, 0) == ipc::TransportStatus::Ok) {
+      (void)engine.handle_client_packet_routed(std::move(p), out);
+    }
+    for (auto &rp : out) (void)pair.server->send(std::move(rp.packet));
+    conn.dispatch_pending();
+  };
+  const auto value = [](std::size_t i) { return static_cast<std::uint8_t>(i % 4 == 3 ? 255 : i * 7 / 4); };
+  const auto parts = [&](std::size_t count) {
+    std::vector<ipc::OsHandle> handles;
+    std::size_t at = 0;
+    for (std::size_t n = 0; n < count; ++n) {
+      auto part = shm->allocate(PartedShm::kPart, "part");
+      for (std::size_t i = 0; i < part.size(); ++i) part.data()[i] = value(at++);
+      handles.push_back(part.duplicate_handle());
+    }
+    return handles;
+  };
+  CHECK(surf->attach_shm_buffer(5, kW, kH, kW * 4, protocol::PixelFormat::RGBA8888, parts(3)) == ipc::TransportStatus::Ok);
+  CHECK(surf->commit(1) == ipc::TransportStatus::Ok);
+  pump();
+  CHECK(shm->maps == 1 && released == 1 && errors == 0);
+  const auto shown = [&] {
+    const auto *window = engine.find_window(surf->id());
+    CHECK(window != nullptr);
+    return static_cast<const raster::PixelSurfaceContent *>(window->content.get())->rgba_bitmap();
+  };
+  const auto bitmap = shown();
+  CHECK(bitmap.width == kW && bitmap.height == kH && bitmap.rgba.size() == kW * kH * 4);
+  bool same = true;
+  for (std::size_t i = 0; i < bitmap.rgba.size(); ++i) same = same && bitmap.rgba[i] == value(i);
+  CHECK(same);
+
+  // Too few of them, none, and more than a packet holds.
+  CHECK(surf->attach_shm_buffer(6, kW, kH, kW * 4, protocol::PixelFormat::RGBA8888, parts(2)) == ipc::TransportStatus::Ok);
+  pump();
+  CHECK(errors == 1);
+  CHECK(surf->attach_shm_buffer(7, kW, kH, kW * 4, protocol::PixelFormat::RGBA8888, parts(0)) != ipc::TransportStatus::Ok);
+  CHECK(surf->attach_shm_buffer(8, kW, kH, kW * 4, protocol::PixelFormat::RGBA8888, parts(17)) != ipc::TransportStatus::Ok);
+  // A client that names handles it has not sent.
+  for (const std::uint32_t count : {0U, 4U, 0xFFFFFFFFU}) {
+    flatbuffers::FlatBufferBuilder b(128);
+    const auto desc = protocol::CreatePixelBufferDesc(b, 9, protocol::BufferKind::Shm, kW, kH, kW * 4, 0,
+                                                      protocol::PixelFormat::RGBA8888, 0, 0, 0, count);
+    const auto req = protocol::CreateAttachBuffer(b, surf->id(), desc);
+    CHECK(conn.send_client_envelope(b, protocol::ClientMessage::AttachBuffer, req.Union(), parts(3)) == ipc::TransportStatus::Ok);
+  }
+  pump();
+  CHECK(errors == 4 && shm->maps == 1);
+  std::cout << "   [PASS]\n";
+}
+
 void test_raster_regressions() {
   std::cout << "6) Regressions: per-document ImageId isolation, single BufferRelease, pick-on-click...\n";
   raster::FontEngine fonts;
@@ -1284,6 +1378,7 @@ int main() {
   test_glass_themes();
   test_live_theme_switch();
   test_raster_regressions();
+    test_buffer_in_parts();
   test_scroll_hover_titles_and_menus();
   std::cout << "All rasterizer tests passed.\n";
   return 0;

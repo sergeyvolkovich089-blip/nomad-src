@@ -28,6 +28,10 @@ table PixelBufferDesc {
   modifier: uint64 = 0;
   /// Used only when kind == Inline.
   inline_data: [uint8];
+  /// Shm: the memory lies in this many handles, from `handle_index` on, one
+  /// after another. Where a handle stands for a run of pages of limited length,
+  /// a large window has several.
+  handle_count: uint32 = 1;
 }
 
 /// Attaches a new pixel buffer to a Mode 1 surface. Takes effect on CommitSurface.
