@@ -37,6 +37,7 @@
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::host::OneOf;
 use crate::tranche::{self, Entry};
 
 /// Where the loaders place the main thread's region (between the
@@ -65,24 +66,26 @@ const PAGE: u64 = 0x1000;
 
 /// What a loader of libraries has to do with every thread of the process,
 /// whoever starts it.
+#[repr(C)]
 pub struct Loader {
     /// Bytes (whole pages) below the executable's static area for the
     /// startup libraries' blocks.
-    pub prefix: fn() -> usize,
-    /// Fills them. The slice is the thread's whole mapping, `va` its
-    /// address; the executable's part and the TCB are done. `false`: refused.
+    pub prefix: extern "C" fn() -> usize,
+    /// Fills them. The thread's whole mapping is `len` bytes at `va`; the
+    /// executable's part and the TCB are done. `false`: refused.
     ///
     /// # Safety
-    /// Nothing runs in the mapping yet.
-    pub lay_out: unsafe fn(region: &mut [u8], va: u64, tp: u64) -> bool,
+    /// It is mapped to read and write, and nothing runs in it yet.
+    pub lay_out: unsafe extern "C" fn(va: usize, len: usize, tp: u64) -> bool,
     /// Frees what the thread got while it ran.
     ///
     /// # Safety
     /// The thread has ended or never ran, and its TCB is still mapped.
-    pub bury: unsafe fn(tp: u64),
+    pub bury: unsafe extern "C" fn(tp: u64),
 }
 
-static LOADER: AtomicPtr<Loader> = AtomicPtr::new(core::ptr::null_mut());
+/// A part of the process ([`crate::host`]).
+pub static LOADER: OneOf<AtomicPtr<Loader>> = OneOf::new(AtomicPtr::new(core::ptr::null_mut()));
 
 /// The process loads libraries from now on. Before its second thread, if
 /// the loader has a prefix.

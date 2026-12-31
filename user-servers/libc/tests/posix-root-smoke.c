@@ -103,6 +103,36 @@ static int check_late_tls(void *plug) {
     return 0;
 }
 
+/* A library in Rust: its std works over this program's heap, files and
+ * threads. */
+static int check_rust_plugin(void) {
+    void *plug = dlopen("librustplug.so", RTLD_NOW | RTLD_LOCAL);
+    if (!plug) {
+        printf("posix-root: dlopen librustplug.so: %s\n", dlerror());
+        return 50;
+    }
+    int (*visit)(void) = (int (*)(void))dlsym(plug, "rustplug_visit");
+    int (*threads)(void) = (int (*)(void))dlsym(plug, "rustplug_threads");
+    int64_t (*size)(const char *) = (int64_t (*)(const char *))dlsym(plug, "rustplug_read");
+    void (*say)(void) = (void (*)(void))dlsym(plug, "rustplug_say");
+    if (!visit || !threads || !size || !say)
+        return 51;
+    if (visit() != 41 || visit() != 42)
+        return 52;
+    pthread_t thread;
+    void *count = NULL;
+    if (pthread_create(&thread, NULL, visit_from_a_thread, (void *)visit) != 0 ||
+        pthread_join(thread, &count) != 0 || (intptr_t)count != 42)
+        return 53;
+    if (threads() != 0)
+        return 54;
+    if (size("/home/posix-root-smoke.txt") < 4 || size("/home/missing") != -1)
+        return 55;
+    say();
+    puts("posix-root: a plugin in Rust ok");
+    return 0;
+}
+
 static int check_dlopen(void) {
     nomad_log("posix-root: dlopen");
     void *self = dlopen(NULL, RTLD_NOW);
@@ -131,6 +161,9 @@ static int check_dlopen(void) {
     int tls = check_late_tls(plug);
     if (tls != 0)
         return tls;
+    int rust = check_rust_plugin();
+    if (rust != 0)
+        return rust;
     if (dlclose(plug) != 0 || dlclose(plug) != 0 || answer() != 42)
         return 38;
     if (dlopen("/home/posix-root-smoke.txt", RTLD_NOW) != NULL)

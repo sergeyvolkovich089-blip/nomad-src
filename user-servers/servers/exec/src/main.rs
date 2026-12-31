@@ -1615,6 +1615,15 @@ impl LaunchSeam for RealSeam {
                 }
                 .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;
                 tasks::gave(nomad::caps::owned_word(child.0), tranche::Entry { kind: startup.kind, handle: startup.handle, badge: startup.badge, aux: startup.aux });
+            } else if let Some(relro) = parsed.relro.as_ref().filter(|range| !range.is_empty()) {
+                if let SysResult::Err(_) = mem::mem_protect(
+                    child, (base + relro.start) as usize, (relro.end - relro.start) as usize, Rights::READ,
+                ) {
+                    return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES));
+                }
+            }
+            // A static program opens libraries too, if it may.
+            if dynamic || !plugin_dirs.is_empty() {
                 let mut pin_refs = alloc::vec::Vec::with_capacity(libs.len());
                 for p in libs {
                     pin_refs.push((p.name(), &p.pin));
@@ -1633,12 +1642,6 @@ impl LaunchSeam for RealSeam {
                 )
                 .map_err(|_| LoadRefusal::Other(linkabi::LINK_E_RESOURCES))?;
                 tasks::gave(nomad::caps::owned_word(child.0), tranche::Entry { kind: tranche::ROLE_LIB_PINS, handle: 0, badge: pin_len as u64, aux: layout::LIB_PINS_VA });
-            } else if let Some(relro) = parsed.relro.as_ref().filter(|range| !range.is_empty()) {
-                if let SysResult::Err(_) = mem::mem_protect(
-                    child, (base + relro.start) as usize, (relro.end - relro.start) as usize, Rights::READ,
-                ) {
-                    return Err(LoadRefusal::Other(linkabi::LINK_E_RESOURCES));
-                }
             }
             // Which pages go is settled before the first one does.
             let gifts: alloc::vec::Vec<_> = segments.iter().filter_map(|seg| Some((*seg, given(seg)?))).collect();

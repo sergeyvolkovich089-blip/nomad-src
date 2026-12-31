@@ -1,0 +1,14 @@
+[package]
+name = "nomad-dl"
+version.workspace = true
+edition.workspace = true
+description = "Loads libraries (.so) into a running Rust program: what libloading stands on in Nomad"
+
+# A program with std has its own libnomad inside std. This one is here for
+# the loader's system calls and constants; it keeps no state.
+[target.'cfg(target_os = "nomad")'.dependencies]
+libshared = { path = "../libshared" }
+nomad = { package = "libnomad", path = "../libnomad" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

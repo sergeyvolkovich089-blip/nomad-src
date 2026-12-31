@@ -4,6 +4,7 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use nomad::cap::{CapHandle, CapKind, Rights};
+use nomad::host::OneOf;
 use nomad::tranche::{ROLE_SELF_AS, ROLE_TLS};
 use nomad::{SysResult, cap, ipc, mem, sleep as ks, task, time, tls};
 
@@ -13,7 +14,7 @@ const STACK_MAX: usize = 32 * 1024 * 1024;
 // Room for 32 MiB stack (only what is touched takes memory), 16 MiB startup DSO TLS surplus, main TLS and TCB.
 const BASE: usize = 0x0000_4400_0000_0000;
 const STRIDE: usize = 64 * 1024 * 1024;
-static SLOTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SLOTS: OneOf<AtomicU64> = OneOf::new(AtomicU64::new(0));
 const RW: Rights = Rights::READ.union(Rights::WRITE);
 
 fn value(result: SysResult) -> Result<usize, u32> {
@@ -157,7 +158,7 @@ impl NativeThread {
         .map_err(|_| invalid)?;
         // SAFETY: the new mapping, where nothing runs yet.
         if let Some(loader) = tls::loader()
-            && !unsafe { (loader.lay_out)(core::slice::from_raw_parts_mut(ptr, tls_len), region.tls_base() as u64, tp) }
+            && !unsafe { (loader.lay_out)(region.tls_base(), tls_len, tp) }
         {
             return Err(invalid);
         }

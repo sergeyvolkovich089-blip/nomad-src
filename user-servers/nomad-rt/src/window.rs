@@ -4,6 +4,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 use core::time::Duration;
+use nomad::host::OneOf;
 
 pub use nomad::pad::{Window, ring, wire};
 use nomad::cap::CapHandle;
@@ -24,14 +25,15 @@ enum Place {
     Lent(Pipe),
 }
 
-struct Out {
+pub(crate) struct Out {
     place: Place,
     /// The program's next image has the window ([`hand_over`]).
     left: bool,
     line: Line,
 }
 
-static OUT: Lock<Out> = Lock::new(Out { place: Place::Unknown, left: false, line: Line::new() });
+pub(crate) static OUT: OneOf<Lock<Out>> =
+    OneOf::new(Lock::new(Out { place: Place::Unknown, left: false, line: Line::new() }));
 
 impl Out {
     fn place(&mut self) -> &Place {
@@ -143,7 +145,7 @@ enum Typed {
     End,
 }
 
-struct In {
+pub(crate) struct In {
     typed: Typed,
     /// The answer rings a handle that is not the window's ([`ring`]).
     lent: bool,
@@ -154,13 +156,13 @@ struct In {
 
 /// Before [`OUT`], never inside it. Held while a thread waits for the user, so
 /// there is one question at a time.
-static IN: Lock<In> = Lock::new(In {
+pub(crate) static IN: OneOf<Lock<In>> = OneOf::new(Lock::new(In {
     typed: Typed::Nothing,
     lent: false,
     line: [0; wire::PAD_ANSWER_MAX + 1],
     at: 0,
     len: 0,
-});
+}));
 
 /// `prompt`: `None` is the unfinished line. `false`: there is nobody to ask.
 fn question(kind: u64, prompt: Option<&[u8]>) -> bool {
@@ -282,7 +284,7 @@ pub fn ask(prompt: &[u8], secret: bool, line: &mut [u8; wire::PAD_ANSWER_MAX]) -
 // A program started from this one has no window of its own: what it prints
 // is shown here (crate::relay).
 
-static CHILDREN: Relay = Relay::new();
+pub(crate) static CHILDREN: OneOf<Relay> = OneOf::new(Relay::new());
 
 struct Shown;
 impl Sink for Shown {
@@ -306,7 +308,7 @@ pub fn children_pipe() -> Option<u64> {
 // child is like any other one this program started, and its input is empty.
 
 /// The pipe the child of the fork under way writes to; 0: the log.
-static LENT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LENT: OneOf<AtomicU64> = OneOf::new(AtomicU64::new(0));
 
 /// Before a fork, whatever comes of it: [`after_fork`] follows.
 pub fn before_fork() {

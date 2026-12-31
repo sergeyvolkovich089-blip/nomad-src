@@ -5,6 +5,7 @@ pub use permabi as wire;
 pub use nomad::birth::Stdio;
 use crate::{fs, lock::Lock, SysResult};
 use core::sync::atomic::{AtomicU64, Ordering};
+use nomad::host::OneOf;
 use nomad::{
     cap::{self, CapHandle, CapKind, Rights},
     session::ClientSession,
@@ -29,19 +30,19 @@ pub enum Error {
     Transport,
 }
 
-struct Manager {
+pub(crate) struct Manager {
     session: ClientSession,
     tag: u64,
     broken: bool,
 }
-static MANAGER: Lock<Option<Manager>> = Lock::new(None);
+pub(crate) static MANAGER: OneOf<Lock<Option<Manager>>> = OneOf::new(Lock::new(None));
 /// # Safety
 /// In the child of a fork: the session is the parent's, and is not closed.
 pub(crate) unsafe fn reset_after_fork() {
     unsafe { MANAGER.renew(None) };
 }
 /// `RIGHT_*` that no child gets any more.
-static WITHHELD: AtomicU64 = AtomicU64::new(0);
+pub(crate) static WITHHELD: OneOf<AtomicU64> = OneOf::new(AtomicU64::new(0));
 
 /// Every program started from now on goes without `rights` (`RIGHT_*`),
 /// whatever its manifest declares. There is no way back.
@@ -50,11 +51,11 @@ pub fn withhold(rights: u64) {
 }
 
 /// The only directories the children see, as (handle, to read only).
-struct Scope {
+pub(crate) struct Scope {
     dirs: [(u64, bool); PM_SCOPES_MAX],
     len: usize,
 }
-static SCOPE: Lock<Scope> = Lock::new(Scope { dirs: [(0, false); PM_SCOPES_MAX], len: 0 });
+pub(crate) static SCOPE: OneOf<Lock<Scope>> = OneOf::new(Lock::new(Scope { dirs: [(0, false); PM_SCOPES_MAX], len: 0 }));
 
 /// Every program started from now on, and all it starts, sees the
 /// directory `dir`, and nothing but the directories so named: to read

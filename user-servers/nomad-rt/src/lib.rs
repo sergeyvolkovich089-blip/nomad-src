@@ -3,6 +3,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use nomad::cap::{CapHandle, CapKind};
+use nomad::host::OneOf;
 use nomad::tranche::{ROLE_ARGV, ROLE_POOL, ROLE_SELF_AS, Tranche};
 
 pub use libmalloc::global::System;
@@ -22,6 +23,7 @@ pub mod process;
 pub mod exec;
 pub mod pipe;
 pub mod relay;
+pub mod shared;
 pub mod stdio;
 pub mod thread;
 pub mod window;
@@ -29,7 +31,7 @@ pub mod window;
 pub mod c;
 
 #[doc(hidden)]
-pub static TRANCHE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+pub static TRANCHE_ADDRESS: OneOf<AtomicUsize> = OneOf::new(AtomicUsize::new(0));
 
 /// The capabilities this program was started with.
 pub fn tranche() -> Option<Tranche<'static>> {

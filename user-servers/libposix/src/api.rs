@@ -4167,7 +4167,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             };
             nomad::tls::fill_region(&mut dst[prefix..], (region + prefix) as u64, &tmpl, init)
                 .ok()
-                .filter(|&tp| loader.is_none_or(|l| (l.lay_out)(dst, region as u64, tp)))
+                .filter(|&tp| loader.is_none_or(|l| (l.lay_out)(region, region_len, tp)))
         };
         let tls = match built {
             Some(tp) => tp as usize,

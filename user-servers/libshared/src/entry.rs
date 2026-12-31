@@ -251,15 +251,18 @@ fn startup_tls() -> Option<&'static StartupTls> {
 }
 
 /// Page-aligned surplus below the executable's variant-II TLS region.
-fn thread_tls_prefix() -> usize {
+extern "C" fn thread_tls_prefix() -> usize {
     startup_tls().map_or(0, |layout| layout.prefix() as usize)
 }
 
 /// `nomad::tls::Loader::lay_out`: the startup modules' blocks of a new thread.
-unsafe fn lay_out(region: &mut [u8], va: u64, tp: u64) -> bool {
+unsafe extern "C" fn lay_out(at: usize, len: usize, tp: u64) -> bool {
     let Some(layout) = startup_tls() else { return true };
+    let va = at as u64;
+    // SAFETY: the caller's contract: its own new mapping.
+    let region = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len) };
     let tcb = tp.checked_sub(va).filter(|at| at.checked_add(nomad::tls::TCB_BYTES).is_some_and(|end| end <= region.len() as u64));
-    let Some(tcb) = tcb.filter(|_| tp & 4095 == 0 && tp != layout.tp && region.as_ptr() as u64 == va) else {
+    let Some(tcb) = tcb.filter(|_| tp & 4095 == 0 && tp != layout.tp) else {
         return false;
     };
     if layout.fill(region, va, tp).is_err() {
@@ -271,7 +274,7 @@ unsafe fn lay_out(region: &mut [u8], va: u64, tp: u64) -> bool {
 }
 
 /// `nomad::tls::Loader::bury`.
-unsafe fn bury(tp: u64) {
+unsafe extern "C" fn bury(tp: u64) {
     // SAFETY: the caller's contract: nobody runs with this pointer now.
     unsafe { late_tls::Blocks::of(tp).free() };
 }
@@ -540,13 +543,17 @@ pub fn dl_open(path: &str, global: bool) -> Result<DlHandle, SharedError> {
     let (handle, inits) = {
         let mut guard = KeptGuard::take();
         let env = guard.env().ok_or(SharedError::NotLoaded)?;
-        let opened = env.open(path, 0);
+        let opened = env.open_with(path, 0, &mut |object| {
+            // `None`: its block has no place beside the thread pointers.
+            if let Some(tls) = object.tls.as_ref().filter(|tls| tls.base.is_none())
+                && !LATE_MODULES.add(object.id, tls)
+            {
+                return Err(SharedError::Bounds);
+            }
+            join(object)
+        });
         env.source_mut().release();
         let handle = opened?;
-        // Relocated, and none of their code has run.
-        if !env.late_tls().all(|(id, tls)| LATE_MODULES.add(id, tls)) {
-            return Err(SharedError::Bounds);
-        }
         if global {
             env.set_global(handle)?;
         }
@@ -628,6 +635,123 @@ pub fn dl_addr(addr: u64) -> Option<crate::AddrInfo> {
     guard.env()?.addr_info(addr)
 }
 
+/// The build of this process's runtime and its variables, for the libraries
+/// that bring a copy of it: `nomad::host`.
+struct Runtime {
+    id: u64,
+    process: *const (),
+}
+
+static RUNTIME: AtomicPtr<Runtime> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Before the first library is linked. Once in the life of the process.
+///
+/// # Safety
+/// `process` belongs to this process's own runtime of the build `id`.
+pub unsafe fn set_runtime(id: u64, process: *const ()) {
+    RUNTIME.store(Box::into_raw(Box::new(Runtime { id, process })), Ordering::Release);
+}
+
+/// A library with a copy of the runtime uses the program's from now on.
+fn join(object: &crate::SharedObject) -> Result<(), SharedError> {
+    let Some(export) = object.export("__nomad_rt_join") else { return Ok(()) };
+    // SAFETY: only ever a leaked box.
+    let runtime = unsafe { RUNTIME.load(Ordering::Acquire).as_ref() };
+    // SAFETY: the name is the contract, the object is relocated, and the
+    // function touches nothing but its own variables.
+    let joined = runtime.is_some_and(|runtime| unsafe {
+        let enter: nomad::host::Join = core::mem::transmute(export as usize);
+        enter(runtime.id, runtime.process)
+    });
+    if joined {
+        return Ok(());
+    }
+    Err(SharedError::Format("shared: a Rust library built for another version of the system; build it again"))
+}
+
+/// The loader of a static program: it has no libraries from its start, and
+/// opens what its manifest lets it (`<plugin dir="…"/>`). Once it is there,
+/// nothing happens.
+///
+/// # Safety
+/// `tranche` is the process's own, `files` a session of the file server that
+/// becomes the loader's, asked for only when it is needed.
+pub unsafe fn host(
+    tranche: &Tranche<'_>,
+    exports: &'static [(&'static str, u64)],
+    files: impl FnOnce() -> Option<u64>,
+) -> Result<(), SharedError> {
+    let mut guard = KeptGuard::take();
+    if guard.slot().is_some() {
+        return Ok(());
+    }
+    let (pins, plugin_dirs) = library_policy(tranche)?;
+    if plugin_dirs.is_empty() {
+        return Err(SharedError::Format("shared: the program's manifest names no <plugin> folder"));
+    }
+    let (Some(pool), Some(aspace)) = (tranche.heap_pool(), tranche.first(tranche::ROLE_SELF_AS)) else {
+        return Err(SharedError::NotLoaded);
+    };
+    let (pool, aspace) = (pool.handle as u64, aspace.handle as u64);
+    let files = files().ok_or(SharedError::Io)?;
+    runtime::install(Box::leak(Box::new(runtime::RuntimeVtable { tls_addr: tls_address, exports })));
+    *guard.slot() = Some(SharedEnv::with_policy(
+        FsSharedSource::new(RealFs::new(pool, aspace), RealKernel::new(pool, aspace), files),
+        SysSharedMemory::new(RealKernel::new(pool, aspace), FILL_SCRATCH_VA),
+        // No thread pointer: nothing may lie at a distance from it.
+        SharedPolicy { pins, plugin_dirs, static_tls: false, ..SharedPolicy::default() },
+    ));
+    Ok(())
+}
+
+/// [`nomad::tls::Loader`] of this copy, for a runtime that is not linked
+/// with the same libnomad.
+pub fn threads() -> &'static nomad::tls::Loader {
+    &THREADS
+}
+
+/// The loader for whatever code of the process asks ([`nomad::host`]).
+pub static DL: nomad::host::Dl = nomad::host::Dl { open: dl_open_for, symbol: dl_symbol_for, close: dl_close_for };
+
+unsafe extern "C" fn dl_open_for(path: *const u8, len: usize, global: bool, why: *mut u8, room: usize) -> u64 {
+    // SAFETY: the caller's words.
+    let path = core::str::from_utf8(unsafe { core::slice::from_raw_parts(path, len) });
+    let opened = match path {
+        Ok(path) if path.contains('/') => dl_open(path, global),
+        Ok(name) => dl_open_name(name, global),
+        Err(_) => Err(SharedError::NotFound),
+    };
+    match opened {
+        Ok(handle) => handle,
+        Err(error) => {
+            let text = match error {
+                SharedError::Format(text) => String::from(text),
+                other => alloc::format!("{other:?}"),
+            };
+            let n = text.len().min(room.saturating_sub(1));
+            // SAFETY: the caller's buffer of `room` bytes.
+            unsafe {
+                why.copy_from_nonoverlapping(text.as_ptr(), n);
+                if room != 0 {
+                    why.add(n).write(0);
+                }
+            }
+            0
+        }
+    }
+}
+
+unsafe extern "C" fn dl_symbol_for(handle: u64, name: *const u8, len: usize) -> usize {
+    // SAFETY: the caller's words.
+    let name = core::str::from_utf8(unsafe { core::slice::from_raw_parts(name, len) });
+    let handle = (handle != 0).then_some(handle);
+    name.ok().and_then(|name| dl_sym(handle, name).ok()).unwrap_or(0) as usize
+}
+
+extern "C" fn dl_close_for(handle: u64) -> bool {
+    dl_close(handle).is_ok()
+}
+
 /// Drop the kept env without touching its caps or mappings — a fork
 /// child's copy names caps the child does not hold.
 pub fn dl_forget() {
@@ -635,6 +759,18 @@ pub fn dl_forget() {
     if let Some(env) = guard.slot().take() {
         core::mem::forget(env);
     }
+}
+
+/// The manifest's word on libraries: the pinned ones, and the folders to
+/// open others from. `None`: the launcher said nothing.
+fn library_policy(tranche: &Tranche<'_>) -> Result<(Option<Vec<crate::LibraryPin>>, Vec<String>), SharedError> {
+    let Some(entry) = tranche.first(tranche::ROLE_LIB_PINS) else { return Ok((None, Vec::new())) };
+    if entry.handle != 0 || !(16..=4096).contains(&entry.badge) || entry.aux == 0 || entry.aux & 0xfff != 0 {
+        return Err(SharedError::Format("shared: malformed lib pins entry"));
+    }
+    // SAFETY: the spawner's page, mapped to read for the process's life.
+    let page = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, entry.badge as usize) };
+    Ok((Some(decode_lib_pins(page)?), decode_plugin_dirs(page)?))
 }
 
 /// Complete dynamic startup before constructors and main. Static images are a no-op.
@@ -651,21 +787,7 @@ pub unsafe fn link(
     let Some(pkg) = StartupPackage::from_tranche(tranche)? else {
         return Ok(());
     };
-    let mut plugin_dirs = Vec::new();
-    let pins = if let Some(entry) = tranche.first(tranche::ROLE_LIB_PINS) {
-        if entry.handle != 0
-            || !(16..=4096).contains(&entry.badge)
-            || entry.aux == 0
-            || entry.aux & 0xfff != 0
-        {
-            return Err(SharedError::Format("shared: malformed lib pins entry"));
-        }
-        let page = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, entry.badge as usize) };
-        plugin_dirs = decode_plugin_dirs(page)?;
-        Some(decode_lib_pins(page)?)
-    } else {
-        None
-    };
+    let (pins, plugin_dirs) = library_policy(tranche)?;
     let tls = tranche
         .first(tranche::ROLE_TLS)
         .and_then(|entry| nomad::tls::from_entry(&entry))
@@ -700,7 +822,8 @@ pub unsafe fn link(
     );
     let bytes =
         unsafe { core::slice::from_raw_parts(START_IMAGE_VA as *const u8, pkg.image_len as usize) };
-    let result = unsafe { env.link_main(bytes, pkg.bias, main_tls) };
+    let result = unsafe { env.link_main(bytes, pkg.bias, main_tls) }
+        .and_then(|()| env.objects().iter().skip(1).try_for_each(join));
     if result.is_ok() {
         let tls = Box::new(StartupTls {
             tp,

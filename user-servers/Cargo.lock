@@ -1203,6 +1203,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nomad-dl"
+version = "0.1.0"
+dependencies = [
+ "libnomad",
+ "libshared",
+]
+
+[[package]]
 name = "nomad-pad"
 version = "0.1.0"
 dependencies = [

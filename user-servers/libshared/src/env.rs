@@ -177,6 +177,13 @@ pub struct TlsState {
     pub base: Option<u64>,
 }
 
+impl SharedObject {
+    /// Where the object's own `name` is, if it exports it.
+    pub fn export(&self, name: &str) -> Option<u64> {
+        self.exports.get(name).map(|export| export.value)
+    }
+}
+
 /// A resolved symbol — the dlsym answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SharedSym {
@@ -228,6 +235,15 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
     /// soname, else by path) bumps the refcount and returns the same
     /// handle. The flags word is reserved and must be zero.
     pub fn open(&mut self, path: &str, flags: u64) -> Result<SharedHandle, SharedError> {
+        self.open_with(path, flags, &mut |_| Ok(()))
+    }
+
+    /// [`Self::open`], and `admit` sees every new object, relocated, before
+    /// it counts as loaded: none of its code has run. A refusal takes back
+    /// the whole open.
+    pub fn open_with(
+        &mut self, path: &str, flags: u64, admit: &mut dyn FnMut(&SharedObject) -> Result<(), SharedError>,
+    ) -> Result<SharedHandle, SharedError> {
         if flags != 0 {
             return Err(SharedError::BadFlags);
         }
@@ -242,7 +258,8 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
             &self.policy,
             path,
             false,
-        );
+        )
+        .and_then(|handle| self.objects[previous.len()..].iter().try_for_each(admit).map(|()| handle));
         if result.is_err() {
             self.rollback(previous.len(), &previous);
         }
@@ -330,14 +347,6 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
             tls.base?;
             Some((obj.id, tls.clone()))
         }).collect()
-    }
-
-    /// The TLS objects without a place beside the thread pointer.
-    pub(crate) fn late_tls(&self) -> impl Iterator<Item = (u64, &TlsState)> {
-        self.objects.iter().filter_map(|obj| {
-            let tls = obj.tls.as_ref().filter(|tls| tls.base.is_none())?;
-            Some((obj.id, tls))
-        })
     }
 
     fn rollback(&mut self, count: usize, refs: &[u64]) {

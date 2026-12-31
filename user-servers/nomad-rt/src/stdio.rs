@@ -3,6 +3,7 @@
 //! created.
 extern crate alloc as heap;
 use self::heap::{boxed::Box, vec::Vec};
+use nomad::host::OneOf;
 use core::{ptr::null_mut, sync::atomic::{AtomicPtr, Ordering}, time::Duration};
 use nomad::birth::{APPEND, OpenFile, SHARED};
 use crate::{exec::Stdio, fs, lock::Lock, pipe::{Error, Pipe}, relay::{Relay, Sink}};
@@ -119,7 +120,8 @@ impl Stream {
         }
     }
 }
-static STDIO: Lock<[Stream; 3]> = Lock::new([Stream::Default, Stream::Default, Stream::Default]);
+pub(crate) static STDIO: OneOf<Lock<[Stream; 3]>> =
+    OneOf::new(Lock::new([Stream::Default, Stream::Default, Stream::Default]));
 pub(crate) fn adopt(spec: [Stdio; 3]) -> Result<(), Error> {
     let mut streams = [Stream::Default, Stream::Default, Stream::Default];
     let mut adopted = Vec::new();
@@ -170,7 +172,7 @@ pub struct Console {
     /// The program ends: the last line may lack its newline.
     pub finish: fn(),
 }
-static CONSOLE: AtomicPtr<Console> = AtomicPtr::new(null_mut());
+pub(crate) static CONSOLE: OneOf<AtomicPtr<Console>> = OneOf::new(AtomicPtr::new(null_mut()));
 
 pub fn set_console(console: &'static Console) {
     CONSOLE.store(core::ptr::from_ref(console).cast_mut(), Ordering::Release);

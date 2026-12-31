@@ -34,25 +34,50 @@ extern "C" fn __stack_chk_fail() -> ! {
 #[cfg(not(any(test, nomad_crt)))]
 unsafe extern "C" fn start(tranche: usize) -> ! {
     unsafe extern "C" {
-        fn main(argc: isize, argv: *const *const u8) -> i32;
+        // Weak: a library has this code too, and no `main`.
+        #[linkage = "extern_weak"]
+        static main: Option<unsafe extern "C" fn(argc: isize, argv: *const *const u8) -> i32>;
     }
 
     // SAFETY: the Nomad loader passes the mapped read-only tranche in rdi.
     unsafe { nomad_rt::initialize(tranche) };
-    let mut guard = [0; size_of::<usize>()];
-    if nomad_rt::random_fill(&mut guard).is_err() {
-        abort_internal();
-    }
-    // The first byte in memory stays 0: a string cannot run over it.
-    guard[0] = 0;
-    // SAFETY: no C code and no second thread runs yet.
-    unsafe { __stack_chk_guard = usize::from_ne_bytes(guard) };
+    // SAFETY: set by the linker.
+    let (true, Some(run)) = (seed_guard(), unsafe { main }) else { abort_internal() };
     // The arguments are exposed by sys::args directly from the birth blob.
-    let status = unsafe { main(0, core::ptr::null()) };
+    let status = unsafe { run(0, core::ptr::null()) };
     // SAFETY: main and runtime cleanup have returned. No Rust code resumes.
     unsafe { crate::sys::thread_local::destructors::run() };
     crate::rt::thread_cleanup();
     nomad_rt::exit_process(status)
+}
+
+/// Before any C code and any second thread. `false`: no random numbers.
+#[cfg(not(any(test, nomad_crt)))]
+fn seed_guard() -> bool {
+    let mut guard = [0; size_of::<usize>()];
+    let filled = nomad_rt::random_fill(&mut guard).is_ok();
+    // The first byte in memory stays 0: a string cannot run over it.
+    guard[0] = 0;
+    // SAFETY: nobody reads it yet.
+    unsafe { __stack_chk_guard = usize::from_ne_bytes(guard) };
+    filled
+}
+
+/// This std is a library's: before any other code of it runs, the loader
+/// gives it the program's heap, files, threads (nomad::host).
+#[cfg(not(any(test, nomad_crt)))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __nomad_rt_join(id: u64, process: *const ()) -> bool {
+    // SAFETY: the loader's contract.
+    unsafe { nomad_rt::shared::join(id, process) && seed_guard() }
+}
+
+/// For the crate nomad-dl, the loader in a Rust program.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __nomad_rt_host(out: *mut nomad_rt::nomad::host::Host) {
+    // SAFETY: the caller's place for it.
+    unsafe { out.write(nomad_rt::shared::host()) };
 }
 
 pub unsafe fn init(_: isize, _: *const *const u8, _: u8) {}

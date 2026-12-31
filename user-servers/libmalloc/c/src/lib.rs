@@ -62,6 +62,9 @@ pub unsafe extern "C" fn __nomad_link_startup_deferred(tranche: u64) -> i32 {
         ("__stack_chk_guard", core::ptr::addr_of!(__stack_chk_guard) as u64),
         ("__stack_chk_fail", __stack_chk_fail as *const () as u64),
     ]));
+    let host = nomad_rt::shared::host();
+    // SAFETY: this program's own runtime, before its first library.
+    unsafe { libshared::entry::set_runtime(host.id, host.process) };
     if let Err(error) = unsafe { libshared::entry::link(&tranche, exports, false) } {
         nomad_rt::console_write(alloc::format!("shared startup: {error:?}").as_bytes());
         return 127;

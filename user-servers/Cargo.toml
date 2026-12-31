@@ -57,6 +57,7 @@ members = [
     "vendor/dlmalloc",
     "libshared",
     "libtrust",
+    "nomad-dl",
     "nomad-rt",
     "npkg/cli",
     "npkg/format",

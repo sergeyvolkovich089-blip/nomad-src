@@ -3,6 +3,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
+use nomad::host::OneOf;
 
 use nomad::abi::{FUTEX_TIMEOUT_BADGE, SLEEP_DEADLINE_FOREVER};
 use nomad::cap::{CapHandle, CapKind, cap_destroy_owned};
@@ -75,7 +76,7 @@ impl Entries {
     }
 }
 
-struct Table {
+pub(crate) struct Table {
     locked: AtomicBool,
     entries: UnsafeCell<Entries>,
 }
@@ -83,10 +84,10 @@ struct Table {
 // SAFETY: entries are only accessed under the acquire/release lock.
 unsafe impl Sync for Table {}
 
-static TABLE: Table = Table {
+pub(crate) static TABLE: OneOf<Table> = OneOf::new(Table {
     locked: AtomicBool::new(false),
     entries: UnsafeCell::new(Entries::NONE),
-};
+});
 
 fn with_table<T>(f: impl FnOnce(&mut Entries) -> T) -> T {
     while TABLE.locked.swap(true, Ordering::Acquire) {
