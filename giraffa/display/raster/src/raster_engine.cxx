@@ -443,6 +443,8 @@ bool RasterEngine::handle_client_packet_impl(
       return false;
     }
     const bool persistent = binding.state_persistence;
+    binding.last_cfg_w = w;
+    binding.last_cfg_h = h;
     m_Bindings.emplace(req->surface_id(), std::move(binding));
 
     // Reopened `.giraffa-project`: place the window and hand saved state
@@ -1362,13 +1364,11 @@ void RasterEngine::sync_native_configures(std::vector<RoutedPacket> &out_routed)
     const auto cw = static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.width)));
     const auto ch = static_cast<std::uint32_t>(std::max(1.0f, std::round(cr.height)));
     if (!bind.has_last_cfg) {
-      // Establish baseline from initial creation; only emit on subsequent WM changes.
+      // The client knows what it asked for. It is told at once when it got
+      // another room, as with a title bar in the same window.
       bind.has_last_cfg = true;
-      bind.last_cfg_w = cw;
-      bind.last_cfg_h = ch;
       bind.last_cfg_focused = w->focused;
       bind.last_cfg_maximized = w->maximized;
-      continue;
     }
     if (bind.last_cfg_w == cw && bind.last_cfg_h == ch &&
         bind.last_cfg_focused == w->focused &&

@@ -283,6 +283,49 @@ void test_classes_that_come_later() {
   std::cout << "   [PASS] classes that come later\n";
 }
 
+/// A window learns its room at once when it is not what it asked for.
+void test_first_configure() {
+  std::cout << "2d) Testing what a new window is told of its size...\n";
+  auto pair = ipc::create_in_memory_transport_pair();
+  auto shm = ipc::create_in_memory_shm_allocator();
+  raster::RasterEngine engine(shm);
+  display::Connection client(std::move(pair.client), shm);
+  std::vector<display::ConfigureInfo> told;
+  display::EventCallbacks on;
+  on.on_configure = [&](const display::ConfigureInfo &info) { told.push_back(info); };
+  client.set_callbacks(std::move(on));
+  const auto pump = [&] {
+    ipc::Packet req;
+    while (pair.server->recv(req, 0) == ipc::TransportStatus::Ok) {
+      std::vector<ipc::Packet> answers;
+      (void)engine.handle_client_packet(std::move(req), answers, 1000);
+    }
+    std::vector<raster::RoutedPacket> out;
+    engine.sync_native_configures(out);
+    for (auto &packet : out) CHECK(pair.server->send(std::move(packet.packet)) == ipc::TransportStatus::Ok);
+    (void)client.dispatch_pending();
+  };
+  display::SurfaceCreateDesc desc;
+  desc.mode = protocol::SurfaceMode::Document;
+  desc.role = protocol::SurfaceRole::Toplevel;
+  desc.decoration = protocol::DecorationMode::Themed;
+  desc.width = 520;
+  desc.height = 640;
+  const auto titled = client.create_surface(desc);
+  CHECK(titled.has_value());
+  pump();
+  CHECK(told.size() == 1 && told[0].surface_id == titled->id());
+  CHECK(told[0].width <= 520 && told[0].height < 640 && told[0].height > 560);
+  pump();
+  CHECK(told.size() == 1);
+  desc.decoration = protocol::DecorationMode::Custom;
+  const auto bare = client.create_surface(desc);
+  CHECK(bare.has_value());
+  pump();
+  CHECK(told.size() == 1);
+  std::cout << "   [PASS] the first size\n";
+}
+
 void test_hybrid_client_to_raster_engine() {
   std::cout << "3) Testing end-to-end libdisplay <-> RasterEngine (Mode 1 + Mode 2)...\n";
 
@@ -1432,6 +1475,7 @@ int main() {
   test_document_surface_html_css_svg();
   test_click_across_documents();
   test_classes_that_come_later();
+  test_first_configure();
   test_hybrid_client_to_raster_engine();
   test_native_shell_surface();
   test_glass_themes();
