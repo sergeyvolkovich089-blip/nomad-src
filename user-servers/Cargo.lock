@@ -450,6 +450,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "drv-hda"
+version = "0.1.0"
+
+[[package]]
 name = "drv-net"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,13 @@
+[package]
+name = "drv-hda"
+version = "0.1.0"
+edition.workspace = true
+description = "Intel High Definition Audio (AUDIO.md): the controller and the walk through a codec's widgets, behind register, DMA and verb seams, so both are tested without a sound card."
+
+[features]
+# The bare-metal driver binary: built for x86_64-unknown-none only.
+boot = []
+
+[lib]
+name = "drv_hda"
+path = "src/lib.rs"

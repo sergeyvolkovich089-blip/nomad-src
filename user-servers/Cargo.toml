@@ -35,6 +35,7 @@ members = [
     "abi/timerabi",
     "drivers/ahci",
     "drivers/gpu",
+    "drivers/hda",
     "drivers/net",
     "drivers/power",
     "drivers/ps2",
