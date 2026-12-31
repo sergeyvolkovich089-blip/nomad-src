@@ -204,6 +204,14 @@ impl<B: Bus> Controller<B> {
         if !fits {
             return Err(BadBuffer);
         }
+        Ok(Player { buffer, period, periods, offset: 0, played: 0, filled: 0, running: false })
+    }
+
+    /// Starts the stream at the period `first` of the buffer. The device
+    /// begins at the head of its list whatever it did before: whether a
+    /// stopped stream goes on or starts over differs between controllers,
+    /// so it is always reset, and the list turned.
+    fn begin(&mut self, buffer: u64, period: u32, periods: u32, first: u32) {
         let output = self.output;
         self.bus.w8(output + reg::CTL, 0);
         until(&mut self.bus, 1000, |b| b.r8(output + reg::CTL) & RUN == 0);
@@ -212,7 +220,7 @@ impl<B: Bus> Controller<B> {
         self.bus.w8(output + reg::CTL, 0);
         until(&mut self.bus, 1000, |b| b.r8(output + reg::CTL) & STREAM_RESET == 0);
         for n in 0..periods {
-            let (at, to) = (PERIODS + n as usize * 16, buffer + n as u64 * period as u64);
+            let (at, to) = (PERIODS + n as usize * 16, buffer + ((first + n) % periods) as u64 * period as u64);
             self.bus.store(at, to as u32);
             self.bus.store(at + 4, (to >> 32) as u32);
             self.bus.store(at + 8, period);
@@ -224,7 +232,8 @@ impl<B: Bus> Controller<B> {
         self.bus.w16(output + reg::LVI, periods as u16 - 1);
         self.bus.w16(output + reg::FMT, FORMAT);
         self.bus.w8(output + reg::CTL_TAG, TAG << 4);
-        Ok(Player { bytes: period * periods, period, offset: 0, played: 0, filled: 0, running: false })
+        self.bus.w8(output + reg::STS, STREAM_EVENTS);
+        self.bus.w8(output + reg::CTL, RUN | STREAM_INTERRUPTS);
     }
 }
 
@@ -232,9 +241,10 @@ impl<B: Bus> Controller<B> {
 /// buffer was opened; the buffer holds the last `bytes` of them.
 #[derive(Clone, Copy, Debug)]
 pub struct Player {
-    bytes: u32,
+    buffer: u64,
     period: u32,
-    /// Where in the buffer the device was last seen.
+    periods: u32,
+    /// How far into its list the device was last seen.
     offset: u32,
     played: u64,
     filled: u64,
@@ -250,21 +260,30 @@ impl Player {
         self.running
     }
 
-    /// The sound is there up to `position`. The stream starts, or goes on.
+    fn bytes(&self) -> u32 {
+        self.period * self.periods
+    }
+
+    /// The sound is there up to `position`. The stream starts, or goes on:
+    /// with the next whole period, a rest of the last one is dropped.
     /// `false`: a position from the past, or further than the buffer
     /// reaches.
     pub fn fill<B: Bus>(&mut self, controller: &mut Controller<B>, position: u64) -> bool {
         self.look(controller);
-        if position < self.filled || position > self.played + self.bytes as u64 {
+        if position < self.filled || position > self.played + self.bytes() as u64 {
             return false;
         }
         self.filled = position;
-        // Below one period the next interrupt would stop it again.
-        if !self.running && self.filled >= self.played + self.period as u64 {
-            let at = controller.output;
-            controller.bus.w8(at + reg::STS, STREAM_EVENTS);
-            controller.bus.w8(at + reg::CTL, RUN | STREAM_INTERRUPTS);
-            self.running = true;
+        if !self.running {
+            let period = self.period as u64;
+            let next = self.played.div_ceil(period);
+            // Below one period the next interrupt would stop it again.
+            if self.filled >= (next + 1) * period {
+                self.played = next * period;
+                self.offset = 0;
+                self.running = true;
+                controller.begin(self.buffer, self.period, self.periods, (next % self.periods as u64) as u32);
+            }
         }
         true
     }
@@ -272,12 +291,21 @@ impl Player {
     /// Reads the device's position. Must be called more often than the
     /// buffer goes round; every period interrupt does.
     pub fn look<B: Bus>(&mut self, controller: &Controller<B>) {
+        if !self.running {
+            return;
+        }
         let now = controller.bus.r32(controller.output + reg::LPIB);
+        let bytes = self.bytes();
         // A position outside the buffer: a controller that has gone, or
         // one that wraps late.
-        let now = if now < self.bytes { now } else { 0 };
-        self.played += ((now + self.bytes - self.offset) % self.bytes) as u64;
-        self.offset = now;
+        let now = if now < bytes { now } else { 0 };
+        let step = (now + bytes - self.offset) % bytes;
+        // Nearly a whole round since the last period: it went back a
+        // little instead, and the next look will tell.
+        if step <= bytes / 4 * 3 {
+            self.played += step as u64;
+            self.offset = now;
+        }
     }
 
     /// Serves an interrupt. `true`: a period of the stream is over.

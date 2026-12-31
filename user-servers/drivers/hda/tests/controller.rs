@@ -38,14 +38,16 @@ fn a_card_that_is_gone_does_not_start() {
 #[test]
 fn the_first_output_stream_gets_the_buffer() {
     let mut c = Controller::start(Model::new()).unwrap();
-    c.play(0x10_0000, PERIOD, 4).unwrap();
+    let mut p = c.play(0x10_0000, PERIOD, 4).unwrap();
+    assert_eq!(c.bus.r8(OUT) & 2, 0, "nothing to play yet");
+    assert!(p.fill(&mut c, PERIOD as u64));
     let entries: Vec<u32> = c.bus.memory[1024..1024 + 16].to_vec();
     for (n, e) in entries.chunks(4).enumerate() {
         assert_eq!(e, [0x10_0000 + n as u32 * PERIOD, 0, PERIOD, 1]);
     }
     assert_eq!((c.bus.r32(OUT + 8), c.bus.r16(OUT + 0xC), c.bus.r16(OUT + 0x12)), (4 * PERIOD, 3, FORMAT));
     assert_eq!(c.bus.r8(OUT + 2) >> 4, TAG);
-    assert_eq!(c.bus.r8(OUT) & 2, 0, "nothing to play yet");
+    assert_eq!(c.bus.r8(OUT) & 2, 2);
 }
 
 #[test]
@@ -82,9 +84,43 @@ fn the_stream_plays_what_is_there_and_stops() {
 
     // It goes on where it stopped, across the buffer's end.
     assert!(p.fill(&mut c, 6 * PERIOD as u64));
+    assert_eq!((c.bus.reads_at(), p.played()), (0x10_0000 + 3 * PERIOD as u64, 3 * PERIOD as u64));
     c.bus.advance(2 * PERIOD);
     assert!(p.interrupt(&mut c));
-    assert_eq!(p.played(), 5 * PERIOD as u64);
+    assert_eq!((c.bus.reads_at(), p.played()), (0x10_0000 + PERIOD as u64, 5 * PERIOD as u64));
+}
+
+#[test]
+fn a_stream_that_stopped_within_a_period_goes_on_with_the_next() {
+    let mut c = Controller::start(Model::new()).unwrap();
+    let mut p = c.play(0x10_0000, PERIOD, 8).unwrap();
+    for round in 0..20 {
+        let from = p.played().div_ceil(PERIOD as u64);
+        assert!(p.fill(&mut c, (from + 3) * PERIOD as u64), "round {round}");
+        assert_eq!(p.played(), from * PERIOD as u64);
+        assert_eq!(c.bus.reads_at(), 0x10_0000 + from % 8 * PERIOD as u64, "round {round}");
+        // The interrupts come a little late.
+        c.bus.advance(PERIOD + 40);
+        assert!(p.interrupt(&mut c) && p.is_running());
+        c.bus.advance(PERIOD + 8);
+        assert!(p.interrupt(&mut c) && !p.is_running());
+        assert_eq!(p.played(), (from + 2) * PERIOD as u64 + 48);
+    }
+}
+
+#[test]
+fn a_position_that_steps_back_is_no_round() {
+    let mut c = Controller::start(Model::new()).unwrap();
+    let mut p = c.play(0x10_0000, PERIOD, 8).unwrap();
+    assert!(p.fill(&mut c, 6 * PERIOD as u64));
+    c.bus.advance(PERIOD);
+    p.look(&c);
+    c.bus.put(OUT + 4, 4, PERIOD - 32);
+    p.look(&c);
+    assert_eq!(p.played(), PERIOD as u64);
+    c.bus.put(OUT + 4, 4, PERIOD + 32);
+    p.look(&c);
+    assert_eq!(p.played(), PERIOD as u64 + 32);
 }
 
 #[test]

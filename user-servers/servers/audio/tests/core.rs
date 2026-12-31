@@ -347,3 +347,36 @@ fn a_full_server_looks_for_the_killed_first() {
     b.open(9, 71).unwrap();
     assert_eq!(b.seen.borrow().rings.len(), 57);
 }
+
+#[test]
+fn a_card_stopped_too_late_plays_silence_and_loses_nothing_of_the_next_sound() {
+    let mut b = Bench::new();
+    let stream = b.open(1, 70).unwrap();
+    b.write(1, 5000, 30 * PERIOD);
+    b.seen.borrow_mut().rings.get_mut(&1).unwrap().closed = true;
+    b.ask(1, AUDIO_OP_START, stream, 0);
+    while b.play() {}
+    b.ask(1, AUDIO_OP_CLOSE, stream, 0);
+    // Nobody stops it for nine periods and a half.
+    {
+        let mut seen = b.seen.borrow_mut();
+        let from = seen.played as usize;
+        for at in from..from + 9 * PERIOD + PERIOD / 2 {
+            let frame = seen.buffer[at % (PERIODS * PERIOD)];
+            assert_eq!(frame, [0; 2], "old sound, {} frames on", at - from);
+        }
+        seen.played += (9 * PERIOD + PERIOD / 2) as u64;
+        seen.heard.clear();
+    }
+    let next = b.open(1, 71).unwrap();
+    b.write(2, 4000, 6 * PERIOD);
+    b.seen.borrow_mut().rings.get_mut(&2).unwrap().closed = true;
+    b.ask(1, AUDIO_OP_START, next, 0);
+    // The driver goes on with a whole period.
+    let whole = b.seen.borrow().played.next_multiple_of(PERIOD as u64);
+    b.seen.borrow_mut().played = whole;
+    while b.play() {}
+    let seen = b.seen.borrow();
+    let loud = seen.heard.iter().filter(|f| f[0] == 4000).count();
+    assert!(loud >= 5 * PERIOD, "all but the way up: {loud}");
+}

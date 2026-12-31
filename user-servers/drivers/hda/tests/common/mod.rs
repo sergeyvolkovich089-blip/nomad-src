@@ -60,6 +60,19 @@ impl Model {
         }
     }
 
+    /// Where in memory the device reads now, by its list.
+    pub fn reads_at(&self) -> u64 {
+        let list = ((self.get(OUT + 0x18, 4) as u64 | (self.get(OUT + 0x1C, 4) as u64) << 32) - BASE) as usize / 4;
+        let mut left = self.get(OUT + 4, 4);
+        for e in self.memory[list..].chunks(4).take(self.get(OUT + 0xC, 2) as usize + 1) {
+            if left < e[2] {
+                return (e[0] as u64 | (e[1] as u64) << 32) + left as u64;
+            }
+            left -= e[2];
+        }
+        panic!("outside its list");
+    }
+
     /// The device plays `bytes` more and reports every period's end.
     pub fn advance(&mut self, bytes: u32) {
         assert_eq!(self.regs[OUT] & 2, 2, "the stream runs");
@@ -90,6 +103,17 @@ impl Bus for Model {
             _ if at == OUT + 3 => {
                 self.regs[at] &= !value;
                 self.put(0x24, 4, 0);
+            }
+            _ if at == OUT => {
+                if value & 1 != 0 {
+                    // The reset takes the whole stream along.
+                    self.regs[OUT..OUT + 0x20].fill(0);
+                }
+                if value & 2 != 0 && self.regs[OUT] & 2 == 0 {
+                    // QEMU starts over with every run; hardware goes on.
+                    self.put(OUT + 4, 4, 0);
+                }
+                self.regs[OUT] = value;
             }
             _ => self.regs[at] = value,
         }

@@ -17,6 +17,9 @@ pub const PERIODS: usize = 16;
 /// The periods mixed in advance: a late server is not heard for so long.
 pub const AHEAD: u64 = 4;
 const LEAST: u64 = 2;
+/// The period this far ahead was played long ago: the last of the buffer
+/// that the card has left when [`AHEAD`] are waiting.
+const BEHIND: u64 = PERIODS as u64 - AHEAD - 2;
 /// The silent periods behind the last sound. A card that stops drops what
 /// it has read and not played, and the next sound finds it running.
 const TAIL: u32 = 10;
@@ -189,9 +192,13 @@ impl<W: World> Sound<W> {
         let Some(playing) = &mut self.playing else { return };
         let Ok(played) = playing.card.fill(playing.filled) else { return self.lose() };
         playing.played = played;
+        if played > playing.filled {
+            // The card went past the last sound before it was stopped. What
+            // is written there now would not be heard for a whole round.
+            playing.filled = played.next_multiple_of(PERIOD as u64);
+        }
         loop {
             let Some(playing) = &mut self.playing else { return };
-            // Behind the card only after it ran dry, which stops it.
             let waiting = playing.filled.saturating_sub(playing.played) / PERIOD as u64;
             let active = self.voices.iter().any(|v| v.stream.is_active());
             let ready = self.voices.iter().all(|v| v.stream.is_ready(PERIOD));
@@ -221,6 +228,10 @@ impl<W: World> Sound<W> {
                 }
             });
             playing.card.write(playing.filled, &self.period);
+            // What has been played goes: a card that is stopped too late
+            // finds silence there, not the sound of a while ago.
+            self.period.fill([0; 2]);
+            playing.card.write(playing.filled + BEHIND * PERIOD as u64, &self.period);
             playing.filled += PERIOD as u64;
             match playing.card.fill(playing.filled) {
                 Ok(played) => playing.played = played,
