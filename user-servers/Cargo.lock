@@ -1536,6 +1536,8 @@ version = "0.1.0"
 dependencies = [
  "libnomad",
  "mimoza-audioabi",
+ "mimoza-devabi",
+ "mimoza-libmalloc",
 ]
 
 [[package]]

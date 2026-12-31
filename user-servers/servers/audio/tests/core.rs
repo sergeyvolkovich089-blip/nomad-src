@@ -19,6 +19,8 @@ struct Seen {
     /// Everything the card has played.
     heard: Vec<Frame>,
     no_card: bool,
+    /// Whose programs were killed.
+    dead_lanes: Vec<u64>,
     lost: bool,
     opened: u32,
 }
@@ -92,27 +94,32 @@ impl World for Machine {
         Some(Speaker(self.0.clone()))
     }
     fn drop_card(&mut self, _card: Speaker) {}
-    fn open_ring(&mut self) -> Option<(End, u64)> {
+    fn open_ring(&mut self, frame: u64) -> Option<End> {
         let mut seen = self.0.borrow_mut();
+        if frame != FRAME {
+            seen.dropped.push(frame);
+            return None;
+        }
         seen.next += 1;
         let key = seen.next;
         seen.rings.insert(key, Ring::default());
-        Some((End(self.0.clone(), key), 1000 + key))
+        Some(End(self.0.clone(), key))
     }
     fn close_ring(&mut self, ring: End) {
         self.0.borrow_mut().rings.remove(&ring.1).unwrap();
     }
-    fn ring_bytes(&self) -> u64 {
-        65536
-    }
-    fn wake(&mut self, lane: u64, word: u64) {
-        self.0.borrow_mut().words.push((lane, word));
+    fn wake(&mut self, lane: u64, word: u64) -> bool {
+        let mut seen = self.0.borrow_mut();
+        seen.words.push((lane, word));
+        !seen.dead_lanes.contains(&lane)
     }
     fn drop_cap(&mut self, cap: u64) {
         self.0.borrow_mut().dropped.push(cap);
     }
 }
 
+/// A frame a ring fits in.
+const FRAME: u64 = 1000;
 const NONE: [u64; 4] = [VOID_CAP; 4];
 
 struct Bench {
@@ -127,21 +134,15 @@ impl Bench {
     }
 
     fn ask(&mut self, conn: u64, op: u64, a: u64, b: u64) -> [u64; 3] {
-        let ([tag, status, r0, r1], _) = self.sound.serve(conn, [op, 9, a, b], NONE);
+        let [tag, status, r0, r1] = self.sound.serve(conn, [op, 9, a, b], NONE);
         assert_eq!(tag, 9);
         [status, r0, r1]
     }
 
     /// Opens a stream whose events go to `lane`.
     fn open(&mut self, conn: u64, lane: u64) -> Result<u64, u64> {
-        let (data, cap) = self.sound.serve(conn, [AUDIO_OP_OPEN, 0, 0, 0], [lane, VOID_CAP, VOID_CAP, VOID_CAP]);
-        if data[1] == AUDIO_OK {
-            assert_eq!((cap - 1000, data[3]), (self.seen.borrow().next, 65536));
-            Ok(data[2])
-        } else {
-            assert_eq!(cap, VOID_CAP);
-            Err(data[1])
-        }
+        let data = self.sound.serve(conn, [AUDIO_OP_OPEN, 0, 0, 0], [lane, FRAME, VOID_CAP, VOID_CAP]);
+        if data[1] == AUDIO_OK { Ok(data[2]) } else { Err(data[1]) }
     }
 
     fn write(&mut self, ring: u64, level: i16, frames: usize) {
@@ -183,7 +184,9 @@ fn a_program_is_heard_to_its_last_frame() {
     let seen = b.seen.borrow();
     let loud = seen.heard.iter().filter(|f| f[0] == 5000).count();
     assert!(loud > 9 * PERIOD, "{loud} frames at full level");
-    assert!(seen.heard.len() <= 12 * PERIOD, "the card stands still afterwards");
+    let last = seen.heard.iter().rposition(|f| *f != [0; 2]).unwrap();
+    let silent = (seen.heard.len() - last) / PERIOD;
+    assert!((9..12).contains(&silent), "{silent} silent periods, and the card stands still");
     assert_eq!(seen.words, [(70, stream | AUDIO_EVENT_ENDED << 32)]);
 }
 
@@ -239,7 +242,7 @@ fn a_connection_has_a_bounded_number_of_streams() {
         b.open(1, 100 + n).unwrap();
     }
     assert_eq!(b.open(1, 70), Err(AUDIO_E_RESOURCES));
-    assert_eq!(b.seen.borrow().dropped, [70]);
+    assert_eq!(b.seen.borrow().dropped, [70, FRAME]);
     b.open(2, 71).unwrap();
 }
 
@@ -252,7 +255,7 @@ fn without_a_card_there_is_no_stream_until_one_comes() {
     b.seen.borrow_mut().no_card = false;
     assert_eq!(b.ask(1, AUDIO_OP_INFO, 0, 0)[1], 1);
     b.open(1, 71).unwrap();
-    assert_eq!((b.seen.borrow().opened, b.seen.borrow().dropped.as_slice()), (1, [70].as_slice()));
+    assert_eq!((b.seen.borrow().opened, b.seen.borrow().dropped.as_slice()), (1, [70, FRAME].as_slice()));
 }
 
 #[test]
@@ -291,5 +294,56 @@ fn stray_caps_are_dropped() {
     b.sound.serve(1, [AUDIO_OP_INFO, 0, 0, 0], [5, 6, VOID_CAP, VOID_CAP]);
     b.sound.serve(1, [AUDIO_OP_OPEN, 0, 0, 0], NONE);
     b.sound.serve(1, [99, 0, 0, 0], [7, VOID_CAP, VOID_CAP, VOID_CAP]);
-    assert_eq!(b.seen.borrow().dropped, [5, 6, 7]);
+    // No ring; not a frame for one; more than was asked for.
+    b.sound.serve(1, [AUDIO_OP_OPEN, 0, 0, 0], [8, VOID_CAP, VOID_CAP, VOID_CAP]);
+    b.sound.serve(1, [AUDIO_OP_OPEN, 0, 0, 0], [9, 10, VOID_CAP, VOID_CAP]);
+    b.sound.serve(1, [AUDIO_OP_OPEN, 0, 0, 0], [11, FRAME, 12, VOID_CAP]);
+    assert_eq!(b.seen.borrow().dropped, [5, 6, 7, 8, 10, 9, 12]);
+}
+
+#[test]
+fn a_silent_program_does_not_thin_the_lead_of_the_others() {
+    let mut b = Bench::new();
+    let (silent, good) = (b.open(1, 70).unwrap(), b.open(2, 71).unwrap());
+    b.ask(1, AUDIO_OP_START, silent, 0);
+    b.write(2, 5000, 40 * PERIOD);
+    b.ask(2, AUDIO_OP_START, good, 0);
+    for _ in 0..10 {
+        b.play();
+        let seen = b.seen.borrow();
+        assert_eq!(seen.filled - seen.played, AHEAD * PERIOD as u64);
+    }
+    // Half a period more is not worth a start yet.
+    b.write(1, 5000, PERIOD / 2);
+    b.play();
+    assert_eq!(b.ask(1, AUDIO_OP_POSITION, silent, 0), [AUDIO_OK, 0, 0]);
+}
+
+#[test]
+fn a_killed_program_is_forgotten_and_a_late_one_reminded() {
+    let mut b = Bench::new();
+    let streams = [b.open(1, 70).unwrap(), b.open(2, 71).unwrap()];
+    b.ask(1, AUDIO_OP_START, streams[0], 0);
+    b.ask(2, AUDIO_OP_START, streams[1], 0);
+    b.seen.borrow_mut().dead_lanes.push(70);
+    for _ in 0..110 {
+        assert!(b.play());
+    }
+    let seen = b.seen.borrow();
+    assert_eq!(seen.words, [70, 71].map(|lane| (lane, streams[lane as usize - 70] | AUDIO_EVENT_SPACE << 32)));
+    assert_eq!((seen.rings.len(), seen.dropped.as_slice()), (1, [70].as_slice()));
+}
+
+#[test]
+fn a_full_server_looks_for_the_killed_first() {
+    let mut b = Bench::new();
+    for conn in 0..8 {
+        for _ in 0..AUDIO_STREAMS_MAX {
+            b.open(conn, 100 + conn).unwrap();
+        }
+    }
+    assert_eq!(b.open(9, 70), Err(AUDIO_E_RESOURCES));
+    b.seen.borrow_mut().dead_lanes.push(103);
+    b.open(9, 71).unwrap();
+    assert_eq!(b.seen.borrow().rings.len(), 57);
 }

@@ -166,6 +166,7 @@ impl Manifest {
             (permabi::SERVICE_INSTALL, permabi::RIGHT_INSTALL),
             (permabi::SERVICE_NETCONF, permabi::RIGHT_NETCONF),
             (permabi::SERVICE_ACCOUNTS, permabi::RIGHT_ACCOUNTS),
+            (permabi::SERVICE_AUDIO, permabi::RIGHT_AUDIO),
         ] {
             if self.rights & bit != 0 {
                 out[at] = Some(word);
@@ -687,7 +688,7 @@ mod tests {
         assert!(parse(&doc).is_err());
         // An unknown service word; a doubled grant; an unknown child;
         // stray text; trailing bytes.
-        assert!(parse(b"<app name=\"a\"><grant service=\"audio\"/></app>").is_err());
+        assert!(parse(b"<app name=\"a\"><grant service=\"smell\"/></app>").is_err());
         assert!(parse(b"<app name=\"a\"><grant service=\"fs\"/><grant service=\"fs\"/></app>")
             .is_err());
         assert!(parse(b"<app name=\"a\"><needs service=\"fs\"/></app>").is_err());

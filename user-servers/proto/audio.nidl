@@ -3,9 +3,10 @@
 ///
 /// **Sound.** 48 kHz, two channels, 16-bit little-endian samples: a
 /// frame is four bytes. Whoever has another format converts it first
-/// (libaudio does).
+/// (`nomad/rate.h` does).
 ///
-/// **The ring.** OPEN returns a shared frame laid out as an event frame
+/// **The ring.** OPEN shares a frame of the program's, of order RING_ORDER, which
+/// the server lays out as an event frame
 /// (`nomad/ring`, "NMDRG001"): the program is the producer and the
 /// server the consumer. No message goes with the sound. A program that
 /// finds the ring full sets `want_space`, and the server wakes it when
@@ -32,6 +33,9 @@ const FRAME_BYTES: u64 = 4;
 const GAIN_ONE: u64 = 65536;
 /// The streams of one connection.
 const STREAMS_MAX: u64 = 8;
+
+/// The ring's frame: 2^RING_ORDER pages, a third of a second.
+const RING_ORDER: u64 = 4;
 
 /// There is room in the ring.
 const EVENT_SPACE: u64 = 1;
@@ -65,17 +69,17 @@ op INFO = 1 {
     }
 }
 
-/// A new stream.
+/// A new stream. The ring stays the program's memory: when the server or
+/// the card is lost, it is still there to be written to.
 op OPEN = 2 {
     request {
         /// The sender for the events (moved).
         cap0 wake: cap;
+        /// A frame of order RING_ORDER, with READ and WRITE.
+        cap1 ring: frame;
     }
     reply {
         r0 stream: u64;
-        /// The bytes of the ring's frame.
-        r1 bytes: u64;
-        cap0 ring: frame;
     }
 }
 

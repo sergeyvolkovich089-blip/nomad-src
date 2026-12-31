@@ -8,10 +8,18 @@ description = "The sound server (AUDIO.md): programs write into shared rings, th
 # The bare-metal server binary: built for x86_64-unknown-none only.
 boot = []
 
+[[bin]]
+name = "srv-audio"
+path = "src/main.rs"
+required-features = ["boot"]
+
 [lib]
 name = "srv_audio"
 path = "src/lib.rs"
 
 [dependencies]
 audioabi = { package = "mimoza-audioabi", path = "../../abi/audioabi" }
+# The catalog's vocabulary: CLAIM_CLASS(audio).
+devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
 nomad = { package = "libnomad", path = "../../libnomad" }

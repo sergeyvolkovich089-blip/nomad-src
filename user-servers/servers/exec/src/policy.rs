@@ -39,6 +39,8 @@ pub struct Doors {
     pub devices: u64,
     pub wayland: u64,
     pub pkg: u64,
+    /// srv-audio's, for `audio`; 0 on a system without sound.
+    pub audio: u64,
     pub install: u64,
 }
 
@@ -76,7 +78,7 @@ impl GrantPlan {
         for word in manifest.services() {
             let Some(word) = word else { continue };
             // By the account's other rights (`grant_by_account`).
-            if matches!(word, permabi::SERVICE_NETCONF | permabi::SERVICE_ACCOUNTS) {
+            if matches!(word, permabi::SERVICE_NETCONF | permabi::SERVICE_ACCOUNTS | permabi::SERVICE_AUDIO) {
                 continue;
             }
             let right = permabi::service_right(word).unwrap_or(0);
@@ -126,12 +128,13 @@ impl GrantPlan {
 
     /// Adds the services no account holds by name, once the account's
     /// `rights` are known: `netconf` for an administrator, `accounts` for
-    /// whoever may reach SRV.Auth. Over the manager's own doors, for a
+    /// whoever may reach SRV.Auth, `audio` for whoever has files. Over the manager's own doors, for a
     /// manifest that lists them and a parent (`ceiling`) that has them to give.
     pub fn grant_by_account(&mut self, manifest: &Manifest, doors: Doors, withhold: u64, ceiling: u64, rights: u64) {
         for (service, right, needs, door) in [
             (permabi::SERVICE_NETCONF, permabi::RIGHT_NETCONF, authabi::users::USERS_RIGHT_USERS, doors.net),
             (permabi::SERVICE_ACCOUNTS, permabi::RIGHT_ACCOUNTS, permabi::RIGHT_AUTH, doors.auth),
+            (permabi::SERVICE_AUDIO, permabi::RIGHT_AUDIO, permabi::RIGHT_FS, doors.audio),
         ] {
             if rights & needs != 0 && manifest.rights & ceiling & !withhold & right != 0 && door != 0 {
                 self.grants[self.len] = (Some(service), door);
@@ -302,6 +305,26 @@ mod tests {
         assert_eq!(permabi::devices_app_brand(7) >> 48, u16::from_le_bytes(*b"dv") as u64);
     }
 
+
+    #[test]
+    fn sound_goes_to_every_account_with_files() {
+        let m = manifest_of(b"<app name=\"player\"><grant service=\"fs\"/><grant service=\"audio\"/></app>");
+        let req = request([0x40, VOID_CAP, VOID_CAP, VOID_CAP]);
+        let (audio, all) = (permabi::RIGHT_AUDIO, u64::MAX);
+        let granted = |door, withhold, ceiling, rights| {
+            let doors = Doors { audio: door, ..Doors::default() };
+            let mut plan = GrantPlan::plan(&m, &req, doors, withhold).unwrap();
+            assert_eq!(plan.mask, RIGHT_FS, "not before the account is known");
+            plan.grant_by_account(&m, doors, withhold, ceiling, rights);
+            (plan.mask & audio != 0).then(|| plan.grants[1])
+        };
+        assert_eq!(granted(0x77, 0, all, RIGHT_FS), Some((Some(permabi::SERVICE_AUDIO), 0x77)));
+        // No srv-audio; withheld; a parent without it; an account without files.
+        assert_eq!(granted(0, 0, all, RIGHT_FS), None);
+        assert_eq!(granted(0x77, audio, all, RIGHT_FS), None);
+        assert_eq!(granted(0x77, 0, all & !audio, RIGHT_FS), None);
+        assert_eq!(granted(0x77, 0, all, RIGHT_TIMER), None);
+    }
 
     #[test]
     fn a_system_without_packages_leaves_the_service_out() {

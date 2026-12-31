@@ -76,6 +76,11 @@ extern "C" {
  */
 #define NM_USERS_RIGHT_ACCOUNTS UINT64_C(0x400)
 /*
+ * Not an account's either: `audio`, playing sound. It goes to whoever
+ * holds RIGHT_FS. A launch may withhold it.
+ */
+#define NM_USERS_RIGHT_AUDIO UINT64_C(0x800)
+/*
  * Every service bit an account may hold.
  */
 #define NM_USERS_RIGHTS_SERVICES UINT64_C(0x1ff)

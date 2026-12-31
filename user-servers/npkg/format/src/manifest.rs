@@ -33,6 +33,7 @@ pub const SERVICE_PKG: &str = "pkg";
 pub const SERVICE_INSTALL: &str = "install";
 pub const SERVICE_NETCONF: &str = "netconf";
 pub const SERVICE_ACCOUNTS: &str = "accounts";
+pub const SERVICE_AUDIO: &str = "audio";
 
 pub const RIGHT_FS: u64 = 1;
 pub const RIGHT_NET: u64 = 2;
@@ -45,6 +46,7 @@ pub const RIGHT_PKG: u64 = 128;
 pub const RIGHT_INSTALL: u64 = 256;
 pub const RIGHT_NETCONF: u64 = 512;
 pub const RIGHT_ACCOUNTS: u64 = 1024;
+pub const RIGHT_AUDIO: u64 = 2048;
 
 pub fn service_right(word: &str) -> Option<u64> {
     match word {
@@ -59,6 +61,7 @@ pub fn service_right(word: &str) -> Option<u64> {
         SERVICE_INSTALL => Some(RIGHT_INSTALL),
         SERVICE_NETCONF => Some(RIGHT_NETCONF),
         SERVICE_ACCOUNTS => Some(RIGHT_ACCOUNTS),
+        SERVICE_AUDIO => Some(RIGHT_AUDIO),
         _ => None,
     }
 }
@@ -78,6 +81,7 @@ pub fn service_names(rights: u64) -> Vec<&'static str> {
         (SERVICE_INSTALL, RIGHT_INSTALL),
         (SERVICE_NETCONF, RIGHT_NETCONF),
         (SERVICE_ACCOUNTS, RIGHT_ACCOUNTS),
+        (SERVICE_AUDIO, RIGHT_AUDIO),
     ] {
         if rights & bit != 0 {
             out.push(name);
@@ -517,7 +521,7 @@ mod tests {
     fn manifest_rejects_bad_constructs() {
         let bad_cases = [
             "<!DOCTYPE app><app name=\"a\"></app>",
-            "<app name=\"a\"><grant service=\"audio\"/></app>",
+            "<app name=\"a\"><grant service=\"smell\"/></app>",
             "<app name=\"a\"><grant service=\"fs\"/><grant service=\"fs\"/></app>",
             "<app name=\"a\"><grant service=\"net\" handles=\"10\"/></app>",
             "<app name=\"a\"><grant service=\"fs\" handles=\"0\"/></app>",

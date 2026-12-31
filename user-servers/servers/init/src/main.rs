@@ -1095,6 +1095,13 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     ..service_grant(pkg_door, permabi::PM_PKG_BRAND, 0)
                 });
             }
+            // srv-audio's door, delegable: the apps' `audio` grants.
+            if let Some(audio_door) = door_of(world, BootRole::SrvAudio) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
+                    ..service_grant(audio_door, permabi::PM_AUDIO_BRAND, 0)
+                });
+            }
             // SRV.Net's door, delegable: the apps' `net` grants. Absent on
             // a stand without srv-net. Unbadged: srv-net keys sockets by
             // badge, so the manager badges each app's grant (`nt` + pid)
@@ -1174,6 +1181,18 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             }
             // A sender per connection: the compositor's reconnects and
             // its helpers never share a ring.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
+        }
+        BootRole::SrvAudio => {
+            // srv-dev's door, under the one brand that claims sound cards.
+            let dev_door = door_of(world, BootRole::Dev)?;
+            push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_AUDIO, 0));
+            // A sender per connection, and the driver's wake lane.
             push(&mut grants, &mut n, Entry {
                 kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
                 handle: 0,

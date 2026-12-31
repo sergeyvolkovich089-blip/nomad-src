@@ -53,6 +53,9 @@ const RIGHT_NETCONF: u64 = 512;
 /// It goes to whoever holds RIGHT_AUTH. A program there reads the users, the
 /// policy and the sessions and may PROPOSE a change; it never sees a password.
 const RIGHT_ACCOUNTS: u64 = 1024;
+/// Not an account's either: `audio`, playing sound. It goes to whoever
+/// holds RIGHT_FS. A launch may withhold it.
+const RIGHT_AUDIO: u64 = 2048;
 /// Every service bit an account may hold.
 const RIGHTS_SERVICES: u64 = 511;
 /// What an account without a single service bit holds: everything but

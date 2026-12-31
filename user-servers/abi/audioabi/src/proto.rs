@@ -6,9 +6,10 @@
 //!
 //! **Sound.** 48 kHz, two channels, 16-bit little-endian samples: a
 //! frame is four bytes. Whoever has another format converts it first
-//! (libaudio does).
+//! (`nomad/rate.h` does).
 //!
-//! **The ring.** OPEN returns a shared frame laid out as an event frame
+//! **The ring.** OPEN shares a frame of the program's, of order RING_ORDER, which
+//! the server lays out as an event frame
 //! (`nomad/ring`, "NMDRG001"): the program is the producer and the
 //! server the consumer. No message goes with the sound. A program that
 //! finds the ring full sets `want_space`, and the server wakes it when
@@ -36,6 +37,8 @@ pub const AUDIO_FRAME_BYTES: u64 = 4;
 pub const AUDIO_GAIN_ONE: u64 = 0x1_0000;
 /// The streams of one connection.
 pub const AUDIO_STREAMS_MAX: u64 = 8;
+/// The ring's frame: 2^RING_ORDER pages, a third of a second.
+pub const AUDIO_RING_ORDER: u64 = 4;
 /// There is room in the ring.
 pub const AUDIO_EVENT_SPACE: u64 = 1;
 /// The ring was closed, and its last byte has been played.
@@ -64,7 +67,8 @@ pub const AUDIO_E_NO_CARD: u64 = 6;
 
 /// The output as it is now.
 pub const AUDIO_OP_INFO: u64 = 1;
-/// A new stream.
+/// A new stream. The ring stays the program's memory: when the server or
+/// the card is lost, it is still there to be written to.
 pub const AUDIO_OP_OPEN: u64 = 2;
 /// Play. The sound fades in within a hundredth of a second.
 pub const AUDIO_OP_START: u64 = 3;
@@ -131,13 +135,17 @@ pub mod msg {
         }
     }
 
-    /// A new stream.
+    /// A new stream. The ring stays the program's memory: when the server or
+    /// the card is lost, it is still there to be written to.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct OpenRequest {
         pub tag: u64,
         /// The sender for the events (moved).
         /// A capability.
         pub wake: u64,
+        /// A frame of order RING_ORDER, with READ and WRITE.
+        /// A frame capability.
+        pub ring: u64,
     }
 
     impl OpenRequest {
@@ -145,12 +153,12 @@ pub mod msg {
 
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
             *data = [Self::OPCODE, self.tag, 0, 0];
-            *caps = [self.wake, VOID_CAP, VOID_CAP, VOID_CAP];
+            *caps = [self.wake, self.ring, VOID_CAP, VOID_CAP];
         }
 
         /// `None` when the words carry another opcode.
         pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Option<Self> {
-            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], wake: caps[0] })
+            (data[0] == Self::OPCODE).then(|| Self { tag: data[1], wake: caps[0], ring: caps[1] })
         }
     }
 
@@ -159,20 +167,16 @@ pub mod msg {
         pub tag: u64,
         pub status: u64,
         pub stream: u64,
-        /// The bytes of the ring's frame.
-        pub bytes: u64,
-        /// A frame capability.
-        pub ring: u64,
     }
 
     impl OpenReply {
         pub fn encode(&self, data: &mut [u64; 4], caps: &mut [u64; 4]) {
-            *data = [self.tag, self.status, self.stream, self.bytes];
-            *caps = [self.ring, VOID_CAP, VOID_CAP, VOID_CAP];
+            *data = [self.tag, self.status, self.stream, 0];
+            *caps = [VOID_CAP, VOID_CAP, VOID_CAP, VOID_CAP];
         }
 
-        pub fn decode(data: &[u64; 4], caps: &[u64; 4]) -> Self {
-            Self { tag: data[0], status: data[1], stream: data[2], bytes: data[3], ring: caps[0] }
+        pub fn decode(data: &[u64; 4], _caps: &[u64; 4]) -> Self {
+            Self { tag: data[0], status: data[1], stream: data[2] }
         }
     }
 

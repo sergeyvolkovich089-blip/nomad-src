@@ -971,10 +971,27 @@ pub const fn is_accounts_app_brand(badge: u64) -> bool {
     badge >> 48 == u16::from_le_bytes(*b"ac") as u64
 }
 
+/// The `audio` service (2026-12-31): playing sound at srv-audio
+/// (proto/audio.nidl). The manager holds the door from Init
+/// ([`PM_AUDIO_BRAND`]) and mints each app its own badge
+/// ([`audio_app_brand`]). No account holds the bit: `RIGHT_FS` stands for
+/// it, which every account that may start programs has. A program without
+/// it, or on a system without srv-audio, starts and is silent. Recording
+/// will be a service of its own.
+pub const SERVICE_AUDIO: &str = "audio";
+/// The brand of the srv-audio door Init grants the manager for `audio`.
+pub const PM_AUDIO_BRAND: u64 = u32::from_le_bytes(*b"sopm") as u64;
+
+/// An app's own badge at srv-audio: the pid under the `so` tag (sound;
+/// `au` is SRV.Auth's).
+pub const fn audio_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"so") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
 /// Services a system may do without: a program that lists one starts there
 /// all the same, without it.
 pub fn service_optional(service: &str) -> bool {
-    matches!(service, SERVICE_PKG | SERVICE_INSTALL | SERVICE_NETCONF | SERVICE_ACCOUNTS)
+    matches!(service, SERVICE_PKG | SERVICE_INSTALL | SERVICE_NETCONF | SERVICE_ACCOUNTS | SERVICE_AUDIO)
 }
 
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
@@ -1000,7 +1017,9 @@ pub const RIGHT_INSTALL: u64 = 256;
 pub const RIGHT_NETCONF: u64 = 512;
 /// The dictionary's bit for `accounts` (never an account's).
 pub const RIGHT_ACCOUNTS: u64 = 1024;
-pub const SERVICE_COUNT: usize = 11;
+/// The dictionary's bit for `audio` (never an account's).
+pub const RIGHT_AUDIO: u64 = 2048;
+pub const SERVICE_COUNT: usize = 12;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -1029,6 +1048,7 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_INSTALL => Some(RIGHT_INSTALL),
         SERVICE_NETCONF => Some(RIGHT_NETCONF),
         SERVICE_ACCOUNTS => Some(RIGHT_ACCOUNTS),
+        SERVICE_AUDIO => Some(RIGHT_AUDIO),
         _ => None,
     }
 }

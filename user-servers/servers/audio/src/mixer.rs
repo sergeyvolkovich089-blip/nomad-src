@@ -40,6 +40,8 @@ pub enum Outcome {
     Idle,
     /// It took sound.
     Played,
+    /// It plays, and has less than a round of sound.
+    Dry,
     /// Its closed ring is empty.
     Ended,
     /// It must be dropped.
@@ -57,9 +59,8 @@ pub struct Stream<S> {
     rest: Vec<u8>,
     frames: u64,
     gaps: u64,
-    /// The last round found the ring empty.
+    /// It ran out of sound, and waits for a whole round of it.
     dry: bool,
-    broken: bool,
 }
 
 impl<S: Source> Stream<S> {
@@ -73,7 +74,6 @@ impl<S: Source> Stream<S> {
             frames: 0,
             gaps: 0,
             dry: true,
-            broken: false,
         }
     }
 
@@ -99,14 +99,13 @@ impl<S: Source> Stream<S> {
         self.playing || self.gain > 0
     }
 
-    /// The program broke its ring.
-    pub fn is_broken(&self) -> bool {
-        self.broken
+    /// Whether the next round of `frames` leaves no hole in it.
+    pub fn is_ready(&self, frames: usize) -> bool {
+        !self.playing || self.dry || self.source.is_closed() || self.has(frames)
     }
 
-    /// Whether a round of `frames` finds all it needs.
-    pub fn is_ready(&self, frames: usize) -> bool {
-        !self.playing || self.source.is_closed() || self.rest.len() + self.source.waiting() >= frames * FRAME_BYTES
+    fn has(&self, frames: usize) -> bool {
+        self.rest.len() + self.source.waiting() >= frames * FRAME_BYTES
     }
 
     /// `(frames taken, gaps)`.
@@ -119,15 +118,15 @@ impl<S: Source> Stream<S> {
         if !self.is_active() {
             return Outcome::Idle;
         }
+        if self.dry && self.playing && !self.source.is_closed() && !self.has(sum.len()) {
+            return Outcome::Dry;
+        }
         let kept = self.rest.len();
         bytes[..kept].copy_from_slice(&self.rest);
         // Whether it was closed must be known before the read: what is
         // written between the two is then still found.
         let closed = self.source.is_closed();
-        let Ok(read) = self.source.read(&mut bytes[kept..]) else {
-            self.broken = true;
-            return Outcome::Corrupt;
-        };
+        let Ok(read) = self.source.read(&mut bytes[kept..]) else { return Outcome::Corrupt };
         let (whole, rest) = bytes[..kept + read].split_at((kept + read) / FRAME_BYTES * FRAME_BYTES);
         self.rest.clear();
         self.rest.extend_from_slice(rest);
@@ -152,11 +151,9 @@ impl<S: Source> Stream<S> {
             self.playing = false;
             return Outcome::Ended;
         }
-        if !self.dry && self.playing {
-            self.gaps += 1;
-        }
+        self.gaps += self.playing as u64;
         self.dry = true;
-        if count > 0 { Outcome::Played } else { Outcome::Idle }
+        if count > 0 { Outcome::Played } else { Outcome::Dry }
     }
 }
 

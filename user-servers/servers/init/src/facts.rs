@@ -224,6 +224,8 @@ pub enum BootRole {
     SrvInput,
     /// srv-display (DISPLAY.md): the boot framebuffer and the door mint.
     SrvDisplay,
+    /// The sound server (AUDIO.md).
+    SrvAudio,
     /// The display smoke: the master door of srv-display (a stand's
     /// stand-in for the compositor).
     DisplaySmoke,
@@ -273,6 +275,7 @@ impl BootRole {
             "rust-std-smoke" => BootRole::RustStdSmoke,
             "input" => BootRole::SrvInput,
             "display" => BootRole::SrvDisplay,
+            "audio" => BootRole::SrvAudio,
             "display-smoke" => BootRole::DisplaySmoke,
             "compositor" => BootRole::Compositor,
             "login" => BootRole::Login,
@@ -439,7 +442,7 @@ mod tests {
             "timer", "dev", "net", "auth", "fs", "usb", "perm", "exec", "authrem", "kdcref", "smoke-auth",
             "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "display-smoke", "console",
             "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303", "keys",
-            "compositor", "login", "pkg",
+            "compositor", "login", "pkg", "audio",
         ];
         let roles: std::vec::Vec<BootRole> = words.iter().map(|w| BootRole::from_word(w).unwrap()).collect();
         for (i, a) in roles.iter().enumerate() {

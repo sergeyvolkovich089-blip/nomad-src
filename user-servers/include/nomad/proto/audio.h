@@ -6,9 +6,10 @@
  *
  * **Sound.** 48 kHz, two channels, 16-bit little-endian samples: a
  * frame is four bytes. Whoever has another format converts it first
- * (libaudio does).
+ * (`nomad/rate.h` does).
  *
- * **The ring.** OPEN returns a shared frame laid out as an event frame
+ * **The ring.** OPEN shares a frame of the program's, of order RING_ORDER, which
+ * the server lays out as an event frame
  * (`nomad/ring`, "NMDRG001"): the program is the producer and the
  * server the consumer. No message goes with the sound. A program that
  * finds the ring full sets `want_space`, and the server wakes it when
@@ -45,6 +46,10 @@ extern "C" {
  * The streams of one connection.
  */
 #define NM_AUDIO_STREAMS_MAX UINT64_C(0x8)
+/*
+ * The ring's frame: 2^RING_ORDER pages, a third of a second.
+ */
+#define NM_AUDIO_RING_ORDER UINT64_C(0x4)
 /*
  * There is room in the ring.
  */
@@ -94,7 +99,8 @@ extern "C" {
  */
 #define NM_AUDIO_OP_INFO UINT64_C(1)
 /*
- * A new stream.
+ * A new stream. The ring stays the program's memory: when the server or
+ * the card is lost, it is still there to be written to.
  */
 #define NM_AUDIO_OP_OPEN UINT64_C(2)
 /*
@@ -192,7 +198,8 @@ static inline void nm_audio_info_reply_decode(struct nm_audio_info_reply *m, con
 }
 
 /*
- * A new stream.
+ * A new stream. The ring stays the program's memory: when the server or
+ * the card is lost, it is still there to be written to.
  */
 struct nm_audio_open_request {
     uint64_t tag;
@@ -201,6 +208,11 @@ struct nm_audio_open_request {
      * A capability.
      */
     uint64_t wake;
+    /*
+     * A frame of order RING_ORDER, with READ and WRITE.
+     * A frame capability.
+     */
+    uint64_t ring;
 };
 
 static inline void nm_audio_open_request_encode(const struct nm_audio_open_request *m, uint64_t data[4], uint64_t caps[4]) {
@@ -209,7 +221,7 @@ static inline void nm_audio_open_request_encode(const struct nm_audio_open_reque
     data[2] = 0;
     data[3] = 0;
     caps[0] = m->wake;
-    caps[1] = NM_VOID_CAP;
+    caps[1] = m->ring;
     caps[2] = NM_VOID_CAP;
     caps[3] = NM_VOID_CAP;
 }
@@ -218,6 +230,7 @@ static inline bool nm_audio_open_request_decode(struct nm_audio_open_request *m,
     if (data[0] != NM_AUDIO_OP_OPEN) return false;
     m->tag = data[1];
     m->wake = caps[0];
+    m->ring = caps[1];
     return true;
 }
 
@@ -225,22 +238,14 @@ struct nm_audio_open_reply {
     uint64_t tag;
     uint64_t status;
     uint64_t stream;
-    /*
-     * The bytes of the ring's frame.
-     */
-    uint64_t bytes;
-    /*
-     * A frame capability.
-     */
-    uint64_t ring;
 };
 
 static inline void nm_audio_open_reply_encode(const struct nm_audio_open_reply *m, uint64_t data[4], uint64_t caps[4]) {
     data[0] = m->tag;
     data[1] = m->status;
     data[2] = m->stream;
-    data[3] = m->bytes;
-    caps[0] = m->ring;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
     caps[1] = NM_VOID_CAP;
     caps[2] = NM_VOID_CAP;
     caps[3] = NM_VOID_CAP;
@@ -250,8 +255,7 @@ static inline void nm_audio_open_reply_decode(struct nm_audio_open_reply *m, con
     m->tag = data[0];
     m->status = data[1];
     m->stream = data[2];
-    m->bytes = data[3];
-    m->ring = caps[0];
+    (void)caps;
 }
 
 /*

@@ -429,6 +429,8 @@ pub struct LaunchAuthority {
     /// SRV.Pkg's door for the apps' `pkg` grants (Init's grant under
     /// `PM_PKG_BRAND`, delegable). `0` = none.
     pub pkg_door: u64,
+    /// srv-audio's service cap (`PM_AUDIO_BRAND`, delegable). `0` = none.
+    pub audio_door: u64,
     /// The file server's door for the apps' `install` grants (Init's grant
     /// under `PM_INSTALL_BRAND`, delegable). `0` = none: not an installer's
     /// system.
@@ -488,14 +490,15 @@ fn fork_service(auth: &LaunchAuthority, desk_door: u64, name: &str, pid: u64) ->
         SERVICE_NET => (auth.net_door, net_app_brand(pid)),
         SERVICE_DEVICES => (auth.devices_door, devices_app_brand(pid)),
         SERVICE_WAYLAND => (desk_door, wayland_app_brand(pid)),
+        SERVICE_AUDIO => (auth.audio_door, audio_app_brand(pid)),
         _ => return None,
     };
     (cap != 0 && cap != VOID_CAP).then_some((cap, badge))
 }
 
-const FORK_SERVICES: [&str; 5] = [
+const FORK_SERVICES: [&str; 6] = [
     permabi::SERVICE_AUTH, permabi::SERVICE_MEDIA, permabi::SERVICE_NET,
-    permabi::SERVICE_DEVICES, permabi::SERVICE_WAYLAND,
+    permabi::SERVICE_DEVICES, permabi::SERVICE_WAYLAND, permabi::SERVICE_AUDIO,
 ];
 
 pub(crate) fn fork<S: LaunchSeam>(
@@ -760,6 +763,7 @@ fn launch_with<S: LaunchSeam>(
         devices: auth.devices_door,
         wayland: limits.desk_door,
         pkg: auth.pkg_door,
+        audio: auth.audio_door,
         install: auth.install_door,
     };
     let mut plan = match GrantPlan::plan(&manifest, req, doors, limits.withhold) {
@@ -935,6 +939,8 @@ fn launch_with<S: LaunchSeam>(
             (*conveyed, permabi::net_config_brand(pid))
         } else if word == permabi::SERVICE_ACCOUNTS {
             (*conveyed, permabi::accounts_app_brand(pid))
+        } else if word == permabi::SERVICE_AUDIO {
+            (*conveyed, permabi::audio_app_brand(pid))
         } else if word == permabi::SERVICE_NET && *conveyed == auth.net_door {
             // `net` off the manager's door: each app its own badge (SRV.Net
             // keys the sockets by it). v13: the caller's sockets the child
