@@ -14,7 +14,8 @@ int posix_memalign(void **out, size_t alignment, size_t size);
 const char *getprogname(void);
 int clearenv(void);
 int mblen(const char *text, size_t n);
-int system(const char *command);
+/* libc has one of its own, which knows no shell: the name tells them apart. */
+int system(const char *command) __asm__("__nomad_posix_system");
 int mkstemp(char *name);
 int mkostemp(char *name, int flags);
 int mkstemps(char *name, int suffix);

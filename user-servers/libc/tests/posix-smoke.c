@@ -694,6 +694,11 @@ static int check_child_launch(void) {
   if (!bad)
     printf("posix-smoke: child launch ok (pid %ld)\n", (long)pid);
 
+  /* system() asks /bin/sh, if there is one: it is not libc's own, which
+   * knows no shell and says ENOSYS. */
+  errno = 0;
+  CHECK(system("exit 3") != -1 || errno != ENOSYS);
+
   /* Process model A: a child a signal ends is WIFSIGNALED, not an
    * exit code. waitid with WNOWAIT reports it and leaves it waitable;
    * waitpid then reaps it; nothing is left. */
