@@ -383,7 +383,7 @@ mod tests {
         assert!(dev_class_known(devabi::DEV_CLASS_RTC as u64));
         assert!(dev_class_known(devabi::DEV_CLASS_POWER as u64));
         assert!(dev_class_known(devabi::DEV_CLASS_INPUT as u64), "the input class, 6");
-        assert!(!dev_class_known(devabi::DEV_CLASS_DISPLAY as u64 + 1));
+        assert!(!dev_class_known(devabi::DEV_CLASS_AUDIO as u64 + 1));
     }
 
     // -----------------------------------------------------------------

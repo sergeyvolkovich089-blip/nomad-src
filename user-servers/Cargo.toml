@@ -20,6 +20,7 @@ members = [
     "abi/inputabi",
     "abi/keysabi",
     "abi/pkgabi",
+    "abi/audioabi",
     "abi/displayabi",
     "abi/termabi",
     "abi/padabi",

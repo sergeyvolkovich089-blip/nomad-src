@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<!-- Intel High Definition Audio (drv-hda). srv-audio claims the class.
+     Exact ids: the sound half of a video card is such a controller too,
+     with digital outputs only, which this driver does not play on.
+       1022:1457, 1487, 15e3   AMD Ryzen boards
+       8086:2668, 293e         ICH6 and ICH9 (QEMU's intel-hda and
+                               ich9-intel-hda)
+     No irq element: the driver claims an MSI itself.
+     The DMA pool holds the command rings, the period list and the heap.
+     The sound lies in srv-audio's frame, mapped here for reading.
+     The stop program puts the link into reset (GCTL.CRST = 0): a card
+     whose driver died would go on playing its buffer in a circle. -->
+<driver class="audio" name="hda" exec="hda.elf" rank="100">
+  <match bus="pci" id="1022:1457"/>
+  <match bus="pci" id="1022:1487"/>
+  <match bus="pci" id="1022:15e3"/>
+  <match bus="pci" id="8086:2668"/>
+  <match bus="pci" id="8086:293e"/>
+  <dma pages="64" bits="64"/>
+  <quiesce bar="0" offset="8" size="4" value="00000000"/>
+</driver>

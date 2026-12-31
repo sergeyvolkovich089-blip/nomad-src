@@ -1,0 +1,108 @@
+/// The private protocol between srv-audio and a sound card's driver
+/// (AUDIO.md): a driver of the catalog class `audio` serves it on its
+/// door, and srv-audio is the one client. srv-dev lets only srv-audio's
+/// brand (DEV_BRAND_AUDIO) claim a driver of this class, so the driver
+/// does not check who calls.
+///
+/// **Sound.** 48 kHz, two channels, 16-bit little-endian samples. The
+/// server converts and mixes, a driver only plays.
+///
+/// **The buffer.** srv-audio owns the memory: one physically contiguous
+/// frame that the card reads in a circle, a whole number of periods
+/// long. Positions are bytes since BUFFER and only grow. The byte at
+/// position `p` lies at `p` modulo the length.
+///
+/// **Filling.** The server writes sound behind the last filled position
+/// and tells the new one with FILL. The driver starts the card with the
+/// first full period, and stops it when less than one is left: a server
+/// that died leaves silence. A later FILL goes on.
+///
+/// **Events.** SET_WAKE gives the driver a sender of srv-audio's own
+/// doorbell. It sends IRQ words there, never blocking: WAKE_PERIOD when
+/// the card has played a period, WAKE_LOST when it does not answer any
+/// more. A word may be lost on a full doorbell: the next period sends
+/// another.
+///
+/// When the session ends, the driver stops the card and drops the
+/// buffer.
+protocol audio_backend version 1;
+prefix AUDIO_BACKEND;
+out rust "abi/audioabi/src/backend_proto.rs";
+out c "include/nomad/proto/audio_backend.h";
+
+const RATE: u64 = 48000;
+const CHANNELS: u64 = 2;
+/// The bytes of one frame, a sample for every channel.
+const FRAME_BYTES: u64 = 4;
+/// A period is a multiple of this.
+const PERIOD_ALIGN: u64 = 128;
+const PERIODS_MIN: u64 = 2;
+const PERIODS_MAX: u64 = 256;
+
+/// The line numbers of the driver's wake words.
+const WAKE_PERIOD: u64 = 1;
+const WAKE_LOST: u64 = 2;
+
+/// CARD_INFO: what the sound comes out of.
+const JACK_LINE_OUT: u64 = 1;
+const JACK_SPEAKER: u64 = 2;
+const JACK_HEADPHONE: u64 = 4;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this driver speaks.
+status E_BAD_OPCODE = 1;
+/// A malformed argument.
+status E_BAD_ARG = 2;
+/// There is no buffer yet.
+status E_NO_BUFFER = 3;
+/// The kernel refused memory or a mapping.
+status E_NO_MEMORY = 4;
+/// The card does not answer. Nothing more is accepted.
+status E_LOST = 5;
+
+/// The card.
+op CARD_INFO = 1 {
+    reply {
+        /// JACK_* of the connected outputs. Zero: nothing to hear it on.
+        r0 jacks: u64;
+        /// The chip that makes the sound, `vendor << 16 | device`.
+        r1 chip: u64;
+    }
+}
+
+/// The buffer (moved, READ | MAP). It replaces an earlier one, and the
+/// positions start at zero.
+op BUFFER = 2 {
+    request {
+        /// Bytes of a period.
+        a period: u64;
+        /// Periods in the buffer.
+        b periods: u64;
+        cap0 memory: frame;
+    }
+}
+
+/// The sound is there up to `position`.
+op FILL = 3 {
+    request {
+        a position: u64;
+    }
+    reply {
+        /// How far the card has played.
+        r0 played: u64;
+        /// 1 while the card is playing.
+        r1 running: u64;
+    }
+}
+
+/// Stop at once, and let the buffer go.
+op STOP = 4 {
+}
+
+/// The sender for the wake words (moved). Repeating replaces it.
+op SET_WAKE = 5 {
+    request {
+        cap0 wake: cap;
+    }
+}

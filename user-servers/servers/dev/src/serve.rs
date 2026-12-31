@@ -1698,16 +1698,16 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
 
     /// Whether the brand may claim anything.
     fn claims_at_all(&self, brand: u64) -> bool {
-        brand == devabi::DEV_BRAND_DISPLAY || self.claim_brands.contains(&brand)
+        devabi::dev_claims_one_class(brand) || self.claim_brands.contains(&brand)
     }
 
     /// Whether the brand may claim a driver of `class`. The video cards
-    /// are srv-display's alone, and nothing else is.
+    /// are srv-display's alone and the sound cards srv-audio's, and
+    /// neither gets anything else.
     fn may_claim(&self, brand: u64, class: u32) -> bool {
-        if class == devabi::DEV_CLASS_DISPLAY {
-            brand == devabi::DEV_BRAND_DISPLAY
-        } else {
-            self.claim_brands.contains(&brand)
+        match devabi::dev_sole_claimer(class) {
+            Some(sole) => brand == sole,
+            None => self.claim_brands.contains(&brand),
         }
     }
 
@@ -1745,8 +1745,8 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
     /// An instance's card: the same addressing as `CLAIM_CLASS`, the
     /// same door, but nothing spawned and nothing minted (`ANY` = the
     /// first instance at the version asked).
-    /// srv-display sees the cards of its own class: RELEASE names a
-    /// device by the id it learns here.
+    /// srv-display and srv-audio see the cards of their own class:
+    /// RELEASE names a device by the id it learns here.
     fn describe(&mut self, tag: u64, key: u64, selector: u64, brand: u64) -> Reply {
         if !self.claims_at_all(brand) && !devabi::dev_is_viewer(brand) {
             return self.log_refuse(tag, "door", DEV_E_REFUSED);
@@ -1767,7 +1767,7 @@ impl<C: CallTransport, K: KernelSeam> Dev<C, K> {
             Ok(f) => f,
             Err(code) => return Reply::err(tag, code),
         };
-        if brand == devabi::DEV_BRAND_DISPLAY && !self.may_claim(brand, class) {
+        if devabi::dev_claims_one_class(brand) && !self.may_claim(brand, class) {
             return self.log_refuse(tag, "class", DEV_E_REFUSED);
         }
         let (state, source) = match inst {
@@ -5333,34 +5333,44 @@ mod tests {
         assert_eq!(dev.registry.devices[idx].claimer, 0);
     }
 
-    /// A video driver serves one client and cannot check who it is: Dev
-    /// hands its door to srv-display's brand and to nobody else, however
-    /// the driver is named and whether or not it already runs.
     #[test]
     fn a_video_card_goes_to_the_display_server_alone() {
-        const SCREEN: u64 = devabi::DEV_BRAND_DISPLAY;
+        a_card_goes_to_its_server_alone("display", devabi::DEV_CLASS_DISPLAY, devabi::DEV_BRAND_DISPLAY, devabi::DEV_BRAND_AUDIO);
+    }
+
+    #[test]
+    fn a_sound_card_goes_to_the_audio_server_alone() {
+        a_card_goes_to_its_server_alone("audio", devabi::DEV_CLASS_AUDIO, devabi::DEV_BRAND_AUDIO, devabi::DEV_BRAND_DISPLAY);
+    }
+
+    /// A video or a sound driver serves one client and cannot check who
+    /// it is: Dev hands its door to the server's brand and to nobody
+    /// else, however the driver is named and whether or not it already
+    /// runs. `other` is the brand of the other such server.
+    fn a_card_goes_to_its_server_alone(name: &str, class: u32, server: u64, other: u64) {
         let (_world, mut dev) = dev_server();
         dev.registry.install(
             Manifest::parse(
-                b"<driver class=\"display\" name=\"gpu\" exec=\"gpu.elf\" rank=\"1\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>",
+                std::format!("<driver class=\"{name}\" name=\"card\" exec=\"card.elf\" rank=\"1\"><match bus=\"pci\" id=\"1af4:1001\"/></driver>")
+                    .as_bytes(),
             )
             .unwrap(),
         );
-        let display = devabi::DEV_CLASS_DISPLAY as u64;
+        let own = class as u64;
         let by_index = devabi::dev_selector(devabi::DEV_SEL_INDEX, 0);
         let by_device = devabi::dev_selector(devabi::DEV_SEL_DEVICE, VBLK);
         // By class, by index, by device with and without the class, by slot.
         let ways = [
-            (DEV_OP_CLAIM_CLASS, display, 0),
-            (DEV_OP_CLAIM_CLASS, display, by_index),
-            (DEV_OP_CLAIM_CLASS, display, by_device),
+            (DEV_OP_CLAIM_CLASS, own, 0),
+            (DEV_OP_CLAIM_CLASS, own, by_index),
+            (DEV_OP_CLAIM_CLASS, own, by_device),
             (DEV_OP_CLAIM_CLASS, 0, by_device),
             (DEV_OP_CLAIM, VBLK, 0),
         ];
         let strangers_get_nothing = |dev: &mut Dev<FakeCalls, FakeKernel>| {
-            for (opcode, key, aux) in ways {
-                let r = dev.serve(Request { opcode, tag: 1, key, aux, fs_cap: VOID_CAP }, 1);
-                assert_eq!((r.status, r.out_cap), (DEV_E_REFUSED, VOID_CAP), "op {opcode} key {key:#x} aux {aux:#x}");
+            for ((opcode, key, aux), brand) in ways.into_iter().flat_map(|w| [(w, 1), (w, other)]) {
+                let r = dev.serve(Request { opcode, tag: 1, key, aux, fs_cap: VOID_CAP }, brand);
+                assert_eq!((r.status, r.out_cap), (DEV_E_REFUSED, VOID_CAP), "op {opcode} key {key:#x} aux {aux:#x} brand {brand:#x}");
             }
         };
         strangers_get_nothing(&mut dev);
@@ -5368,27 +5378,27 @@ mod tests {
         assert_eq!(dev.registry.devices[idx].state, DevState::Present, "nothing was started for them");
 
         script_spawn(&mut dev);
-        let r = dev.serve(Request { opcode: DEV_OP_CLAIM_CLASS, tag: 2, key: display, aux: by_index, fs_cap: VOID_CAP }, SCREEN);
+        let r = dev.serve(Request { opcode: DEV_OP_CLAIM_CLASS, tag: 2, key: own, aux: by_index, fs_cap: VOID_CAP }, server);
         assert_eq!(r.status, DEV_OK);
         assert_ne!(r.out_cap, VOID_CAP);
         strangers_get_nothing(&mut dev);
 
         // The brand opens nothing else.
         let net = devabi::DEV_CLASS_NET as u64;
-        let r = dev.serve(Request { opcode: DEV_OP_CLAIM_CLASS, tag: 3, key: net, aux: 0, fs_cap: VOID_CAP }, SCREEN);
+        let r = dev.serve(Request { opcode: DEV_OP_CLAIM_CLASS, tag: 3, key: net, aux: 0, fs_cap: VOID_CAP }, server);
         assert_eq!(r.status, DEV_E_REFUSED);
         let describe = |key, aux| Request { opcode: devabi::DEV_OP_DESCRIBE, tag: 4, key, aux, fs_cap: VOID_CAP };
-        assert_ne!(dev.serve(describe(net, 0), SCREEN).status, DEV_OK);
+        assert_ne!(dev.serve(describe(net, 0), server).status, DEV_OK);
 
         // It learns its card's id, is woken by the ledger, and stops the
         // driver of a card that fell silent.
-        let card = dev.serve(describe(display, by_index), SCREEN);
+        let card = dev.serve(describe(own, by_index), server);
         assert_eq!((card.status, card.result0), (DEV_OK, VBLK));
-        let r = dev.serve(Request { opcode: DEV_OP_SUBSCRIBE, tag: 5, key: 0, aux: 0, fs_cap: 0x9001 }, SCREEN);
+        let r = dev.serve(Request { opcode: DEV_OP_SUBSCRIBE, tag: 5, key: 0, aux: 0, fs_cap: 0x9001 }, server);
         assert_eq!(r.status, DEV_OK);
         let release = Request { opcode: DEV_OP_RELEASE, tag: 6, key: VBLK, aux: 0, fs_cap: VOID_CAP };
         assert_eq!(dev.serve(release, 1).status, DEV_E_REFUSED);
-        assert_eq!(dev.serve(release, SCREEN).status, DEV_OK);
+        assert_eq!(dev.serve(release, server).status, DEV_OK);
         assert_eq!(dev.registry.devices[idx].state, DevState::Present);
     }
 

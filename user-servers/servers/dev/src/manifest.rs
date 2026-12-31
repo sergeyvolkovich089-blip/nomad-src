@@ -742,6 +742,7 @@ fn parse_serving_class(value: &[u8]) -> Result<u32, ParseError> {
         b"power" => Ok(devabi::DEV_CLASS_POWER),
         b"input" => Ok(devabi::DEV_CLASS_INPUT),
         b"display" => Ok(devabi::DEV_CLASS_DISPLAY),
+        b"audio" => Ok(devabi::DEV_CLASS_AUDIO),
         _ => Err(ParseError("unknown serving class")),
     }
 }

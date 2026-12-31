@@ -24,6 +24,7 @@ serial = { bin = "srv-serial", manifest = "drivers/serial/pci-serial.drv" }
 usb = { bin = "drv-usb", manifest = "drivers/usb/usb.drv" }
 gpu = { bin = "drv-virtio-gpu", manifest = "drivers/gpu/gpu.drv" }
 disk = { bin = "ioserver-disk", manifest = "servers/disk/disk.drv" }
+hda = { bin = "drv-hda", manifest = "drivers/hda/hda.drv" }
 ahci = { bin = "drv-ahci", manifest = "drivers/ahci/ahci.drv" }
 ahci-ro = { bin = "drv-ahci-ro", manifest = "drivers/ahci/ahci-ro.drv" }
 

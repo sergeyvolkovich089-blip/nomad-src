@@ -279,6 +279,7 @@ pub const fn dev_class_stem(class: u32) -> Option<&'static [u8]> {
         DEV_CLASS_POWER => Some(b"power"),
         DEV_CLASS_INPUT => Some(b"input"),
         DEV_CLASS_DISPLAY => Some(b"display"),
+        DEV_CLASS_AUDIO => Some(b"audio"),
         _ => None,
     }
 }
@@ -423,6 +424,10 @@ pub const DEV_CLASS_INPUT: u32 = 6;
 /// (`display_backend.nidl`) — topology, atomic test/commit, present,
 /// and the vblank/hotplug events. srv-display is the one client.
 pub const DEV_CLASS_DISPLAY: u32 = 7;
+/// A sound card (HD Audio): the service contract is the private backend
+/// protocol srv-audio speaks (`audio_backend.nidl`) — one mixed stream
+/// in the server's own buffer. srv-audio is the one client.
+pub const DEV_CLASS_AUDIO: u32 = 8;
 
 /// The core classes' ceiling: `1..=0xFFFF` is devabi's own vocabulary
 /// (the constants above — an unassigned core word is refused, the range
@@ -459,6 +464,7 @@ pub const fn dev_class_known(class: u64) -> bool {
         || class == DEV_CLASS_POWER as u64
         || class == DEV_CLASS_INPUT as u64
         || class == DEV_CLASS_DISPLAY as u64
+        || class == DEV_CLASS_AUDIO as u64
 }
 
 /// Whether `class` names a claimable role: an assigned core class or
@@ -519,6 +525,24 @@ pub const DEV_BRAND_PLATFORM: u64 = u32::from_le_bytes(*b"devp") as u64;
 /// For the way back after a lost card it may also `DESCRIBE` the class,
 /// `RELEASE` the driver it claimed and `SUBSCRIBE` to the ledger.
 pub const DEV_BRAND_DISPLAY: u64 = u32::from_le_bytes(*b"devv") as u64;
+/// `srv-audio`'s brand at Dev's door: what [`DEV_BRAND_DISPLAY`] is for
+/// the video cards, for [`DEV_CLASS_AUDIO`].
+pub const DEV_BRAND_AUDIO: u64 = u32::from_le_bytes(*b"deva") as u64;
+
+/// The one brand that claims drivers of `class`, and claims no others.
+/// `None`: the class is open to every claimer.
+pub const fn dev_sole_claimer(class: u32) -> Option<u64> {
+    match class {
+        DEV_CLASS_DISPLAY => Some(DEV_BRAND_DISPLAY),
+        DEV_CLASS_AUDIO => Some(DEV_BRAND_AUDIO),
+        _ => None,
+    }
+}
+
+/// Whether `brand` belongs to a server that claims one class alone.
+pub const fn dev_claims_one_class(brand: u64) -> bool {
+    brand == DEV_BRAND_DISPLAY || brand == DEV_BRAND_AUDIO
+}
 /// The `aux` flag of a **platform provider** grant Init conveys to Dev
 /// (`ROLE_SERVICE`, a delegable ref on the service endpoint of an
 /// Init-spawned platform driver — the RTC, the power button). The low

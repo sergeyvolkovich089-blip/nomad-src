@@ -1,0 +1,5 @@
+[package]
+name = "mimoza-audioabi"
+version = "0.1.0"
+edition = "2021"
+description = "The protocols of sound (AUDIO.md): srv-audio with a sound card's driver (proto/audio_backend.nidl)."

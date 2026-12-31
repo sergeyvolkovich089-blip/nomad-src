@@ -452,6 +452,14 @@ dependencies = [
 [[package]]
 name = "drv-hda"
 version = "0.1.0"
+dependencies = [
+ "drv-net",
+ "libnomad",
+ "mimoza-audioabi",
+ "mimoza-drv",
+ "mimoza-libmalloc",
+ "mimoza-pci",
+]
 
 [[package]]
 name = "drv-net"
@@ -957,6 +965,10 @@ name = "mbarrier"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9257ea6fe9726d1f1a67fddbda4c06cc97b4fb18716b78ec03ba05e29d625e28"
+
+[[package]]
+name = "mimoza-audioabi"
+version = "0.1.0"
 
 [[package]]
 name = "mimoza-authabi"

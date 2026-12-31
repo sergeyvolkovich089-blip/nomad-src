@@ -8,6 +8,21 @@ description = "Intel High Definition Audio (AUDIO.md): the controller and the wa
 # The bare-metal driver binary: built for x86_64-unknown-none only.
 boot = []
 
+[[bin]]
+name = "drv-hda"
+path = "src/main.rs"
+required-features = ["boot"]
+
 [lib]
 name = "drv_hda"
 path = "src/lib.rs"
+
+[dependencies]
+audioabi = { package = "mimoza-audioabi", path = "../../abi/audioabi" }
+# The PCI vocabulary: the config window.
+pci = { package = "mimoza-pci", path = "../../abi/pcicfg" }
+drv = { package = "mimoza-drv", path = "../../libdrv" }
+# The bring-up of an ordinary PCI function (pcinic) lives in its library.
+drv-net = { path = "../net" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+nomad = { package = "libnomad", path = "../../libnomad" }
