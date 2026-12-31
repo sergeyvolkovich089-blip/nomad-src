@@ -23,6 +23,7 @@ struct Error {
     Refused,
     Cancelled,
     TooLarge,
+    NoMemory, ///< now; it may be there later
   };
 
   Kind kind = Kind::Unknown;

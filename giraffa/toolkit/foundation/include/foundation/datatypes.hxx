@@ -61,14 +61,24 @@ public:
 
   [[nodiscard]] std::uint32_t width() const noexcept { return m_Width; }
   [[nodiscard]] std::uint32_t height() const noexcept { return m_Height; }
-  /// Rows of RGBA, 8 bits each, not multiplied by alpha. Empty when the
-  /// datatype knows only the picture's size.
-  [[nodiscard]] const Data &pixels() const noexcept { return m_Pixels; }
+  /// Rows of RGBA, 8 bits each, not multiplied by alpha. They are decoded at
+  /// the first call, which takes a while for a photo; empty: see decode().
+  [[nodiscard]] const Data &pixels() const;
+  /// Decodes the pixels now, on a thread that may wait, and tells why there are
+  /// none. An object is one thread's at a time.
+  Result<void> decode() const;
+  /// The pixels without a copy: the object has them no longer.
+  [[nodiscard]] Data take_pixels();
+
   void set_pixels(std::uint32_t width, std::uint32_t height, Data rgba);
+  /// The size now, the pixels when somebody asks for them.
+  void set_pixels(std::uint32_t width, std::uint32_t height, std::function<Result<Data>()> decode);
 
 private:
   std::uint32_t m_Width = 0, m_Height = 0;
-  Data m_Pixels;
+  mutable Data m_Pixels;
+  mutable std::function<Result<Data>()> m_Decode;
+  mutable Result<void> m_Decoded;
 };
 
 class SoundObject : public DataObject {
@@ -120,7 +130,7 @@ struct DataType {
 class DataTypes {
 public:
   /// With the formats that need no plugin: plain text, JSON, settings files,
-  /// WAV sounds, and the size of PNG, JPEG, GIF, WebP and BMP pictures.
+  /// WAV sounds, and PNG, JPEG, GIF (its first frame), WebP and BMP pictures.
   DataTypes();
   [[nodiscard]] static DataTypes &shared();
 

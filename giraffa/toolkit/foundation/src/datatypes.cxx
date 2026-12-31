@@ -4,10 +4,12 @@
 #include <foundation/json.hxx>
 
 #include <giraffa/config/config_document.hxx>
+#include <giraffa/imaging/decoder.hxx>
 #include <giraffa/objects/datatype_registry.hxx>
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace foundation {
 
@@ -22,12 +24,6 @@ bool has(Bytes b, std::size_t at, std::string_view mark) {
 std::uint32_t little(Bytes b, std::size_t at, unsigned n) {
   std::uint32_t v = 0;
   for (unsigned i = 0; i < n; ++i) v |= static_cast<std::uint32_t>(b[at + i]) << (8 * i);
-  return v;
-}
-
-std::uint32_t big(Bytes b, std::size_t at, unsigned n) {
-  std::uint32_t v = 0;
-  for (unsigned i = 0; i < n; ++i) v = v << 8 | b[at + i];
   return v;
 }
 
@@ -57,40 +53,10 @@ Data as_data(std::string_view s) { return {s.begin(), s.end()}; }
 
 Error damaged(std::string_view what) { return {Error::Kind::BadData, "the file is damaged", std::string(what)}; }
 
-struct Size {
-  std::uint32_t width = 0, height = 0;
-};
-
-/// The size in a JPEG stands in one of its frame headers.
-Size jpeg_size(Bytes b) {
-  for (std::size_t at = 2; at + 9 <= b.size() && b[at] == 0xFF;) {
-    const std::uint8_t kind = b[at + 1];
-    if (kind == 0xFF) {
-      ++at;
-      continue;
-    }
-    if (kind >= 0xC0 && kind <= 0xCF && kind != 0xC4 && kind != 0xC8 && kind != 0xCC) {
-      return {big(b, at + 7, 2), big(b, at + 5, 2)};
-    }
-    if (kind == 0xD9 || kind == 0xDA) break;
-    at += 2 + big(b, at + 2, 2);
-  }
-  return {};
-}
-
-Size webp_size(Bytes b) {
-  if (b.size() < 30) return {};
-  if (has(b, 12, "VP8X")) return {little(b, 24, 3) + 1, little(b, 27, 3) + 1};
-  if (has(b, 12, "VP8L")) {
-    const std::uint32_t bits = little(b, 21, 4);
-    return {(bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1};
-  }
-  return {little(b, 26, 2) & 0x3FFF, little(b, 28, 2) & 0x3FFF};
-}
-
-/// A picture whose pixels need a decoder: what it is and how large.
+/// A picture the system's decoders know (giraffa/imaging): its size at once, its
+/// pixels when they are asked for.
 DataType picture(std::string id, std::string name, std::string mime, std::vector<std::string> extensions,
-                 std::function<bool(Bytes)> mark, std::function<Size(Bytes)> size) {
+                 bool (*mark)(Bytes)) {
   DataType t;
   t.id = "foundation.datatype." + std::move(id);
   t.name = std::move(name);
@@ -98,11 +64,21 @@ DataType picture(std::string id, std::string name, std::string mime, std::vector
   t.family = "image/*";
   t.extensions = std::move(extensions);
   t.match = [mark](Bytes b) { return mark(b) ? 2 : 0; };
-  t.read = [size, what = t.name](Bytes b) -> Result<Ref<DataObject>> {
-    const Size s = size(b);
-    if (s.width == 0 || s.height == 0) return damaged(what);
+  t.read = [what = t.name](Bytes b) -> Result<Ref<DataObject>> {
+    std::uint32_t width = 0, height = 0;
+    if (!giraffa::imaging::measure(b, width, height)) return damaged(what);
     auto out = make<PictureObject>();
-    out->set_pixels(s.width, s.height, {});
+    out->set_pixels(width, height, [=, file = Data(b.begin(), b.end())]() -> Result<Data> {
+      if (static_cast<std::uint64_t>(width) * height > giraffa::imaging::kMaxPixels) {
+        return Error{Error::Kind::TooLarge, "the picture is too large", what};
+      }
+      giraffa::imaging::Bitmap bitmap;
+      bool no_memory = false;
+      const bool done = giraffa::imaging::decode(file, bitmap, &no_memory);
+      if (no_memory) return Error{Error::Kind::NoMemory, "there is not enough memory", what};
+      if (!done || bitmap.width != width || bitmap.height != height) return damaged(what);
+      return std::move(bitmap.rgba);
+    });
     return Ref<DataObject>(out);
   };
   return t;
@@ -301,10 +277,36 @@ const Class &PictureObject::type() {
   return c;
 }
 
+Result<void> PictureObject::decode() const {
+  if (const auto work = std::exchange(m_Decode, nullptr)) {
+    auto pixels = work();
+    if (pixels) m_Pixels = std::move(*pixels);
+    else m_Decoded = pixels.error();
+  }
+  return m_Decoded;
+}
+
+const Data &PictureObject::pixels() const {
+  (void)decode();
+  return m_Pixels;
+}
+
+Data PictureObject::take_pixels() {
+  (void)decode();
+  return std::exchange(m_Pixels, {});
+}
+
 void PictureObject::set_pixels(std::uint32_t width, std::uint32_t height, Data rgba) {
+  m_Decode = nullptr;
+  m_Decoded = {};
   m_Pixels = std::move(rgba);
   update("width", m_Width, width);
   update("height", m_Height, height);
+}
+
+void PictureObject::set_pixels(std::uint32_t width, std::uint32_t height, std::function<Result<Data>()> decode) {
+  set_pixels(width, height, Data{});
+  m_Decode = std::move(decode);
 }
 
 const Class &SoundObject::type() {
@@ -341,23 +343,17 @@ DataTypes::DataTypes() {
   add(settings_file());
   add(json_document());
   add(wave_sound());
-  add(picture("bmp", "BMP picture", "image/bmp", {".bmp"},
-              [](Bytes b) { return b.size() >= 26 && has(b, 0, "BM") && little(b, 14, 4) >= 40; },
-              [](Bytes b) {
-                const auto height = static_cast<std::int32_t>(little(b, 22, 4)); // below 0: the top row first
-                return Size{little(b, 18, 4), height < 0 ? 0U - static_cast<std::uint32_t>(height)
-                                                         : static_cast<std::uint32_t>(height)};
-              }));
+  add(picture("bmp", "BMP picture", "image/bmp", {".bmp"}, [](Bytes b) {
+    return b.size() >= 26 && has(b, 0, "BM") && (little(b, 14, 4) == 12 || little(b, 14, 4) >= 40);
+  }));
   add(picture("webp", "WebP picture", "image/webp", {".webp"},
-              [](Bytes b) { return has(b, 0, "RIFF") && has(b, 8, "WEBPVP8"); }, webp_size));
+              [](Bytes b) { return has(b, 0, "RIFF") && has(b, 8, "WEBPVP8"); }));
   add(picture("gif", "GIF picture", "image/gif", {".gif"},
-              [](Bytes b) { return b.size() >= 10 && (has(b, 0, "GIF87a") || has(b, 0, "GIF89a")); },
-              [](Bytes b) { return Size{little(b, 6, 2), little(b, 8, 2)}; }));
+              [](Bytes b) { return has(b, 0, "GIF87a") || has(b, 0, "GIF89a"); }));
   add(picture("jpeg", "JPEG picture", "image/jpeg", {".jpg", ".jpeg"},
-              [](Bytes b) { return has(b, 0, "\xFF\xD8\xFF"); }, jpeg_size));
+              [](Bytes b) { return has(b, 0, "\xFF\xD8\xFF"); }));
   add(picture("png", "PNG picture", "image/png", {".png"},
-              [](Bytes b) { return b.size() >= 24 && has(b, 0, "\x89PNG\r\n\x1A\n") && has(b, 12, "IHDR"); },
-              [](Bytes b) { return Size{big(b, 16, 4), big(b, 20, 4)}; }));
+              [](Bytes b) { return has(b, 0, "\x89PNG\r\n\x1A\n") && has(b, 12, "IHDR"); }));
 }
 
 DataTypes &DataTypes::shared() {

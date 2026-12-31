@@ -1,5 +1,7 @@
 // Foundation without a system: values, JSON, objects, archives, dates,
 // addresses, HTTP over a made-up connection, files, settings, datatypes.
+#include "pictures.hxx"
+
 #include <foundation/foundation.hxx>
 
 #include <cstdlib>
@@ -523,10 +525,26 @@ void datatypes(const std::string &folder) {
   CHECK(conf && (*conf)->get_path("root.a.b").text_or("") == "1");
   CHECK((*read("[a]\nb = 1\n"))->mime() == "text/plain");
 
-  const std::string png = std::string("\x89PNG\r\n\x1A\n\0\0\0\rIHDR\0\0\1\0\0\0\0\x80", 24) + "rest";
-  const auto picture = read(png, "p.txt");
-  CHECK(picture && (*picture)->get("width").integer() == 256 && (*picture)->get("height").integer() == 128);
-  CHECK((*picture)->summary() == "PNG picture, 256 x 128" && (*picture)->is(PictureObject::type()));
+  const auto png = pictures::bytes(pictures::kPng);
+  const auto opened = types.read(png, "p.txt");
+  CHECK(opened && (*opened)->get("width").integer() == 48 && (*opened)->get("height").integer() == 32);
+  CHECK((*opened)->summary() == "PNG picture, 48 x 32" && (*opened)->mime() == "image/png");
+  auto picture = object_cast<PictureObject>(*opened);
+  CHECK(picture && picture->decode() && picture->pixels().size() == 48 * 32 * 4 && picture->pixels()[0] == 230);
+  CHECK(picture->take_pixels().size() == 48 * 32 * 4 && picture->pixels().empty());
+  for (const auto &[text, mime] : {std::pair{pictures::kGif, "image/gif"}, {pictures::kBmp, "image/bmp"},
+                                   {pictures::kWebp, "image/webp"}, {pictures::kJpeg, "image/jpeg"}}) {
+    const auto one = types.read(pictures::bytes(text));
+    CHECK(one && (*one)->mime() == mime && object_cast<PictureObject>(*one)->pixels().size() == 48 * 32 * 4);
+  }
+  // The head is whole and the pixels are not: it opens, and says so when they are asked for.
+  const auto cut = types.read(std::span(png).first(png.size() / 2));
+  CHECK(cut && object_cast<PictureObject>(*cut)->decode().error().kind == Error::Kind::BadData);
+  CHECK(object_cast<PictureObject>(*cut)->pixels().empty() && !object_cast<PictureObject>(*cut)->decode());
+  auto large = png;
+  large[18] = 0x20, large[22] = 0x40; // 8240 x 16416
+  const auto wide = types.read(large);
+  CHECK(wide && object_cast<PictureObject>(*wide)->decode().error().kind == Error::Kind::TooLarge);
   const std::string jpeg("\xFF\xD8\xFF\xE0\0\4ab\xFF\xC0\0\x0B\x08\0\x10\0\x20\1\1\x11\0", 21);
   CHECK((*read(jpeg))->get("width").integer() == 32 && (*read(jpeg))->get("height").integer() == 16);
   CHECK(!read(std::string_view(jpeg).substr(0, 8)).ok());

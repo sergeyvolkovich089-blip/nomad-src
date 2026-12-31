@@ -29,6 +29,7 @@ giraffa_add_module(foundation
     DEPENDS
         Giraffa::config
         Giraffa::i18n
+        Giraffa::imaging
         Giraffa::objects
         ${FOUNDATION_DEPENDS}
 )
