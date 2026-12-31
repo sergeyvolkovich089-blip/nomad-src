@@ -277,6 +277,17 @@ giraffa_add_module(store_test EXECUTABLE
 target_include_directories(store_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/store)
 add_test(NAME store_test COMMAND store_test)
 
+# The picture viewer without its window.
+giraffa_add_module(viewer_test EXECUTABLE
+    SOURCES
+        viewer_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/viewer/photo.cxx
+    DEPENDS
+        Giraffa::foundation
+)
+target_include_directories(viewer_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/viewer)
+add_test(NAME viewer_test COMMAND viewer_test)
+
 # The installer: Nomad's engine over disks in memory.
 giraffa_add_module(installer_test EXECUTABLE
     SOURCES

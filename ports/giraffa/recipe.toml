@@ -15,6 +15,7 @@ files = [
     "apps/giraffa-filer.giraffa-settings",
     "apps/giraffa-settings.giraffa-app",
     "apps/giraffa-store.giraffa-app",
+    "apps/giraffa-viewer.giraffa-app",
     "apps/giraffa-widget-clock.giraffa-app",
     "apps/giraffa-widget-clock.giraffa-settings",
 ]
@@ -62,6 +63,8 @@ rev = "ce3bf745eb2d2dbc14a50bf2446783f691ac4353"
 "bin/giraffa_filer" = ["fs", "wayland"]
 "bin/giraffa_settings" = ["fs", "wayland", "net", "netconf", "accounts"]
 "bin/giraffa_store" = ["fs", "wayland", "net", "pkg"]
+# Two photos of 64 million pixels, one shown and one being decoded: about 1.2 GiB.
+"bin/giraffa_viewer" = { memory = 2048, grants = ["fs", "wayland"] }
 # Opens with the session of an installer's image, and is in no other.
 "bin/giraffa_installer" = { grants = ["fs", "wayland", "install"], door = "install", files = ["apps/giraffa-installer.giraffa-app"] }
 "bin/giraffa_widget_clock" = ["fs", "wayland"]
@@ -89,14 +92,14 @@ cmake -S "$TREE" -B desktop -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DGIRAFFA_EXTERN_DIR="$WORK/extern" -DGIRAFFA_HOST_FLATC="$PWD/flatc/flatc" -DGIRAFFA_BUILD_TESTS=OFF
 cmake --build desktop --parallel "$JOBS" \
     --target window_manager giraffa_console giraffa_demo_editor giraffa_describe giraffa_filer giraffa_installer giraffa_settings \
-        giraffa_store giraffa_widget_clock
+        giraffa_store giraffa_viewer giraffa_widget_clock
 mkdir -p "$DEST/apps" "$DEST/bin"
 cp desktop/display/window_manager/window_manager "$DEST/giraffa-desktop"
 cp desktop/examples/describe/describe "$DEST/bin/"
-for app in console demo_editor filer installer settings store widgets/clock; do
+for app in console demo_editor filer installer settings store viewer widgets/clock; do
     cp desktop/examples/$app/giraffa_* "$DEST/bin/"
 done
-for app in console demo-editor filer installer settings store widget-clock; do
+for app in console demo-editor filer installer settings store viewer widget-clock; do
     cp desktop/apps/giraffa-$app.giraffa-* "$DEST/apps/"
 done
 rm -rf toolkit
