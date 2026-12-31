@@ -134,6 +134,7 @@ fn native_child(mode: &str) -> ! {
             eprintln!("pipe-err");
             std::process::exit(0);
         }
+        "native-end" => std::process::exit(0),
         "native-sleep" => {
             std::thread::sleep(Duration::from_secs(30));
             std::process::exit(99);
@@ -201,6 +202,27 @@ fn pipe_smoke(exe: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Programs that end at once, started while every processor is busy: they are
+/// often gone before their parent reads the answer to the launch, and the
+/// answer comes without the reference to them. It must still be an answer.
+fn busy_launches(exe: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| while !stop.load(Relaxed) { std::hint::spin_loop() });
+        }
+        let started = (0..100).try_for_each(|_| {
+            let status = std::process::Command::new(exe).arg("native-end").status()?;
+            if status.success() { Ok(()) } else { Err(std::io::Error::other(status.to_string())) }
+        });
+        stop.store(true, Relaxed);
+        started
+    })?;
+    println!("RUST-NATIVE-BUSY-LAUNCH-OK");
+    Ok(())
+}
+
 fn process_smoke() -> std::io::Result<()> {
     use std::process::Command;
     let exe = "/system/bin/rust-std-smoke";
@@ -228,6 +250,7 @@ fn process_smoke() -> std::io::Result<()> {
     assert_eq!(child.wait()?, status);
     println!("RUST-NATIVE-PROCESS-OK");
     pipe_smoke(exe)?;
+    busy_launches(exe)?;
     Ok(())
 }
 

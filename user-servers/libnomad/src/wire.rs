@@ -43,6 +43,14 @@
 //!   bits 47..32  SEQ       per-publisher sequence (diagnostics)
 //!   bits 31..0   AUX       slot index / line word / cookie
 //! ```
+//!
+//! CAPS counts what the sender put into its words, one cap a word. The
+//! kernel delivers a word without its cap when the object died on the way
+//! (the answer to a launch whose program has already ended), so a receiver
+//! counts words, never caps ([`ridden_cap`]): no further word comes for it.
+//! A client finds that place [`VOID_CAP`], as if the answer had none; a
+//! server finds [`DEAD_CAP`], because a request without a cap may mean
+//! something else than one with it.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -169,6 +177,19 @@ pub const fn is_conn_badge(badge: u64) -> bool {
 /// The "no capability" marker for train slots (mirrors the wire's
 /// `VOID_CAP`: cap id 0 is a real id, never "no cap").
 pub const VOID_CAP: u64 = u64::MAX;
+
+/// The cap a request announced and whose object died on the way: a reference
+/// the kernel never gives out (it has no such type), so whatever a server
+/// does with it is refused, as it would be had the object died a moment
+/// later. It is not [`VOID_CAP`]: "no session of its own" makes a launch take
+/// the launcher's, and a narrower one that died must not turn into that.
+pub const DEAD_CAP: u64 = VOID_CAP & !crate::caps::OWNED_TAG;
+
+/// The cap one announced word brought (`buf` as the kernel fills it: the
+/// count, then the handles); `None` when it died on the way.
+pub(crate) const fn ridden_cap(buf: &[usize; 5]) -> Option<u64> {
+    if buf[0] == 0 { None } else { Some(buf[1] as u64) }
+}
 
 /// Packs a doorbell word.
 pub const fn doorbell(kind: u64, caps: u64, seq: u64, aux: u64) -> u64 {
