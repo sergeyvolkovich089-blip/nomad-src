@@ -814,9 +814,6 @@ pub unsafe fn link(
             tls_from_top: true,
             thread_pointer: tp,
             pins,
-            // libc++ has thousands of public ABI symbols; startup libraries
-            // are pinned and still bounded by the dynamic symbol-table cap.
-            max_exports: 8192,
             ..SharedPolicy::default()
         },
     );
@@ -846,7 +843,6 @@ pub unsafe fn link(
         // The blocks beside the thread pointers are laid out: later
         // objects get theirs from `late_tls`.
         policy.static_tls = false;
-        policy.max_exports = SharedPolicy::default().max_exports;
         *KeptGuard::take().slot() = Some(env);
     } else {
         // Drops FS windows and disconnects the startup session. The placement

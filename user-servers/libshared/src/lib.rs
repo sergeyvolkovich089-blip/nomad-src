@@ -75,9 +75,11 @@ pub struct SharedPolicy {
     /// Max simultaneously-live objects on the link map.
     pub max_objects: usize,
     /// Max recorded exports per object (the recorded table is what
-    /// `sym` and relocation resolution search).
+    /// `sym` and relocation resolution search). By default the table of
+    /// symbols is the bound.
     pub max_exports: usize,
-    /// Max pages per object.
+    /// Max pages per object: a word against a header that lies. The memory
+    /// itself is bounded by the program's pool.
     pub max_pages: u64,
     /// Where `DT_NEEDED` names resolve: `needed_root + soname`.
     pub needed_root: &'static str,
@@ -126,8 +128,8 @@ impl Default for SharedPolicy {
             arena_floor: 0x0000_2000_0000_0000,
             arena_ceiling: 0x0000_3000_0000_0000,
             max_objects: 64,
-            max_exports: 512,
-            max_pages: 1024,
+            max_exports: dynamic::MAX_SYMS,
+            max_pages: (1 << 30) / memory::SHARED_PAGE,
             needed_root: "/lib/",
             // One gigabyte of static surplus below the window: any
             // block in it stays within disp32 of TP (the window's
