@@ -38,11 +38,13 @@ public:
   /// read to its end: its length, and where its seconds are. Without it a seek
   /// goes through all that lies before. Another reader of the same sound can
   /// make it on another thread; `stop` ends that early.
+  /// That reader is good for nothing afterwards.
   struct Index {
     std::uint64_t frames = 0;
     std::shared_ptr<void> table;
     std::uint32_t count = 0;
   };
+  [[nodiscard]] virtual bool wants_index() const { return false; }
   virtual std::optional<Index> index(const std::atomic<bool> &stop) {
     (void)stop;
     return std::nullopt;

@@ -263,6 +263,25 @@ void tags(const DataTypes &types) {
   CHECK(of(id3(3, 0, frame(3, "TIT2", latin + "New")) + sound + old)->title() == "New");
 }
 
+/// Three hours of the shortest frames: more seconds than places in the table.
+void long_one(const DataTypes &types) {
+  std::string frames;
+  for (int i = 0; i < 413000; ++i) frames += std::string("\xFF\xFB\x10\xC4", 4) + std::string(100, '\0');
+  const auto o = read(types, frames);
+  CHECK(o.ok());
+  if (!o) return;
+  auto reader = object_cast<SoundObject>(*o)->reader(), other = object_cast<SoundObject>(*o)->reader();
+  const std::atomic<bool> stop = false;
+  const auto index = (*other)->index(stop);
+  CHECK(index && index->frames == 413000ULL * 1152 && index->count > 2048 && index->count <= 4096);
+  if (!index) return;
+  (*reader)->use(*index);
+  std::vector<std::int16_t> out(2 * 2000);
+  for (const std::uint64_t back : {1000U, 500000U, 400000000U}) {
+    CHECK((*reader)->seek(index->frames - back) && (*reader)->read(out.data(), 2000) == std::min<std::uint64_t>(back, 2000));
+  }
+}
+
 void other_files(const DataTypes &types) {
   const auto mime = [&](const std::string &s, std::string_view name = {}) {
     const auto o = read(types, s, name);
@@ -322,6 +341,7 @@ int main(int argc, char **argv) {
   files_of_each_kind(types);
   waves(types);
   tags(types);
+  long_one(types);
   other_files(types);
   damage(types, 40, 1);
   if (g_Failed == 0) std::cout << "sound: all is well\n";

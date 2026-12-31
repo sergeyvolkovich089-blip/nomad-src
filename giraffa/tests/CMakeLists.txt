@@ -357,3 +357,13 @@ giraffa_add_module(sound_test EXECUTABLE
 target_compile_definitions(sound_test PRIVATE SOUND_FILES="${CMAKE_CURRENT_SOURCE_DIR}/sounds/")
 
 add_test(NAME sound_test COMMAND sound_test)
+
+giraffa_add_module(player_test EXECUTABLE
+    SOURCES
+        player_test.cxx
+    DEPENDS
+        Giraffa::foundation
+)
+target_compile_definitions(player_test PRIVATE SOUND_FILES="${CMAKE_CURRENT_SOURCE_DIR}/sounds/")
+
+add_test(NAME player_test COMMAND player_test)

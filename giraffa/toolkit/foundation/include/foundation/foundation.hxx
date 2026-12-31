@@ -14,9 +14,11 @@
 #include <foundation/net.hxx>
 #include <foundation/notifications.hxx>
 #include <foundation/object.hxx>
+#include <foundation/player.hxx>
 #include <foundation/preferences.hxx>
 #include <foundation/process.hxx>
 #include <foundation/result.hxx>
 #include <foundation/run_loop.hxx>
+#include <foundation/sound.hxx>
 #include <foundation/url.hxx>
 #include <foundation/value.hxx>

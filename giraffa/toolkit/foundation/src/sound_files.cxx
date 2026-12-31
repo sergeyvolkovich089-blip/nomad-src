@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+extern "C" drmp3_uint64 sound_mp3_index(drmp3 *mp3, drmp3_seek_point *points, drmp3_uint32 *count); // sound_libs.c
+
 namespace foundation::sound {
 
 namespace {
@@ -269,17 +271,18 @@ public:
 
   [[nodiscard]] bool failed() const override { return m_File->failed(); }
 
+  [[nodiscard]] bool wants_index() const override { return m_Index.count == 0; }
+
   std::optional<Index> index(const std::atomic<bool> &stop) override {
     m_File->stop_at(&stop);
-    // A place for every four seconds, or more seldom in a very long one.
-    auto count = static_cast<drmp3_uint32>(std::clamp<std::uint64_t>(m_Frames / m_Rate / 4, 16, 4096));
-    const auto table = std::make_shared<std::vector<drmp3_seek_point>>(count);
+    const auto table = std::make_shared<std::vector<drmp3_seek_point>>(4096);
     Index out;
-    out.frames = drmp3_get_pcm_frame_count(&m_Mp3);
-    const bool good = out.frames != 0 && drmp3_calculate_seek_points(&m_Mp3, &count, table->data()) != DRMP3_FALSE;
+    out.count = static_cast<std::uint32_t>(table->size());
+    out.frames = sound_mp3_index(&m_Mp3, table->data(), &out.count);
     m_File->stop_at(nullptr);
-    if (!good || stop || failed()) return std::nullopt;
-    out.count = count;
+    if (out.frames == 0 || stop || failed()) return std::nullopt;
+    table->resize(out.count);
+    table->shrink_to_fit();
     out.table = std::shared_ptr<void>(table, table->data());
     return out;
   }

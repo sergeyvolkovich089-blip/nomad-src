@@ -1,10 +1,10 @@
 # The system for programs without their windows: values, objects with
 # properties, files, settings, network, datatypes (README.md).
 if(NOMAD)
-    set(FOUNDATION_SYSTEM src/net_nomad.cxx src/process_nomad.cxx)
+    set(FOUNDATION_SYSTEM src/net_nomad.cxx src/process_nomad.cxx src/sound_nomad.cxx)
     set(FOUNDATION_DEPENDS "${NOMAD_SDK}/lib/libnomad.a")
 else()
-    set(FOUNDATION_SYSTEM src/net_posix.cxx src/process_posix.cxx)
+    set(FOUNDATION_SYSTEM src/net_posix.cxx src/process_posix.cxx src/sound_posix.cxx)
 endif()
 
 giraffa_add_module(foundation
@@ -21,6 +21,7 @@ giraffa_add_module(foundation
         src/log.cxx
         src/notifications.cxx
         src/object.cxx
+        src/player.cxx
         src/preferences.cxx
         src/run_loop.cxx
         src/sound_files.cxx

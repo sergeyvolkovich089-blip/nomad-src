@@ -12,5 +12,9 @@ inline constexpr std::uint64_t kManager = 0x5C0100000000;
 inline constexpr std::uint64_t kNet = 0x5C1000000000;
 inline constexpr std::uint64_t kNetSlot = 0x100000;
 inline constexpr unsigned kNetSlots = 64;
+/// The same for streams of sound.
+inline constexpr std::uint64_t kSound = 0x5C2000000000;
+inline constexpr std::uint64_t kSoundSlot = 0x100000;
+inline constexpr unsigned kSoundSlots = 16;
 
 } // namespace foundation::windows
