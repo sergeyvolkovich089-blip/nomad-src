@@ -28,7 +28,7 @@ struct Closer {
 };
 using File = std::unique_ptr<std::FILE, Closer>;
 
-template <class Bytes> Result<Bytes> slurp(const std::string &path, std::uint64_t limit) {
+template <class Bytes> Result<Bytes> slurp(const std::string &path, std::uint64_t limit, bool whole = true) {
   std::error_code ec;
   const auto status = fs::status(path, ec);
   if (!fs::exists(status)) return Error{Error::Kind::NotFound, "no such file", path};
@@ -38,7 +38,11 @@ template <class Bytes> Result<Bytes> slurp(const std::string &path, std::uint64_
   Bytes out;
   std::uint8_t chunk[16384];
   for (;;) {
-    const std::size_t n = std::fread(chunk, 1, sizeof chunk, file.get());
+    std::size_t n = std::fread(chunk, 1, sizeof chunk, file.get());
+    if (!whole && n >= limit - out.size()) {
+      out.insert(out.end(), chunk, chunk + (limit - out.size()));
+      return out;
+    }
     if (n > limit - out.size()) return Error{Error::Kind::TooLarge, "the file is too large", path};
     out.insert(out.end(), chunk, chunk + n);
     if (n < sizeof chunk) break;
@@ -94,6 +98,7 @@ std::string env(const char *name) {
 } // namespace
 
 Result<Data> read(const std::string &path, std::uint64_t limit) { return slurp<Data>(path, limit); }
+Result<Data> read_head(const std::string &path, std::size_t limit) { return slurp<Data>(path, limit, false); }
 Result<std::string> read_text(const std::string &path, std::uint64_t limit) {
   return slurp<std::string>(path, limit);
 }

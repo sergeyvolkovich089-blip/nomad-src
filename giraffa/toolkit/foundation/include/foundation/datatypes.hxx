@@ -2,6 +2,7 @@
 
 #include <foundation/object.hxx>
 #include <foundation/result.hxx>
+#include <foundation/sound.hxx>
 
 #include <giraffa/objects/datatype_abi.h>
 
@@ -81,6 +82,7 @@ private:
   mutable Result<void> m_Decoded;
 };
 
+/// A sound file is opened, not read: it plays through a reader().
 class SoundObject : public DataObject {
 public:
   [[nodiscard]] static const Class &type();
@@ -88,14 +90,35 @@ public:
 
   [[nodiscard]] std::uint32_t rate() const noexcept { return m_Rate; }
   [[nodiscard]] std::uint32_t channels() const noexcept { return m_Channels; }
-  /// The channels in turn.
-  [[nodiscard]] const std::vector<std::int16_t> &samples() const noexcept { return m_Samples; }
+  /// 0: not known. An MP3 without a header of its own tells it roughly.
   [[nodiscard]] double seconds() const;
+
+  /// What the file says of itself, empty or 0 where it says nothing.
+  [[nodiscard]] const std::string &title() const noexcept { return m_Tags.title; }
+  [[nodiscard]] const std::string &artist() const noexcept { return m_Tags.artist; }
+  [[nodiscard]] const std::string &album() const noexcept { return m_Tags.album; }
+  [[nodiscard]] unsigned track() const noexcept { return m_Tags.track; }
+  /// The album's picture: a file DataTypes reads. It is fetched at each call.
+  [[nodiscard]] Data cover() const { return m_Tags.cover ? m_Tags.cover() : Data{}; }
+
+  /// The samples from the beginning, for a thread of the caller's.
+  [[nodiscard]] Result<std::unique_ptr<SoundReader>> reader() const;
+  [[nodiscard]] const SoundSource &source() const noexcept { return m_Source; }
+
+  /// All of it at once, the channels in turn; decoded at the first call. An hour
+  /// takes 600 MB: longer sounds go through reader().
+  [[nodiscard]] const std::vector<std::int16_t> &samples() const;
   void set_samples(std::uint32_t rate, std::uint32_t channels, std::vector<std::int16_t> samples);
+  void set_source(std::uint32_t rate, std::uint32_t channels, std::uint64_t frames, SoundTags tags, SoundSource source);
 
 private:
+  void change(std::uint32_t rate, std::uint32_t channels, std::uint64_t frames);
+
   std::uint32_t m_Rate = 0, m_Channels = 0;
-  std::vector<std::int16_t> m_Samples;
+  std::uint64_t m_Frames = 0;
+  SoundTags m_Tags;
+  SoundSource m_Source;
+  mutable std::shared_ptr<const std::vector<std::int16_t>> m_Samples; ///< null: still in the file
 };
 
 /// Data with names: JSON, settings files.
@@ -123,6 +146,9 @@ struct DataType {
   /// text), 2 the content says so. The file's extension decides between equals.
   std::function<int(std::span<const std::uint8_t>)> match;
   std::function<Result<Ref<DataObject>>(std::span<const std::uint8_t>)> read;
+  /// Optional: for files too long to be held in memory. The object reads the
+  /// file by itself, as far as it is asked to; `match` sees its beginning only.
+  std::function<Result<Ref<DataObject>>(const std::string &path)> open;
   /// Optional: the object as a file of this format.
   std::function<Result<Data>(const DataObject &)> write;
 };
@@ -130,7 +156,8 @@ struct DataType {
 class DataTypes {
 public:
   /// With the formats that need no plugin: plain text, JSON, settings files,
-  /// WAV sounds, and PNG, JPEG, GIF (its first frame), WebP and BMP pictures.
+  /// WAV, MP3, FLAC and Ogg Vorbis sounds, and PNG, JPEG, GIF (its first
+  /// frame), WebP and BMP pictures.
   DataTypes();
   [[nodiscard]] static DataTypes &shared();
 
@@ -153,6 +180,8 @@ public:
   [[nodiscard]] Result<Data> write(const DataObject &object, std::string_view mime = {}) const;
 
 private:
+  static void describe(DataObject &object, const DataType &kind, std::string_view name, std::uint64_t size);
+
   mutable std::mutex m_Mutex;
   std::vector<std::shared_ptr<const DataType>> m_Kinds;
 };

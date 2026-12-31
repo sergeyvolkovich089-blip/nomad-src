@@ -347,3 +347,13 @@ giraffa_add_module(foundation_test EXECUTABLE
 )
 
 add_test(NAME foundation_test COMMAND foundation_test)
+
+giraffa_add_module(sound_test EXECUTABLE
+    SOURCES
+        sound_test.cxx
+    DEPENDS
+        Giraffa::foundation
+)
+target_compile_definitions(sound_test PRIVATE SOUND_FILES="${CMAKE_CURRENT_SOURCE_DIR}/sounds/")
+
+add_test(NAME sound_test COMMAND sound_test)

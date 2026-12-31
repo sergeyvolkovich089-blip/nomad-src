@@ -23,6 +23,9 @@ giraffa_add_module(foundation
         src/object.cxx
         src/preferences.cxx
         src/run_loop.cxx
+        src/sound_files.cxx
+        src/sound_libs.c
+        src/sound_tags.cxx
         src/url.cxx
         src/value.cxx
         ${FOUNDATION_SYSTEM}
@@ -33,3 +36,9 @@ giraffa_add_module(foundation
         Giraffa::objects
         ${FOUNDATION_DEPENDS}
 )
+
+# The decoders of MP3, FLAC and Ogg Vorbis, compiled in sound_libs.c.
+target_include_directories(foundation SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/extern/dr_libs" "${CMAKE_SOURCE_DIR}/extern/stb")
+if(NOT MSVC)
+    set_source_files_properties(src/sound_libs.c PROPERTIES COMPILE_OPTIONS "-w;-O2")
+endif()

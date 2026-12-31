@@ -22,6 +22,8 @@ struct Info {
 
 /// Reading stops with Error::TooLarge at `limit` bytes.
 [[nodiscard]] Result<Data> read(const std::string &path, std::uint64_t limit = 256U << 20);
+/// Its first `limit` bytes, or all of a shorter one.
+[[nodiscard]] Result<Data> read_head(const std::string &path, std::size_t limit);
 [[nodiscard]] Result<std::string> read_text(const std::string &path, std::uint64_t limit = 64U << 20);
 /// The file changes whole or not at all: the new one is written beside it and
 /// takes its name. Missing folders are made.
