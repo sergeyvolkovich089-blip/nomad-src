@@ -725,6 +725,12 @@ std::string infer_mime_type(std::string_view filename, EntryKind kind) {
   if (ext == "webp") {
     return "image/webp";
   }
+  if (ext == "gif") {
+    return "image/gif";
+  }
+  if (ext == "bmp") {
+    return "image/bmp";
+  }
   if (ext == "json") {
     return "application/json";
   }

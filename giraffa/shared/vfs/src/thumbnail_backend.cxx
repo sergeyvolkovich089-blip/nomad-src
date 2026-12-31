@@ -31,7 +31,7 @@ bool is_previewable_image(std::string_view mime, std::string_view ext_lower) {
          mime == "image/svg+xml" || mime == "image/bmp" ||
          ext_lower == ".png" || ext_lower == ".jpg" || ext_lower == ".jpeg" ||
          mime == "image/webp" || ext_lower == ".svg" || ext_lower == ".bmp" ||
-         ext_lower == ".webp";
+         ext_lower == ".webp" || mime == "image/gif" || ext_lower == ".gif";
 }
 
 /// FNV-1a: a stable "random" order of a folder's pictures. The same folder
