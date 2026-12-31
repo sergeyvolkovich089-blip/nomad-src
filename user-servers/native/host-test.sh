@@ -37,6 +37,11 @@ $CC $flags -I"$here/tests/fake" $inc "$here/libnomad-c/src/net.c" "$here/libnoma
     "$here/tests/test_net.c" -o "$out/test_net"
 "$out/test_net"
 
+# Sound of any rate as 48 kHz.
+# shellcheck disable=SC2086
+$CC $flags $inc "$here/libnomad-c/src/rate.c" "$here/tests/test_rate.c" -lm -o "$out/test_rate"
+"$out/test_rate"
+
 # libinstall's engine, over a model of the file server.
 # shellcheck disable=SC2086
 $CC $flags -I"$here/libinstall/include" $inc "$here/libinstall/src/install.c" "$here/libinstall/src/places.c" \

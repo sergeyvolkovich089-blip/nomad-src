@@ -310,7 +310,7 @@ parts = [{ flavor = "login", sources = [
 # ceiling of everything it starts; the console narrows them to the
 # account's rights at launch.
 [program.nsh]
-grants = ["fs history=purge", "auth", "devices", "media", "net", "netconf", "pkg", "install"]
+grants = ["fs history=purge", "auth", "devices", "media", "net", "netconf", "pkg", "install", "audio"]
 # Its share is what the programs started from it have between them.
 memory = 16384
 parts = [{ flavor = "utility", sources = [
@@ -381,8 +381,9 @@ flavor = "utility"
 main = "native/utils/main.c"
 sources = [
     "native/utils/files.c", "native/utils/history.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
-    "native/utils/proc.c", "native/utils/usr.c", "native/utils/disk.c", "native/utils/dev.c",
-    "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libpad/src/pad.c",
+    "native/utils/proc.c", "native/utils/usr.c", "native/utils/disk.c", "native/utils/dev.c", "native/utils/play.c",
+    "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libnomad-c/src/sound.c",
+    "native/libnomad-c/src/rate.c", "native/libpad/src/pad.c",
     "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
 ]
 # Entry points whose name libc already takes.
@@ -426,6 +427,7 @@ tasks = ["fs"]
 pst = ["fs"]
 uptime = ["fs"]
 free = ["fs"]
+play = ["audio", "fs"]
 usr = ["auth", "fs"]
 chpass = ["auth"]
 devtree = ["devices", "fs"]

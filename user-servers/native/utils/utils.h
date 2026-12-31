@@ -50,5 +50,6 @@ int tcpcheck(struct pad *out, int argc, char **argv);
 int find(struct pad *out, int argc, char **argv);
 int du(struct pad *out, int argc, char **argv);
 int sha256sum(struct pad *out, int argc, char **argv);
+int play(struct pad *out, int argc, char **argv);
 
 #endif
