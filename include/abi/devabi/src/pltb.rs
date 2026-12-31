@@ -1,6 +1,6 @@
 //! The platform device table (`PLTB`): the page `srv-acpi` sends with
 //! [`crate::DEV_OP_PLATFORM`]. Written by
-//! `native/srv-acpi/include/plat_table.h`, which describes it.
+//! `libexec/servers/acpi/include/plat_table.h`, which describes it.
 //!
 //! ```text
 //! [0..4) "PLTB"  [4..6) version  [6..8) flags  [8..10) records
@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn reads_what_srv_acpi_writes() {
         let mut page = [0u8; PLTB_BYTES];
-        // The same bytes native/srv-acpi/tests/test_acpi.c checks.
+        // The same bytes libexec/servers/acpi/tests/test_acpi.c checks.
         page[..16].copy_from_slice(b"PLTB\x01\0\x01\0\x01\0\0\0\x09\0\0\0");
         page[16..32].copy_from_slice(b"\x41\xD0\x05\x01\x02\0\x03\0\0\0\0\0\x41\xD0\x0D\x15");
         page[32] = 0xF8;

@@ -24,7 +24,7 @@
 /// and every change refuses E_NO_STORE.
 protocol users version 1;
 prefix USERS;
-out rust "abi/authabi/src/users.rs";
+out rust "include/abi/authabi/src/users.rs";
 out c "include/nomad/proto/users.h";
 
 /// The rights bit that makes a user an account administrator.

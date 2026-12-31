@@ -128,7 +128,7 @@ impl Errno {
         self as u32 as i32
     }
 
-    /// The FS row's translation (abi/fs's `FS_E_*` — the server's own
+    /// The FS row's translation (include/abi/fs's `FS_E_*` — the server's own
     /// vocabulary, mapped onto the C world's errno row 1:1 where the
     /// words name the same refusal, `EIO` where they do not).
     pub fn from_fs(e: u64) -> Self {

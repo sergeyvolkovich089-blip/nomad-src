@@ -28,8 +28,8 @@ import yaml
 LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
-VENDOR = ROOT / "vendor" / "llvm-libc"
+ROOT = HERE.parents[1]
+VENDOR = ROOT / "contrib" / "llvm-libc"
 OVERLAY = HERE / "nomad"
 NAMESPACE = "__llvm_libc_22_1_8_"
 
@@ -210,7 +210,7 @@ def cflags(resource, inc):
         "-DLIBC_CONF_WCTYPE_MODE=LIBC_WCTYPE_MODE_ASCII",
         "-DLIBC_COPT_RAW_MUTEX_DEFAULT_SPIN_COUNT=100",
         f"-I{OVERLAY}", f"-I{VENDOR}",
-        "-isystem", str(ROOT.parent / "kernel" / "userspace" / "libuserspace" / "include"),
+        "-isystem", str(ROOT / "sys" / "userspace" / "libuserspace" / "include"),
         "-isystem", str(ROOT / "include"),  # nomad/ring.h, nomad/fsfile.h, nomad/proto
         "-isystem", str(inc), "-isystem", str(resource),
     ]

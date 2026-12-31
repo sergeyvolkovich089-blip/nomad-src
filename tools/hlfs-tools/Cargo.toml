@@ -6,4 +6,4 @@ description = "hlfs-mkfs, hlfs-fsck, hlfs-shell — тонкие CLI над би
 license = "MIT OR Apache-2.0"
 
 [dependencies]
-hlfs = { path = "../../fs/hlfs" }
+hlfs = { path = "../../lib/hlfs" }

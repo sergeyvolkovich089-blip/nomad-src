@@ -15,14 +15,14 @@ required-features = ["boot"]
 
 [dependencies]
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
-nomad = { package = "libnomad", path = "../../libnomad" }
-platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
-timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
+platabi = { package = "mimoza-platabi", path = "../../../include/abi/platabi" }
+timerabi = { package = "mimoza-timerabi", path = "../../../include/abi/timerabi" }
 
 # The frozen facts reader (the `timer.*` window). Host-only for now:
 # the crate is not `no_std` (its types are core-compatible; the
 # one-line fix belongs to its owner), and the v1 composition derives
 # its facts from the boot tranche — PORT.md carries the note.
 [target.'cfg(not(target_os = "none"))'.dependencies]
-boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+boot_protocol = { package = "boot-protocol", path = "../../../include/abi/bootcfg" }

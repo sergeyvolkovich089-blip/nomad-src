@@ -11,7 +11,7 @@
  *
  * There are no control sequences in either path, so output cannot
  * inject anything into the console. A program launched with a pad
- * session (proto/pad.nidl) sends its records to the console over a
+ * session (include/proto/pad.nidl) sends its records to the console over a
  * shared ring (nomad/padwire.h, nomad/padconsole.h); the program's
  * code is the same in every case.
  *
@@ -81,7 +81,7 @@ struct pad_records {
     void *ctx;
 };
 
-/* A mapped ring frame of proto/pad.nidl: the RingHeader at `base`,
+/* A mapped ring frame of include/proto/pad.nidl: the RingHeader at `base`,
  * records at base + NM_PAD_DATA_OFFSET, `capacity` bytes of them. */
 struct pad_ring {
     unsigned char *base;

@@ -1,7 +1,0 @@
-#!/system/posix/bin/sh
-# A Unix program in C: clang with libposix. What it links gets a manifest, for
-# without one nothing starts.
-here=${0%/*}
-. "$here/../share/manifest.sh"
-"$here/clang" --no-default-config --config "$here/posix.cfg" "$@" || exit
-manifest "$@"

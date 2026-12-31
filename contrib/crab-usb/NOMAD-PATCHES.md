@@ -2,7 +2,7 @@
 
 Upstream: crates.io `crab-usb` 0.12.1, copied unchanged except for the
 changes below. The workspace uses it through `[patch.crates-io]` in
-`user-servers/Cargo.toml`.
+`Cargo.toml`.
 
 ## Endpoint transfer rings: 16 pages → 2 pages
 
@@ -87,4 +87,4 @@ too, not only STALL.
 ## Tests
 
 `cargo test --lib` in this directory. The tests take their locks from
-`drivers/usb/src/locks.rs`. The bus model is at the end of `kcore.rs`.
+`libexec/drivers/usb/src/locks.rs`. The bus model is at the end of `kcore.rs`.

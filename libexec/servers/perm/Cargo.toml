@@ -17,18 +17,18 @@ required-features = ["boot"]
 [dependencies]
 # The protocol's words (the AUTHORIZE op, the verdict words, the
 # refusal row) plus the gate's brand.
-permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+permabi = { package = "mimoza-permabi", path = "../../../include/abi/permabi" }
 # The verdict machinery itself: the frame record, the local gate, the
 # dev key — the shared half both sides of the split speak.
-permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }
+permgate = { package = "mimoza-permgate", path = "../../../include/abi/permgate" }
 # The userspace funnel: the typed wrappers and the ABI constants —
 # the real adapters' only dependency.
-nomad = { package = "libnomad", path = "../../libnomad" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
 
 # The v5 boot variables: the config channel's frozen reader (the
 # module-window VarTable the loader bakes) — host and target alike
 # (bootcfg is `no_std`; srv-fs and srv-dev read it on target too).
-boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+boot_protocol = { package = "boot-protocol", path = "../../../include/abi/bootcfg" }
 
 [dev-dependencies]
 # The host tests' sidecar signing (the KeyPair identity the verdicts

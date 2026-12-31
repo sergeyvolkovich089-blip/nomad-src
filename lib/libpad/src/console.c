@@ -1,4 +1,4 @@
-/* libpad on the target: the client half of proto/pad.nidl (padconsole.h). */
+/* libpad on the target: the client half of include/proto/pad.nidl (padconsole.h). */
 #include <nomad.h>
 #include <nomad/nm.h>
 #include <nomad/padconsole.h>

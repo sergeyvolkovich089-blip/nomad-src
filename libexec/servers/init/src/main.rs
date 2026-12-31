@@ -321,7 +321,7 @@ struct Span {
 }
 
 /// The most important priority a program from the disk may ask for: the
-/// real-time classes (below 96, kernel/NOTES.md) are for the servers init
+/// real-time classes (below 96, sys/NOTES.md) are for the servers init
 /// raises. One thread at priority 0 would take four fifths of a CPU from
 /// everything else.
 const LAUNCHED_BEST_PRIO: u64 = 96;

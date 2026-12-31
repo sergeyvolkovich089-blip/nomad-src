@@ -1,5 +1,5 @@
 /* libnomad-c: see <nomad/nm.h>. The transport mirrors
- * libnomad/src/session.rs (client half) and libc's fs.cpp; the wire
+ * lib/libnomad/src/session.rs (client half) and libc's fs.cpp; the wire
  * numbers come from <nomad/ring.h>. */
 #include <nomad/nm.h>
 

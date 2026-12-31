@@ -48,13 +48,13 @@ GSI-бейдж из транша (`kit.irqs`), у MSI-заявок — **соб�
 
 | файл | что |
 |---|---|
-| `libnomad/src/demux.rs` (новый, ~700 строк) | `DemuxSys` — шов спавн-диалога; `WorkerLane` — полоса воркера; `spawn()` — пайплайн с полным откатом; `worker_step/loop` — демультиплексация битов; `RealDemuxSys/RealLane` — сисколлы; `drv_demux_entry` — вход (arg0 = конфиг); статический стек (BSS, 4 КиБ, `#[repr(align(16))]`) |
+| `lib/libnomad/src/demux.rs` (новый, ~700 строк) | `DemuxSys` — шов спавн-диалога; `WorkerLane` — полоса воркера; `spawn()` — пайплайн с полным откатом; `worker_step/loop` — демультиплексация битов; `RealDemuxSys/RealLane` — сисколлы; `drv_demux_entry` — вход (arg0 = конфиг); статический стек (BSS, 4 КиБ, `#[repr(align(16))]`) |
 | `libnomad/src/sleep.rs` | порт-добавка `irq_bind_kind(…)` с явными родами капов (зеркальный `irq_bind` жёстко Owned/Owned — conveyed-Ref линии драйверов через него не привязать; дисциплина `mem_alloc_kind`): `sleep.rs:144-158` |
-| `libnomad/src/loader.rs` | `rights_for_role(ROLE_DOORBELL)` → `READ \| WRITE` — self-send-полоса воркера; TRANSFER по-прежнему нет (дверь нельзя перегрантовать) |
-| `libdrv/src/serve.rs` | `spawn_demux(kit, extra)` — клей: траншевые линии (Ref, слово = GSI) + собственные заявки вызова; отказ → лог + `false` (деградация) |
-| `drivers/net/` | `msix::Armed { rx_cap, tx_cap }`; `NetHandler::irq` аккает MSI-заявки Owned; `dispatch::run(…, msix)` спавнит воркера ДО цикла; main передаёт `msix.as_ref().ok()` |
-| `drivers/ahci/` | с 2026-12-25 драйвер свой и прерываний не использует: завершение опрашивается |
-| `drivers/serial` | без изменений: в v1-буте у него нет conveyed-линий (`ROLE_IRQ` нет в транше) — полл остаётся честной дисциплиной, ветка `Handler::irq` ждёт линию |
+| `lib/libnomad/src/loader.rs` | `rights_for_role(ROLE_DOORBELL)` → `READ \| WRITE` — self-send-полоса воркера; TRANSFER по-прежнему нет (дверь нельзя перегрантовать) |
+| `lib/libdrv/src/serve.rs` | `spawn_demux(kit, extra)` — клей: траншевые линии (Ref, слово = GSI) + собственные заявки вызова; отказ → лог + `false` (деградация) |
+| `libexec/drivers/net/` | `msix::Armed { rx_cap, tx_cap }`; `NetHandler::irq` аккает MSI-заявки Owned; `dispatch::run(…, msix)` спавнит воркера ДО цикла; main передаёт `msix.as_ref().ok()` |
+| `libexec/drivers/ahci/` | с 2026-12-25 драйвер свой и прерываний не использует: завершение опрашивается |
+| `libexec/drivers/serial` | без изменений: в v1-буте у него нет conveyed-линий (`ROLE_IRQ` нет в транше) — полл остаётся честной дисциплиной, ветка `Handler::irq` ждёт линию |
 
 ## 3. Дисциплины (все — как заказано и проверено тестами)
 
@@ -112,4 +112,4 @@ GSI-бейдж из транша (`kit.irqs`), у MSI-заявок — **соб�
 
 * **Тик.** `SpawnPlan::tick: Option<Tick>`. Воркер с тиком ждёт через `FUTEX_WAIT` с дедлайном на том же sync-объекте, потому что `SLEEP_WAIT` дедлайн не принимает. По таймауту он пересылает слово `Tick::line`, а опоздавший воркер пропускает накопленные тики (`next_deadline`). Бит 63 слова — бит таймаута, поэтому план с тиком принимает не больше 63 линий. Первый пользователь — drv-usb: MSI-X плюс тик раз в секунду для опроса носителей. Без MSI-X драйвер ставит тик 100 мс.
 * **Полная дверь.** `IPC_WOULD_BLOCK` больше не считается закрытой дверью. Раньше воркер в этом случае завершался, и драйвер навсегда терял прерывания. Теперь воркер уступает квант и повторяет то же слово. Выход остаётся для остальных отказов (`IPC_CLOSED`).
-* Таймауты `FUTEX_WAIT` вскрыли баг будильника ядра (повторная вставка узла), см. `kernel/CHANGES.md` за 2026-12-07.
+* Таймауты `FUTEX_WAIT` вскрыли баг будильника ядра (повторная вставка узла), см. `sys/CHANGES.md` за 2026-12-07.

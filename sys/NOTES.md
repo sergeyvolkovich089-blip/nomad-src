@@ -2069,7 +2069,7 @@ VT-d через FEDATA/FEADDR.
   `KILL_QUEUE_LOCK`.
 * Гость: `python3 scripts/build.py image --profile smp`, затем
   `python3 scripts/smp_stress.py --cpus 2,4,8 --runs 3`.
-  Программа (`user-servers/libc/tests/smp-stress.c`) гоняет всё разом и
+  Программа (`lib/libc/tests/smp-stress.c`) гоняет всё разом и
   после каждого круга сверяет кадры, пул и квоты с первым. Скрипт
   шлёт гостю датаграммы, чтобы шли прерывания, и считает провалом
   `barrier TIMEOUT` и панику.

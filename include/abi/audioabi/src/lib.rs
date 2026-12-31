@@ -9,7 +9,7 @@ mod proto;
 pub use proto::*;
 
 /// The private protocol between srv-audio and a sound card's driver
-/// (`proto/audio_backend.nidl`).
+/// (`include/proto/audio_backend.nidl`).
 pub mod backend {
     pub use crate::backend_proto::*;
 }

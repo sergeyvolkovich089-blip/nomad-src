@@ -11,7 +11,7 @@ trees = { "home/sergey/sdk" = "out/llvm/stage" }
 
 # One of the system's own programs, to be built by the system itself.
 [root.files]
-"system/configs/session.nsh" = "profiles/files/session.nsh"
-"home/sergey/cxx-smoke.cpp" = "user-servers/libcxx/tests/cxx-smoke.cpp"
-"home/sergey/cxx-throw.cpp" = "user-servers/libcxx/tests/cxx-throw.cpp"
+"system/configs/session.nsh" = "release/files/session.nsh"
+"home/sergey/cxx-smoke.cpp" = "lib/libcxx/tests/cxx-smoke.cpp"
+"home/sergey/cxx-throw.cpp" = "lib/libcxx/tests/cxx-throw.cpp"
 "home/sergey/cxx-smoke.mf" = "out/common/files/cxx-smoke.mf"

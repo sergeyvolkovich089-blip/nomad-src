@@ -5,7 +5,7 @@ Reads a Wayland protocol XML and emits a Rust module for libwayland:
 
 * one `Interface` static per interface (`WL_SURFACE_INTERFACE`), laid out
   exactly like libwayland's `struct wl_interface` / `struct wl_message`
-  (see libwayland/src/iface.rs), so the same tables can later be handed
+  (see lib/libwayland/src/iface.rs), so the same tables can later be handed
   to C code compiled against `wayland-client.h`;
 * with `--c-names`, every table is also exported under its C name
   (`wl_surface_interface`) when libwayland's `c-abi` feature is on, the

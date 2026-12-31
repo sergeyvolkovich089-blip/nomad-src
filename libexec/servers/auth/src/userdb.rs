@@ -1,5 +1,5 @@
 //! The local user store (`users.db`) and the user plane's decisions
-//! (proto/users.nidl). Host-tested: the file I/O, the clock and the
+//! (include/proto/users.nidl). Host-tested: the file I/O, the clock and the
 //! randomness are seams; the target wires them to srv-fs, the kernel
 //! realtime clock and `SYS_RANDOM`.
 //!

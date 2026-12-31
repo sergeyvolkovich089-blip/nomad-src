@@ -38,4 +38,4 @@ ports = ["giraffa"]
 # The volume ("desktop" keeps it in memory).
 [root]
 dirs = ["system/configs", "home"]
-files = { "system/configs/session.nsh" = "profiles/files/session-desktop.nsh" }
+files = { "system/configs/session.nsh" = "release/files/session-desktop.nsh" }

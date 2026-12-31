@@ -1,4 +1,4 @@
-/* nomad/fsc.h: a native program's file client (proto/fs.nidl, the
+/* nomad/fsc.h: a native program's file client (include/proto/fs.nidl, the
  * fsfile.h words) without libposix. One session over the tranche's fs
  * door; a scratch page carries paths, stat records and small reads.
  *

@@ -1,5 +1,5 @@
 /* nomad/install.h: the engine of an installer (the file server's plane at
- * 220, proto/fs.nidl). A program whose manifest grants `install`, on an
+ * 220, include/proto/fs.nidl). A program whose manifest grants `install`, on an
  * installer's image, lists the disks, lets a person choose a place, and
  * calls nm_install_step until it says that all is done.
  *

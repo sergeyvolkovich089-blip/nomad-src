@@ -10,8 +10,8 @@ boot = [
 ]
 
 [facts]
-net = ["user-servers/tools/stand-facts/net-b.txt"]
-authrem = ["user-servers/tools/stand-facts/authrem-b.txt"]
+net = ["tools/stand-facts/net-b.txt"]
+authrem = ["tools/stand-facts/authrem-b.txt"]
 
 [qemu]
 nic = true

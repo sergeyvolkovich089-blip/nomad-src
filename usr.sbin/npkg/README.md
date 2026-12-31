@@ -59,11 +59,11 @@ asset:res/style.css = "style.css"
 
 Папку или файл, которые не принадлежат пакету, `npkg` не заменяет и не удаляет: установка поверх них отвечает `PKG_E_CONFLICT`.
 
-`npkg/store/tests/crash.rs` обрывает установку, обновление, удаление, `rollback` и `gc` на каждом шаге записи и проверяет, что `/apps` совпадает либо с прежним состоянием, либо с новым.
+`usr.sbin/npkg/store/tests/crash.rs` обрывает установку, обновление, удаление, `rollback` и `gc` на каждом шаге записи и проверяет, что `/apps` совпадает либо с прежним состоянием, либо с новым.
 
-## IPC-протокол `srv-pkg` (`proto/pkg.nidl` / `abi/pkgabi`), версия 3
+## IPC-протокол `srv-pkg` (`include/proto/pkg.nidl` / `include/abi/pkgabi`), версия 3
 
-Сервис: `PKG_SERVICE_BRAND = tag("pkgs")`. Клиент — команда `npkg`, магазин или любая другая программа; готовые клиенты — `npkg/nomad/src/pkg_client.rs` и `nomad/pkg.h` для C. Полное описание каждого слова — в `proto/pkg.nidl`.
+Сервис: `PKG_SERVICE_BRAND = tag("pkgs")`. Клиент — команда `npkg`, магазин или любая другая программа; готовые клиенты — `usr.sbin/npkg/nomad/src/pkg_client.rs` и `nomad/pkg.h` для C. Полное описание каждого слова — в `include/proto/pkg.nidl`.
 
 - **Любой клиент**: `LIST`, `INFO`, `FILES`, `OWNER`, `PROVIDES`, `REQUIRES`, `WHATREQUIRES`, `RECEIPT`, `GENERATIONS`, `SOURCES`, `INDEX`, `PREPARE_RUN`, `WATCH`; операции `VERIFY`, `AUDIT`, `INSPECT` и пробная транзакция (`TXN_FLAG_TEST`).
 - **Администратор** (метка двери `PKG_ADMIN_TAG`): `TXN_*`, `ROLLBACK`, `GC`, `SOURCE_SET`, `SOURCE_REMOVE`.
@@ -109,13 +109,13 @@ npkg update && npkg upgrade
 
 | Где | Что |
 |---|---|
-| `proto/pkg.nidl`, `abi/pkgabi` | протокол `srv-pkg`: схема, сгенерированные из неё слова, кодек фреймов и событий `WATCH` |
-| `npkg/format` | `no_std + alloc`: архив `.npk` (`NPK1`), XML-манифесты, `desktop.rs` (`file.mf`), `elf.rs` (`DT_SONAME`/`DT_NEEDED`), квитанции `NRCP1` |
-| `npkg/trust` | `no_std + alloc`: сертификаты в формате `libtrust`, `TrustOracle`, `LocalTrustOracle` (`NTRST1`) |
-| `npkg/store` | `no_std + alloc`: `PkgFs`, `MemFs`, `StoreEngine` (пакетные транзакции, RPM-запросы, `Widget`/`Datatype`/`Theme`, `rollback`, `gc`, `audit`) |
-| `npkg/server` | `no_std + alloc`: ядро сервера. `PkgServer` — вопросы, транзакции, очередь; `Worker` — сами операции |
-| `npkg/cli` | `npkg` для машины сборки (вкл. `npkg build <spec>`, `install --test`, `files`/`owner`/`provides`/`requires`/`whatrequires`) |
-| `npkg/nomad` | программы для Nomad на Rust `std`: `npkg` и `srv-pkg`. Клиенты `srv-fs`, `srv-keys` и `srv-pkg`; на Linux проверяются против настоящих ядер этих серверов |
+| `include/proto/pkg.nidl`, `include/abi/pkgabi` | протокол `srv-pkg`: схема, сгенерированные из неё слова, кодек фреймов и событий `WATCH` |
+| `usr.sbin/npkg/format` | `no_std + alloc`: архив `.npk` (`NPK1`), XML-манифесты, `desktop.rs` (`file.mf`), `elf.rs` (`DT_SONAME`/`DT_NEEDED`), квитанции `NRCP1` |
+| `usr.sbin/npkg/trust` | `no_std + alloc`: сертификаты в формате `libtrust`, `TrustOracle`, `LocalTrustOracle` (`NTRST1`) |
+| `usr.sbin/npkg/store` | `no_std + alloc`: `PkgFs`, `MemFs`, `StoreEngine` (пакетные транзакции, RPM-запросы, `Widget`/`Datatype`/`Theme`, `rollback`, `gc`, `audit`) |
+| `usr.sbin/npkg/server` | `no_std + alloc`: ядро сервера. `PkgServer` — вопросы, транзакции, очередь; `Worker` — сами операции |
+| `usr.sbin/npkg/cli` | `npkg` для машины сборки (вкл. `npkg build <spec>`, `install --test`, `files`/`owner`/`provides`/`requires`/`whatrequires`) |
+| `usr.sbin/npkg/nomad` | программы для Nomad на Rust `std`: `npkg` и `srv-pkg`. Клиенты `srv-fs`, `srv-keys` и `srv-pkg`; на Linux проверяются против настоящих ядер этих серверов |
 
 ## Сборка и проверка
 
@@ -124,7 +124,7 @@ npkg update && npkg upgrade
 cargo test -p mimoza-pkgabi -p npkg-format -p npkg-trust -p npkg-store -p npkg-server -p npkg-cli -p npkg-nomad
 cargo build -p npkg-cli                       # npkg для машины сборки
 python3 -B tools/toolchain/rust-std/prepare.py -p npkg-nomad --features boot --bins --release   # npkg и srv-pkg для Nomad
-cargo run -p nidl                             # после правки proto/pkg.nidl
+cargo run -p nidl                             # после правки include/proto/pkg.nidl
 ```
 
 ## Запуск
@@ -144,7 +144,7 @@ cargo run -p nidl                             # после правки proto/pk
 ### Приёмка в QEMU
 
 ```sh
-python3 user-servers/npkg/acceptance/make.py      # тестовые пакеты в out/pkg-test
+python3 usr.sbin/npkg/acceptance/make.py      # тестовые пакеты в out/pkg-test
 python3 scripts/build.py usb --profile pkg
 ```
 
@@ -154,8 +154,8 @@ python3 scripts/build.py usb --profile pkg
 
 ```sh
 python3 scripts/build.py image --profile store
-python3 user-servers/npkg/acceptance/repository.py            # пакеты и список в out/repository
-python3 user-servers/npkg/acceptance/repository.py --serve    # http://10.0.2.2:8000 из гостя
+python3 usr.sbin/npkg/acceptance/repository.py            # пакеты и список в out/repository
+python3 usr.sbin/npkg/acceptance/repository.py --serve    # http://10.0.2.2:8000 из гостя
 python3 scripts/debug.py run --profile store --gpu --net --usb-mouse
 ```
 

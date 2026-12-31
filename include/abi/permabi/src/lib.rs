@@ -267,7 +267,7 @@ pub const PM_OP_WATCH: u64 = 10;
 pub const PM_OP_UNWATCH: u64 = 11;
 /// LAUNCH with a foreground terminal sender in caps[2], in place of net.
 pub const PM_OP_LAUNCH_TERMINAL: u64 = 12;
-/// LAUNCH with a pad sender (proto/pad.nidl) in caps[2], in place of
+/// LAUNCH with a pad sender (include/proto/pad.nidl) in caps[2], in place of
 /// net: the child's tranche gets it as `ROLE_PAD`.
 pub const PM_OP_LAUNCH_PAD: u64 = 13;
 /// `LIST` (v7, 2026-12-10): walks every app the manager keeps — the
@@ -325,7 +325,7 @@ pub const PM_OP_STOPPED: u64 = 22;
 
 /// `PIPE_CREATE` (v11, ROADMAP B.3): the manager makes a pipe for the
 /// CALLING app and owns it — the page frame and the DATA and ROOM
-/// channels (`proto/pipe.nidl`) — for as long as any process holds an
+/// channels (`include/proto/pipe.nidl`) — for as long as any process holds an
 /// end; the caller holds both. References land in the caller's space:
 /// `word0` = the pipe id, `word1` = the frame (READ|WRITE|MAP). At most
 /// [`PM_PIPES_PER_APP`] pipes held per app.
@@ -341,7 +341,7 @@ pub const PM_OP_PIPE_CLOSE: u64 = 25;
 /// `PIPE_PASS` (v11): `arg` = the pipe, `arg2` = ends the caller holds;
 /// its next launch hands them to the child — the frame and both
 /// channels as tranche entries of role `PIPE_ROLE_FD_CAP`
-/// (`proto/pipe.nidl`), `aux` = `id << 8 | k` (k: 0 frame, 1 DATA,
+/// (`include/proto/pipe.nidl`), `aux` = `id << 8 | k` (k: 0 frame, 1 DATA,
 /// 2 ROOM), `badge` = the ends — and the child holds them from its
 /// start. A refused launch passes nothing.
 pub const PM_OP_PIPE_PASS: u64 = 26;
@@ -870,7 +870,7 @@ pub const fn media_app_brand(pid: u64) -> u64 {
 pub const SERVICE_DEVICES: &str = "devices";
 /// The `wayland` service: the public door of the desktop the app was
 /// started in ([`PM_OP_LAUNCH_DESKTOP`]) — for Wayland clients and the
-/// desktop's own protocol (the CONNECT word says which, proto/stream.nidl).
+/// desktop's own protocol (the CONNECT word says which, include/proto/stream.nidl).
 /// Outside a desktop there is no such service. The manager mints each app
 /// its own badge ([`wayland_app_brand`]): the desktop knows the process
 /// behind a connection.
@@ -954,7 +954,7 @@ pub const fn net_config_brand(pid: u64) -> u64 {
 }
 
 /// The `accounts` service (2026-12-29): SRV.Auth's list of users, and changes
-/// to it that the user confirms on the login program's screen (proto/users.nidl,
+/// to it that the user confirms on the login program's screen (include/proto/users.nidl,
 /// `PROPOSE`). For programs with windows, which get no `auth`: this one takes
 /// no password. It rides the manager's `auth` door under a badge of its own
 /// ([`accounts_app_brand`]); no account holds the bit, `RIGHT_AUTH` stands for
@@ -972,7 +972,7 @@ pub const fn is_accounts_app_brand(badge: u64) -> bool {
 }
 
 /// The `audio` service (2026-12-31): playing sound at srv-audio
-/// (proto/audio.nidl). The manager holds the door from Init
+/// (include/proto/audio.nidl). The manager holds the door from Init
 /// ([`PM_AUDIO_BRAND`]) and mints each app its own badge
 /// ([`audio_app_brand`]). No account holds the bit: `RIGHT_FS` stands for
 /// it, which every account that may start programs has. A program without

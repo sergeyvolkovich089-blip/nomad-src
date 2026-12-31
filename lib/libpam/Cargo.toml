@@ -12,7 +12,7 @@ boot = []
 [dependencies]
 # The AUTH plane's wire shapes (LOGON/WHOAMI/RIGHTS/LOGOFF, the name
 # packing, the credential budget).
-authabi = { package = "mimoza-authabi", path = "../abi/authabi" }
+authabi = { package = "mimoza-authabi", path = "../../include/abi/authabi" }
 # The userspace funnel: ClientSession (the real transport's ring).
 nomad = { package = "libnomad", path = "../libnomad" }
 

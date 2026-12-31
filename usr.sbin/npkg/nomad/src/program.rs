@@ -149,7 +149,7 @@ fn on_console(pad: &'static Pad, console: Console, path: &str, args: &[&str]) ->
     })
 }
 
-/// A death word as the shell reads it (native/nsh/src/main.c, death_status).
+/// A death word as the shell reads it (bin/nsh/src/main.c, death_status).
 fn exit_code(word: u64) -> u8 {
     use exec::wire::*;
     match word & !PM_DEATH_MASK {

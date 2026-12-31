@@ -3,7 +3,7 @@
 //! developer-mode switch) and the declared words of its private plane,
 //! licenses and sync.
 //!
-//! The words are generated from `proto/keys.nidl`: every frame's layout
+//! The words are generated from `include/proto/keys.nidl`: every frame's layout
 //! lives in the schema (`VerifyFrame`, `DevModeProof`, `Anchor`, the
 //! 512-byte `Cert` that `libtrust` decodes).
 

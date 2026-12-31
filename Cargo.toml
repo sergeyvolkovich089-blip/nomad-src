@@ -3,85 +3,85 @@
 # servers, the drivers, the user-side libraries, the wire-ABI crates and
 # the tools. All kernel contact rides libnomad: it re-exports the kernel
 # tree's own userspace/libuserspace (the syscall/ABI plane — a path
-# dependency on ../kernel, no vendored copy) and adds the port layer
-# (wire, sessions, windows, tranche, loader, log). See PORT.md §1.1.
+# dependency on sys/, no vendored copy) and adds the port layer
+# (wire, sessions, windows, tranche, loader, log). See share/doc/PORT.md §1.1.
 members = [
-    "abi/authabi",
-    "abi/authrabi",
-    "abi/bootcfg",
-    "abi/bootpak",
-    "abi/pcicfg",
-    "abi/devabi",
-    "abi/drvplugabi",
-    "abi/elfobj",
-    "abi/fs",
-    "abi/futex",
-    "abi/gio",
-    "abi/inputabi",
-    "abi/keysabi",
-    "abi/pkgabi",
-    "abi/audioabi",
-    "abi/displayabi",
-    "abi/termabi",
-    "abi/padabi",
-    "abi/pipeabi",
-    "abi/linkabi",
-    "abi/netplugabi",
-    "abi/netsockabi",
-    "abi/krbabi",
-    "abi/permgate",
-    "abi/permabi",
-    "abi/platabi",
-    "abi/nicabi",
-    "abi/timerabi",
-    "drivers/ahci",
-    "drivers/gpu",
-    "drivers/hda",
-    "drivers/net",
-    "drivers/power",
-    "drivers/ps2",
-    "drivers/rtc",
-    "drivers/serial",
-    "drivers/usb",
-    "fs/hlfs",
-    "fs/gio-device",
-    "libdrv",
-    "libcrt",
-    "libmalloc",
-    "libmalloc/c",
-    "libposix/c",
-    "libnomad",
-    "libposix",
-    "libwayland",
-    "libcompose",
-    "libwayland/c",
-    "libdevice",
-    "vendor/dlmalloc",
-    "libshared",
-    "libtrust",
-    "nomad-dl",
-    "nomad-rt",
-    "npkg/cli",
-    "npkg/format",
-    "npkg/nomad",
-    "npkg/server",
-    "npkg/store",
-    "npkg/trust",
-    "servers/audio",
-    "servers/auth",
-    "servers/authcore",
-    "servers/dev",
-    "servers/disk",
-    "servers/exec",
-    "servers/fs",
-    "servers/init",
-    "servers/keys",
-    "servers/input",
-    "servers/display",
-    "servers/net",
-    "servers/perm",
-    "servers/timer",
-    "servers/log",
+    "include/abi/authabi",
+    "include/abi/authrabi",
+    "include/abi/bootcfg",
+    "include/abi/bootpak",
+    "include/abi/pcicfg",
+    "include/abi/devabi",
+    "include/abi/drvplugabi",
+    "include/abi/elfobj",
+    "include/abi/fs",
+    "include/abi/futex",
+    "include/abi/gio",
+    "include/abi/inputabi",
+    "include/abi/keysabi",
+    "include/abi/pkgabi",
+    "include/abi/audioabi",
+    "include/abi/displayabi",
+    "include/abi/termabi",
+    "include/abi/padabi",
+    "include/abi/pipeabi",
+    "include/abi/linkabi",
+    "include/abi/netplugabi",
+    "include/abi/netsockabi",
+    "include/abi/krbabi",
+    "include/abi/permgate",
+    "include/abi/permabi",
+    "include/abi/platabi",
+    "include/abi/nicabi",
+    "include/abi/timerabi",
+    "libexec/drivers/ahci",
+    "libexec/drivers/gpu",
+    "libexec/drivers/hda",
+    "libexec/drivers/net",
+    "libexec/drivers/power",
+    "libexec/drivers/ps2",
+    "libexec/drivers/rtc",
+    "libexec/drivers/serial",
+    "libexec/drivers/usb",
+    "lib/hlfs",
+    "lib/gio-device",
+    "lib/libdrv",
+    "lib/libcrt",
+    "lib/libmalloc",
+    "lib/libmalloc/c",
+    "lib/libposix/c",
+    "lib/libnomad",
+    "lib/libposix",
+    "lib/libwayland",
+    "lib/libcompose",
+    "lib/libwayland/c",
+    "lib/libdevice",
+    "contrib/dlmalloc",
+    "lib/libshared",
+    "lib/libtrust",
+    "lib/nomad-dl",
+    "lib/nomad-rt",
+    "usr.sbin/npkg/cli",
+    "usr.sbin/npkg/format",
+    "usr.sbin/npkg/nomad",
+    "usr.sbin/npkg/server",
+    "usr.sbin/npkg/store",
+    "usr.sbin/npkg/trust",
+    "libexec/servers/audio",
+    "libexec/servers/auth",
+    "lib/authcore",
+    "libexec/servers/dev",
+    "libexec/servers/disk",
+    "libexec/servers/exec",
+    "libexec/servers/fs",
+    "libexec/servers/init",
+    "libexec/servers/keys",
+    "libexec/servers/input",
+    "libexec/servers/display",
+    "libexec/servers/net",
+    "libexec/servers/perm",
+    "libexec/servers/timer",
+    "libexec/servers/log",
     "tools/mimoza-sign",
     "tools/hlfs-tools",
     "tools/build-bundle",
@@ -90,7 +90,9 @@ members = [
 resolver = "3"
 # A patched third-party copy, used through [patch.crates-io] below, and a
 # library whose other users are not in this workspace.
-exclude = ["vendor/crab-usb", "native/libpad/rust"]
+# The kernel, the ports and the desktop are built on their own; out/ holds
+# other people's trees and the SDK's examples.
+exclude = ["contrib/crab-usb", "contrib/libloading", "lib/libpad/rust", "sys", "ports", "giraffa", "out"]
 
 # Everything here is no_std capability code: there is nothing to unwind
 # into, ever (the library's panic policy is fail-fast `ud2`). Host test
@@ -107,7 +109,7 @@ panic = "abort"
 [profile.dev.package.sha2]
 opt-level = 1
 
-# Tests check thousands of signatures (npkg/store/tests/crash.rs).
+# Tests check thousands of signatures (usr.sbin/npkg/store/tests/crash.rs).
 [profile.dev.package.ed25519-compact]
 opt-level = 1
 
@@ -115,11 +117,11 @@ opt-level = 1
 edition = "2024"
 version = "0.1.0"
 
-# crab-usb with smaller endpoint rings: vendor/crab-usb/NOMAD-PATCHES.md.
+# crab-usb with smaller endpoint rings: contrib/crab-usb/NOMAD-PATCHES.md.
 [patch.crates-io]
-crab-usb = { path = "vendor/crab-usb" }
-# sha2 by the processor's SHA instructions: vendor/sha2/NOMAD-PATCHES.md.
-sha2 = { path = "vendor/sha2" }
+crab-usb = { path = "contrib/crab-usb" }
+# sha2 by the processor's SHA instructions: contrib/sha2/NOMAD-PATCHES.md.
+sha2 = { path = "contrib/sha2" }
 
 # Offline workspace resolution; build-std supplies its own sysroot shim.
-rustc-std-workspace-alloc = { path = "vendor/rustc-std-workspace-alloc" }
+rustc-std-workspace-alloc = { path = "contrib/rustc-std-workspace-alloc" }

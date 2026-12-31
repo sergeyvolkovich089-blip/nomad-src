@@ -76,7 +76,7 @@ __mbsrtowcs(wchar_t* __dst, const char** __src, size_t __len, mbstate_t* __st, _
   return std::mbsrtowcs(__dst, __src, __len, __st);
 }
 
-// The bounded forms are not ISO C: libcxx/support.cpp.
+// The bounded forms are not ISO C: lib/libcxx/support.cpp.
 _LIBCPP_EXPORTED_FROM_ABI size_t
 __wcsnrtombs(char* __dst, const wchar_t** __src, size_t __nwc, size_t __len, mbstate_t* __st, __locale_t);
 _LIBCPP_EXPORTED_FROM_ABI size_t

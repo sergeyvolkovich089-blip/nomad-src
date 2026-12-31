@@ -1,11 +1,11 @@
 description = "приёмка магазина: стол, который доверяет ключу тестовых пакетов"
 inherits = "desktop"
 
-# Made and served by user-servers/npkg/acceptance/repository.py.
+# Made and served by usr.sbin/npkg/acceptance/repository.py.
 [facts]
-auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+auth = ["tools/stand-facts/auth-console.txt"]
 # The key of the test packages, trusted here and in `pkg` alone.
-perm = ["user-servers/tools/stand-facts/perm.txt", "profiles/files/pkg-keys.txt"]
+perm = ["tools/stand-facts/perm.txt", "release/files/pkg-keys.txt"]
 
 [root]
 in_memory = true

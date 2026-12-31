@@ -13,7 +13,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::{PipeHeader, PIPE_ATOMIC_MAX as ATOMIC_MAX, PIPE_DATA_OFFSET as DATA_OFFSET, PIPE_MAGIC as MAGIC, PIPE_VERSION as VERSION};
 
-// Header offsets (proto/pipe.nidl; the test below checks them).
+// Header offsets (include/proto/pipe.nidl; the test below checks them).
 const OFF_MAGIC: usize = 0;
 const OFF_VERSION: usize = 8;
 const OFF_CAPACITY: usize = 12;

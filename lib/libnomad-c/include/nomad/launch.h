@@ -1,5 +1,5 @@
 /* nomad/launch.h: starting a program through srv-exec from a file session
- * the caller holds (abi/permabi, LAUNCH). */
+ * the caller holds (include/abi/permabi, LAUNCH). */
 #ifndef NOMAD_LAUNCH_H
 #define NOMAD_LAUNCH_H
 

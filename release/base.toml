@@ -18,5 +18,5 @@ drivers = ["net", "nic", "rng", "serial", "usb"]
 # `dev` (the driver key).
 [facts]
 fs = []
-dev = ["profiles/files/dev.txt"]
-perm = ["user-servers/tools/stand-facts/perm.txt"]
+dev = ["release/files/dev.txt"]
+perm = ["tools/stand-facts/perm.txt"]

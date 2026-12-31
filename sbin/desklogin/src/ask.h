@@ -1,5 +1,5 @@
 /* desklogin: what the user reads before a password confirms a change of the
- * accounts that a program asked for (PROPOSE, proto/users.nidl). */
+ * accounts that a program asked for (PROPOSE, include/proto/users.nidl). */
 #ifndef DESKLOGIN_ASK_H
 #define DESKLOGIN_ASK_H
 

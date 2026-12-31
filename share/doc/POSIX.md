@@ -117,7 +117,7 @@ xattr-ряд: posix_setxattr/getxattr/listxattr/removexattr) — раунд
 
 ### 6а. Чего касаются программы Unix (2026-12-29)
 
-`c/unix.c` — то, без чего не собрать BusyBox и GNU `make`: `getline`, `popen`, `system`, семейство `mkstemp`, `ppoll`, `sigsuspend`, `getrlimit`, `times`, `uname` и подобное. Чего в системе нет, отвечает честным отказом: `mknod` — `ENOSYS`, смена владельца и пользователя — `EPERM`. `vendor/musl` — чистые алгоритмы оттуда без правок: `regex`, `glob`, `fnmatch`, `getopt_long`, `nftw`, `strptime`.
+`c/unix.c` — то, без чего не собрать BusyBox и GNU `make`: `getline`, `popen`, `system`, семейство `mkstemp`, `ppoll`, `sigsuspend`, `getrlimit`, `times`, `uname` и подобное. Чего в системе нет, отвечает честным отказом: `mknod` — `ENOSYS`, смена владельца и пользователя — `EPERM`. `contrib/musl` — чистые алгоритмы оттуда без правок: `regex`, `glob`, `fnmatch`, `getopt_long`, `nftw`, `strptime`.
 
 Приёмка — сами программы: порты `busybox` (1.38.0) и `make` (4.4.1). Управления заданиями в `sh` нет. Ссылок на HLFS нет, `tar` говорит об этом и идёт дальше. `make` сам ставит `/system/posix/bin` первым в `PATH`: одноимённые команды Nomad понимают другие аргументы.
 
@@ -148,7 +148,7 @@ xattr-ряд: posix_setxattr/getxattr/listxattr/removexattr) — раунд
 
 Новые: `libposix/` (Cargo.toml, src/{lib,errno,vfs,table,path,api,stat,
 stdio,real}.rs, tests/posix_battery.rs, demo/main.rs). Изменённые:
-`abi/fs/src/lib.rs` (v4: `valid_target`, `decode_name_and_target`,
-`FS_TARGET_MAX`), `servers/fs/src/{ramfs,server,serve}.rs` (v4-walk
+`include/abi/fs/src/lib.rs` (v4: `valid_target`, `decode_name_and_target`,
+`FS_TARGET_MAX`), `libexec/servers/fs/src/{ramfs,server,serve}.rs` (v4-walk
 целей симлинков: абсолютные и многосоставные, без точек), `Cargo.toml`
 (участник libposix), `PORT.md`.

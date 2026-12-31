@@ -16,11 +16,11 @@ required-features = ["boot"]
 [dependencies]
 virtio-drivers = "0.13"
 # The PCI vocabulary: the config window and the command register.
-pci = { package = "mimoza-pci", path = "../../abi/pcicfg" }
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
-displayabi = { package = "mimoza-displayabi", path = "../../abi/displayabi" }
-drv = { package = "mimoza-drv", path = "../../libdrv" }
+pci = { package = "mimoza-pci", path = "../../../include/abi/pcicfg" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
+displayabi = { package = "mimoza-displayabi", path = "../../../include/abi/displayabi" }
+drv = { package = "mimoza-drv", path = "../../../lib/libdrv" }
 # The virtio seams (slab, BAR book, ACCESS_PLATFORM) live in its library.
 drv-net = { path = "../net" }
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
-nomad = { package = "libnomad", path = "../../libnomad" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }

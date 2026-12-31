@@ -7,7 +7,7 @@
 #include <string.h>
 #include <time.h>
 
-/* The power role in abi/platabi/src/lib.rs. */
+/* The power role in include/abi/platabi/src/lib.rs. */
 #define POWER_BRAND NM_TAG('p', 'w', 'r', 's')
 #define POWER_OFF UINT64_C(1)
 #define POWER_REBOOT UINT64_C(2)

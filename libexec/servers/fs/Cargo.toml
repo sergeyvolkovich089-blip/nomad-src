@@ -29,32 +29,32 @@ required-features = ["mount-tool"]
 # pieces spent 16 MiB, polygon 2026-12-08).
 talc = { version = "5.1.1", optional = true }
 # The protocol both sides speak (docs/fs-abi-v2.md).
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }
 # The root's words (`Request::Synced`: the volumes before a power-off).
-platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
-# The HLFS core (fs/hlfs, INTEGRATION.md §1.1): the disk backing's
+platabi = { package = "mimoza-platabi", path = "../../../include/abi/platabi" }
+# The HLFS core (lib/hlfs, INTEGRATION.md §1.1): the disk backing's
 # engine — the HlfsBackend mounts a Volume over a BlockDevice. no_std
 # on the metal (the host tests run it plain).
-hlfs = { path = "../../fs/hlfs", default-features = false }
+hlfs = { path = "../../../lib/hlfs", default-features = false }
 # The content idents: SHA-256 over file bytes / dir Merkle roots (the
 # same digest the dev spawn pipeline already trusts).
 sha2 = { version = "0.10", default-features = false }
 # The userspace funnel: the typed wrappers and the ABI constants — the
 # entry loop's and the real adapter's only kernel dependency.
-nomad = { package = "libnomad", path = "../../libnomad" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
 # The timer dialogue (plan #6, 2026-11-15): TIME_NOW over the loader's
 # `tsrv` connect grant — the mutation plane's real clock.
-timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+timerabi = { package = "mimoza-timerabi", path = "../../../include/abi/timerabi" }
 # The v5 boot variables: the config channel's frozen reader (the
 # module-window VarTable the loader bakes — the seeding's names).
-boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg", optional = true }
+boot_protocol = { package = "boot-protocol", path = "../../../include/abi/bootcfg", optional = true }
 # The GIO protocol: the disk connect's brand word and the block-IO
-# dialogue's stable contract (abi/gio).
-gio = { package = "mimoza-gio", path = "../../abi/gio", optional = true }
-# The disk adapter (fs/gio-device, INTEGRATION.md §1.2): the
+# dialogue's stable contract (include/abi/gio).
+gio = { package = "mimoza-gio", path = "../../../include/abi/gio", optional = true }
+# The disk adapter (lib/gio-device, INTEGRATION.md §1.2): the
 # composition mounts the HLFS volume through the loader's `gio`
 # connect grant — the real client rides the `boot` feature above.
-gio-device = { path = "../../fs/gio-device", optional = true }
+gio-device = { path = "../../../lib/gio-device", optional = true }
 # Partition tables (MBR, GPT) and the FAT/exFAT engines, mounted in
 # process through `HadrisBackend`. Pinned: 3.0 is a release candidate.
 hadris-part = { version = "=3.0.0-rc.4", default-features = false, features = ["alloc", "sync"] }

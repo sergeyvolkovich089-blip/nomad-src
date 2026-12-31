@@ -7,19 +7,24 @@ import shutil
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
-PROFILES = ROOT / "profiles"
-KERNEL = ROOT / "kernel"
-BOOTLOADER = KERNEL / "bootloader"
-USER = ROOT / "user-servers"
+PROFILES = ROOT / "release"
+KERNEL = ROOT / "sys"
+BOOTLOADER = ROOT / "stand"
+LIB = ROOT / "lib"
 PORTS = ROOT / "ports"
+# Repositories of their own, put into the tree as submodules. The system
+# itself is built without them.
+# An example of the SDK that is also a command of the desktop's shell.
+DESCRIBE = ROOT / "giraffa/examples/describe/main.cxx"
+WITHOUT = "git submodule update --init"
 # The crates a program on Nomad needs beside crates.io: share/rust of the SDK.
 SDK_CRATES = {
-    "nomad-pad": USER / "native/libpad/rust", "padabi": USER / "abi/padabi",
-    "ring": USER / "vendor/ring",
+    "nomad-pad": LIB / "libpad/rust", "padabi": ROOT / "include/abi/padabi",
+    "ring": ROOT / "contrib/ring",
     # Libraries at run time: libloading and what it stands on.
-    "libloading": PORTS / "libloading", "nomad-dl": USER / "nomad-dl", "libshared": USER / "libshared",
-    "libnomad": USER / "libnomad", "libuserspace": KERNEL / "userspace/libuserspace",
-    "elfobj": USER / "abi/elfobj", "bootcfg": USER / "abi/bootcfg", "fs": USER / "abi/fs",
+    "libloading": ROOT / "contrib/libloading", "nomad-dl": LIB / "nomad-dl", "libshared": LIB / "libshared",
+    "libnomad": LIB / "libnomad", "libuserspace": KERNEL / "userspace/libuserspace",
+    "elfobj": ROOT / "include/abi/elfobj", "bootcfg": ROOT / "include/abi/bootcfg", "fs": ROOT / "include/abi/fs",
 }
 OUT = ROOT / "out"
 # Shared by all profiles: compiler output does not depend on the profile.
@@ -42,7 +47,7 @@ def cache_dir():
 # What a build step may see of the caller's environment. Everything else
 # (RUSTFLAGS, CFLAGS, CPATH, CARGO_PROFILE_*...) would change the output
 # behind the graph's back.
-PASSED = ("PATH", "HOME", "USER", "TMPDIR", "XDG_CACHE_HOME", "NOMAD_CACHE", "CARGO_HOME", "RUSTUP_HOME", "CARGO_NET_OFFLINE",
+PASSED = ("PATH", "HOME", "ROOT", "TMPDIR", "XDG_CACHE_HOME", "NOMAD_CACHE", "CARGO_HOME", "RUSTUP_HOME", "CARGO_NET_OFFLINE",
           "TERM", "http_proxy", "https_proxy", "no_proxy", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
           "SSL_CERT_FILE", "SSL_CERT_DIR")
 

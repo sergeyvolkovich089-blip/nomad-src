@@ -1,4 +1,4 @@
-// say.c in C++ (libc/tests/say.c).
+// say.c in C++ (lib/libc/tests/say.c).
 #include <iostream>
 
 int main() {

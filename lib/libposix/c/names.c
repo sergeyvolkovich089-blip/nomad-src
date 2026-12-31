@@ -1,5 +1,5 @@
 /* libposix's POSIX names for C programs: bare-named wrappers over the
- * posix_* exports (libposix/src/real.rs). Each moves libposix's errno
+ * posix_* exports (lib/libposix/src/real.rs). Each moves libposix's errno
  * into the C errno on failure. What nomad does not have answers ENOSYS
  * (exec, popen) rather than pretending. */
 #include <ctype.h>

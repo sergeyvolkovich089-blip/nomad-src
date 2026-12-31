@@ -2,7 +2,7 @@
 name = "nidl"
 version.workspace = true
 edition.workspace = true
-description = "nidl: the server-protocol schema compiler. Reads proto/*.nidl, writes the Rust ABI modules and the C headers, and checks the checked-in copies for drift."
+description = "nidl: the server-protocol schema compiler. Reads include/proto/*.nidl, writes the Rust ABI modules and the C headers, and checks the checked-in copies for drift."
 
 [lib]
 path = "src/lib.rs"
@@ -13,5 +13,5 @@ path = "src/main.rs"
 
 [dev-dependencies]
 # The cross-language test compares the C codec against these.
-timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+timerabi = { package = "mimoza-timerabi", path = "../../include/abi/timerabi" }
+fs = { package = "mimoza-fs", path = "../../include/abi/fs" }

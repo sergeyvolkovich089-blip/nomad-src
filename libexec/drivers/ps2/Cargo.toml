@@ -13,6 +13,6 @@ path = "src/main.rs"
 required-features = ["boot"]
 
 [dependencies]
-inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi" }
-nomad = { package = "libnomad", path = "../../libnomad", optional = true }
-libdrv = { package = "mimoza-drv", path = "../../libdrv", optional = true }
+inputabi = { package = "mimoza-inputabi", path = "../../../include/abi/inputabi" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad", optional = true }
+libdrv = { package = "mimoza-drv", path = "../../../lib/libdrv", optional = true }

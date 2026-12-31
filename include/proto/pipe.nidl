@@ -25,7 +25,7 @@
 /// glance).
 protocol pipe version 1;
 prefix PIPE;
-out rust "abi/pipeabi/src/proto.rs";
+out rust "include/abi/pipeabi/src/proto.rs";
 out c "include/nomad/proto/pipe.h";
 
 /// The tranche role of a capability a launch hands on as a descriptor

@@ -1,6 +1,6 @@
 #ifndef _NOMAD_POSIX_ERRNO_H
 #define _NOMAD_POSIX_ERRNO_H
-/* The libc's codes, then the socket ones (libposix/src/errno.rs's
+/* The libc's codes, then the socket ones (lib/libposix/src/errno.rs's
  * numbers). */
 #include_next <errno.h>
 #define EWOULDBLOCK EAGAIN

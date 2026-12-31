@@ -24,13 +24,13 @@ UEFI-типы `MemoryMappedIO` и `MemoryMappedIOPortSpace` теперь поп�
 
 ## Оставшиеся границы
 
-- Назначенные прошивкой BAR используются как есть. `srv-dev` размещает только BAR карты, вставленной на ходу, — в окне моста над ней (`servers/dev/src/hotplug.rs`); шины он обходит раз в `dev.rewalk.ms` (2 с). Перераспределение адресов ещё не реализовано. Маршрутизацию INTx через ACPI `_PRT` не делаем: устройства PCIe работают через MSI/MSI-X.
+- Назначенные прошивкой BAR используются как есть. `srv-dev` размещает только BAR карты, вставленной на ходу, — в окне моста над ней (`libexec/servers/dev/src/hotplug.rs`); шины он обходит раз в `dev.rewalk.ms` (2 с). Перераспределение адресов ещё не реализовано. Маршрутизацию INTx через ACPI `_PRT` не делаем: устройства PCIe работают через MSI/MSI-X.
 - `srv-init` всё ещё запускает драйверы по фиксированному набору ролей. Настраиваемые правила из манифестов и полный жизненный цикл внутри отдельного процесса `srv-dev` — следующий шаг.
 - HPET и другие платформенные адреса остаются платформенными ресурсами ACPI/загрузки. uACPI, применение RMRR в ядре и проверка SCI/RTC через IOAPIC с interrupt remapping в этот перенос не входят.
 
 ## Проверка
 
-- `ZIG_GLOBAL_CACHE_DIR=/tmp/nomad-pci-zig-global zig build test` в `kernel/bootloader`.
+- `ZIG_GLOBAL_CACHE_DIR=/tmp/nomad-pci-zig-global zig build test` в `stand`.
 - `cargo test -p system_impl -p system_types --lib --offline` в `kernel`.
 - `cargo test -p srv-dev -p mimoza-pci --lib --offline` в `user-servers`; отдельный тест измерения endpoint BAR/IRQ и восстановления регистров.
 - `cargo run -p build-bundle --offline -- both --release` в `user-servers`.

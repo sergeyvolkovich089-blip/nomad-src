@@ -28,41 +28,41 @@ required-features = ["boot"]
 # The loop/worker shared tables (short locks).
 spin = { version = "0.12.3", features = ["ticket_mutex"] }
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
 # The protocol both sides speak (plus the driver birthright contract).
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
 # The ports no firmware-described device may claim (platabi::window).
-platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
+platabi = { package = "mimoza-platabi", path = "../../../include/abi/platabi" }
 # The v5 boot variables: the config channel's frozen reader (the
 # module-window VarTable the loader bakes).
-boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+boot_protocol = { package = "boot-protocol", path = "../../../include/abi/bootcfg" }
 # The fixed-capacity books (the manifest paths' list — no allocator).
 heapless = "0.8"
 # The file protocol the manifest reads speak (docs/servers.md §4).
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }
 # The timer protocol: the failure budget's decay clock (TIME_NOW over
 # the "tsrv" connect — the same brand the stack servers use).
-timerabi = { package = "mimoza-timerabi", path = "../../abi/timerabi" }
+timerabi = { package = "mimoza-timerabi", path = "../../../include/abi/timerabi" }
 # The image pin: the manifest's optional sha256 attribute, verified by
 # the spawn pipeline (one ride frame streams any size).
 sha2 = { version = "0.10", default-features = false }
 # The driver signature: Ed25519 over SHA-256(image) ‖ SHA-256(manifest),
 # the app sidecars' own gate.
-permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }
+permgate = { package = "mimoza-permgate", path = "../../../include/abi/permgate" }
 # The load protocol the spawn pipeline drives (docs/link-server.md §5).
-linkabi = { package = "mimoza-linkabi", path = "../../abi/linkabi" }
+linkabi = { package = "mimoza-linkabi", path = "../../../include/abi/linkabi" }
 # The ELF parser the real load drives (the loader discipline's
 # segment half — the old srv-link server died, its library role is
 # Dev's own load stage now, on nomad syscalls).
-elfobj = { package = "mimoza-elfobj", path = "../../abi/elfobj" }
+elfobj = { package = "mimoza-elfobj", path = "../../../include/abi/elfobj" }
 # The PCI library: the ECAM walk (and the driver-side window math the
 # config grant's coordinates come from).
-pci = { package = "mimoza-pci", path = "../../abi/pcicfg", default-features = false }
+pci = { package = "mimoza-pci", path = "../../../include/abi/pcicfg", default-features = false }
 # The userspace funnel: the typed wrappers and the ABI constants — the
 # real adapters' only dependency.
-nomad = { package = "libnomad", path = "../../libnomad" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
 
-libshared = { path = "../../libshared" }
+libshared = { path = "../../../lib/libshared" }
 
 [dev-dependencies]
 ed25519-compact = { version = "2", default-features = false }

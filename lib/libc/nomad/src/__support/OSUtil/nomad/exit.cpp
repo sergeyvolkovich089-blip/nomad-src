@@ -5,7 +5,7 @@
 
 #include <nomad.h>
 
-// The runtime of a program with threads (nomad-rt/src/c.rs).
+// The runtime of a program with threads (lib/nomad-rt/src/c.rs).
 extern "C" [[gnu::weak, noreturn]] void __nomad_exit_process(int status);
 
 namespace LIBC_NAMESPACE_DECL {

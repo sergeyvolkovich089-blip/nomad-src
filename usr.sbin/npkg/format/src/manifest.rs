@@ -1,6 +1,6 @@
 //! Exact Nomad OS capability manifest parser, builder, and sidecar codec.
 //!
-//! Matches `user-servers/servers/exec/src/manifest.rs` and `abi/permabi/src/lib.rs`:
+//! Matches `libexec/servers/exec/src/manifest.rs` and `include/abi/permabi/src/lib.rs`:
 //! - Optional prolog: `<?xml version="1.0"?>`
 //! - Root: `<app name="[a-z0-9._-]{1,31}" [fs-root="posix"]>`
 //! - Children (any order):
@@ -21,7 +21,7 @@ pub const HANDLES_MAX: u32 = 65_536;
 pub const PLUGIN_DIRS_MAX: usize = 8;
 pub const PLUGIN_DIR_MAX: usize = 63;
 
-/// Exact service dictionary bits matching `abi/permabi/src/lib.rs`.
+/// Exact service dictionary bits matching `include/abi/permabi/src/lib.rs`.
 pub const SERVICE_FS: &str = "fs";
 pub const SERVICE_NET: &str = "net";
 pub const SERVICE_TIMER: &str = "timer";

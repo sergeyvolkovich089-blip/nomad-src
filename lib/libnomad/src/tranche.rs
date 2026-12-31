@@ -119,7 +119,7 @@ pub const ROLE_DOOR_MINT: u64 = ROLE_FS_SESSION_MINT;
 pub const ROLE_DISPLAY: u64 = 17;
 /// The send-only reference to the process's terminal session.
 pub const ROLE_TERMINAL: u64 = 18;
-/// The send-only reference to the process's pad session (proto/pad.nidl).
+/// The send-only reference to the process's pad session (include/proto/pad.nidl).
 pub const ROLE_PAD: u64 = 19;
 /// Manifest-declared library SHA-256 pins for the dynamic linker (pure data page: handle = 0, badge = byte len, aux = VA).
 pub const ROLE_LIB_PINS: u64 = 20;

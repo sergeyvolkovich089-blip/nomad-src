@@ -1,5 +1,5 @@
 /* The firmware-window lane to srv-init, mirrored from
- * abi/platabi/src/window.rs (which describes it). */
+ * include/abi/platabi/src/window.rs (which describes it). */
 #ifndef NOMAD_ACPI_WINDOW_H
 #define NOMAD_ACPI_WINDOW_H
 

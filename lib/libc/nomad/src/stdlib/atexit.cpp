@@ -8,4 +8,4 @@ __cxa_atexit(AtExitCallback *, void *, void *);
 extern "C" [[gnu::visibility("default")]] void __cxa_finalize(void *);
 }
 
-#include "../../../../vendor/llvm-libc/src/stdlib/atexit.cpp"
+#include "../../../../../contrib/llvm-libc/src/stdlib/atexit.cpp"

@@ -15,7 +15,7 @@ Rust-обёртки (libuserspace/src/abi.rs) и C-заголовка
 зеркалятся как остальные (транспорт стал первым классом libuserspace:
 модули ipc/urpc + C-заголовок; раньше полоса была доменом крейта nipc).
 
-Запуск: python3 scripts/check_c_mirror.py (из корня kernel_work).
+Запуск: python3 scripts/check_c_mirror.py (из каталога sys).
 Выход 0 — зеркала синхронны; иначе список расхождений.
 """
 

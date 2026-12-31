@@ -25,7 +25,7 @@
 /// Versions only add opcodes and statuses.
 protocol input version 1;
 prefix INPUT;
-out rust "abi/inputabi/src/proto.rs";
+out rust "include/abi/inputabi/src/proto.rs";
 out c "include/nomad/proto/input.h";
 
 /// The brand SRV.Sys.Init mints the server's service endpoint with

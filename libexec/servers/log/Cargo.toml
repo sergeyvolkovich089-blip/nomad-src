@@ -13,5 +13,5 @@ path = "src/main.rs"
 required-features = ["boot"]
 
 [dependencies]
-nomad = { package = "libnomad", path = "../../libnomad" }
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }

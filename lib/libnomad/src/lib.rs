@@ -63,7 +63,7 @@
 // ------ The kernel's own userspace library (no vendored copy) ------
 
 /// The syscall/ABI plane IS `libuserspace` — the kernel tree's crate
-/// (`kernel/userspace/libuserspace`), re-exported under the paths the
+/// (`sys/userspace/libuserspace`), re-exported under the paths the
 /// servers already speak. It used to be vendored here byte-for-byte and
 /// policed by `tools/mirror-check.sh`; the copy drifted (`cap.rs`,
 /// `urpc.rs`) with nothing but a shell gate to catch it, so the mirror is

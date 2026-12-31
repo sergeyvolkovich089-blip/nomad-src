@@ -32,7 +32,7 @@
 /// JOB_STATUS is the truth about a job; a word of WATCH may be lost.
 protocol pkg version 3;
 prefix PKG;
-out rust "abi/pkgabi/src/proto.rs";
+out rust "include/abi/pkgabi/src/proto.rs";
 out c "include/nomad/proto/pkg.h";
 
 const SERVICE_BRAND: u64 = tag("pkgs");
@@ -250,7 +250,7 @@ op SOURCES = 15 {
 }
 
 /// The index of the repository with this key (hexadecimal), as it is written
-/// in npkg/format/src/index.rs, without the signature: the server has checked
+/// in usr.sbin/npkg/format/src/index.rs, without the signature: the server has checked
 /// it.
 op INDEX = 16 {
     request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }

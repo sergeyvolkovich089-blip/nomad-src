@@ -284,9 +284,9 @@ fn spawn_program(image: &str, sidecar: Option<&str>, args: &[&[u8]], env: &[&[u8
 /// What a program gets from the console of the one that starts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Console {
-    /// Its own part of the shell's window (proto/pad.nidl).
+    /// Its own part of the shell's window (include/proto/pad.nidl).
     Pad,
-    /// The whole screen as a terminal (proto/term.nidl).
+    /// The whole screen as a terminal (include/proto/term.nidl).
     Terminal,
 }
 

@@ -1,5 +1,5 @@
 //! `pkg-smoke [directory]`: `srv-pkg` under a client that does more than one
-//! thing at a time, on the packages of `npkg/acceptance/make.py`. In one of
+//! thing at a time, on the packages of `usr.sbin/npkg/acceptance/make.py`. In one of
 //! them it lies itself: `npkg run sleeper wait` goes on until Ctrl+C.
 
 #![feature(nomad_ext, rustc_private)]

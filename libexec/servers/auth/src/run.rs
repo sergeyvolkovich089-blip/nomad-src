@@ -132,7 +132,7 @@ fn interpret<G: Gate, M: MintSeam>(
     }
 }
 
-/// The first opcode of the user plane (proto/users.nidl).
+/// The first opcode of the user plane (include/proto/users.nidl).
 pub const USERS_OP_FIRST: u64 = authabi::users::USERS_OP_USER_LIST;
 
 /// The user plane behind the same door: one request's words in, the
@@ -296,7 +296,7 @@ struct AuthHandler<'a, G: Gate, M: MintSeam, F: FrameReadSeam> {
     core: &'a mut AuthCore<G>,
     mint: &'a mut M,
     frames: &'a mut F,
-    /// The user plane (proto/users.nidl, opcodes 32 and up).
+    /// The user plane (include/proto/users.nidl, opcodes 32 and up).
     users: &'a mut dyn UserPlaneSeam,
     /// Per-user FS sessions (`FS_OP_USER_SESSION` / `FS_OP_END_SESSION`).
     fs_sessions: &'a mut dyn FsSessionSeam,

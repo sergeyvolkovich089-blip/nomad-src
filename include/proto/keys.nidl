@@ -24,7 +24,7 @@
 /// answer E_UNSUPPORTED until then.
 protocol keys version 1;
 prefix KEYS;
-out rust "abi/keysabi/src/proto.rs";
+out rust "include/abi/keysabi/src/proto.rs";
 out c "include/nomad/proto/keys.h";
 
 const SERVICE_BRAND: u64 = tag("keys");

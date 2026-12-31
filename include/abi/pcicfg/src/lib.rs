@@ -2,11 +2,11 @@
 //! replacement for the old kernel's shared `pci` crate. Three consumers
 //! link it and nothing else does:
 //!
-//! * **SRV.Dev** (`servers/dev`) — the enumeration half: the ECAM walk
+//! * **SRV.Dev** (`libexec/servers/dev`) — the enumeration half: the ECAM walk
 //!   over the mapped config grant fills the registry, the BAR pass
 //!   decodes every claimable endpoint's memory spans once, while the
 //!   devices are quiescent.
-//! * **The drivers** (`drivers/serial`, `drivers/net`) — the window
+//! * **The drivers** (`libexec/drivers/serial`, `libexec/drivers/net`) — the window
 //!   half: the spawner mints each driver its function's own 4 KiB
 //!   config slice ([`access::FunctionWindow`], fail-closed to the
 //!   grant's boundary), the driver decodes its BARs through it and

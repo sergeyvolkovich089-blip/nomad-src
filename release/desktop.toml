@@ -3,7 +3,7 @@ inherits = "desktop-common"
 
 # The account of the first start: sergey / s3cret.
 [facts]
-auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+auth = ["tools/stand-facts/auth-console.txt"]
 
 # In memory: the image starts from any medium.
 [root]

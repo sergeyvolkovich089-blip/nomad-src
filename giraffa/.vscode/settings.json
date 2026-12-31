@@ -1,9 +1,0 @@
-{
-    "cmake.sourceDirectory": "${workspaceFolder}",
-    "cmake.buildDirectory": "${workspaceFolder}/../out/giraffa-host",
-    "cmake.configureSettings": { "GIRAFFA_EXTERN_DIR": "${workspaceFolder}/../out/common/ports/giraffa/work/extern" },
-    "cmake.generator": "Ninja",
-    "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
-    "C_Cpp.default.compileCommands": "${workspaceFolder}/../out/giraffa-host/compile_commands.json",
-    "clangd.arguments": ["--compile-commands-dir=${workspaceFolder}/../out/giraffa-host"]
-}

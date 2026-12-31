@@ -10,5 +10,5 @@ trees = { "home/sergey/sdk" = "out/rustc/stage", "home/sergey/hello" = "ports/co
 "home/sergey/rust-cxx-smoke" = "out/rustc/probe/rust-cxx-smoke"
 "home/sergey/rust-cxx-smoke.mf" = "out/rustc/probe/rust-cxx-smoke.mf"
 # One of the system's own programs, to be built by the system itself.
-"home/sergey/rust-std-smoke.rs" = "user-servers/tools/toolchain/rust-std/smoke/main.rs"
+"home/sergey/rust-std-smoke.rs" = "tools/toolchain/rust-std/smoke/main.rs"
 "home/sergey/rust-std-smoke.mf" = "out/common/files/rust-std-smoke.mf"

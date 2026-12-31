@@ -24,7 +24,7 @@ constexpr size_t PAGE = 4096;
 constexpr uint64_t SYS_VA_DEFAULT = 0x7D0000000000;
 constexpr uint64_t SYS_VA_ASLR_LO = 0x7C0000000000;
 
-// Tranche roles (libnomad/src/tranche.rs).
+// Tranche roles (lib/libnomad/src/tranche.rs).
 constexpr uint64_t ROLE_SELF_AS = 1;
 constexpr uint64_t ROLE_POOL = 2;
 constexpr uint64_t ROLE_SERVICE = 8;

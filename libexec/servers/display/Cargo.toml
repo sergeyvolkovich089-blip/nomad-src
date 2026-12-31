@@ -15,11 +15,11 @@ path = "src/main.rs"
 required-features = ["boot"]
 
 [dependencies]
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
-nomad = { package = "libnomad", path = "../../libnomad" }
-displayabi = { package = "mimoza-displayabi", path = "../../abi/displayabi" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
+displayabi = { package = "mimoza-displayabi", path = "../../../include/abi/displayabi" }
 # The catalog's vocabulary: CLAIM_CLASS(display).
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
 
 [dev-dependencies]
 # The whole path on the host: this server, the driver's card logic and

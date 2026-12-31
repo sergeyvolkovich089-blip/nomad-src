@@ -16,16 +16,16 @@ required-features = ["boot"]
 
 [dependencies]
 # The stream protocol: the request/reply words the dispatcher serves.
-gio = { package = "mimoza-gio", path = "../../abi/gio" }
+gio = { package = "mimoza-gio", path = "../../../include/abi/gio" }
 # The PCI library: the config window over the ECAM grant, the BAR
 # decode that names the register file.
-pci = { package = "mimoza-pci", path = "../../abi/pcicfg" }
+pci = { package = "mimoza-pci", path = "../../../include/abi/pcicfg" }
 # The userspace runtime (the port layer: the server loop, the window
 # manager, the tranche — the real adapters' only kernel dependency).
-nomad = { package = "libnomad", path = "../../libnomad" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
 # The plugin descriptor ABI (the driver-as-shared-object shape,
 # docs/drivers.md §7a — the descriptor `plugin.rs` exports).
-drvplugabi = { path = "../../abi/drvplugabi" }
+drvplugabi = { path = "../../../include/abi/drvplugabi" }
 
 # NOTE (the port's layout): libdrv — the old runtime this driver spoke
 # (Kit discovery, the endpoint park loop, the CharDev metalanguage) —

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check the hand-written C wire headers against their Rust sources.
 
-* include/nomad/ring.h   <-> libnomad/src/wire.rs (the session ring)
-* include/nomad/fsfile.h <-> abi/fs/src/lib.rs     (the FS file plane)
+* include/nomad/ring.h   <-> lib/libnomad/src/wire.rs (the session ring)
+* include/nomad/fsfile.h <-> include/abi/fs/src/lib.rs     (the FS file plane)
 
 libc's system layer speaks these wires in C++; this script fails on any
 number the two sides disagree on.
@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-rust = (ROOT / "libnomad/src/wire.rs").read_text()
+rust = (ROOT / "lib/libnomad/src/wire.rs").read_text()
 c = (ROOT / "include/nomad/ring.h").read_text()
 
 
@@ -66,14 +66,14 @@ rmap = {"_rsv": "reserved"}
 same("RingHeader fields", [rmap.get(n, n) for n in rnames], cnames)
 
 # The FS file plane.
-fsrs = (ROOT / "abi/fs/src/lib.rs").read_text()
+fsrs = (ROOT / "include/abi/fs/src/lib.rs").read_text()
 fsh = (ROOT / "include/nomad/fsfile.h").read_text()
 
 
 def fs_rust(name):
     m = re.search(rf"pub const {name}: \w+ = ([^;]+);", fsrs)
     if not m:
-        sys.exit(f"abi/fs: {name} not found")
+        sys.exit(f"include/abi/fs: {name} not found")
     v = m.group(1).strip()
     b = re.match(r'u32::from_le_bytes\(\*b"(\w+)"\) as u64', v)
     if v == "u64::MAX":

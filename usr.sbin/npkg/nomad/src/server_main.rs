@@ -1,6 +1,6 @@
 //! `srv-pkg`: the composition root.
 //!
-//! Owns `/apps`, speaks `proto/pkg.nidl` on its doorbell, verifies through
+//! Owns `/apps`, speaks `include/proto/pkg.nidl` on its doorbell, verifies through
 //! `srv-keys` and reads archives with the client's own FS session.
 //!
 //! Two threads: the front answers, the worker does the jobs. Each has its own

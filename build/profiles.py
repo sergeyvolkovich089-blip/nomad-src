@@ -1,4 +1,4 @@
-"""profiles/*.toml: what each image holds.
+"""release/*.toml: what each image holds.
 
 A profile may name another in `inherits`. Tables merge, arrays append to
 the parent's, other values replace them.
@@ -39,21 +39,21 @@ def merge(parent, child):
 def check(name, data):
     for key, value in data.items():
         if key not in SCHEMA:
-            raise BuildError(f"profiles/{name}.toml: неизвестный ключ «{key}»")
+            raise BuildError(f"release/{name}.toml: неизвестный ключ «{key}»")
         if not isinstance(value, SCHEMA[key]):
-            raise BuildError(f"profiles/{name}.toml: «{key}» — ожидается {SCHEMA[key].__name__}")
+            raise BuildError(f"release/{name}.toml: «{key}» — ожидается {SCHEMA[key].__name__}")
     for entry in data.get("boot", ()):
         if wrong := entry.keys() - BOOT_KEYS:
-            raise BuildError(f"profiles/{name}.toml: boot: неизвестный ключ «{wrong.pop()}»")
+            raise BuildError(f"release/{name}.toml: boot: неизвестный ключ «{wrong.pop()}»")
         if missing := {"name", "role", "priority", "image"} - entry.keys():
-            raise BuildError(f"profiles/{name}.toml: boot: нет ключа «{missing.pop()}» в {entry}")
+            raise BuildError(f"release/{name}.toml: boot: нет ключа «{missing.pop()}» в {entry}")
     # What srv-exec hands out beyond the usual (srv_init::facts::parse_plan_line).
     if wrong := set(data.get("doors", ())) - {"install"}:
-        raise BuildError(f"profiles/{name}.toml: doors: неизвестная дверь «{wrong.pop()}»")
+        raise BuildError(f"release/{name}.toml: doors: неизвестная дверь «{wrong.pop()}»")
     # `installs` = the profile that goes to a disk: its files are in this image.
     for table, keys in TABLE_KEYS.items():
         if wrong := data.get(table, {}).keys() - keys:
-            raise BuildError(f"profiles/{name}.toml: {table}: неизвестный ключ «{wrong.pop()}»")
+            raise BuildError(f"release/{name}.toml: {table}: неизвестный ключ «{wrong.pop()}»")
 
 
 def load(name, seen=()):
@@ -65,7 +65,7 @@ def load(name, seen=()):
     try:
         data = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as error:
-        raise BuildError(f"profiles/{name}.toml: {error}") from None
+        raise BuildError(f"release/{name}.toml: {error}") from None
     check(name, data)
     if parent := data.get("inherits"):
         inherited = {k: v for k, v in load(parent, (*seen, name)).items() if k not in OWN}

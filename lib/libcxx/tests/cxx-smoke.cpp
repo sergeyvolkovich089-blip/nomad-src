@@ -1,4 +1,4 @@
-// cxx-smoke: the stand's check of C++ (libcxx/README.md): exceptions
+// cxx-smoke: the stand's check of C++ (lib/libcxx/README.md): exceptions
 // across objects, RTTI, streams, threads and timed waits, thread_local
 // and static destructors, files, random numbers, terminate.
 // Exit 64 is success, reached only through every static destructor.

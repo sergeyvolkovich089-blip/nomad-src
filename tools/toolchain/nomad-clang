@@ -18,7 +18,7 @@ def main():
         sys.exit("usage: nomad-clang {compile [--pic]|link [--dynamic|--libc-shared|--shared]|shared [--soname NAME]} INPUT... -o OUTPUT")
 
     here = Path(__file__).resolve().parent
-    default_sdk = here.parent if here.name == "bin" else here.parents[2] / "out/common/sdk"
+    default_sdk = here.parent if here.name == "bin" else here.parents[1] / "out/common/sdk"
     sdk = Path(os.environ.get("NOMAD_SDK", default_sdk)).resolve()
     zig = os.environ.get("ZIG", "zig")
     subcmd = sys.argv[1]

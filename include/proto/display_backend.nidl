@@ -36,7 +36,7 @@
 /// every buffer.
 protocol display_backend version 3;
 prefix DISPLAY_BACKEND;
-out rust "abi/displayabi/src/backend_proto.rs";
+out rust "include/abi/displayabi/src/backend_proto.rs";
 out c "include/nomad/proto/display_backend.h";
 
 /// The outputs one configuration names at most.

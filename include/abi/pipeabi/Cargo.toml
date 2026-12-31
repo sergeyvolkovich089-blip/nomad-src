@@ -2,7 +2,7 @@
 name = "mimoza-pipeabi"
 version = "0.1.0"
 edition.workspace = true
-description = "PIPE_ABI — the cross-process pipe page (proto/pipe.nidl) and its byte ring, shared by libposix and srv-exec."
+description = "PIPE_ABI — the cross-process pipe page (include/proto/pipe.nidl) and its byte ring, shared by libposix and srv-exec."
 
 [lib]
 name = "pipeabi"

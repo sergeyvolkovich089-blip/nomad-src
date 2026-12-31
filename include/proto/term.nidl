@@ -39,7 +39,7 @@
 /// never parses the client area.
 protocol term version 2;
 prefix TERM;
-out rust "abi/termabi/src/proto.rs";
+out rust "include/abi/termabi/src/proto.rs";
 out c "include/nomad/proto/term.h";
 
 /// The boot tranche entry for a terminal session.

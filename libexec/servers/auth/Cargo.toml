@@ -38,12 +38,12 @@ required-features = ["boot"]
 
 [dependencies]
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
 # The remote-auth crypto (AUTH-REMOTE-DESIGN §3): HMAC-SHA-384/256,
 # PBKDF2 (string2key), HKDF (the AUTHR session word), AES-256 (the
 # RFC 8009 enctype-20 encryption). RustCrypto, no_std. The none-target
 # build compiles the soft backend (the `aes_force_soft` cfg — see the
-# workspace `.cargo/config.toml`): the AES-NI autodetect wing trips the
+# workspace `build/cargo-user.toml`): the AES-NI autodetect wing trips the
 # rustc-LLVM splitter bug the root Cargo.toml's sha2 note pins, and a
 # kernel-side binary carries no CPU-feature dependency anyway.
 hmac = { version = "0.12", default-features = false }
@@ -60,34 +60,34 @@ sha2 = { version = "0.10", default-features = false }
 pbkdf2 = { version = "0.12", default-features = false }
 hkdf = { version = "0.12", default-features = false }
 aes = { version = "0.8", default-features = false }
-nomad = { package = "libnomad", path = "../../libnomad" }
-authabi = { package = "mimoza-authabi", path = "../../abi/authabi" }
-authcore = { path = "../authcore" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
+authabi = { package = "mimoza-authabi", path = "../../../include/abi/authabi" }
+authcore = { path = "../../../lib/authcore" }
 # The user store's road (users.db through srv-fs).
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }
 # The AUTHR wire (the remote-credential protocol).
-authrabi = { package = "mimoza-authrabi", path = "../../abi/authrabi" }
+authrabi = { package = "mimoza-authrabi", path = "../../../include/abi/authrabi" }
 # The datagram-socket protocol (the client half of the socket plane —
 # netpool.rs).
-netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi" }
+netsockabi = { package = "mimoza-netsockabi", path = "../../../include/abi/netsockabi" }
 # The Kerberos wire (RFC 4120's subset — the KDC round's codec).
-krbabi = { package = "mimoza-krbabi", path = "../../abi/krbabi" }
+krbabi = { package = "mimoza-krbabi", path = "../../../include/abi/krbabi" }
 # The frozen facts reader (the `auth.*` window). The crate is `no_std`
 # since iteration 2 — the reader rides the common dependencies now (the
 # target reads the `ROLE_CONFIG` window since the remote round).
-boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg" }
+boot_protocol = { package = "boot-protocol", path = "../../../include/abi/bootcfg" }
 # The GIO-stream ABI (the smoke client's serial marker write — the
 # drv-serial lane's own words).
-gio = { package = "mimoza-gio", path = "../../abi/gio", optional = true }
+gio = { package = "mimoza-gio", path = "../../../include/abi/gio", optional = true }
 # The smoke binary's platform roles (rtc timestamp, power-off epilogue).
-platabi = { package = "mimoza-platabi", path = "../../abi/platabi", optional = true }
+platabi = { package = "mimoza-platabi", path = "../../../include/abi/platabi", optional = true }
 # The smoke binary's claim road to the serial port: CLAIM_CLASS(stream)
 # at SRV.Dev's door (the device manager spawns the driver on demand).
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi", optional = true }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi", optional = true }
 # The device object API: the catalog (the `console` by name), the
 # stream, the clock and power objects.
-libdevice = { path = "../../libdevice", optional = true }
+libdevice = { path = "../../../lib/libdevice", optional = true }
 # The badge that tells a program from a system server.
-permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+permabi = { package = "mimoza-permabi", path = "../../../include/abi/permabi" }
 
 

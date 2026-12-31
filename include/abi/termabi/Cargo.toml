@@ -2,7 +2,7 @@
 name = "mimoza-termabi"
 version = "0.1.0"
 edition.workspace = true
-description = "TERM_ABI — the terminal plane (proto/term.nidl): a program's cell grid and key events between a client (libposix's tty) and a provider (the console, a window, a bridge). No VT on the wire."
+description = "TERM_ABI — the terminal plane (include/proto/term.nidl): a program's cell grid and key events between a client (libposix's tty) and a provider (the console, a window, a bridge). No VT on the wire."
 
 [lib]
 name = "termabi"

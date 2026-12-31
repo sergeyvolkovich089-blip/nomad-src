@@ -15,7 +15,7 @@ import tomllib
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "build"))
 
-from common import BUILD, COMMON, KERNEL, OUT, ROOT, SETTINGS, USER, BuildError, clean_env, write_if_changed
+from common import BUILD, COMMON, KERNEL, OUT, ROOT, SETTINGS, BuildError, clean_env, write_if_changed
 import fetch
 import ports
 import profiles
@@ -91,16 +91,16 @@ def fetch_all():
         sources += ports.load(name)["source"]
     for source in sources:
         print(fetch.archive(source))
-    manifests = [KERNEL / "Cargo.toml", USER / "Cargo.toml"]
+    manifests = [KERNEL / "Cargo.toml", ROOT / "Cargo.toml"]
     # Programs that are a workspace, and so have a lock file, of their own.
     for program in tomllib.loads((BUILD / "components.toml").read_text())["program"].values():
         words = program.get("rust-std", ())
         if "--manifest-path" in words:
-            manifests.append(USER / words[words.index("--manifest-path") + 1])
+            manifests.append(ROOT / words[words.index("--manifest-path") + 1])
     for manifest in dict.fromkeys(manifests):
         subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", manifest], cwd=manifest.parent, env=clean_env(),
                        check=True)
-    subprocess.run([sys.executable, "-B", "tools/toolchain/rust-std/prepare.py", "--fetch"], cwd=USER,
+    subprocess.run([sys.executable, "-B", "tools/toolchain/rust-std/prepare.py", "--fetch"], cwd=ROOT,
                    env=clean_env(CARGO_TARGET_DIR=COMMON / "cargo/user"), check=True)
 
 
@@ -110,9 +110,9 @@ def run_tests(args):
     env = clean_env(CARGO_TARGET_DIR=COMMON / "cargo/user", NOMAD_SDK=COMMON / "sdk")
     for command in (["cargo", "test", "--locked", "--workspace"],
                     ["cargo", "test", "--locked", "-p", "srv-init", "--", "--ignored"],
-                    ["sh", "native/host-test.sh"]):
+                    ["sh", "tests/native/host-test.sh"]):
         print("+", " ".join(command), flush=True)
-        subprocess.run(command, cwd=USER, env=env, check=True)
+        subprocess.run(command, cwd=ROOT, env=env, check=True)
 
 
 def main():
@@ -125,7 +125,7 @@ def main():
 
     def image_task(name, default, text):
         task = tasks.add_parser(name, help=text, parents=[common])
-        task.add_argument("--profile", "--guest", default=default, help=f"профиль из profiles/ (по умолчанию {default})")
+        task.add_argument("--profile", "--guest", default=default, help=f"профиль из release/ (по умолчанию {default})")
         task.add_argument("--net-profile", type=Path, help="профиль IPv4, созданный netcfg")
 
     image_task("image", "synthetic", "загрузочный GPT/ESP-образ")
@@ -138,7 +138,7 @@ def main():
     programs.add_argument("program", nargs="*", help="имя из build/components.toml")
     for name, text in (("kernel", "ELF ядра с отладочными символами"), ("bootloader", "BOOTX64.efi"),
                        ("sdk", "SDK целиком: C, C++, Rust, POSIX, Zig, окна рабочего стола"),
-                       ("test", "тесты user-servers на машине сборки"),
+                       ("test", "тесты пользовательской части на машине сборки"),
                        ("profiles", "показать профили"), ("fetch", "заранее скачать всё для сборки без сети"),
                        ("clean", "удалить out/")):
         tasks.add_parser(name, help=text, parents=[common])

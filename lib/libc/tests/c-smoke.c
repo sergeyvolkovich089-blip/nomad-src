@@ -89,7 +89,7 @@ static void sleep_a_window(void) {
 }
 
 /* A syscall that readies a more important task gives it the CPU before
- * it returns. By the scheduler's rules (kernel/NOTES.md) the caller may
+ * it returns. By the scheduler's rules (sys/NOTES.md) the caller may
  * still go on first: an idle CPU takes the preempted caller at once, and
  * the important classes get 8 ms of every 10 while others wait. With a
  * task this short both are rare, so a late start is tried again in

@@ -24,7 +24,7 @@ static const struct {
 #define PACK 2u
 #define LOADER 3u
 /* What asks the loader to enter this system in the firmware's list
- * (kernel/bootloader, modules/firmware/boot_entry.zig). */
+ * (stand, modules/firmware/boot_entry.zig). */
 #define REQUEST "/nomad/boot-entry.req"
 
 static uint64_t le(const unsigned char *p, unsigned n) {
@@ -47,7 +47,7 @@ void nm_install_guid_text(char out[37], const uint8_t guid[16]) {
     out[n] = 0;
 }
 
-/* abi/bootcfg's var_id: FNV-1a. */
+/* include/abi/bootcfg's var_id: FNV-1a. */
 static uint64_t var_id(const char *name) {
     uint64_t hash = UINT64_C(0xCBF29CE484222325);
     for (; *name; name++)
@@ -56,7 +56,7 @@ static uint64_t var_id(const char *name) {
 }
 
 int nm_install_find_guid(int (*read)(void *ctx, uint64_t at, void *out, size_t len), void *ctx, uint64_t *at) {
-    /* The pack (abi/bootpak): its file facts-fs.bin. */
+    /* The pack (include/abi/bootpak): its file facts-fs.bin. */
     unsigned char h[64];
     if (read(ctx, 0, h, sizeof h) != 0 || memcmp(h, "NMDBPAK1", 8) != 0 || le(h + 8, 4) != 1 || le(h + 24, 8) != 64)
         return -1;
@@ -71,7 +71,7 @@ int nm_install_find_guid(int (*read)(void *ctx, uint64_t at, void *out, size_t l
     }
     if (!base || base > total || len > total - base || len < 40)
         return -1;
-    /* The page of facts (abi/bootcfg): the text of fs.root.guid. */
+    /* The page of facts (include/abi/bootcfg): the text of fs.root.guid. */
     if (read(ctx, base, h, 40) != 0 || le(h, 8) != 5)
         return -1;
     uint64_t vars = le(h + 8, 8), entries = le(h + 16, 8), strings = le(h + 24, 8), strings_len = le(h + 32, 8);

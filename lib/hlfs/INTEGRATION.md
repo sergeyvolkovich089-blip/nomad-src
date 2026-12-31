@@ -1,6 +1,6 @@
 # HLFS → srv-fs: план интеграции (M1)
 
-Статус: hlfs 0.5.0 перенесена в воркспейс userspace (`fs/hlfs` — ядро,
+Статус: hlfs 0.5.0 перенесена в воркспейс userspace (`lib/hlfs` — ядро,
 `tools/hlfs-tools` — CLI; спека — `HLFS-spec-0.2.md`, состояние кода —
 M0+M2 + термовый индекс и truncate (2026-12-13): WAL, аллокатор AG,
 write-путь create/write/remove/rename/truncate/commit с COW, fsck L0/L2,
@@ -12,10 +12,10 @@ write-путь create/write/remove/rename/truncate/commit с COW, fsck L0/L2,
 
 ```
 клиент ── FS_ABI v3 ──► srv-fs (VFS/namespace/serve)
-                           │ трейт FsBackend (servers/fs/src/backend.rs)
+                           │ трейт FsBackend (libexec/servers/fs/src/backend.rs)
                            ▼
-                    HlfsBackend (новый модуль servers/fs) ──► hlfs::Volume
-                           │ трейт BlockDevice (fs/hlfs/src/block.rs)
+                    HlfsBackend (новый модуль libexec/servers/fs) ──► hlfs::Volume
+                           │ трейт BlockDevice (lib/hlfs/src/block.rs)
                            ▼
                     GioDevice ── GIO ──► srv-disk ──► драйвер
 ```
@@ -23,8 +23,8 @@ write-путь create/write/remove/rename/truncate/commit с COW, fsck L0/L2,
 ### 1.1 HlfsBackend: FsBackend ← Volume
 
 Домашний стиль srv-fs — бэкенды как модули крейта (ramfs.rs, constfs.rs),
-поэтому адаптер — `servers/fs/src/hlfs_backend.rs`, деп `hlfs =
-{ path = "../../fs/hlfs", default-features = false }` (для
+поэтому адаптер — `libexec/servers/fs/src/hlfs_backend.rs`, деп `hlfs =
+{ path = ".", default-features = false }` (для
 x86_64-unknown-none ядро собирается как no_std).
 
 | FsBackend | hlfs | Примечание |
@@ -105,7 +105,7 @@ ReadonlyVersion→ReadOnly, Unsupported→Unsupported, Unresolved→Unsupported
    `FsError::Io→FS_E_IO`; Access→Unsupported до write-среза (Perm отложен);
    write-plane → ReadOnly. 84/84 тестов srv-fs (+13, вкл. диалоги WALK/STAT/
    READ/READ_WINDOW/READDIR/STATVFS через FakeKernel над Volume<MemDevice>).
-3. ✅ `gio-device` — отдельный крейт `fs/gio-device` (2026-11-11, агент):
+3. ✅ `gio-device` — отдельный крейт `lib/gio-device` (2026-11-11, агент):
    шов `GioChannel` (фрейм+CALL) с fake (мини-сервер по ступеням disk/server.rs:
    validate/покрытие/all-or-nothing/эхо-тега; block_size 512 и 4096, media_ro,
    инъекции E_IO и порчи) и real (feature `mimoza`, ring-3, окно
@@ -122,7 +122,7 @@ ReadonlyVersion→ReadOnly, Unsupported→Unsupported, Unresolved→Unsupported
    srv-fs; demo.hfs — сам диск (16 МиБ, суперблок в LBA0); клиент
    crt-demo (FS_ABI: OPEN "/v/pattern.bin" → READ@0 4096 Б → READ-хвост
    1984 Б → CLOSE) — exit 0, контент против эталона тома. Состав:
-   `gio` connect-грант (бренд GIO_SERVICE_BRAND в abi/gio), монтирование
+   `gio` connect-грант (бренд GIO_SERVICE_BRAND в include/abi/gio), монтирование
    в композиции srv-fs main.rs, bind "/v" (проводной лимит inline-пути
    15 байт+NUL не даёт "/vol" для этого таргета), спавн клиента с
    грантом fses. Попутные починки: паник-хендлер srv-fs переведён с

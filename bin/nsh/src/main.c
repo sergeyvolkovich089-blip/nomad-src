@@ -37,7 +37,7 @@
 #define BLOB_MAX 4096
 #define ENV_WORDS (NSH_ENV_MAX + 8)
 
-/* PM statuses (abi/permabi). */
+/* PM statuses (include/abi/permabi). */
 #define PM_OK 0
 #define PM_E_NO_AUTHORITY 2
 #define PM_E_BAD_HANDLE 3
@@ -286,7 +286,7 @@ done:
     return result;
 }
 
-/* The death word (abi/permabi): exit code, or 128 + the signal (a
+/* The death word (include/abi/permabi): exit code, or 128 + the signal (a
  * kill, a fault, or a libposix default action: PM_EXIT_SIGNALED). */
 static int death_status(uint64_t word) {
     switch (word >> 60) {

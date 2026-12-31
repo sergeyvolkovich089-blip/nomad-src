@@ -1,4 +1,4 @@
-/* nomad/sound.h: playing sound through srv-audio (proto/audio.nidl).
+/* nomad/sound.h: playing sound through srv-audio (include/proto/audio.nidl).
  *
  * 48 kHz, two channels, 16-bit samples; nomad/rate.h converts what has
  * another rate. A program writes frames until there is no more room, and

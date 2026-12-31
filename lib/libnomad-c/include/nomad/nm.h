@@ -2,7 +2,7 @@
  *
  * What libc keeps internal (it is ISO C only), the system programs get
  * here: the boot tranche, the session transport to a server (the
- * client half of libnomad/src/session.rs), frames and mappings, a
+ * client half of lib/libnomad/src/session.rs), frames and mappings, a
  * sleep, and the clients of the services the console speaks (srv-input
  * seat0, srv-auth LOGON).
  *
@@ -157,7 +157,7 @@ int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const
                              const int modes[4], uint64_t reply[4], uint64_t *reply_cap, uint64_t deadline);
 
 /* --- SRV.Exec, the process manager (the "psrv" door) ------------------- *
- * Every app is born with the door; abi/permabi/src/lib.rs has the words.
+ * Every app is born with the door; include/abi/permabi/src/lib.rs has the words.
  * No libposix needed: system tools speak the protocol directly. */
 
 #define NM_PM_BRAND NM_TAG('p', 's', 'r', 'v')
@@ -199,7 +199,7 @@ int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t ar
 #define NM_PM_E_ARGS 11
 #define NM_PM_WAIT_NOHANG UINT64_C(1)
 #define NM_PM_WAIT_PARK UINT64_C(2)
-/* v10 (abi/permabi): job control. LAUNCH_ATTR sets a word of the next
+/* v10 (include/abi/permabi): job control. LAUNCH_ATTR sets a word of the next
  * launch (PGROUP 0: the child leads a group of its own); SIGNAL with
  * SIGNAL_GROUP names a group; WAIT with WAIT_STOPPED also answers a
  * child stopped since it was last reported (word STATE_STOPPED|sig). */
@@ -209,7 +209,7 @@ int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t ar
 #define NM_PM_WAIT_STOPPED UINT64_C(16)
 #define NM_PM_STATE_STOPPED (UINT64_C(1) << 59)
 #define NM_PM_STATE_CONTINUED (UINT64_C(1) << 58)
-/* v11 (abi/permabi, proto/pipe.nidl): pipes srv-exec owns. CREATE
+/* v11 (include/abi/permabi, include/proto/pipe.nidl): pipes srv-exec owns. CREATE
  * answers (id, the frame's cap); PASS names an end the next launch hands
  * on (its fd row: plane NM_PM_PLANE_PIPE, handle id << 2 | end); CLOSE
  * gives ends up. */
@@ -269,7 +269,7 @@ size_t nm_seat_poll(struct nm_seat *seat, struct nm_input_event *out, size_t max
 
 /* --- srv-auth ------------------------------------------------------------ */
 
-/* The words of abi/authabi a C program uses. */
+/* The words of include/abi/authabi a C program uses. */
 #define NM_AUTH_OP_LOGOFF 3
 #define NM_AUTH_OP_WHOAMI 4
 #define NM_AUTH_OP_USER_RIGHTS 6
@@ -291,7 +291,7 @@ int64_t nm_auth_logon(struct nm_session *auth, const char *name, const char *pas
 int64_t nm_auth_logon_fs(struct nm_session *auth, const char *name, const char *pass, size_t pass_len,
                          uint64_t scratch_va, uint64_t *session, uint64_t *fs_cap);
 
-/* --- SRV.Auth's user plane (proto/users.nidl) -------------------------- *
+/* --- SRV.Auth's user plane (include/proto/users.nidl) -------------------------- *
  * Apps whose manifest grants service "auth" are born with SRV.Auth's
  * door under their own brand ("au" << 48 | pid). */
 
@@ -305,7 +305,7 @@ int nm_users_open(struct nm_session *s, uint64_t ring_va);
 int64_t nm_users_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
                       uint64_t scratch_va, uint64_t out[2]);
 
-/* --- The file server's media words (proto/fs.nidl) --------------------- *
+/* --- The file server's media words (include/proto/fs.nidl) --------------------- *
  * Apps whose manifest grants service "media" are born with the file
  * server's door under their own badge ("fm" << 48 | pid). It carries the
  * volume listing, FSCK and FORMAT only (the last two on an unmounted
@@ -320,7 +320,7 @@ int nm_media_open(struct nm_session *s, uint64_t ring_va);
 int64_t nm_media_call(struct nm_session *s, uint64_t op, uint64_t a, uint64_t b, void *frame, size_t len,
                       uint64_t scratch_va, uint64_t out[2]);
 
-/* --- SRV.Dev's catalog, read-only (abi/devabi/src/lib.rs) -------------- *
+/* --- SRV.Dev's catalog, read-only (include/abi/devabi/src/lib.rs) -------------- *
  * Apps whose manifest grants service "devices" are born with SRV.Dev's
  * door under their own viewer badge ("dv" << 48 | pid). It answers ENUM,
  * DESCRIBE, EVENTS and TREE; every acting word (claim, release, load)

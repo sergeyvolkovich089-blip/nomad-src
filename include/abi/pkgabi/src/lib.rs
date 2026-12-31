@@ -1,6 +1,6 @@
 //! PKG_ABI — the protocol of `srv-pkg`, the package server.
 //!
-//! The words are generated from `proto/pkg.nidl`. By hand: badges, the query
+//! The words are generated from `include/proto/pkg.nidl`. By hand: badges, the query
 //! frame (a length and that many bytes, both ways) and the word of an event.
 
 #![no_std]

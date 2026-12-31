@@ -47,7 +47,7 @@ fn stream(bytes: &[u8]) -> Result<Stdio, Error> {
 /// words: its three standard descriptors are the console, read-write.
 const TERMINAL_MAP: &[u8] = b"map\x000:0:2:0:1:0\x001:0:2:0:1:0\x002:0:2:0:1:0\x00\x00";
 
-/// The first row of an fd map (libposix/src/task.rs).
+/// The first row of an fd map (lib/libposix/src/task.rs).
 const MAP: &[u8] = b"map";
 /// The planes of an fd map's row that a native stream can be.
 const PLANE_FS: u64 = 0;
@@ -297,7 +297,7 @@ mod tests {
     fn a_program_in_a_terminal() {
         let mut buf = [0u8; 128];
         let n = encode_for_terminal(&[b"jove", b"a"], &[b"PWD=/home"], &mut buf).unwrap();
-        // The words of the shell (native/nsh/src/main.c, birth_blob).
+        // The words of the shell (bin/nsh/src/main.c, birth_blob).
         assert_eq!(&buf[..n], b"jove\0a\0\0PWD=/home\0\0map\x000:0:2:0:1:0\x001:0:2:0:1:0\x002:0:2:0:1:0\0\0");
         assert_eq!(Birth::parse(&buf[..n]).unwrap().cwd(), "/home");
         assert_eq!(encode_for_terminal(&[b"jove"], &[], &mut buf[..20]), Err(Error::Bounds));

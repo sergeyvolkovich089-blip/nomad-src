@@ -12,17 +12,17 @@ boot = []
 
 [dependencies]
 # The driver birthright contract + the discovery vocabulary.
-devabi = { package = "mimoza-devabi", path = "../abi/devabi" }
+devabi = { package = "mimoza-devabi", path = "../../include/abi/devabi" }
 # The request/reply shapes the stream convention rides.
-gio = { package = "mimoza-gio", path = "../abi/gio" }
+gio = { package = "mimoza-gio", path = "../../include/abi/gio" }
 # The userspace funnel (the real adapters' only dependency).
 nomad = { package = "libnomad", path = "../libnomad" }
 # The input class's words (the source plane, `inputsrc`).
-inputabi = { package = "mimoza-inputabi", path = "../abi/inputabi" }
+inputabi = { package = "mimoza-inputabi", path = "../../include/abi/inputabi" }
 # The keeper's watch words (PM v6) — the class-session module.
-permabi = { package = "mimoza-permabi", path = "../abi/permabi" }
+permabi = { package = "mimoza-permabi", path = "../../include/abi/permabi" }
 
 # The plugin descriptor ABI the plugin host validates.
-drvplugabi = { path = "../abi/drvplugabi" }
+drvplugabi = { path = "../../include/abi/drvplugabi" }
 # The dlopen core the plugin host drives (the in-process plane).
 libshared = { path = "../libshared" }

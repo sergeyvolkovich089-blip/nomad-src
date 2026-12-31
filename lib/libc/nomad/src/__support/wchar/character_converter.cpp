@@ -8,4 +8,4 @@
 #include <stdint.h>
 
 #define countl_one(byte) countl_one(static_cast<uint8_t>(byte))
-#include "../../../../../vendor/llvm-libc/src/__support/wchar/character_converter.cpp"
+#include "../../../../../../contrib/llvm-libc/src/__support/wchar/character_converter.cpp"

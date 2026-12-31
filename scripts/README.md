@@ -26,7 +26,7 @@ python3 scripts/build.py clean                   # удалить out/
 
 Части собираются отдельно: `kernel`, `bootloader`, `sdk`, `programs`, `userspace --profile a`, `port lynx`. Ключ `--explain` показывает, почему шаг выполняется, `-v` — команды целиком. `--guest` — прежнее имя ключа `--profile`.
 
-`sdk` собирает [SDK целиком](../user-servers/sdk/README.md) в `out/sdk`: библиотеки C, C++, POSIX и системные, готовая `std` Rust, окна рабочего стола, инструменты, примеры. Каталог самодостаточен, его можно унести на другую машину. В конце шаг собирает примеры одним этим каталогом.
+`sdk` собирает [SDK целиком](../tools/sdk/README.md) в `out/sdk`: библиотеки C, C++, POSIX и системные, готовая `std` Rust, окна рабочего стола, инструменты, примеры. Каталог самодостаточен, его можно унести на другую машину. В конце шаг собирает примеры одним этим каталогом.
 
 Повторный запуск проверяет свежесть крейтов и пересобирает только изменившееся.
 
@@ -34,10 +34,10 @@ python3 scripts/build.py clean                   # удалить out/
 
 | Путь | Что там |
 | --- | --- |
-| `profiles/*.toml` | состав образов |
+| `release/*.toml` | состав образов |
 | `build/components.toml` | из чего сделаны программы, драйверы и команды |
 | `build/versions.toml`, `rust-toolchain.toml` | закреплённые версии и контрольные суммы |
-| `ports/*/recipe.toml` | [рецепты портов](../ports/README.md) |
+| `ports/*/recipe.toml` | [рецепты портов](https://github.com/sergeyvolkovich089-blip/nomad-ports/blob/main/README.md) |
 | `build/*.py` | составление графа и его шаги |
 | `out/<профиль>/` | образы профиля, `boot.plan`, дерево корневого тома `root/`, журналы QEMU |
 | `out/sdk/` | SDK целиком |
@@ -62,20 +62,20 @@ Cargo, запущенный вручную в `kernel/` и `user-servers/`, пи
 | `[root]` | корневой том: размер, пустые каталоги, свои файлы; `in_memory` кладёт его в `boot.pak` |
 | `[qemu]` | какие устройства нужны при запуске |
 
-Всё, что профиль кладёт в `system/…`, попадает на корневой том как выпуск `/releases/<номер>`, а система показывает его под именем `/system` только для чтения. Номер задаёт `build/release.toml`. Данные серверов, которые должны пережить обновление, живут в `/state`. [Подробнее](../user-servers/FS-NAMESPACE.md#выпуски-системы-и-защищённые-места)
+Всё, что профиль кладёт в `system/…`, попадает на корневой том как выпуск `/releases/<номер>`, а система показывает его под именем `/system` только для чтения. Номер задаёт `build/release.toml`. Данные серверов, которые должны пережить обновление, живут в `/state`. [Подробнее](../share/doc/FS-NAMESPACE.md#выпуски-системы-и-защищённые-места)
 
 Имя команды, драйвера или порта, которого нет в каталоге, — ошибка до начала сборки. Чтобы добавить команду, опишите её в `build/components.toml` и впишите имя в профиль.
 
 ## Рабочий стол
 
-Профиль `desktop` запускает GiraffaDesktop вместо консоли. Сначала появляется экран входа: на стенде это `sergey` с паролем `s3cret`. Ctrl+Alt+Delete открывает меню, где можно заблокировать экран, сменить пароль, выйти, перезапустить или выключить компьютер. Его исходники лежат в [giraffa/](../giraffa/README.md), правки в них подхватывает следующая сборка.
+Профиль `desktop` запускает GiraffaDesktop вместо консоли. Сначала появляется экран входа: на стенде это `sergey` с паролем `s3cret`. Ctrl+Alt+Delete открывает меню, где можно заблокировать экран, сменить пароль, выйти, перезапустить или выключить компьютер. Его исходники лежат в [giraffa/](https://github.com/sergeyvolkovich089-blip/nomad-desktop/blob/main/README.md), правки в них подхватывает следующая сборка.
 
 ```sh
 python3 scripts/build.py image --profile desktop
 python3 scripts/debug.py run --profile desktop --cpus 4 --memory 2048 --window --usb-kbd --qemu "-device usb-mouse,bus=xhci.0"
 ```
 
-Что уже работает и чего ещё нет — в [DISPLAY.md](../user-servers/DISPLAY.md), §11.
+Что уже работает и чего ещё нет — в [DISPLAY.md](../share/doc/DISPLAY.md), §11.
 
 ## Флешка с установщиком
 
@@ -93,7 +93,7 @@ python3 scripts/build.py iso --profile installer      # out/installer/nomad.iso
 
 Профиль `installer-console` — тот же установщик без рабочего стола, он ставит `installed`. Это образ для стенда: учётная запись в нём уже есть, `sergey` с паролем `s3cret`.
 
-Как это устроено — в [DISPLAY.md](../user-servers/DISPLAY.md), §11.2.
+Как это устроено — в [DISPLAY.md](../share/doc/DISPLAY.md), §11.2.
 
 ## Сетевой профиль
 
@@ -158,7 +158,7 @@ sudo python3 scripts/install.py write --profile installed --boot-only    # ра�
 `python3 scripts/debug.py run --profile full --usb-kbd --usb-disk out/full/usb.img`.
 Дополнительный файл-образ для VirtIO Block передаётся через `--virtio-disk`.
 
-В USB-образы профилей `console` и `full` входит текстовый редактор [Jove](../ports/jove/README.md). Для сборки порта нужен `nroff` из пакета groff. После входа в Nomad запустите `jove имя-файла`.
+В USB-образы профилей `console` и `full` входит текстовый редактор [Jove](https://github.com/sergeyvolkovich089-blip/nomad-ports/blob/main/jove/README.md). Для сборки порта нужен `nroff` из пакета groff. После входа в Nomad запустите `jove имя-файла`.
 
 Команда `part list [VOLUME]` показывает тома носителя через srv-fs.
 `mount SOURCE TARGET` и `umount TARGET` в nsh работают с привязками каталогов

@@ -30,11 +30,11 @@ commands = [
 ports = ["nethack", "lynx", "jove", "gnu-hello"]
 
 [facts]
-auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+auth = ["tools/stand-facts/auth-console.txt"]
 
 # The root volume (//) of the USB image: commands, drivers and ports
 # take their places by themselves.
 [root]
 size_mib = 128
 dirs = ["system/configs", "system/lib", "home/sergey"]
-files = { "system/configs/session.nsh" = "profiles/files/session.nsh" }
+files = { "system/configs/session.nsh" = "release/files/session.nsh" }

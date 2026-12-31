@@ -9,10 +9,10 @@
 
 | Часть | Где |
 |---|---|
-| Протокол программ | `proto/audio.nidl` |
-| Протокол драйвера | `proto/audio_backend.nidl` |
-| Сервер | `servers/audio`: `mixer.rs` смешивает, `core.rs` ведёт потоки и буфер карты, `main.rs` говорит с ядром |
-| Драйвер HD Audio | `drivers/hda`: `controller.rs`, `codec.rs`, `serve.rs` |
+| Протокол программ | `include/proto/audio.nidl` |
+| Протокол драйвера | `include/proto/audio_backend.nidl` |
+| Сервер | `libexec/servers/audio`: `mixer.rs` смешивает, `core.rs` ведёт потоки и буфер карты, `main.rs` говорит с ядром |
+| Драйвер HD Audio | `libexec/drivers/hda`: `controller.rs`, `codec.rs`, `serve.rs` |
 | Клиент на C | `nomad/sound.h`, перевод частоты — `nomad/rate.h` |
 | Команда | `play ФАЙЛ.wav`, `play -t ГЕРЦЫ [СЕКУНДЫ]`, `play -i` (выходы карты) |
 

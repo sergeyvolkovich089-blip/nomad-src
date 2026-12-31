@@ -13,17 +13,17 @@
 
 | Шов | Где | Как используем |
 |---|---|---|
-| Каталог классов `srv-dev`: `PROVIDE`, `CLAIM_CLASS`, журнал `EVENTS` | `abi/devabi`, `servers/dev` | Драйверы ввода — провайдеры нового класса `input`. `srv-input` находит их через каталог (§6.3) |
-| Манифест драйвера | `servers/dev/src/manifest.rs` | `<driver name exec class><match bus="pci" id=…/>` и `bus="platform" hid=…` |
-| Классы 1–5 (`stream`, `block`, `net`, `rtc`, `power`) | `abi/devabi/src/lib.rs:327-344` | Новый `DEV_CLASS_INPUT = 6`, имя `input` |
+| Каталог классов `srv-dev`: `PROVIDE`, `CLAIM_CLASS`, журнал `EVENTS` | `include/abi/devabi`, `libexec/servers/dev` | Драйверы ввода — провайдеры нового класса `input`. `srv-input` находит их через каталог (§6.3) |
+| Манифест драйвера | `libexec/servers/dev/src/manifest.rs` | `<driver name exec class><match bus="pci" id=…/>` и `bus="platform" hid=…` |
+| Классы 1–5 (`stream`, `block`, `net`, `rtc`, `power`) | `include/abi/devabi/src/lib.rs:327-344` | Новый `DEV_CLASS_INPUT = 6`, имя `input` |
 | Драйверный рантайм: права рождения, MMIO, DMA, ветка IRQ | `libdrv` | Каркас всех драйверов ввода |
-| Схемы протоколов nidl → Rust + C | `proto/*.nidl`, `tools/nidl`, `IDL.md` | Протокол `input` описывается схемой; C-заголовок получат и портированные программы |
+| Схемы протоколов nidl → Rust + C | `include/proto/*.nidl`, `tools/nidl`, `IDL.md` | Протокол `input` описывается схемой; C-заголовок получат и портированные программы |
 | Кольцо в общем кадре: «звонок» `KICK` с подавлением, `want_space`, проверки недоверия | `libwayland/src/ring.rs`, `WAYLAND.md` | Тот же механизм для потоков событий (D6) |
 | Сессии `LOGON`/`LOGOFF`, учёт выданных капов | `srv-auth`, `authcore` | Права потребителей отзываются при выходе пользователя |
-| `TIME_NOW` в тиках TSC, `TIME_FREQ` | `kernel/userspace/libuserspace/src/time.rs` | Метки событий в нс. Пересчёт обязателен: путаница тиков и нс уже ловилась в `srv-auth` и `srv-fs` (GAPS §3) |
+| `TIME_NOW` в тиках TSC, `TIME_FREQ` | `sys/userspace/libuserspace/src/time.rs` | Метки событий в нс. Пересчёт обязателен: путаница тиков и нс уже ловилась в `srv-auth` и `srv-fs` (GAPS §3) |
 | `VirtIOInput` (virtio-drivers 0.13): очереди событий и статуса, `ev_bits`, `abs_info`, `ids`, `name` | crates.io | Первый драйвер. Два пробела — §7.1 |
-| `PlatformTransport` (`ACCESS_PLATFORM` под IOMMU) | `drivers/net/src/platform.rs` | Нужен и virtio-input: без него устройство под `iommu_platform=on` не поднимется |
-| Флаг 8042 из `IAPC_BOOT_ARCH` (FADT) | `bootloader/modules/acpi.zig:65` | Признак PS/2-контроллера без AML |
+| `PlatformTransport` (`ACCESS_PLATFORM` под IOMMU) | `libexec/drivers/net/src/platform.rs` | Нужен и virtio-input: без него устройство под `iommu_platform=on` не поднимется |
+| Флаг 8042 из `IAPC_BOOT_ARCH` (FADT) | `stand/modules/acpi.zig:65` | Признак PS/2-контроллера без AML |
 
 ## 2. Общая схема
 
@@ -126,7 +126,7 @@ HID Usage Tables — открытое, стандартизированное US
 
 ### 6.1 Плоскость управления
 
-Обычный протокол сессий: `[op, tag, a, b]` и до 4 капов. Протокол описывается схемой `proto/input.nidl` → `abi/inputabi/src/proto.rs` + `include/nomad/proto/input.h`. Набросок опкодов:
+Обычный протокол сессий: `[op, tag, a, b]` и до 4 капов. Протокол описывается схемой `include/proto/input.nidl` → `include/abi/inputabi/src/proto.rs` + `include/nomad/proto/input.h`. Набросок опкодов:
 
 | Сторона | Опкод | Смысл |
 |---|---|---|
@@ -161,7 +161,7 @@ HID Usage Tables — открытое, стандартизированное US
 - **Форма — загружаемая библиотека (D8, §12)**: манифест `<driver name="input-virtio" exec="input-virtio.so" class="input" shape="library"><match bus="pci" id="1af4:1052"/></driver>`. `srv-dev` не спавнит процесс — устройство передаётся серверу класса (`DEVICE_HANDOFF`, раунд devabi), `srv-input` dlopen-ит библиотеку через `libshared` и ведёт её из своего цикла. Дескриптор источника — `inputabi::plugin` (готов); одна PCI-функция — одно устройство.
 - QEMU: `virtio-keyboard-pci`, `virtio-mouse-pci`, `virtio-tablet-pci`, `virtio-multitouch-pci`. На стенде — с `iommu_platform=on,disable-legacy=on`, как NIC.
 - Дескриптор строится из `name()`, `ids()`, `ev_bits(type)`, `abs_info(axis)`. События evdev переводятся в HID usage по таблице `inputabi`, `SYN_REPORT` → `FRAME_END`, `ABS_MT_SLOT` → `slot`.
-- **Пробел 1:** `VirtIOInput` в 0.13 не согласует `VIRTIO_F_ACCESS_PLATFORM` — та же проблема, что была у NIC. Нужна обёртка `PlatformTransport` из `drivers/net/src/platform.rs`; её стоит вынести в `libdrv`.
+- **Пробел 1:** `VirtIOInput` в 0.13 не согласует `VIRTIO_F_ACCESS_PLATFORM` — та же проблема, что была у NIC. Нужна обёртка `PlatformTransport` из `libexec/drivers/net/src/platform.rs`; её стоит вынести в `libdrv`.
 - **Пробел 2:** очередь статуса (`QUEUE_STATUS`) создаётся, но публичного метода отправки нет, поэтому LED клавиатуры не зажечь. Варианты: маленький PR в virtio-drivers, локальный патч крейта или своя реализация очереди статуса. Для фазы 1 не блокер.
 
 ### 7.2 Дальше
@@ -208,7 +208,7 @@ HID Usage Tables — открытое, стандартизированное US
 ## 11. План кода (после согласования)
 
 1. `libnomad::ring` — **сделано** (вынос из `libwayland`, тесты переехали).
-2. `proto/input.nidl` → `abi/inputabi` — **сделано**: протокол трёх плоскостей, usage/evdev/ps2 таблицы, C-заголовок, тесты кодека и таблиц.
+2. `include/proto/input.nidl` → `include/abi/inputabi` — **сделано**: протокол трёх плоскостей, usage/evdev/ps2 таблицы, C-заголовок, тесты кодека и таблиц.
 3. `DEV_CLASS_INPUT = 6` и имя `input` в `devabi`, подписка на журнал (`SUBSCRIBE`) в `srv-dev` — **сделано**.
 4. `srv-input`: реестр, состояние, маршрутизатор (владелец, наблюдатели, SAS, захват), переполнение и снимки — за швами, с host-тестами; композиция на реальных швах (транш, каталог Dev, кольца) — **сделано**.
 5. `drv-input-virtio` — **загружаемая библиотека (D8)**: дескриптор источника в `inputabi::plugin` — **сделано**; далее `PlatformTransport` в `libdrv`, хост-плагин в `srv-input`, `DEVICE_HANDOFF` в devabi, запекание `.so` (раунд тулчейна). Стенд: `virtio-keyboard-pci` и `virtio-tablet-pci` с `iommu_platform=on`.

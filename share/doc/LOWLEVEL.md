@@ -6,11 +6,11 @@
 
 | Что | Где |
 |---|---|
-| ABI ядра для C | `kernel/userspace/libuserspace/include/nomad.h` (header-only, inline asm) |
-| ABI ядра для Rust | `libuserspace` (реэкспорт в `libnomad`); номера — `kernel/impl/system_impl/src/abi.rs`. Три копии синхронизирует `kernel/scripts/check_c_mirror.py`. |
-| Транш, загрузчик, TLS | `libnomad/src/{tranche,loader,tls}.rs` |
-| Сессии | `libnomad/src/{wire,session}.rs`; C-зеркало — `include/nomad/ring.h` |
-| Пример всего сразу на C++ | системный слой libc: `libc/nomad/src/__support/OSUtil/nomad/`, `libc/nomad/startup/crt1.cpp` |
+| ABI ядра для C | `sys/userspace/libuserspace/include/nomad.h` (header-only, inline asm) |
+| ABI ядра для Rust | `libuserspace` (реэкспорт в `libnomad`); номера — `sys/impl/system_impl/src/abi.rs`. Три копии синхронизирует `sys/scripts/check_c_mirror.py`. |
+| Транш, загрузчик, TLS | `lib/libnomad/src/{tranche,loader,tls}.rs` |
+| Сессии | `lib/libnomad/src/{wire,session}.rs`; C-зеркало — `include/nomad/ring.h` |
+| Пример всего сразу на C++ | системный слой libc: `lib/libc/nomad/src/__support/OSUtil/nomad/`, `lib/libc/nomad/startup/crt1.cpp` |
 
 ## 1. Модель
 
@@ -142,7 +142,7 @@ x86-64, инструкция `syscall`:
 
 Слово в канале — это 64 бита, а запрос к серверу — десять регистров и до четырёх капов. Сессия складывает тело запроса в общую память, а по каналу шлёт только «звонок».
 
-**Подключение** (клиентская половина `libnomad/src/session.rs`, на C++ — `connect_once` в `fs.cpp`):
+**Подключение** (клиентская половина `lib/libnomad/src/session.rs`, на C++ — `connect_once` в `fs.cpp`):
 
 1. `MEM_ALLOC` кадра кольца (order 1, 8 КиБ) и `MEM_MAP` его на чтение и запись.
 2. Заголовок: `magic = "MZRING02"`, `slots = 32`, `slot_bytes = 128`, `head = tail = publish_lock = 0`.
@@ -189,7 +189,7 @@ x86-64, инструкция `syscall`:
 
 Новый поток в своём процессе:
 
-1. `TASK_CTX_CREATE(tcb, kind, prio)` — контекст под вашим TCB в состоянии Init, без регистров. Приоритет `prio` ≤ 2²⁰−1, меньше — важнее: 0–15 — системный класс, 16–95 — реального времени, от 96 — обычные задачи, которые делят процессор по весам (`kernel/NOTES.md`, «Планировщик: одна политика»). Программам с диска и драйверам init оставляет только обычный класс: приоритет важнее 96 получает `TASK_GROUP_QUOTA`, как и `TASK_SET_PRIO`. Обычный выбор — 100.
+1. `TASK_CTX_CREATE(tcb, kind, prio)` — контекст под вашим TCB в состоянии Init, без регистров. Приоритет `prio` ≤ 2²⁰−1, меньше — важнее: 0–15 — системный класс, 16–95 — реального времени, от 96 — обычные задачи, которые делят процессор по весам (`sys/NOTES.md`, «Планировщик: одна политика»). Программам с диска и драйверам init оставляет только обычный класс: приоритет важнее 96 получает `TASK_GROUP_QUOTA`, как и `TASK_SET_PRIO`. Обычный выбор — 100.
 2. Стек: кадр из пула, отображённый в AS.
 3. `TASK_CTX_REGS(ctx, kind, entry, stack, arg0, arg1)` — `entry` выровнен на 16, `stack` ≠ 0, аргументы приходят в `rdi`/`rsi`.
 4. TLS: блок по шаблону `ROLE_TLS`, затем `TASK_TLS(ctx, kind, tp)`.
@@ -215,7 +215,7 @@ x86-64, инструкция `syscall`:
 - `libmalloc` — куча;
 - при желании `libcrt` — `_start`, init/fini, арм кучи.
 
-В образ программа попадает через профиль (`profiles/*.toml`): сборка разворачивает её ELF в плоский образ.
+В образ программа попадает через профиль (`release/*.toml`): сборка разворачивает её ELF в плоский образ.
 
 **Контрольный список перед первым запуском:**
 

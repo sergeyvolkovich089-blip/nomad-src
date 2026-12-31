@@ -1,5 +1,5 @@
-# The catalogue of parts a profile can name (profiles/*.toml).
-# Paths are relative to user-servers/.
+# The catalogue of parts a profile can name (release/*.toml).
+# Paths are relative to the root of the tree.
 #
 # A boot image that is not listed under [program] is a Rust binary built
 # with `cargo build --features boot --bin NAME` from the crate NAME, or
@@ -17,16 +17,16 @@ drv-ahci-ro = "drv-ahci"
 # PCI drivers SRV.Dev spawns: /system/drv/<name>.elf, the manifest is
 # the file's signed `nomad.driver` fork.
 [driver]
-net = { bin = "drv-net", manifest = "drivers/net/net.drv" }
-nic = { bin = "drv-nic", manifest = "drivers/net/nic.drv" }
-rng = { bin = "drv-rng", manifest = "drivers/net/rng.drv" }
-serial = { bin = "srv-serial", manifest = "drivers/serial/pci-serial.drv" }
-usb = { bin = "drv-usb", manifest = "drivers/usb/usb.drv" }
-gpu = { bin = "drv-virtio-gpu", manifest = "drivers/gpu/gpu.drv" }
-disk = { bin = "ioserver-disk", manifest = "servers/disk/disk.drv" }
-hda = { bin = "drv-hda", manifest = "drivers/hda/hda.drv" }
-ahci = { bin = "drv-ahci", manifest = "drivers/ahci/ahci.drv" }
-ahci-ro = { bin = "drv-ahci-ro", manifest = "drivers/ahci/ahci-ro.drv" }
+net = { bin = "drv-net", manifest = "libexec/drivers/net/net.drv" }
+nic = { bin = "drv-nic", manifest = "libexec/drivers/net/nic.drv" }
+rng = { bin = "drv-rng", manifest = "libexec/drivers/net/rng.drv" }
+serial = { bin = "srv-serial", manifest = "libexec/drivers/serial/pci-serial.drv" }
+usb = { bin = "drv-usb", manifest = "libexec/drivers/usb/usb.drv" }
+gpu = { bin = "drv-virtio-gpu", manifest = "libexec/drivers/gpu/gpu.drv" }
+disk = { bin = "ioserver-disk", manifest = "libexec/servers/disk/disk.drv" }
+hda = { bin = "drv-hda", manifest = "libexec/drivers/hda/hda.drv" }
+ahci = { bin = "drv-ahci", manifest = "libexec/drivers/ahci/ahci.drv" }
+ahci-ro = { bin = "drv-ahci-ro", manifest = "libexec/drivers/ahci/ahci-ro.drv" }
 
 # How a C source is compiled. The same source in two flavors is two objects.
 [flavor.smoke]
@@ -46,84 +46,84 @@ flags = ["--cxx", "--pic", "-O2", "-Wall", "-Wextra"]
 
 [flavor.acpi]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_party/libdtb/include", "native/libnomad-c/include", "include"]
+include = ["libexec/servers/acpi/include", "contrib/uacpi/include", "contrib/libdtb/include", "lib/libnomad-c/include", "include"]
 
 [flavor.acpi-vendor]
 flags = ["-std=c23", "-O2", "-w"]
-include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_party/libdtb/include", "native/libnomad-c/include", "include"]
+include = ["libexec/servers/acpi/include", "contrib/uacpi/include", "contrib/libdtb/include", "lib/libnomad-c/include", "include"]
 
 [flavor.client]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/libnomad-c/include", "include"]
+include = ["lib/libnomad-c/include", "include"]
 
 [flavor.keymap]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-ffunction-sections", "-fdata-sections"]
-include = ["native/libkeymap/include"]
+include = ["lib/libkeymap/include"]
 
 [flavor.login]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/liblogon/src", "native/libconsole/include", "native/libconsole/src", "native/libkeymap/include", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["lib/liblogon/src", "lib/libconsole/include", "lib/libconsole/src", "lib/libkeymap/include", "lib/libgfx/include", "lib/libpad/include", "lib/libnomad-c/include", "include"]
 
 [flavor.utility]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
-include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["lib/libgfx/include", "lib/libpad/include", "lib/libnomad-c/include", "include"]
 
 [flavor.install]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
-include = ["native/libinstall/include", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["lib/libinstall/include", "lib/libgfx/include", "lib/libpad/include", "lib/libnomad-c/include", "include"]
 
 [flavor.utility-posix]
 flags = ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
-include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["lib/libgfx/include", "lib/libpad/include", "lib/libnomad-c/include", "include"]
 
 # Programs. `link`: extra nomad-clang link switches. `grants`: the
 # services of the app manifest (no key: the program has no manifest).
 # `libs`: shared libraries linked in and pinned by hash in the manifest.
 [program.c-smoke]
-parts = [{ flavor = "smoke", sources = ["libc/tests/c-smoke.c"] }]
+parts = [{ flavor = "smoke", sources = ["lib/libc/tests/c-smoke.c"] }]
 
 [program.smp-stress]
-parts = [{ flavor = "smoke", sources = ["libc/tests/smp-stress.c"] }]
+parts = [{ flavor = "smoke", sources = ["lib/libc/tests/smp-stress.c"] }]
 
 [program.display-smoke]
-parts = [{ flavor = "client", sources = ["libc/tests/display-smoke.c", "native/libnomad-c/src/nm.c"] }]
+parts = [{ flavor = "client", sources = ["lib/libc/tests/display-smoke.c", "lib/libnomad-c/src/nm.c"] }]
 
 [program.compositor-smoke]
-parts = [{ flavor = "client", sources = ["libc/tests/compositor-smoke.c", "native/libnomad-c/src/nm.c"] }]
+parts = [{ flavor = "client", sources = ["lib/libc/tests/compositor-smoke.c", "lib/libnomad-c/src/nm.c"] }]
 
 [program."libsmoke.so"]
 shared = true
-parts = [{ flavor = "smoke-pic", sources = ["libc/tests/libsmoke.c"] }]
+parts = [{ flavor = "smoke-pic", sources = ["lib/libc/tests/libsmoke.c"] }]
 
 [program.dyn-smoke]
 link = ["--dynamic"]
 libs = ["libsmoke.so"]
 grants = ["fs"]
-parts = [{ flavor = "smoke", sources = ["libc/tests/dyn-smoke.c"] }]
+parts = [{ flavor = "smoke", sources = ["lib/libc/tests/dyn-smoke.c"] }]
 
 [program.shared-crt-smoke]
 link = ["--libc-shared"]
 libs = ["libc.so"]
 grants = ["fs"]
-parts = [{ flavor = "smoke-pic", sources = ["libc/tests/shared-crt-smoke.c"] }]
+parts = [{ flavor = "smoke-pic", sources = ["lib/libc/tests/shared-crt-smoke.c"] }]
 
 [program.posix-smoke]
 link = ["--posix"]
 grants = ["fs", "net"]
-parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-smoke.c"] }]
+parts = [{ flavor = "smoke-posix", sources = ["lib/libc/tests/posix-smoke.c"] }]
 
-# C++ over libc++ (libcxx/README.md), run by smoke-auth.
+# C++ over libc++ (lib/libcxx/README.md), run by smoke-auth.
 [program.cxx-smoke]
 link = ["--cxx"]
 grants = ["fs"]
-parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/cxx-smoke.cpp", "libcxx/tests/cxx-throw.cpp"] }]
+parts = [{ flavor = "smoke-cxx", sources = ["lib/libcxx/tests/cxx-smoke.cpp", "lib/libcxx/tests/cxx-throw.cpp"] }]
 
 # The `compositor` role from C++ (DISPLAY.md §11), in place of the desktop.
 [program.role-smoke]
 link = ["--cxx"]
 parts = [
-    { flavor = "smoke-cxx", sources = ["libcxx/tests/role-smoke.cpp"] },
-    { flavor = "client", sources = ["native/libnomad-c/src/nm.c"] },
+    { flavor = "smoke-cxx", sources = ["lib/libcxx/tests/role-smoke.cpp"] },
+    { flavor = "client", sources = ["lib/libnomad-c/src/nm.c"] },
 ]
 
 # An image and a heap the size of a compiler's.
@@ -131,35 +131,35 @@ parts = [
 link = ["--cxx"]
 grants = []
 memory = 1024
-parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/big-smoke.cpp"] }]
+parts = [{ flavor = "smoke-cxx", sources = ["lib/libcxx/tests/big-smoke.cpp"] }]
 
 [program.cxx-shared-smoke]
 link = ["--cxx", "--libc-shared"]
 libs = ["libcxx.so", "libc.so"]
 grants = ["fs"]
-parts = [{ flavor = "smoke-cxx-pic", sources = ["libcxx/tests/cxx-smoke.cpp", "libcxx/tests/cxx-throw.cpp"], define = ["NOMAD_CXX_SHARED_SMOKE"] }]
+parts = [{ flavor = "smoke-cxx-pic", sources = ["lib/libcxx/tests/cxx-smoke.cpp", "lib/libcxx/tests/cxx-throw.cpp"], define = ["NOMAD_CXX_SHARED_SMOKE"] }]
 
 # The shared terminal (ROADMAP Г3), run by hand on the console: `!term-smoke`.
 [program.term-smoke]
 link = ["--posix"]
 grants = ["fs"]
-parts = [{ flavor = "smoke-posix", sources = ["libc/tests/term-smoke.c"] }]
+parts = [{ flavor = "smoke-posix", sources = ["lib/libc/tests/term-smoke.c"] }]
 
 # A pipeline of nsh, run by hand on the console (the file says how).
 [program.pipe-smoke]
 link = ["--posix"]
 grants = ["fs"]
-parts = [{ flavor = "smoke-posix", sources = ["libc/tests/pipe-smoke.c"] }]
+parts = [{ flavor = "smoke-posix", sources = ["lib/libc/tests/pipe-smoke.c"] }]
 
 # Pseudo-terminals, run by posix-smoke.
 [program.pty-smoke]
 link = ["--posix"]
 grants = ["fs"]
-parts = [{ flavor = "smoke-posix", sources = ["libc/tests/pty-smoke.c"] }]
+parts = [{ flavor = "smoke-posix", sources = ["lib/libc/tests/pty-smoke.c"] }]
 
 [program."libplug.so"]
 shared = true
-parts = [{ flavor = "smoke-pic", sources = ["libc/tests/libplug.c"] }]
+parts = [{ flavor = "smoke-pic", sources = ["lib/libc/tests/libplug.c"] }]
 
 [program.posix-root-smoke]
 # --export-dynamic: plugins resolve their imports in the executable.
@@ -168,7 +168,7 @@ libs = ["libposix.so"]
 grants = ["fs"]
 posix_root = true
 plugin_dirs = ["/lib/plug"]
-parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-root-smoke.c"] }]
+parts = [{ flavor = "smoke-posix", sources = ["lib/libc/tests/posix-root-smoke.c"] }]
 
 [program.zig-smoke]
 grants = []
@@ -199,19 +199,19 @@ rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--b
 [program.say-c]
 grants = ["fs"]
 parts = [{ flavor = "utility", sources = [
-    "libc/tests/say.c", "native/libpad/src/pad.c", "native/libpad/src/wire.c", "native/libpad/src/draw.c",
-    "native/libpad/src/console.c", "native/libnomad-c/src/nm.c", "native/libgfx/src/gfx.c", "native/libgfx/src/font8x16.c",
+    "lib/libc/tests/say.c", "lib/libpad/src/pad.c", "lib/libpad/src/wire.c", "lib/libpad/src/draw.c",
+    "lib/libpad/src/console.c", "lib/libnomad-c/src/nm.c", "lib/libgfx/src/gfx.c", "lib/libgfx/src/font8x16.c",
 ] }]
 
 [program.say-posix]
 link = ["--posix"]
 grants = ["fs"]
-parts = [{ flavor = "smoke-posix", sources = ["libc/tests/say.c"], define = ["SAY_POSIX"] }]
+parts = [{ flavor = "smoke-posix", sources = ["lib/libc/tests/say.c"], define = ["SAY_POSIX"] }]
 
 [program.say-cxx]
 link = ["--cxx"]
 grants = []
-parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/say.cpp"] }]
+parts = [{ flavor = "smoke-cxx", sources = ["lib/libcxx/tests/say.cpp"] }]
 
 [program.say-rust]
 grants = ["fs"]
@@ -228,7 +228,7 @@ rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--b
 grants = ["fs", "net"]
 # What it starts, compilers too, lives on half of this.
 memory = 4096
-rust-std = ["--manifest-path", "native/agent/Cargo.toml", "--bin", "agent"]
+rust-std = ["--manifest-path", "usr.bin/agent/Cargo.toml", "--bin", "agent"]
 
 # Writes the manifest a program needs to be started; the SDK for Linux has
 # the same one.
@@ -253,65 +253,65 @@ rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "pkg-smoke"]
 [program.srv-acpi]
 parts = [
     { flavor = "acpi", sources = [
-        "native/srv-acpi/src/main.c",
-        "native/srv-acpi/src/host.c",
-        "native/srv-acpi/src/backend_nomad.c",
-        "native/srv-acpi/src/discover.c",
-        "native/srv-acpi/src/fdt.c",
-        "native/srv-acpi/src/gpu.c",
-        "native/libnomad-c/src/nm.c",
+        "libexec/servers/acpi/src/main.c",
+        "libexec/servers/acpi/src/host.c",
+        "libexec/servers/acpi/src/backend_nomad.c",
+        "libexec/servers/acpi/src/discover.c",
+        "libexec/servers/acpi/src/fdt.c",
+        "libexec/servers/acpi/src/gpu.c",
+        "lib/libnomad-c/src/nm.c",
     ] },
-    { flavor = "acpi-vendor", sources = ["../third_party/libdtb/src/*.c", "../third_party/uacpi/source/*.c"] },
+    { flavor = "acpi-vendor", sources = ["contrib/libdtb/src/*.c", "contrib/uacpi/source/*.c"] },
 ]
 
 [program.lwsyslogin]
 parts = [{ flavor = "login", sources = [
-    "native/libgfx/src/gfx.c",
-    "native/libgfx/src/font8x16.c",
-    "native/libpad/src/pad.c",
-    "native/libpad/src/wire.c",
-    "native/libpad/src/draw.c",
-    "native/libnomad-c/src/nm.c",
-    "native/libnomad-c/src/fsc.c",
-    "native/libnomad-c/src/launch.c",
-    "native/libconsole/src/console.c",
-    "native/libconsole/src/keymap.c",
-    "native/libkeymap/src/keymap.c",
-    "native/libkeymap/src/layouts.c",
-    "native/libconsole/src/padhost.c",
-    "native/libconsole/src/panel.c",
-    "native/libconsole/src/term.c",
-    "native/libconsole/src/terminal.c",
-    "native/liblogon/src/account.c",
-    "native/liblogon/src/clock.c",
-    "native/liblogon/src/form.c",
-    "native/liblogon/src/seats.c",
-    "native/lwsyslogin/src/login.c",
-    "native/lwsyslogin/src/main.c",
+    "lib/libgfx/src/gfx.c",
+    "lib/libgfx/src/font8x16.c",
+    "lib/libpad/src/pad.c",
+    "lib/libpad/src/wire.c",
+    "lib/libpad/src/draw.c",
+    "lib/libnomad-c/src/nm.c",
+    "lib/libnomad-c/src/fsc.c",
+    "lib/libnomad-c/src/launch.c",
+    "lib/libconsole/src/console.c",
+    "lib/libconsole/src/keymap.c",
+    "lib/libkeymap/src/keymap.c",
+    "lib/libkeymap/src/layouts.c",
+    "lib/libconsole/src/padhost.c",
+    "lib/libconsole/src/panel.c",
+    "lib/libconsole/src/term.c",
+    "lib/libconsole/src/terminal.c",
+    "lib/liblogon/src/account.c",
+    "lib/liblogon/src/clock.c",
+    "lib/liblogon/src/form.c",
+    "lib/liblogon/src/seats.c",
+    "sbin/lwsyslogin/src/login.c",
+    "sbin/lwsyslogin/src/main.c",
 ] }]
 
 # The login of the graphical system, the `login` role (DISPLAY.md §11).
 [program.desklogin]
 parts = [{ flavor = "login", sources = [
-    "native/libgfx/src/gfx.c",
-    "native/libgfx/src/font8x16.c",
-    "native/libpad/src/pad.c",
-    "native/libnomad-c/src/nm.c",
-    "native/libnomad-c/src/fsc.c",
-    "native/libnomad-c/src/launch.c",
-    "native/libnomad-c/src/screen.c",
-    "native/libconsole/src/keymap.c",
-    "native/libkeymap/src/keymap.c",
-    "native/libkeymap/src/layouts.c",
-    "native/libconsole/src/panel.c",
-    "native/liblogon/src/account.c",
-    "native/liblogon/src/clock.c",
-    "native/liblogon/src/form.c",
-    "native/liblogon/src/seats.c",
-    "native/desklogin/src/ask.c",
-    "native/desklogin/src/font.c",
-    "native/desklogin/src/view.c",
-    "native/desklogin/src/main.c",
+    "lib/libgfx/src/gfx.c",
+    "lib/libgfx/src/font8x16.c",
+    "lib/libpad/src/pad.c",
+    "lib/libnomad-c/src/nm.c",
+    "lib/libnomad-c/src/fsc.c",
+    "lib/libnomad-c/src/launch.c",
+    "lib/libnomad-c/src/screen.c",
+    "lib/libconsole/src/keymap.c",
+    "lib/libkeymap/src/keymap.c",
+    "lib/libkeymap/src/layouts.c",
+    "lib/libconsole/src/panel.c",
+    "lib/liblogon/src/account.c",
+    "lib/liblogon/src/clock.c",
+    "lib/liblogon/src/form.c",
+    "lib/liblogon/src/seats.c",
+    "sbin/desklogin/src/ask.c",
+    "sbin/desklogin/src/font.c",
+    "sbin/desklogin/src/view.c",
+    "sbin/desklogin/src/main.c",
 ] }]
 
 # The shell as a program (2026-12-15): a pad client of the console, it
@@ -323,51 +323,51 @@ grants = ["fs history=purge", "auth", "devices", "media", "net", "netconf", "pkg
 # Its share is what the programs started from it have between them.
 memory = 16384
 parts = [{ flavor = "utility", sources = [
-    "native/nsh/src/nsh.c",
-    "native/nsh/src/main.c",
-    "native/libnomad-c/src/nm.c",
-    "native/libnomad-c/src/fsc.c",
-    "native/libnomad-c/src/launch.c",
-    "native/libpad/src/pad.c",
-    "native/libpad/src/wire.c",
-    "native/libpad/src/console.c",
-    "native/libgfx/src/gfx.c",
+    "bin/nsh/src/nsh.c",
+    "bin/nsh/src/main.c",
+    "lib/libnomad-c/src/nm.c",
+    "lib/libnomad-c/src/fsc.c",
+    "lib/libnomad-c/src/launch.c",
+    "lib/libpad/src/pad.c",
+    "lib/libpad/src/wire.c",
+    "lib/libpad/src/console.c",
+    "lib/libgfx/src/gfx.c",
 ] }]
 
 [program.visuedit]
 link = ["--posix"]
 grants = ["fs"]
 parts = [
-    { flavor = "utility-posix", sources = ["native/utils/visuedit.c", "native/utils/visual.c"] },
-    { flavor = "utility", sources = ["native/libgfx/src/gfx.c"] },
+    { flavor = "utility-posix", sources = ["bin/utils/visuedit.c", "bin/utils/visual.c"] },
+    { flavor = "utility", sources = ["lib/libgfx/src/gfx.c"] },
 ]
 
 [program.vistaskmgr]
 link = ["--posix"]
 grants = ["fs"] # the POSIX startup opens its terminal after establishing the FS session
 parts = [
-    { flavor = "utility-posix", sources = ["native/utils/vistaskmgr.c", "native/utils/visual.c"] },
-    { flavor = "utility", sources = ["native/utils/proc.c", "native/libnomad-c/src/nm.c", "native/libgfx/src/gfx.c"] },
+    { flavor = "utility-posix", sources = ["bin/utils/vistaskmgr.c", "bin/utils/visual.c"] },
+    { flavor = "utility", sources = ["bin/utils/proc.c", "lib/libnomad-c/src/nm.c", "lib/libgfx/src/gfx.c"] },
 ]
 
 [program.policyedit]
 link = ["--posix"]
 grants = ["fs", "auth"]
 parts = [
-    { flavor = "utility-posix", sources = ["native/utils/policyedit.c", "native/utils/visual.c"] },
-    { flavor = "utility", sources = ["native/utils/usr.c", "native/libnomad-c/src/nm.c", "native/libgfx/src/gfx.c"] },
+    { flavor = "utility-posix", sources = ["bin/utils/policyedit.c", "bin/utils/visual.c"] },
+    { flavor = "utility", sources = ["bin/utils/usr.c", "lib/libnomad-c/src/nm.c", "lib/libgfx/src/gfx.c"] },
 ]
 
 [program.netcfg]
 link = ["--posix"]
 grants = ["fs", "net", "netconf"]
 parts = [
-    { flavor = "utility-posix", sources = ["native/utils/main.c"], define = ["NOMAD_UTILITY=netcfg"] },
-    { flavor = "utility-posix", sources = ["native/utils/netcfg.c"] },
+    { flavor = "utility-posix", sources = ["bin/utils/main.c"], define = ["NOMAD_UTILITY=netcfg"] },
+    { flavor = "utility-posix", sources = ["bin/utils/netcfg.c"] },
     { flavor = "utility", sources = [
-        "native/utils/network.c", "native/utils/netset.c", "native/libnomad-c/src/nm.c",
-        "native/libnomad-c/src/net.c", "native/libnomad-c/src/netconf.c", "native/libpad/src/pad.c",
-        "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+        "bin/utils/network.c", "bin/utils/netset.c", "lib/libnomad-c/src/nm.c",
+        "lib/libnomad-c/src/net.c", "lib/libnomad-c/src/netconf.c", "lib/libpad/src/pad.c",
+        "lib/libpad/src/wire.c", "lib/libpad/src/console.c", "lib/libgfx/src/gfx.c",
     ] },
 ]
 
@@ -375,25 +375,25 @@ parts = [
 [program.sysinst]
 grants = ["fs", "install"]
 parts = [
-    { flavor = "install", sources = ["native/utils/main.c"], define = ["NOMAD_UTILITY=sysinst"] },
-    { flavor = "install", sources = ["native/utils/sysinst.c", "native/libinstall/src/*.c"] },
+    { flavor = "install", sources = ["bin/utils/main.c"], define = ["NOMAD_UTILITY=sysinst"] },
+    { flavor = "install", sources = ["bin/utils/sysinst.c", "lib/libinstall/src/*.c"] },
     { flavor = "utility", sources = [
-        "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libpad/src/pad.c",
-        "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+        "lib/libnomad-c/src/nm.c", "lib/libnomad-c/src/fsc.c", "lib/libpad/src/pad.c",
+        "lib/libpad/src/wire.c", "lib/libpad/src/console.c", "lib/libgfx/src/gfx.c",
     ] },
 ]
 
-# The small commands: one program each, native/utils/main.c with
+# The small commands: one program each, bin/utils/main.c with
 # NOMAD_UTILITY=<entry> over the same objects.
 [utility]
 flavor = "utility"
-main = "native/utils/main.c"
+main = "bin/utils/main.c"
 sources = [
-    "native/utils/files.c", "native/utils/history.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
-    "native/utils/proc.c", "native/utils/usr.c", "native/utils/disk.c", "native/utils/dev.c", "native/utils/play.c",
-    "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libnomad-c/src/sound.c",
-    "native/libnomad-c/src/rate.c", "native/libpad/src/pad.c",
-    "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+    "bin/utils/files.c", "bin/utils/history.c", "bin/utils/sha256.c", "bin/utils/system.c", "bin/utils/network.c",
+    "bin/utils/proc.c", "bin/utils/usr.c", "bin/utils/disk.c", "bin/utils/dev.c", "bin/utils/play.c",
+    "lib/libnomad-c/src/nm.c", "lib/libnomad-c/src/fsc.c", "lib/libnomad-c/src/sound.c",
+    "lib/libnomad-c/src/rate.c", "lib/libpad/src/pad.c",
+    "lib/libpad/src/wire.c", "lib/libpad/src/console.c", "lib/libgfx/src/gfx.c",
 ]
 # Entry points whose name libc already takes.
 entry = { date = "nomad_date", free = "nomad_free", stat = "nomad_stat" }

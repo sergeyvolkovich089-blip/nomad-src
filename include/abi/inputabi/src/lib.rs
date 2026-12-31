@@ -32,7 +32,7 @@
 //! # The event record
 //!
 //! One 32-byte [`Event`] — the wire shape lives in the generated
-//! module (from `proto/input.nidl`); the ring plane
+//! module (from `include/proto/input.nidl`); the ring plane
 //! (`nomad::ring::EventFrame`, D6) carries a byte stream of them,
 //! 32-aligned. A device report is a run of records ending with
 //! [`INPUT_FLAG_FRAME_END`]; [`INPUT_FLAG_SYNC_LOST`] says events
@@ -42,7 +42,7 @@
 
 mod proto;
 
-/// The wire shapes generated from `proto/input.nidl`: opcodes,
+/// The wire shapes generated from `include/proto/input.nidl`: opcodes,
 /// statuses, roles, flags, the typed per-opcode messages and the
 /// frame records ([`Event`], [`DeviceDescriptor`], [`DeviceState`],
 /// [`DeviceList`], [`SasCombo`], [`Element`]).

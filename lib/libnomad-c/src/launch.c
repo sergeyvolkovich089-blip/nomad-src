@@ -188,7 +188,7 @@ spend:
 }
 
 uint64_t nm_services_held(void) {
-    /* The dictionary of abi/permabi: under what badge each service comes.
+    /* The dictionary of include/abi/permabi: under what badge each service comes.
      * Some have one brand for all, some a tag above the program's pid. */
     static const struct {
         uint64_t brand, right;

@@ -6,7 +6,7 @@
 /// deadline it fired past. One notification per accepted SLEEP.
 protocol timer version 1;
 prefix TIMER;
-out rust "abi/timerabi/src/proto.rs";
+out rust "include/abi/timerabi/src/proto.rs";
 out c "include/nomad/proto/timer.h";
 
 /// The brand a client mints its notification endpoint with before

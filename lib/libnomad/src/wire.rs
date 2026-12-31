@@ -3,7 +3,7 @@
 //!
 //! # Why the wire survives the port
 //!
-//! The servers' wire codecs (`abi/fs`, `abi/gio`, …) encode their
+//! The servers' wire codecs (`include/abi/fs`, `include/abi/gio`, …) encode their
 //! protocols into a ten-register message file plus capability slots —
 //! a format designed for the old kernel's single-trap invocation. The
 //! port keeps that format byte-for-byte (every codec, every dispatcher

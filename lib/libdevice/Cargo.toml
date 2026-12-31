@@ -12,9 +12,9 @@ name = "device"
 capi = []
 
 [dependencies]
-devabi = { package = "mimoza-devabi", path = "../abi/devabi" }
-gio = { package = "mimoza-gio", path = "../abi/gio" }
-platabi = { package = "mimoza-platabi", path = "../abi/platabi" }
+devabi = { package = "mimoza-devabi", path = "../../include/abi/devabi" }
+gio = { package = "mimoza-gio", path = "../../include/abi/gio" }
+platabi = { package = "mimoza-platabi", path = "../../include/abi/platabi" }
 
 # The real adapters (the nomad target only).
 [target.'cfg(target_os = "none")'.dependencies]

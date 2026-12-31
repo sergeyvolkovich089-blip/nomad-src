@@ -18,8 +18,8 @@ name = "srv_audio"
 path = "src/lib.rs"
 
 [dependencies]
-audioabi = { package = "mimoza-audioabi", path = "../../abi/audioabi" }
+audioabi = { package = "mimoza-audioabi", path = "../../../include/abi/audioabi" }
 # The catalog's vocabulary: CLAIM_CLASS(audio).
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
-nomad = { package = "libnomad", path = "../../libnomad" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }

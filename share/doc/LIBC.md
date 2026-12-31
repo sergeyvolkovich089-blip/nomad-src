@@ -6,7 +6,7 @@
 
 libc реализует **стандартную библиотеку ISO C (C23) и ничего больше**: ни POSIX, ни GNU, ни BSD.
 
-- Список функций задаёт `libc/iso-c.txt` (функции C23 по заголовкам, Annex B). Тег `stdc` в yaml llvm-libc не годится как источник: под ним лежат и POSIX/BSD-имена.
+- Список функций задаёт `lib/libc/iso-c.txt` (функции C23 по заголовкам, Annex B). Тег `stdc` в yaml llvm-libc не годится как источник: под ним лежат и POSIX/BSD-имена.
 - Публичный заголовок объявляет только функции из этого списка, для которых есть реализация, и только типы стандарта (`STD_TYPES` в `contents.py`).
 - Внутренние имена — только зарезервированные (`__nomad_*`, пространство имён `__llvm_libc_22_1_8_`).
 - `errno.h` дополнен кодами `ENAMETOOLONG`, `ENOSYS`, `ENOTEMPTY`, `ELOOP`, `ENOTSUP` с линуксовыми номерами. ISO резервирует за `errno.h` все имена `E[0-9A-Z]*`, так что за стандарт это не выходит.
@@ -28,7 +28,7 @@ POSIX — отдельная библиотека libposix. Программа �
              └── FS-протокол ──▶ srv-fs (сессия: кольцо + doorbell)
 ```
 
-libc **не зависит от libposix**. Ей нужны только ABI ядра (`nomad.h`) и libmalloc, в который для C SDK входит нативный `nomad-rt`. Системный код, без которого не работает стандарт, лежит в самой libc, в каталоге `libc/nomad/src/__support/OSUtil/nomad/`:
+libc **не зависит от libposix**. Ей нужны только ABI ядра (`nomad.h`) и libmalloc, в который для C SDK входит нативный `nomad-rt`. Системный код, без которого не работает стандарт, лежит в самой libc, в каталоге `lib/libc/nomad/src/__support/OSUtil/nomad/`:
 
 | Файл | Что делает |
 |---|---|
@@ -38,7 +38,7 @@ libc **не зависит от libposix**. Ей нужны только ABI я�
 | `exit.cpp` | `internal::exit` → `TASK_EXIT` (младший байт кода). |
 | `stack_chk.cpp` | `__stack_chk_guard` (засевается из `SYS_RANDOM` в crt1) и `__stack_chk_fail`: запись в лог и `TASK_EXIT(134)`; обработчик сигнала на разрушенном стеке не запускается. |
 
-Поверх него — платформенный `File` (`libc/nomad/src/__support/File/nomad/`) и функции ISO, которым нужна ОС (`libc/nomad/src/{stdio,stdlib,time,signal}/`).
+Поверх него — платформенный `File` (`lib/libc/nomad/src/__support/File/nomad/`) и функции ISO, которым нужна ОС (`lib/libc/nomad/src/{stdio,stdlib,time,signal}/`).
 
 ### 2.1 Общий нативный рантайм
 
@@ -52,16 +52,16 @@ libc **не зависит от libposix**. Ей нужны только ABI я�
 
 Числа проводов в C продублированы вручную в двух заголовках:
 
-- `include/nomad/ring.h` — кольцо сессии, слова doorbell (зеркало `libnomad/src/wire.rs`);
-- `include/nomad/fsfile.h` — файловая часть FS-протокола: коды операций, виды узлов, бренд, смещения в записи stat (зеркало `abi/fs/src/lib.rs`).
+- `include/nomad/ring.h` — кольцо сессии, слова doorbell (зеркало `lib/libnomad/src/wire.rs`);
+- `include/nomad/fsfile.h` — файловая часть FS-протокола: коды операций, виды узлов, бренд, смещения в записи stat (зеркало `include/abi/fs/src/lib.rs`).
 
 Коды статуса FS берутся из сгенерированного `include/nomad/proto/fs.h`.
 
-`tools/ring-mirror/check_ring_mirror.py` сверяет каждое число с исходниками на Rust и падает при расхождении. Его нужно запускать при любой правке `wire.rs` или `abi/fs`, как `kernel/scripts/check_c_mirror.py` для ABI ядра.
+`tools/ring-mirror/check_ring_mirror.py` сверяет каждое число с исходниками на Rust и падает при расхождении. Его нужно запускать при любой правке `wire.rs` или `include/abi/fs`, как `sys/scripts/check_c_mirror.py` для ABI ядра.
 
 ## 3. Рождение программы (crt1.o)
 
-Загрузчик запускает `_start` с VA транша в `rdi` и хендлом своего AS в `rsi`. `crt1.o` (`libc/nomad/startup/crt1.cpp`):
+Загрузчик запускает `_start` с VA транша в `rdi` и хендлом своего AS в `rsi`. `crt1.o` (`lib/libc/nomad/startup/crt1.cpp`):
 
 0. `_start` на ассемблере выравнивает стек, обнуляет `rbp` и вызывает `__nomad_start`.
 1. Канарейка защиты стека: 8 байт из `SYS_RANDOM`, младший байт обнулён. Сама `__nomad_start` собрана без защиты стека.
@@ -128,32 +128,32 @@ libc **не зависит от libposix**. Ей нужны только ABI я�
 |---|---|
 | `getenv` | `envp` из birth blob |
 | `time`, `timespec_get(TIME_UTC)` | `TIME_REALTIME` (нс Unix). Пока часы никто не опубликовал: `(time_t)-1` / `0`. |
-| `timespec_getres` (C23) | разрешение шкалы `TIME_FREQ`, ≥ 1 нс. Объявление — `libc/nomad/include/time.yaml`. |
+| `timespec_getres` (C23) | разрешение шкалы `TIME_FREQ`, ≥ 1 нс. Объявление — `lib/libc/nomad/include/time.yaml`. |
 | `clock` | время с начала программы: у ядра нет счётчика процессорного времени задачи, а ISO просит «наилучшее приближение» |
 | `signal`, `raise` | **синхронные**: таблица обработчиков, `raise` вызывает обработчик в своём потоке. Перед вызовом обработчик сбрасывается в `SIG_DFL` (7.14.1.1). Действие по умолчанию — `TASK_EXIT(128 + sig)`. Асинхронных сигналов ядро C-программе пока не доставляет. |
 | `abort` | `raise(SIGABRT)`; если обработчик вернулся, всё равно `TASK_EXIT(134)`. Потоки не сбрасываются. |
 | `system` | `system(NULL) == 0` (нет командного процессора), иначе `-1`/`ENOSYS` |
 | `malloc` и др. | libmalloc: `malloc`, `calloc`, `realloc`, `free`, `aligned_alloc`, C23 `free_sized`, `free_aligned_sized` |
 
-Номера сигналов линуксовые (`SIGINT 2`, `SIGILL 4`, `SIGABRT 6`, `SIGFPE 8`, `SIGSEGV 11`, `SIGTERM 15`), те же, что у libposix (`libc/nomad/include/llvm-libc-macros/signal-macros.h`).
+Номера сигналов линуксовые (`SIGINT 2`, `SIGILL 4`, `SIGABRT 6`, `SIGFPE 8`, `SIGSEGV 11`, `SIGTERM 15`), те же, что у libposix (`lib/libc/nomad/include/llvm-libc-macros/signal-macros.h`).
 
 ## 6. Сборка
 
-Состав библиотеки описывает `libc/contents.py`, шаги выполняет общий граф (`python3 scripts/build.py sdk`). Компилятор — clang 22.1.8 из zig 0.17.1, той же версии, что исходники.
+Состав библиотеки описывает `lib/libc/contents.py`, шаги выполняет общий граф (`python3 scripts/build.py sdk`). Компилятор — clang 22.1.8 из zig 0.17.1, той же версии, что исходники.
 
-- `contents.py` читает `iso-c.txt` и ищет исходник каждой функции: сначала overlay `libc/nomad/src/<заголовок>/<имя>.cpp`, затем vendor `generic/`, `x86_64/`, плоский каталог;
+- `contents.py` читает `iso-c.txt` и ищет исходник каждой функции: сначала overlay `lib/libc/nomad/src/<заголовок>/<имя>.cpp`, затем vendor `generic/`, `x86_64/`, плоский каталог;
 - он же генерирует заголовки через hdrgen с фильтром `-e`. Заголовок, где ещё нет ни одной функции, объявляет ноль функций (сторожевое имя `__nomad_none__`, иначе hdrgen вывел бы всё);
 - каждый объект — отдельный шаг графа с зависимостями от `-MD`; флаги — `-fstack-protector-strong`, `-ftrivial-auto-var-init=pattern`, `-ffunction-sections -fdata-sections`;
 - результат в `out/common/libc/`: `include/`, `gaps.txt`; `libc.a` и `crt1.o` ложатся сразу в SDK.
 
-Правки vendor-кода перечислены в `vendor/llvm-libc/NOMAD.md`. Их две:
+Правки vendor-кода перечислены в `contrib/llvm-libc/NOMAD.md`. Их две:
 
 - в `src/__support/threads/mutex.h` добавлена ветка `LIBC_TARGET_OS_IS_NOMAD` для своего `Mutex` (CAS, после 64 попыток — `TASK_YIELD`);
 - `src/__support/OSUtil/io.h` подменён копией из overlay: overlay идёт первым в пути включения.
 
 ## 7. SDK
 
-`python3 scripts/build.py sdk` собирает SDK в `out/common/sdk` (ниже — DIR). Этим каталогом пользуется сама сборка. Рядом, в `out/sdk`, ложится [набор целиком](sdk/README.md): то же вместе с окнами рабочего стола, инструментами и примерами.
+`python3 scripts/build.py sdk` собирает SDK в `out/common/sdk` (ниже — DIR). Этим каталогом пользуется сама сборка. Рядом, в `out/sdk`, ложится [набор целиком](../../tools/sdk/README.md): то же вместе с окнами рабочего стола, инструментами и примерами.
 
 ```
 DIR/include/     заголовки libc, <nomad.h>, <nomad/ring.h>, <nomad/fsfile.h>, <nomad/proto/*.h>
@@ -162,7 +162,7 @@ DIR/lib/crt1-shared.o  ранний вход динамической прогр
 DIR/lib/libc.a
 DIR/lib/libc.so  PIC, ISO C и зарезервированный ABI CRT
 DIR/lib/libc.exports  список экспортов для линковки DSO
-DIR/lib/libmalloc.a   (крейт libmalloc/c, staticlib: C-символы libmalloc + обработчик паники)
+DIR/lib/libmalloc.a   (крейт lib/libmalloc/c, staticlib: C-символы libmalloc + обработчик паники)
 ```
 
 `include/nomad/session.h` в SDK не входит: это C-транспорт libposix.
@@ -191,11 +191,11 @@ readelf -d prog
 
 Компонент `shared-crt-smoke` устанавливается по профилю `a` (и унаследованному `toolchain`) вместе с `/lib/libc.so`; манифест содержит пин библиотеки. Проверено в QEMU (4 CPU): конструктор, аргументы, malloc/free, форматирование, TLS `errno` стартового и нативных рабочих потоков, файловый ввод-вывод, `atexit`, выход 0. Маркеры: `SHARED-CRT-THREAD-TLS-OK`, `SHARED-CRT-SMOKE-OK`, `SHARED-CRT-ATEXIT-OK`, `SHARED-CRT-EXIT-OK`. Дополнительно `dyn-smoke` проверяет независимые инициализированные блоки DSO и повторный spawn/join (`DYN-THREAD-TLS-OK`).
 
-TLS стартовых DSO поддерживается в нативных потоках: загрузчик сохраняет релокированный шаблон для каждого модуля, рантайм копирует его в индивидуальное отображение по тем же смещениям относительно TP. TLS поздних библиотек (2026-12-31, `libshared/src/late_tls.rs`): блок появляется у потока при первом обращении через `__tls_get_addr`, список блоков лежит на странице TCB самого потока и освобождается вместе с ней; потоки `pthread_create` подключены к загрузчику наравне с нативными. Деструкторы переменных библиотеки (`__cxa_thread_atexit`) в чужих потоках не вызываются, `R_X86_64_TPOFF64` к собственному блоку поздней библиотеки отклоняется (нужна `-ftls-model=global-dynamic`). Отдельный динамический аллокатор не включён. Статическая сборка остаётся штатной для ранних серверов и ядра.
+TLS стартовых DSO поддерживается в нативных потоках: загрузчик сохраняет релокированный шаблон для каждого модуля, рантайм копирует его в индивидуальное отображение по тем же смещениям относительно TP. TLS поздних библиотек (2026-12-31, `lib/libshared/src/late_tls.rs`): блок появляется у потока при первом обращении через `__tls_get_addr`, список блоков лежит на странице TCB самого потока и освобождается вместе с ней; потоки `pthread_create` подключены к загрузчику наравне с нативными. Деструкторы переменных библиотеки (`__cxa_thread_atexit`) в чужих потоках не вызываются, `R_X86_64_TPOFF64` к собственному блоку поздней библиотеки отклоняется (нужна `-ftls-model=global-dynamic`). Отдельный динамический аллокатор не включён. Статическая сборка остаётся штатной для ранних серверов и ядра.
 
 ## 8. Проверка и пробелы
 
-**Стенд.** `libc/tests/c-smoke.c` проверяет:
+**Стенд.** `lib/libc/tests/c-smoke.c` проверяет:
 
 - форматирование и `math`;
 - кучу (в том числе большие блоки и `aligned_alloc`);

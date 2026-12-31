@@ -1,9 +1,9 @@
 //! nidl — the schema compiler for server protocols.
 //!
-//! A schema (`proto/*.nidl`) is the source of truth for one protocol:
+//! A schema (`include/proto/*.nidl`) is the source of truth for one protocol:
 //! its opcodes, statuses, constants, the words and capabilities each
 //! request and reply carries, and the byte layout of every frame
-//! record. nidl turns it into a Rust module (the `abi/*` crates include
+//! record. nidl turns it into a Rust module (the `include/abi/*` crates include
 //! it) and a freestanding C header, so a client in any language that
 //! can call C, or that gets its own backend, speaks the same bytes.
 //! The language is described in `IDL.md`.
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub use parse::{parse, Schema};
 
 /// The directory the schemas live in, relative to the workspace root.
-pub const SCHEMA_DIR: &str = "proto";
+pub const SCHEMA_DIR: &str = "include/proto";
 
 /// Every file the schemas in `root/proto` generate, with its contents.
 pub fn render_tree(root: &Path) -> Result<Vec<(PathBuf, String)>, String> {

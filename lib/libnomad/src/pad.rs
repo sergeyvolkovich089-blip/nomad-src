@@ -1,4 +1,4 @@
-//! A program's window in the shell (proto/pad.nidl), the program's side:
+//! A program's window in the shell (include/proto/pad.nidl), the program's side:
 //! the session with the console, and the lines a stream is made into. No
 //! allocation. The runtime (nomad-rt) keeps the one session a program has.
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,7 @@ const STALL_MS: usize = 5000;
 /// Two threads may wait on the one bell, which wakes one of them: a wait
 /// looks again by itself after this long.
 const LOOK_MS: usize = 100;
-/// The bytes of a question the console shows (native/libpad's padwire.h).
+/// The bytes of a question the console shows (lib/libpad's padwire.h).
 pub const QUESTION_MAX: usize = 95;
 
 fn ok(r: SysResult) -> Option<usize> {

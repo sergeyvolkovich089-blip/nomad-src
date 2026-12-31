@@ -1,5 +1,5 @@
 /* The platform device table ("PLTB") srv-acpi sends to srv-dev.
- * Mirror: abi/devabi/src/pltb.rs.
+ * Mirror: include/abi/devabi/src/pltb.rs.
  *
  * Pure C header: included by both the target server and host unit tests. */
 #ifndef NOMAD_PLAT_TABLE_H
@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-/* --- The way to srv-dev (mirror abi/devabi) ------------------------------ */
+/* --- The way to srv-dev (mirror include/abi/devabi) ------------------------------ */
 
 #define DEV_BRAND_PLATFORM   UINT64_C(0x70766564) /* "devp" */
 #define DEV_OP_PLATFORM      UINT64_C(10)

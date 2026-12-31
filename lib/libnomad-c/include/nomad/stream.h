@@ -1,5 +1,5 @@
 /* nomad/stream.h: a connection between two processes - bytes both ways and
- * capabilities with them (proto/stream.nidl). What a UNIX socket is to a
+ * capabilities with them (include/proto/stream.nidl). What a UNIX socket is to a
  * Linux program.
  *
  * Nothing here waits, except nm_stream_connect up to its deadline: a call

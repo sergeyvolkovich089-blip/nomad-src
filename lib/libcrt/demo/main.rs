@@ -26,7 +26,7 @@ static ALLOCATOR: libmalloc::global::System = libmalloc::global::System;
 use mimoza_libcrt::{crt_exit, ArrayFn};
 
 // The FS probe's wire vocabulary (the FS-smoke's client side,
-// INTEGRATION.md step 6): the shapes abi/fs pins, the demo encodes.
+// INTEGRATION.md step 6): the shapes include/abi/fs pins, the demo encodes.
 use fs::{encode_path, Reply, Request, FS_OK, FS_OP_CLOSE, FS_OP_OPEN, FS_OP_READ, VOID_CAP};
 
 use nomad::cap::{CapHandle, CapKind, Rights};

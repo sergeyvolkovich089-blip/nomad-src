@@ -1,5 +1,5 @@
 //! The demo volume's host smoke — the FS-smoke's QEMU precondition
-//! (fs/hlfs/INTEGRATION.md step 6): the shipped `demo/demo.hfs` mounts
+//! (lib/hlfs/INTEGRATION.md step 6): the shipped `demo/demo.hfs` mounts
 //! with the current code, the mkfs-embedded `pattern.bin` stats and
 //! reads whole (its first page and its tail — the client probe's two
 //! reads). Fails here, the QEMU run is pointless: fix the volume or

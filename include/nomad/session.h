@@ -4,7 +4,7 @@
  * A server's protocol is four request words, up to four capabilities,
  * and a reply of four words and up to four capabilities. The generated
  * headers in nomad/proto/ build and read those words for each server
- * (one per .nidl schema in user-servers/proto). This header moves them.
+ * (one per .nidl schema in include/proto). This header moves them.
  * The implementation is libposix; posix_init or posix_init_full must
  * have run first.
  *

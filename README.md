@@ -46,8 +46,8 @@ Documentation
 
     PLAN.md / GAPS.md — active work and known gaps
 
-    user-servers/DISPLAY.md — srv-display architecture and protocol
+    share/doc/DISPLAY.md — srv-display architecture and protocol
 
-    user-servers/fs/hlfs/HLFS-spec-0.2.md — HLFS on-disk format and design spec (v0.4)
+    lib/hlfs/HLFS-spec-0.2.md — HLFS on-disk format and design spec (v0.4)
 
     user-servers/*.md — IPC, driver model, POSIX, and Rust std porting notes

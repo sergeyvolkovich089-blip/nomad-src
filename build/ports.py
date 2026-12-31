@@ -8,7 +8,7 @@ import subprocess
 import tomllib
 
 import fetch
-from common import PORTS, ROOT, BuildError, clean_env
+from common import PORTS, ROOT, WITHOUT, BuildError, clean_env
 
 KEYS = {"version": str, "prefix": str, "grants": list, "files": list, "tools": list, "source": list,
         "prepare": list, "build": list}
@@ -17,13 +17,26 @@ SDK_LIBS = ("libc++.a", "libnomad.a", "libpad.a", "libkeymap.a", "libconsole.a")
 
 
 def names():
-    return sorted(p.parent.name for p in PORTS.glob("*/recipe.toml"))
+    """The ports at hand: ports/ is a repository of its own, and so is the
+    code of a port with a `tree`."""
+    return sorted(p.parent.name for p in PORTS.glob("*/recipe.toml") if has_tree(tomllib.loads(p.read_text())))
+
+
+def has_tree(recipe):
+    place = ROOT / str(recipe.get("tree", "."))
+    return place.is_dir() and any(place.iterdir())
+
+
+def absent(profile):
+    """The ports a profile names that are not at hand."""
+    asked = [*profile.get("ports", ()), *(e["port"] for e in profile.get("fs_files", ()) if "port" in e)]
+    return sorted(set(asked) - set(names()))
 
 
 def load(name):
     path = PORTS / name / "recipe.toml"
     if not path.is_file():
-        raise BuildError(f"нет порта «{name}» (есть: {', '.join(names())})")
+        raise BuildError(f"нет порта «{name}» (есть: {', '.join(names()) or f'ни одного, их скачивает {WITHOUT}'})")
     try:
         recipe = tomllib.loads(path.read_text())
     except tomllib.TOMLDecodeError as error:
@@ -47,8 +60,8 @@ def load(name):
         raise BuildError(f"{path}: names — это список имён, которыми ещё зовётся программа")
     if not set(recipe.get("sdk", [])) <= set(SDK_LIBS):
         raise BuildError(f"{path}: sdk — это список из {', '.join(SDK_LIBS)}")
-    if "tree" in recipe and not (ROOT / str(recipe["tree"])).is_dir():
-        raise BuildError(f"{path}: tree — это каталог этого репозитория, а «{recipe['tree']}» нет")
+    if not has_tree(recipe):
+        raise BuildError(f"{path}: каталога «{recipe['tree']}» из tree нет или он пуст, его скачивает {WITHOUT}")
     data = recipe.get("data", {})
     if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()) or data and "tree" not in recipe:
         raise BuildError(f"{path}: [data] — это «путь на томе» = «путь в tree»")

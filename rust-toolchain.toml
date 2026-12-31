@@ -1,4 +1,4 @@
-# The one Rust toolchain of the tree (kernel, user-servers, host tools).
+# The one Rust toolchain of the tree (the kernel, the system's programs, host tools).
 # The commit is checked by build/configure.py (build/versions.toml).
 [toolchain]
 channel = "1.100.0"

@@ -1,6 +1,6 @@
 //! build-bundle — the format steps of a boot image. Each subcommand
 //! turns named input files into one output file; what goes into which
-//! image is `profiles/*.toml`, the order of the steps is the graph
+//! image is `release/*.toml`, the order of the steps is the graph
 //! `build/configure.py` writes (scripts/README.md).
 //!
 //! ```text

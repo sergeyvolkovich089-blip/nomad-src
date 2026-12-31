@@ -6,8 +6,8 @@ use std::{env, fs, process::Command};
 
 /// What a shared variable may consist of.
 const SOURCES: [&str; 7] = [
-    "nomad-rt/src", "libnomad/src", "libmalloc/src", "abi/fs/src", "abi/permabi/src", "abi/pipeabi/src",
-    "abi/netsockabi/src",
+    "lib/nomad-rt/src", "lib/libnomad/src", "lib/libmalloc/src", "include/abi/fs/src", "include/abi/permabi/src",
+    "include/abi/pipeabi/src", "include/abi/netsockabi/src",
 ];
 
 fn list(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -18,7 +18,7 @@ fn list(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
-    let root = Path::new(&env::var_os("CARGO_MANIFEST_DIR").unwrap()).parent().unwrap().to_path_buf();
+    let root = Path::new(&env::var_os("CARGO_MANIFEST_DIR").unwrap()).ancestors().nth(2).unwrap().to_path_buf();
     let mut hash = DefaultHasher::new();
     let rustc = Command::new(env::var_os("RUSTC").unwrap()).arg("-Vv").output().unwrap().stdout;
     // Another machine's compiler of the same commit lays out the same.

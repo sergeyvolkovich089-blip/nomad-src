@@ -22,9 +22,9 @@ name = "nomad"
 [dependencies]
 # The kernel tree's userspace library: the syscall/ABI plane this crate
 # re-exports (abi/cap/ipc/mem/task/... — one source of truth, no mirror).
-libuserspace = { path = "../../kernel/userspace/libuserspace" }
+libuserspace = { path = "../../sys/userspace/libuserspace" }
 # The shell's window (`pad`).
-padabi = { package = "mimoza-padabi", path = "../abi/padabi" }
+padabi = { package = "mimoza-padabi", path = "../../include/abi/padabi" }
 
 [target.'cfg(target_os = "nomad")'.dependencies]
 core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }

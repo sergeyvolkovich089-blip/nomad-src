@@ -1,5 +1,5 @@
 /*
- * The session ring and doorbell wire (C mirror of libnomad/src/wire.rs).
+ * The session ring and doorbell wire (C mirror of lib/libnomad/src/wire.rs).
  *
  * A client session is an 8 KiB frame shared with the server (a 128-byte
  * header, then 32 slots of 128 bytes) plus a doorbell word sent on the

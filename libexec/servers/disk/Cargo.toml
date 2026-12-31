@@ -15,13 +15,13 @@ required-features = ["boot"]
 
 [dependencies]
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
 spin = { version = "0.12.3", features = ["ticket_mutex"] }
-gio = { package = "mimoza-gio", path = "../../abi/gio" }
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+gio = { package = "mimoza-gio", path = "../../../include/abi/gio" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }
 # The userspace funnel: the real FrameResolver's only dependency (the
 # entry loop's wait/return plumbing rides it too).
-nomad = { package = "libnomad", path = "../../libnomad" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
 virtio-drivers = { version = "0.13.0", default-features = false, features = ["alloc"] }
 zerocopy = { version = "0.8", default-features = false }
 

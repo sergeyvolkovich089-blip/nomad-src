@@ -1,6 +1,6 @@
 //! # gio-device — `hlfs::BlockDevice` поверх протокола GIO
 //!
-//! Замыкает цепочку интеграции (fs/hlfs/INTEGRATION.md §1.2):
+//! Замыкает цепочку интеграции (lib/hlfs/INTEGRATION.md §1.2):
 //!
 //! ```text
 //! hlfs::Volume → BlockDevice → GioDevice → GIO → srv-disk → драйвер

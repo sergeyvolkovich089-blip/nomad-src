@@ -6,7 +6,7 @@ license = "MIT"
 description = "srv-pkg IPC server core for Nomad OS: badge-gated admin transactions, zero-trust file-handle archive reads, RPM queries, WATCH events, and srv-keys revocation propagation (no_std + alloc)."
 
 [dependencies]
-pkgabi = { package = "mimoza-pkgabi", path = "../../abi/pkgabi" }
+pkgabi = { package = "mimoza-pkgabi", path = "../../../include/abi/pkgabi" }
 npkg-format = { path = "../format" }
 npkg-trust = { path = "../trust" }
 npkg-store = { path = "../store" }

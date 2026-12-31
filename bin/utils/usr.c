@@ -1,4 +1,4 @@
-/* usr: the user accounts, over SRV.Auth's user plane (proto/users.nidl).
+/* usr: the user accounts, over SRV.Auth's user plane (include/proto/users.nidl).
  *
  * The same words the graphical settings speak; the store itself is
  * SRV.Auth's and nobody else sees it. Every change carries the acting

@@ -8,7 +8,7 @@
 //!
 //! The request is one word on the `ROLE_PARENT` lane with a reply sender
 //! moved along; the reply is one word, with the window's cap moved along
-//! when granted. Mirror: `native/srv-acpi/include/acpi_window.h`.
+//! when granted. Mirror: `libexec/servers/acpi/include/acpi_window.h`.
 //!
 //! ```text
 //! bit 59          WINDOW_TAG (fault vectors are small, death words use

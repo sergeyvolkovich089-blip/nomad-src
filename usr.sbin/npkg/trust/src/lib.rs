@@ -1,7 +1,7 @@
 //! Trust, certificate chain verification, and `TrustOracle` seam for `npkg`.
 //!
-//! Byte-for-byte compatible with Nomad OS `libtrust` (`user-servers/libtrust`)
-//! and `proto/keys.nidl` (`KEYS.md` §2.2):
+//! Byte-for-byte compatible with Nomad OS `libtrust` (`lib/libtrust`)
+//! and `include/proto/keys.nidl` (`KEYS.md` §2.2):
 //! - `KeyId = SHA-256(alg_le16 || pubkey)` (32B full, low 8B LE short id)
 //! - Fixed 512-byte `Cert` layout signed over bytes `0..448`
 //! - Purpose intersection, `CA` + `path_len`, validity window ±30s skew,

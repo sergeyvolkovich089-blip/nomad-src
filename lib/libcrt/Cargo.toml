@@ -22,7 +22,7 @@ nomad = { package = "libnomad", path = "../libnomad" }
 # The process heap: malloc/free/... and the arming call in `_start`.
 libmalloc = { package = "mimoza-libmalloc", path = "../libmalloc" }
 # The demo binary's FS dialogue (boot-only).
-fs = { package = "mimoza-fs", path = "../abi/fs", optional = true }
+fs = { package = "mimoza-fs", path = "../../include/abi/fs", optional = true }
 # The FS protocol (the demo's OPEN/READ probe — the FS-smoke's client
 # side, INTEGRATION.md step 6): the wire shapes and the status row.
 libshared = { path = "../libshared" }

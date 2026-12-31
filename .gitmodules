@@ -1,0 +1,8 @@
+[submodule "ports"]
+	path = ports
+	url = ../nomad-ports.git
+	branch = main
+[submodule "giraffa"]
+	path = giraffa
+	url = ../nomad-desktop.git
+	branch = main

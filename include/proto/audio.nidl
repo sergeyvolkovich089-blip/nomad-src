@@ -23,7 +23,7 @@
 /// streams with it (EVENT_LOST). Opening again may find it back.
 protocol audio version 1;
 prefix AUDIO;
-out rust "abi/audioabi/src/proto.rs";
+out rust "include/abi/audioabi/src/proto.rs";
 out c "include/nomad/proto/audio.h";
 
 const RATE: u64 = 48000;

@@ -1,4 +1,4 @@
-/* The console's side of proto/pad.nidl: one pad session per program
+/* The console's side of include/proto/pad.nidl: one pad session per program
  * the shell runs. The program's records land in the shell's own pad
  * (the transcript), drawn exactly like the shell's output. */
 #ifndef LIBCONSOLE_PADHOST_H

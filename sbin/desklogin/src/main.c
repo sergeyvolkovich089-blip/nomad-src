@@ -47,7 +47,7 @@
 #define FILES_VA UINT64_C(0x626000000000) /* the user's file session (64 KiB windows) */
 
 #define AUTH_BRAND NM_TAG('a', 's', 'r', 'v')
-/* The power role (abi/platabi/src/lib.rs). */
+/* The power role (include/abi/platabi/src/lib.rs). */
 #define POWER_BRAND NM_TAG('p', 'w', 'r', 's')
 #define POWER_OFF UINT64_C(1)
 #define POWER_REBOOT UINT64_C(2)

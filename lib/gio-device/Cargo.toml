@@ -20,6 +20,6 @@ fake = []
 # Ядро hlfs — только трейт BlockDevice и ошибки (no_std, без std).
 hlfs = { path = "../hlfs", default-features = false }
 # Протокол GIO — стабильный контракт (слова запроса, коды статусов).
-gio = { package = "mimoza-gio", path = "../../abi/gio" }
+gio = { package = "mimoza-gio", path = "../../include/abi/gio" }
 # Userspace-funnel настоящего клиента (см. link-транспорт).
-nomad = { package = "libnomad", path = "../../libnomad", optional = true  }
+nomad = { package = "libnomad", path = "../libnomad", optional = true  }

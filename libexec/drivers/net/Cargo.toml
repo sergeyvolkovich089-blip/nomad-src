@@ -35,17 +35,17 @@ virtio-drivers = "0.13"
 zerocopy = { version = "0.8", default-features = false }
 # The shared PCI vocabulary: the FunctionWindow (the transport's
 # ConfigurationAccess) and the command-register helper.
-pci = { package = "mimoza-pci", path = "../../abi/pcicfg" }
+pci = { package = "mimoza-pci", path = "../../../include/abi/pcicfg" }
 # The driver birthright contract's vocabulary — the MSI-X notify
 # brand (the message-signaled twin of the IRQ line's).
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
 # The NIC protocol (opcodes, the all-or-nothing packet rule, the
 # notification events).
-nicabi = { package = "mimoza-nicabi", path = "../../abi/nicabi" }
+nicabi = { package = "mimoza-nicabi", path = "../../../include/abi/nicabi" }
 # The driver runtime: birthright discovery, the window mapper, the
 # frame resolver.
-drv = { package = "mimoza-drv", path = "../../libdrv" }
+drv = { package = "mimoza-drv", path = "../../../lib/libdrv" }
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
 # The userspace funnel (the run's pool/map/dma effects, the replies).
-nomad = { package = "libnomad", path = "../../libnomad" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }

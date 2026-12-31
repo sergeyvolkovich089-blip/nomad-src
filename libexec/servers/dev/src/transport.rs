@@ -110,7 +110,7 @@ pub mod gap {
 ///
 /// The Real adapter speaks the port's hybrid transport: one
 /// [`nomad::session::ClientSession`] per service cap (the ring mapped
-/// once, the caps riding the train — the fs/gio-device client's
+/// once, the caps riding the train — the lib/gio-device client's
 /// shape), the wire words unchanged.
 pub trait CallTransport {
     fn call(&mut self, ep_cap: u64, data: [u64; 4], caps: [u64; 4])

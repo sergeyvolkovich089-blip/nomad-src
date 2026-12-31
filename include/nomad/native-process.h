@@ -1,5 +1,5 @@
 /* Reserved native runtime ABI: the standard streams and the children of a
- * C or C++ program (nomad-rt/src/c.rs). Not POSIX: no descriptors, no fork.
+ * C or C++ program (lib/nomad-rt/src/c.rs). Not POSIX: no descriptors, no fork.
  * Functions that return int return an errno value, 0 on success. */
 #ifndef NOMAD_NATIVE_PROCESS_H
 #define NOMAD_NATIVE_PROCESS_H

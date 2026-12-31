@@ -114,7 +114,7 @@
 /// presents; the old holder's other outputs go dark and its cursor goes.
 protocol display version 6;
 prefix DISPLAY;
-out rust "abi/displayabi/src/proto.rs";
+out rust "include/abi/displayabi/src/proto.rs";
 out c "include/nomad/proto/display.h";
 
 /// The brand of an ordinary client's service cap.

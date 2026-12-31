@@ -1,6 +1,6 @@
 //! The one change of the accounts that waits for its user: a program without
 //! passwords asks for it, the login program shows it, asks for them and makes
-//! it (proto/users.nidl, `PROPOSE`).
+//! it (include/proto/users.nidl, `PROPOSE`).
 
 use authabi::users::{
     UserEdit, USERS_E_BAD_FIELD, USERS_E_BUSY, USERS_E_CANCELLED, USERS_E_NO_USER, USERS_PROPOSE_ADD, USERS_PROPOSE_PASSWORD,

@@ -155,7 +155,7 @@
 
 mod proto;
 
-/// Generated from `proto/fs.nidl`: the version, the statuses and the media
+/// Generated from `include/proto/fs.nidl`: the version, the statuses and the media
 /// plane (opcodes, frame records, typed messages in [`msg`]).
 pub use proto::*;
 
@@ -1022,7 +1022,7 @@ pub const fn xattr_value_len(offset: u64) -> usize {
 /// `TimeSet` encodes).
 pub const FS_UTIME_OMIT: u64 = (1 << 30) - 2;
 
-// Reply status codes: generated from `proto/fs.nidl` (FS_OK, FS_E_*).
+// Reply status codes: generated from `include/proto/fs.nidl` (FS_OK, FS_E_*).
 
 // ---------------------------------------------------------------------------
 // v2: kinds and qids — the register-carried identity

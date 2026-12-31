@@ -1,4 +1,4 @@
-/* A network interface's set-up: the same rules as abi/netsockabi's NetConfig. */
+/* A network interface's set-up: the same rules as include/abi/netsockabi's NetConfig. */
 #include <nomad/netconf.h>
 
 /* An address a host can have: not this network, the machine itself, multicast

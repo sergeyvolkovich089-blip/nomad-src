@@ -1,6 +1,6 @@
 /*
  * The file plane of the FS protocol used by the C runtime and native utilities
- * (C mirror of abi/fs/src/lib.rs). The status codes (NM_FS_OK,
+ * (C mirror of include/abi/fs/src/lib.rs). The status codes (NM_FS_OK,
  * NM_FS_E_*) come from the generated <nomad/proto/fs.h>.
  * tools/ring-mirror/check_ring_mirror.py checks every number here.
  *

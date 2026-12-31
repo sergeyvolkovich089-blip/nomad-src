@@ -16,23 +16,23 @@ required-features = ["boot"]
 
 [dependencies]
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
 # The TCP/IP core: no_std, Sans-I/O — the phy seam is ours.
 smoltcp = { version = "0.14", default-features = false, features = ["alloc", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dhcpv4", "socket-dns", "dns-max-server-count-4", "dns-max-result-count-4", "medium-ethernet"] }
 # The socket buffers' storage (smoltcp's own — the ManagedSlice the
 # ring buffers wrap).
 managed = { version = "0.8", default-features = false, features = ["alloc"] }
 # The plugin pipeline's contract (the firewall tranche's hooks).
-netplugabi = { package = "mimoza-netplugabi", path = "../../abi/netplugabi" }
+netplugabi = { package = "mimoza-netplugabi", path = "../../../include/abi/netplugabi" }
 # The datagram-socket protocol (this server's frozen client plane —
 # AUTH-REMOTE-DESIGN.md §1).
-netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi" }
+netsockabi = { package = "mimoza-netsockabi", path = "../../../include/abi/netsockabi" }
 # The NIC protocol (the driver's surface).
-nicabi = { package = "mimoza-nicabi", path = "../../abi/nicabi" }
+nicabi = { package = "mimoza-nicabi", path = "../../../include/abi/nicabi" }
 # The Dev protocol (the claim's service cap) and the v5 reader.
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
 # The boot VarTable's reader (the optional static address facts).
-boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg", optional = true }
+boot_protocol = { package = "boot-protocol", path = "../../../include/abi/bootcfg", optional = true }
 # The userspace funnel (the pool draws, the CALLs, the replies).
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
-nomad = { package = "libnomad", path = "../../libnomad" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }

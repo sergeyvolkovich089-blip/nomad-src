@@ -1,4 +1,4 @@
-/* Device Tree discovery built on vendored libdtb (third_party/libdtb, 2026-12-11).
+/* Device Tree discovery built on vendored libdtb (contrib/libdtb, 2026-12-11).
  *
  * Pre-validates FDT header and structure bounds against `max_len`, then walks
  * the tree through libdtb (`dtb_fromptr`, `dtb_find`, `dtb_foreach_child`,

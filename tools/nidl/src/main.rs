@@ -1,4 +1,4 @@
-//! `nidl` regenerates every protocol module and header from `proto/`.
+//! `nidl` regenerates every protocol module and header from `include/proto/`.
 //! `nidl --check` changes nothing and fails when a copy is stale.
 
 fn main() {

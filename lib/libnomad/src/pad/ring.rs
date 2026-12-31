@@ -1,4 +1,4 @@
-//! The program's half of the shared ring (proto/pad.nidl). Memory only,
+//! The program's half of the shared ring (include/proto/pad.nidl). Memory only,
 //! so the tests run it on a heap buffer against a small console.
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use padabi::*;
@@ -172,7 +172,7 @@ pub fn cut(s: &str, max: usize) -> usize {
 mod tests {
     use super::*;
 
-    /// A console's side, in the words of native/libpad/src/wire.c.
+    /// A console's side, in the words of lib/libpad/src/wire.c.
     struct Console {
         frame: Vec<u64>,
         ring: Ring,

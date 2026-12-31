@@ -33,7 +33,7 @@ version = "0.2"
 version = "1"
 
 [target.'cfg(target_os = "nomad")'.dependencies]
-nomad-dl = { path = "../../user-servers/nomad-dl" }
+nomad-dl = { path = "../../lib/nomad-dl" }
 
 [package.metadata.docs.rs]
 all-features = true

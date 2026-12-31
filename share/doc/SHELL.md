@@ -1,6 +1,6 @@
 # SHELL — нативная консоль: пады, `srv-dm`, шелл, приложения (план, на согласование)
 
-Дата: 2026-12-07. Статус: **проект**, кода нет. Связанные документы: [INPUT.md](INPUT.md) (ввод), [../ROADMAP.md](../ROADMAP.md) (общий план).
+Дата: 2026-12-07. Статус: **проект**, кода нет. Связанные документы: [INPUT.md](INPUT.md) (ввод), [../ROADMAP.md](https://github.com/sergeyvolkovich089-blip/nomad-doc/blob/main/ROADMAP.md) (общий план).
 
 ## 0. Принятые решения
 
@@ -44,7 +44,7 @@
 - В выводе нет управляющих последовательностей, поэтому внедрить команду через вывод нельзя.
 - Пароль вводится в `input`-пад в режиме `secret`: буфер у `srv-dm`, программа получает только итог. SAS (Ctrl+Alt+Del) из `srv-input` всегда ведёт к настоящему экрану входа `srv-dm`.
 
-**Протокол** — схема `proto/pad.nidl` → `abi/padabi` + `include/nomad/proto/pad.h`. Набросок:
+**Протокол** — схема `include/proto/pad.nidl` → `include/abi/padabi` + `include/nomad/proto/pad.h`. Набросок:
 
 | Опкод | Смысл |
 |---|---|
@@ -77,7 +77,7 @@
 | Что | Сейчас | Нужно |
 |---|---|---|
 | Сессии с серверами | `include/nomad/session.h`, реализация **внутри `libposix`**, требует `posix_init` | Вынести в отдельную `libnomad-c` с `nomad_init`, чтобы нативные программы не тянули POSIX-эмуляцию |
-| Капы и сисколлы | `nomad.h` есть в `kernel/userspace/libuserspace/include/` (`nomad_cap_mint` и сисколлы; зеркало ABI ядра, его сверяет `kernel/scripts/check_c_mirror.py`), но в `user-servers/include` его нет | Подключить путь к нативным C-программам; добавить разбор транша (`ROLE_*`, в том числе `ROLE_TLS`) |
+| Капы и сисколлы | `nomad.h` есть в `sys/userspace/libuserspace/include/` (`nomad_cap_mint` и сисколлы; зеркало ABI ядра, его сверяет `sys/scripts/check_c_mirror.py`), но в `include` его нет | Подключить путь к нативным C-программам; добавить разбор транша (`ROLE_*`, в том числе `ROLE_TLS`) |
 | Протоколы для C | nidl-схемы только у `fs` и `timer` | Схемы `exec` (permabi), `auth`, `input`, `pad`, `dev` |
 | Рантайм | `libcrt` (вход, `.init_array`, выход) + llvm-libc | Без изменений |
 
@@ -89,11 +89,11 @@
 - **Рута нет.** Выпуск токенов и привязка политик — тоже капабилити, делегируемые сужением.
 - **Формат токенов** — по HLFS §6.3 (biscuit/UCAN-подобные, Ed25519, сужение, реестр издателей).
 
-Открытые вопросы — в [../ROADMAP.md](../ROADMAP.md) §9.
+Открытые вопросы — в [../ROADMAP.md](https://github.com/sergeyvolkovich089-blip/nomad-doc/blob/main/ROADMAP.md) §9.
 
 ## 6. POSIX-совместимость (остаётся)
 
-- `libposix` сохраняет эмуляцию терминала (`libposix/src/tty.rs`) для портированных программ.
+- `libposix` сохраняет эмуляцию терминала (`lib/libposix/src/tty.rs`) для портированных программ.
 - Для их показа в нативной консоли — **compat-окно**: `view`-пад, в который пишет парсер VT-последовательностей. Аналог `!` в Cat9: запуск явный, нативные программы этим путём не ходят.
 - Команды Unix — BusyBox и GNU `make` в `/system/posix/bin` (порты `busybox` и `make`), последним каталогом в `path` графической сессии: одноимённые нативные команды находятся раньше. Имена команд — файлы из строки `#!/system/posix/bin/busybox`. `sh` без аргументов, `vi` и `less` получают терминал сами.
 - Файл, который начинается с `#!`, запускают все: `nsh`, `nm_launch`, `Command` из std и `exec` из `libposix`. `/bin/X` и `/usr/bin/X` значат `/system/posix/bin/X`.
@@ -166,13 +166,13 @@
 
 - `netcfg show` показывает действующие IPv4, шлюз и DNS.
 - `netcfg dns NAME` проверяет разрешение имени, `netcfg tcp HOST PORT` проверяет одно TCP-подключение.
-- `netcfg dhcp FILE` и `netcfg static FILE IP/PREFIX GATEWAY DNS` создают загрузочный профиль. Для отсутствующего шлюза или DNS укажите `-`. Профиль применяется при загрузке образа, собранного с `--net-profile FILE`. См. [сборку образов](../scripts/README.md).
+- `netcfg dhcp FILE` и `netcfg static FILE IP/PREFIX GATEWAY DNS` создают загрузочный профиль. Для отсутствующего шлюза или DNS укажите `-`. Профиль применяется при загрузке образа, собранного с `--net-profile FILE`. См. [сборку образов](../../scripts/README.md).
 
 **Профиль `full`** добавляет `uptime`, `free` (остаток пула процесса),
 `logread [FILE]` (последние 50 строк журнала srv-log), `stat`, `find`,
 `du` (логический объём), `head`, `tail`, `grep -F`, `wc`, `hexdump`,
 `sha256sum`, `netstat` (IPv4, источник адреса, шлюз и DNS), `resolve`
-и `tcpcheck HOST PORT`. В образах рабочего стола есть `play` ([AUDIO.md](AUDIO.md)). Сборка USB-образа описана в [scripts/README.md](../scripts/README.md).
+и `tcpcheck HOST PORT`. В образах рабочего стола есть `play` ([AUDIO.md](AUDIO.md)). Сборка USB-образа описана в [scripts/README.md](../../scripts/README.md).
 
 **Минимальный набор для режима восстановления:** экран входа, `nsh`, `ld`, `catf`, `cpf`, `crd`, `dlf`, `mvf`, `chn`, `chpass`, `policyedit`, `lvolfs`, `invol`, `salvol`, `shut`, `date`, `pst`, `sigp`.
 
@@ -197,11 +197,11 @@
 
 ### 9.1 Что написано — `user-servers/native/`
 
-ISO C23, проверка на хосте: `native/host-test.sh` (182 проверки; `demo DIR` рисует экраны в PPM).
+ISO C23, проверка на хосте: `tests/native/host-test.sh` (182 проверки; `demo DIR` рисует экраны в PPM).
 
 | Каталог | Что |
 |---|---|
-| `libgfx` | Поверхность XRGB/XBGR8888, отсечение, `fill` / `frame` / `hline` / `vline`, текст 8×16 (ASCII + кириллица), UTF-8. Таблица глифов `font8x16.c` генерируется `kernel/impl/font8x16/gen.py --c` |
+| `libgfx` | Поверхность XRGB/XBGR8888, отсечение, `fill` / `frame` / `hline` / `vline`, текст 8×16 (ASCII + кириллица), UTF-8. Таблица глифов `font8x16.c` генерируется `sys/impl/font8x16/gen.py --c` |
 | `libpad` | Записи `text` (стиль) и `table` (выравнивание колонок). Плоский текстовый вывод и графический (`pad_draw_*`, палитра). Управляющие байты в записях заменяются пробелами. В SDK — `libpad.a` |
 | `libconsole` | Консоль для `nsh` и его программ (`nomad/console.h`): стек сессий, журнал с панелью ввода, терминал на весь экран, клавиши. Рисует в поверхность хозяина. Хозяев два: `lwsyslogin` и окно «Терминал» рабочего стола ([DISPLAY.md](DISPLAY.md) §11). В SDK — `libconsole.a` |
 | `lwsyslogin/src/login.*` | Машина состояний входа (логин с эхом, пароль без эха, `memset_explicit` после передачи, Esc — сначала, Backspace на пустом пароле — назад к логину), экран на `gfx_surface`, вариант для serial |
@@ -279,4 +279,4 @@ ELF лежат в `out/common/programs/`.
 
 Имена имеют вид `[A-Za-z_][A-Za-z0-9_]*`, не больше 32 переменных по 256 байт. `PATH` принадлежит `path`, `PWD` принадлежит `wd`: через `env` их задать нельзя. Запускаемая программа получает `PWD`, `PATH`, затем переменные сессии. Окну совместимости добавляются `TERM=ansi` и `HOME=/tmp`, если сессия их не задала.
 
-**Скрипты входа.** После `LOGON` `lwsyslogin` задаёт `USER` и `HOME` (`/home/<user>`, если каталог есть, иначе `/tmp`). Затем выполняется `//system/configs/session.nsh`, общий для всех, а после него `/home/<user>/session.nsh`, свой у каждого пользователя. Оба файла необязательны. Это обычные строки `nsh`, как при вводе с клавиатуры: `exit` в скрипте завершает скрипт, а не сессию. Встроенная `source FILE` выполняет любой скрипт (вложенность до 4, файл до 16 КиБ). Системный скрипт по умолчанию — `profiles/files/session.nsh`.
+**Скрипты входа.** После `LOGON` `lwsyslogin` задаёт `USER` и `HOME` (`/home/<user>`, если каталог есть, иначе `/tmp`). Затем выполняется `//system/configs/session.nsh`, общий для всех, а после него `/home/<user>/session.nsh`, свой у каждого пользователя. Оба файла необязательны. Это обычные строки `nsh`, как при вводе с клавиатуры: `exit` в скрипте завершает скрипт, а не сессию. Встроенная `source FILE` выполняет любой скрипт (вложенность до 4, файл до 16 КиБ). Системный скрипт по умолчанию — `release/files/session.nsh`.

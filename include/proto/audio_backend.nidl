@@ -27,7 +27,7 @@
 /// buffer.
 protocol audio_backend version 1;
 prefix AUDIO_BACKEND;
-out rust "abi/audioabi/src/backend_proto.rs";
+out rust "include/abi/audioabi/src/backend_proto.rs";
 out c "include/nomad/proto/audio_backend.h";
 
 const RATE: u64 = 48000;

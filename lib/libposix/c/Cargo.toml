@@ -15,7 +15,7 @@ doctest = false
 libposix = { package = "mimoza-libposix", path = ".." }
 libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc", features = ["c-abi"] }
 nomad = { package = "libnomad", path = "../../libnomad" }
-permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
+permabi = { package = "mimoza-permabi", path = "../../../include/abi/permabi" }
 libshared = { path = "../../libshared" }
 # Native libc FILE uses the same FS transport even in a compatibility build.
 nomad-rt = { path = "../../nomad-rt", features = ["c-abi"] }

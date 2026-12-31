@@ -18,16 +18,16 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch
 import toolchain
-from common import COMMON, OUT, PORTS, USER, BuildError, sha256
+from common import COMMON, OUT, PORTS, ROOT, BuildError, sha256
 from compilers import MEMORY, PLACE as LLVM, SDK, outdated, run
-sys.path.append(str(USER / "tools/toolchain/rust-std"))
+sys.path.append(str(ROOT / "tools/toolchain/rust-std"))
 import prepare
 
 HERE = PORTS / "compilers/rust"
 PLACE = OUT / "rustc"
 SOURCE = PLACE / "src"
 TARGET = "x86_64-unknown-nomad"
-TOOLS = USER / "tools/toolchain"
+TOOLS = ROOT / "tools/toolchain"
 # What nobody here builds; of the tests, only the texts rustc includes.
 WITHOUT = ("src/llvm-project", "src/gcc", "src/doc", "src/tools/rust-analyzer", "tests")
 KEEP = ("tests/ui/attributes/doc_examples",)

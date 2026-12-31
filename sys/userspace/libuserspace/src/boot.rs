@@ -1,5 +1,5 @@
 //! res_desc — единый дескриптор ресурса (v3): зеркало
-//! `impl/system_types/src/boot.rs::ResDesc` == `bootloader/core/bootinfo.zig`.
+//! `impl/system_types/src/boot.rs::ResDesc` == `stand/core/bootinfo.zig`.
 //!
 //! «Один дескриптор, два транспорта» (план 4.1): массив в BootInfo при
 //! boot (читается `boot_info_query`), тот же формат в IPC после старта

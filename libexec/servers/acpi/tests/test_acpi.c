@@ -324,7 +324,7 @@ static void test_discovery(void) {
     CHECK(r[2].kind == PLTB_RES_MMIO && r[2].phys == 0xFEBF1010 && r[2].len == 0x20);
     CHECK(r[3].hid == virt && r[3].uid == 1 && r[3].phys == 0xFEBF2000);
 
-    /* The bytes abi/devabi/src/pltb.rs reads. */
+    /* The bytes include/abi/devabi/src/pltb.rs reads. */
     uint8_t page[PLTB_PAGE_BYTES];
     CHECK(pltb_encode_page(&t, page) == 16 + 4 * 32);
     CHECK(memcmp(page, "PLTB\1\0\1\0\4\0\0\0\x09\0\0\0", 16) == 0);

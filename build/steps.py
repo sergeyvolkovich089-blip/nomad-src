@@ -19,15 +19,15 @@ import uuid
 
 sys.dont_write_bytecode = True
 
-sys.path.append(str(Path(__file__).resolve().parents[1] / "user-servers/libcxx"))
-sys.path.append(str(Path(__file__).resolve().parents[1] / "user-servers/libc"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "lib/libcxx"))
+sys.path.append(str(Path(__file__).resolve().parents[1] / "lib/libc"))
 
 import contents
 import disk
 import fetch
 import libcxx
 import ports
-from common import BOOTLOADER, ROOT, SDK_CRATES, USER, BuildError, clean_env, sync_tree, write_if_changed
+from common import BOOTLOADER, DESCRIBE, KERNEL, LIB, ROOT, SDK_CRATES, BuildError, clean_env, sync_tree, write_if_changed
 
 
 def quiet(command, cwd, env, outputs):
@@ -67,7 +67,7 @@ def libc_headers(args):
     """Generates the headers aside and takes over the ones that differ."""
     scratch = args.out / "generated"
     fresh = scratch / "include"
-    subprocess.run([sys.executable, "-B", USER / "libc/contents.py", scratch / "stage", fresh, args.out / "gaps.txt"],
+    subprocess.run([sys.executable, "-B", LIB / "libc/contents.py", scratch / "stage", fresh, args.out / "gaps.txt"],
                    check=True)
     files = {str(p.relative_to(fresh)): p for p in fresh.rglob("*") if p.is_file()}
     stamp(args.out / "headers.stamp", sync_tree(args.out / "include", files))
@@ -76,7 +76,7 @@ def libc_headers(args):
 def wayland_metadata(archive, version):
     """The pkg-config files of the SDK and the pinned protocol XMLs."""
     files = {}
-    header = (USER / "libwayland/c/include/wayland-version.h").read_text()
+    header = (LIB / "libwayland/c/include/wayland-version.h").read_text()
     library = re.search(r'^#define WAYLAND_VERSION "([^"]+)"', header, re.M)[1]
     for part in ("client", "server"):
         files[f"lib/pkgconfig/wayland-{part}.pc"] = (
@@ -131,30 +131,30 @@ def sdk(args):
                 files[f"{dest}/{path.relative_to(source)}"] = path
 
     tree(args.libc_include, "include")
-    files["include/nomad.h"] = USER.parent / "kernel/userspace/libuserspace/include/nomad.h"
+    files["include/nomad.h"] = KERNEL / "userspace/libuserspace/include/nomad.h"
     # The wire headers; session.h is libposix's C transport, not libc's.
-    tree(USER / "include/nomad", "include/nomad", skip=("session.h",))
+    tree(ROOT / "include/nomad", "include/nomad", skip=("session.h",))
     # The native client layer (lib/libnomad.a): doors, sessions, seat0.
-    tree(USER / "native/libnomad-c/include", "include")
+    tree(LIB / "libnomad-c/include", "include")
     # A console for nsh and what it starts (lib/libconsole.a), with the
     # drawing and the pad protocol it is made of.
     for part in ("libconsole", "libgfx", "libkeymap", "libpad"):
-        tree(USER / f"native/{part}/include", "include")
-    tree(USER / "libwayland/c/include", "include")
-    tree(USER / "libposix/include", "posix/include", skip=("README",))
-    toolchain = USER / "tools/toolchain"
+        tree(LIB / f"{part}/include", "include")
+    tree(LIB / "libwayland/c/include", "include")
+    tree(LIB / "libposix/include", "posix/include", skip=("README",))
+    toolchain = ROOT / "tools/toolchain"
     for name in ("nomad-clang", "nomad-cc", "nomad-zig", "nomad-posix-cc", "nomad-c++"):
         files[f"bin/{name}"] = toolchain / name
     # Link drivers for the two independent runtime families.
     files["bin/nomad-posix-ld"] = toolchain / "nomad-posix-cc"
     files["bin/nomad-ld++"] = toolchain / "nomad-c++"
     files |= {f"c++/include/{name}": data for name, data in libcxx.headers(args.zig_lib).items()}
-    tree(USER / "libcxx/platform", "c++/platform")
+    tree(LIB / "libcxx/platform", "c++/platform")
     for name in ("nomad.zig", "io.zig"):
         files[f"share/nomad/zig/{name}"] = toolchain / "zig" / name
     files["nomad-posix.cross"] = CROSS.encode()
-    files["share/cmake/nomad.cmake"] = USER / "sdk/nomad.cmake"
-    files["share/cmake/Platform/Nomad.cmake"] = USER / "sdk/Platform/Nomad.cmake"
+    files["share/cmake/nomad.cmake"] = ROOT / "tools/sdk/nomad.cmake"
+    files["share/cmake/Platform/Nomad.cmake"] = ROOT / "tools/sdk/Platform/Nomad.cmake"
     files |= wayland_metadata(args.protocols, args.protocols_version)
     files["lib/libc.exports"] = contents.shared_exports().encode()
     # Owned by the graph: kept.
@@ -172,7 +172,7 @@ def sdk_manifest(crate):
     """Cargo.toml of a crate for the SDK: there all of them lie side by side,
     in no workspace."""
     places = {source.resolve(): name for name, source in SDK_CRATES.items()}
-    shared = tomllib.loads((USER / "Cargo.toml").read_text())["workspace"]["package"]
+    shared = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]
 
     def beside(found):
         place = (crate / found[1]).resolve()
@@ -191,7 +191,7 @@ def sdk_manifest(crate):
 
 def sdk_rust(args):
     """std for Nomad, compiled, and the crates that are not on crates.io."""
-    toolchain = USER / "tools/toolchain"
+    toolchain = ROOT / "tools/toolchain"
     files = {f"bin/{name}": toolchain / name for name in ("nomad-cargo", "nomad-rust-cc", "nomad-ar")}
     std = hashlib.sha256((args.rust / "libraries.txt").read_bytes()).hexdigest()[:16]
     files["share/rust-version"] = f"{args.rust_version} {std}\n".encode()
@@ -204,19 +204,16 @@ def sdk_rust(args):
     return files
 
 
-# An example that is also a command of the desktop's shell: one source.
-SDK_DESCRIBE = ROOT / "giraffa/examples/describe/main.cxx"
-
-
 def full_sdk(args):
     """The SDK for another machine: the graph's own one, the tool that
     writes manifests, Rust, the examples and what the ports add (`toolkit`).
     Then the examples are built with nothing but it."""
-    source = USER / "sdk"
+    source = ROOT / "tools/sdk"
     files = {str(path.relative_to(args.base)): path for path in sorted(args.base.rglob("*")) if path.is_file()}
     files |= {f"share/{path.relative_to(source)}": path
               for path in sorted((source / "examples").rglob("*")) if path.is_file()}
-    files["share/examples/foundation/main.cxx"] = SDK_DESCRIBE
+    if DESCRIBE.is_file():
+        files["share/examples/foundation/main.cxx"] = DESCRIBE
     files["README.md"] = source / "README.md"
     files["bin/nomad-bundle"] = args.bundle
     files["share/zig-version"] = f"{args.zig_version}\n".encode()

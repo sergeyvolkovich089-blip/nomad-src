@@ -1,5 +1,5 @@
 /* libnomad-c: see <nomad/stream.h>. The frame and the doorbell words are
- * those of libnomad/src/ring.rs and libwayland/src/conn.rs. */
+ * those of lib/libnomad/src/ring.rs and lib/libwayland/src/conn.rs. */
 #include <nomad/stream.h>
 
 #include <nomad.h>

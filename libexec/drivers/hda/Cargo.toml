@@ -18,11 +18,11 @@ name = "drv_hda"
 path = "src/lib.rs"
 
 [dependencies]
-audioabi = { package = "mimoza-audioabi", path = "../../abi/audioabi" }
+audioabi = { package = "mimoza-audioabi", path = "../../../include/abi/audioabi" }
 # The PCI vocabulary: the config window.
-pci = { package = "mimoza-pci", path = "../../abi/pcicfg" }
-drv = { package = "mimoza-drv", path = "../../libdrv" }
+pci = { package = "mimoza-pci", path = "../../../include/abi/pcicfg" }
+drv = { package = "mimoza-drv", path = "../../../lib/libdrv" }
 # The bring-up of an ordinary PCI function (pcinic) lives in its library.
 drv-net = { path = "../net" }
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
-nomad = { package = "libnomad", path = "../../libnomad" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }

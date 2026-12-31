@@ -18,7 +18,7 @@ FixedStore.
 
 | элемент | где | роль |
 |---|---|---|
-| authcore FSM | `servers/authcore` | logon→mint→logoff, права-словарь; **не меняется ни на строчку** |
+| authcore FSM | `lib/authcore` | logon→mint→logoff, права-словарь; **не меняется ни на строчку** |
 | `Gate`-шов | `authcore::Gate` (`logon(name, credential) → Projection`) | третий источник — ещё один impl |
 | бренд/минт | `BUNDLE_CAP` → `Outcome::Mint{brand}` → `cap_mint(src, WRITE\|TRANSFER, brand)` | бейдж сессии — существующая механика, **никаких новых концептов владения** |
 | FixedStore | `authcore::FixedStore` | локальный офлайн-источник (bootcfg: `auth.*`) |
@@ -31,9 +31,9 @@ FixedStore.
 диалоговые механики (HELLO→AUTH, AS→TGS) выполняются ВНУТРИ одного
 `Gate::logon`-вызова, без реентерабельности FSM.
 
-## 1. Фаза 0 — сокет-плоскость srv-net (`abi/netsockabi`)
+## 1. Фаза 0 — сокет-плоскость srv-net (`include/abi/netsockabi`)
 
-**Wire (`abi/netsockabi`, чистый, host-тесты как у nicabi):**
+**Wire (`include/abi/netsockabi`, чистый, host-тесты как у nicabi):**
 
 ```text
 NS_OP_DIAL  (dst_ip, dst_port, src_port)      → handle          // bind+connect
@@ -58,7 +58,7 @@ RECV пишет в фрейм вызывающего all-or-nothing (дисци�
 
 ## 2. Фаза 1 — AUTHR (собственный протокол, UDP/8899)
 
-**Wire (`abi/authrabi`, тег-эхо, как у всех abi-крейтов):**
+**Wire (`include/abi/authrabi`, тег-эхо, как у всех abi-крейтов):**
 
 ```text
 +0   magic "AUTHR1\0\0"
@@ -141,7 +141,7 @@ AES — крейт `aes` (RustCrypto, no_std), CBC-CS3 — свой поверх
 **8** EncTGSRepPart, **11** authenticator в AP-REQ (ключ сервиса).
 Код раунда 2 идёт по этой таблице (krbabi §"key-usage table").
 
-**Wire-кодек (`abi/krbabi`):** DER-минимум (явные теги, TLV,
+**Wire-кодек (`include/abi/krbabi`):** DER-минимум (явные теги, TLV,
 definite-length): AS-REQ/AS-REP/TGS-REQ/TGS-REP/AP-REQ/Ticket/
 EncryptedData/EncTicketPart/Authenticator/PA-ENC-TIMESTAMP/
 PrincipalName/KerberosTime. Подмножество фиксируется: без cross-realm,
@@ -155,7 +155,7 @@ host-тесты на байтовых фикстурах (round-trip + ручн�
 ## 4. Встраивание в srv-auth
 
 ```text
-servers/auth/src/
+libexec/servers/auth/src/
   crypto.rs     string2key | KDF | HMAC/HKDF/PBKDF2 | AES-256-CBC-CS3 | enctype 20
   netpool.rs    фрейм-пул из ROLE_POOL + NetSession-клиент NS-слов
   remote.rs     RemoteGate — третий Gate: режимы (auth.mode) внутри одного logon
@@ -177,13 +177,13 @@ kerberos+local`; `auth.kdc_ip`, `auth.realm`, `auth.hostkey` (64 hex),
 
 | фаза | что | статус |
 |---|---|---|
-| 0 | `abi/netsockabi` + `ServerLoop::poll_once` + сокеты srv-net (сервер: таблица/руки, цикл дренит вместо дропа) | **сделано (р1)** (11 тестов, smoltcp Loopback-смоук) |
+| 0 | `include/abi/netsockabi` + `ServerLoop::poll_once` + сокеты srv-net (сервер: таблица/руки, цикл дренит вместо дропа) | **сделано (р1)** (11 тестов, smoltcp Loopback-смоук) |
 | 0′ | клиентская сторона: NetSession-клиент + фрейм-пул в srv-auth (`netpool.rs`) | **сделано (р2)** (6 тестов: дисциплина пула, транспорт на фейке, тайм-аут → unreachable) |
 | 0″ | NSOCK v2: `LISTEN`/`SEND_TO` — серверное крыло (ответ на произвольный origin) | **сделано (р2)** (+2 теста: listen-лейна отвечает двум origin'ам на реальном Loopback; VERSION→2, v1-слова не перенумерованы) |
-| 1 | `abi/authrabi` (wire + REKEY) + `authr.rs` (клиент) + `authrem.rs` (эталон) + `RemoteGate`/`FallbackGate` (третий Gate + деградация) | **сделано (р1)** (полный вход на in-memory паре) |
+| 1 | `include/abi/authrabi` (wire + REKEY) + `authr.rs` (клиент) + `authrem.rs` (эталон) + `RemoteGate`/`FallbackGate` (третий Gate + деградация) | **сделано (р1)** (полный вход на in-memory паре) |
 | 1′ | клей композиции: факт `auth.source` в vars, реальный NS-транспорт в main | **сделано (р2)** (vars.rs remote_facts — 7 тестов; main — 4 ветки Gate по таблице, wiring-проверки boot_fail(1), FallbackGate генерик + Kdc-фолбэк-тест) |
 | 2 | крипто RFC 8009 (string2key/KDF/Kc-Ke-Ki/AES-256-CBC-CS3/encrypt/decrypt, ВСЕ векторы App. A) | **сделано (р1)** (8 тестов — фундамент обеих механик) |
-| 2′ | `abi/krbabi` (DER + AS/TGS/AP-REQ) + kdc.rs + sso.rs + kdcref.rs | **сделано (р2)** (krbabi 17 тестов; kdc/sso/kdcref — 8 смоук-тестов: полный вход, чужой пароль, незнакомый principal, replay-отказ, тайм-аут, SSO-вход, вторая учётка) |
+| 2′ | `include/abi/krbabi` (DER + AS/TGS/AP-REQ) + kdc.rs + sso.rs + kdcref.rs | **сделано (р2)** (krbabi 17 тестов; kdc/sso/kdcref — 8 смоук-тестов: полный вход, чужой пароль, незнакомый principal, replay-отказ, тайм-аут, SSO-вход, вторая учётка) |
 | 3 | host-смоук + boot-бинари + boot-bundle + QEMU-стенд | **смоук р1+р2 сделан**; бинари authrem/kdcref/smoke-auth собираются; `tools/build-bundle.rs` + `stand-facts/` + `qemu-smoke.sh` написаны; **QEMU-прогон ждёт сид-капа пула (PORT.md №5) — статус, не провал** |
 
 Итог раунда 2: обе механики работают целиком на эталонах (AUTHR —

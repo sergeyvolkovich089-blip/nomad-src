@@ -9,7 +9,7 @@ version = "1.100.0"
 commit = "0ef1bc386059596dada8fb65b50425aab2ea637a"
 
 [zig]
-# Also the C compiler: its clang 22.1.8 must match vendor/llvm-libc.
+# Also the C compiler: its clang 22.1.8 must match contrib/llvm-libc.
 version = "0.17.1"
 
 [zig.x86_64-linux]

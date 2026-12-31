@@ -3,9 +3,9 @@
 //! `ROLE_SERVICE` entry, badge `fses`), one scratch frame the calls
 //! ride (paths, names, payloads — conveyed by reference, the server
 //! maps it on its side), and the standard Request/Reply dialogues of
-//! `abi/fs`.
+//! `include/abi/fs`.
 //!
-//! The dialogue shapes are the demo's own (libcrt/demo — the FS-smoke
+//! The dialogue shapes are the demo's own (lib/libcrt/demo — the FS-smoke
 //! client): `msg.r[1..4]` = `[opcode, tag, handle, offset]`, the frame
 //! cap riding `caps[0]` of the request train, the reply's
 //! `result0/result1` in `r[2..4]`, a granted read window (the zero-copy
@@ -6164,7 +6164,7 @@ pub mod c {
     }
 
     /// The pad provider transfers a sender for this child only
-    /// (proto/pad.nidl): the child's records land in the provider's
+    /// (include/proto/pad.nidl): the child's records land in the provider's
     /// transcript. The child's fds 0..2 stay on the console plane.
     #[cfg(target_os = "none")]
     #[unsafe(no_mangle)]

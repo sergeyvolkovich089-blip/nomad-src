@@ -9,7 +9,7 @@ boot = [
 ]
 
 [facts]
-net = ["profiles/files/net-smp.txt"]
+net = ["release/files/net-smp.txt"]
 
 [qemu]
 nic = true

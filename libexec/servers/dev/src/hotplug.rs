@@ -65,7 +65,7 @@ fn secondary<W: ConfigWindow>(window: &W, bridge: &FunctionInfo) -> u8 {
 /// among those `f` is behind that lead to a conventional PCI bus. The
 /// IOMMU cannot tell the functions behind one such bridge apart. `None`:
 /// `f` signs for itself. The kernel's rule, which it enforces for DMA and
-/// interrupts (kernel/NOTES.md, «Устройства, которых IOMMU не различает»).
+/// interrupts (sys/NOTES.md, «Устройства, которых IOMMU не различает»).
 pub fn signer<W: ConfigWindow>(window: &W, known: &[FunctionInfo], f: &FunctionInfo) -> Option<u64> {
     let mut bus = f.bus;
     let mut found = None;

@@ -117,7 +117,7 @@ impl Vfs for TreeVfs {
     }
 }
 
-/// The FS not-found status word (abi/fs's own number — the fake's
+/// The FS not-found status word (include/abi/fs's own number — the fake's
 /// refusal vocabulary).
 fn mimoza_fs_status_not_found() -> u64 {
     2 // FS_E_NOT_FOUND

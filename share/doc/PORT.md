@@ -4,7 +4,7 @@
 
 ## Дополнение 2026-12-06: раннее обнаружение PCI
 
-`srv-init` теперь вызывает `srv-dev::bootstrap` до запуска драйверов: отображает ECAM, обходит функции, измеряет BAR при выключенном декодировании и восстанавливает configuration space. Для найденных ресурсов он получает owned capabilities через `SYS_RESOURCE_CLAIM` и передаёт их существующему конвейеру запуска. Загрузчик больше не поставляет PCI BAR/IRQ. Библиотека выбирает UART и virtio-net по PCI identity; BDF и IRQ NIC больше не заданы в `srv-init`, драйверах и фактах `devreg`. Линия HPET поступает из MADT ISO через ресурс с бейджем HPET. Самостоятельный `srv-dev` пока не заменил ранний вызов библиотеки. Контракт ядра, ограничения и проверка со сменой PCI-слотов — [PCI-BOOTSTRAP.md](../PCI-BOOTSTRAP.md).
+`srv-init` теперь вызывает `srv-dev::bootstrap` до запуска драйверов: отображает ECAM, обходит функции, измеряет BAR при выключенном декодировании и восстанавливает configuration space. Для найденных ресурсов он получает owned capabilities через `SYS_RESOURCE_CLAIM` и передаёт их существующему конвейеру запуска. Загрузчик больше не поставляет PCI BAR/IRQ. Библиотека выбирает UART и virtio-net по PCI identity; BDF и IRQ NIC больше не заданы в `srv-init`, драйверах и фактах `devreg`. Линия HPET поступает из MADT ISO через ресурс с бейджем HPET. Самостоятельный `srv-dev` пока не заменил ранний вызов библиотеки. Контракт ядра, ограничения и проверка со сменой PCI-слотов — [PCI-BOOTSTRAP.md](PCI-BOOTSTRAP.md).
 
 Дата: 2026-12-03. База: `mimoza-userspace.zip` (старое ядро Mimoza,
 invocation-ABI) → `kernel.zip` (новое ядро nomad, capability-модель,
@@ -26,7 +26,7 @@ kdcref.rs эталон), композиция main по `auth.source`, NSOCK v2
 QEMU-стенд. Итерация 4 (раунд 1): сокет-плоскость srv-net заморожена
 (netsockabi + poll_once), AUTHR-протокол целиком + третий Gate с
 деградацией, крипто RFC 8009 (все векторы App. A) — 880 тестов. Итерация 3:
-Пробел №4 закрыт в порте вторым контекстом сервера (`libnomad/src/demux.rs`
+Пробел №4 закрыт в порте вторым контекстом сервера (`lib/libnomad/src/demux.rs`
 + проводка drv-net/drv-ahci; дизайн — DEMUX-WORKER.md, запросы ядру —
 KERNEL-REQUESTS.md). Итерация 2: Брифы BATCH-{A..D} исполнены; srv-fs закрыт
 по внебрифовому решению.
@@ -92,14 +92,14 @@ FsServer+RamFs через тот же Vfs-шов, что и RealVfs на цел�
 
 ### 1.1 libnomad — рантайм-фундамент (новый крейт)
 
-**Реэкспортирует** syscall-обёртку ядра (`kernel/userspace/libuserspace`:
+**Реэкспортирует** syscall-обёртку ядра (`sys/userspace/libuserspace`:
 `abi/syscall/cap/mem/sleep/time/task/task_group/ipc/urpc/dma/boot/
 resproto` + `SysResult`) — path-зависимость на соседнее дерево, никакой
 вендоренной копии. До 2026-12-05 эти модули зеркалировались байт-в-байт,
 дисциплину держал гейт `tools/mirror-check.sh`; копия разъехалась
 (`cap.rs`, `urpc.rs`), гейт был красным, и ловил это только он — поэтому
 зеркало убрано совсем. Источник истины один, зеркальная дисциплина
-осталась тройной и проверяется `kernel/scripts/check_c_mirror.py`
+осталась тройной и проверяется `sys/scripts/check_c_mirror.py`
 (`abi.rs` ядра ↔ `libuserspace` ↔ `include/nomad.h`). Цена связки:
 `user-servers` больше не собирается без соседнего `kernel/`.
 
@@ -107,7 +107,7 @@ resproto` + `SysResult`) — path-зависимость на соседнее �
 
 | модуль | роль |
 |---|---|
-| `wire` | формат провода: `MsgRegs` (десять регистров — байт-в-байт старый wire, все кодеки `abi/*` живы без правок), слово-дверной-звонок, «кольцо разговоров» (in-out слоты, Vyukov-дисциплина head/tail), кодек `SlotFrame` |
+| `wire` | формат провода: `MsgRegs` (десять регистров — байт-в-байт старый wire, все кодеки `include/abi/*` живы без правок), слово-дверной-звонок, «кольцо разговоров» (in-out слоты, Vyukov-дисциплина head/tail), кодек `SlotFrame` |
 | `session` | `ClientSession` (connect/call/send) и `SessionTable`+`ServerSession` (таблица сессий по бейджу — прежние brand-keyed сессии) |
 | `server` | **генерический серверный цикл** `ServerLoop` — одна точка паркинга для ВСЕХ серверов (старое дерево писало один и тот же цикл 8 раз, с дрейфом — фантомные exit'ы disk-цикла родом оттуда); сервер остаётся только со своим `Handler` (request/notify/irq) |
 | `window` | `WindowManager` — scratch/pinned-отображения, free-list, пул-выдачи, поверх шва `WindowSys`; честная дисциплина рода AS-капа (Ref для conveyed-серверов, Owned для модуля 0) |
@@ -135,8 +135,8 @@ data-plane: клиентские буферы — фрейм-капы, едут 
 
 Домашнее правило выжило: **логика серверов не тронута**, переписаны
 только Real-адаптеры, циклы входа и composition roots. Эталон —
-`servers/disk` (цикл на ServerLoop, root на транше) и
-`fs/gio-device/src/real.rs` (клиент на ClientSession).
+`libexec/servers/disk` (цикл на ServerLoop, root на транше) и
+`lib/gio-device/src/real.rs` (клиент на ClientSession).
 
 ## 2. Карта соответствия ABI (старое → nomad)
 
@@ -156,17 +156,17 @@ data-plane: клиентские буферы — фрейм-капы, едут 
 | `SYS_DMA_MAP(dev, iova, phys, pages)` | `DEVICE_REGISTER` → `DMA_ATTACH` → `DMA_MAP(frame)` → `DMA_ADDRESS` → `DMA_UNMAP` — дескрипторы несут **iova**, не phys |
 | `SYS_FRAME_INFO` (геометрия фрейма) | **пробел ядра** → размер едет протоколом (GIO `count`-контракт) |
 | MSI-X векторы | **пробел ядра** (только drv-net) — честные заглушки |
-| LQ-очереди / futex | **пробел ядра** — abi/futex хранит шов, бэкенда нет |
+| LQ-очереди / futex | **пробел ядра** — include/abi/futex хранит шов, бэкенда нет |
 
 ## 3. Статус по крейтам (35 в workspace)
 
 ### Зелёные — все 35 (840 тестов)
 
-Итерация 1 (27, без правок): abi/* (14, elfobj/futex/bootcfg/pcicfg),
+Итерация 1 (27, без правок): include/abi/* (14, elfobj/futex/bootcfg/pcicfg),
 gio-device, hlfs, hlfs-tools, ioserver-disk, mimoza-sign, authcore,
 srv-auth, srv-dev, srv-init, srv-exec, srv-perm, srv-serial, srv-timer,
-libnomad, libpam, abi/permgate.
-`abi/bootcfg` — один фикс: `#![no_std]` (аудит итерации 2: типы
+libnomad, libpam, include/abi/permgate.
+`include/abi/bootcfg` — один фикс: `#![no_std]` (аудит итерации 2: типы
 core-совместимы, std был только в тестах).
 
 Итерация 2 (8 портировано, +314 тестов):
@@ -223,14 +223,14 @@ drv-net + Dev-реестр клейма — слова PORT.md §4 №8 и AUTH-
 | 4 | **ЗАКРЫТ В ПОРТЕ (итерация 3)** — IRQ будит sleep-handle, не канал | демукс-воркер: второй контекст процесса (TASK_CREATE на SELF-AS) спит на хендле (SLEEP_WAIT, OR-накопление слов линий) и пересылает `wire::door::IRQ`-слова в дверь сервера; отказ спавна — откат + деградация на полл (см. DEMUX-WORKER.md) | упрощение (не блокер): `IRQ_BIND` на канал — см. KERNEL-REQUESTS.md §4 |
 | 5 | **открыт** — у модуля 0 нет пула в сид-капах | srv-init реконструирует birthright из сид-капов (v1) | сид-кап MemoryPoolKObj в чеканку модуля 0 |
 | 6 | **открыт** — нет транша для модуля 0 | эвристики (см. srv-init итерации 1) | BootResourceTable → страница-транш для init |
-| 7 | **ЗАКРЫТ ЯДРОМ** (шаг 25): `SYS_FUTEX_WAIT/WAKE`, FUTEX_VALUE_MISMATCH | abi/futex: можно вешать реальный бэкенд (не сделано — приоритет: dlopen-среда однопоточна) | — (исполнено) |
+| 7 | **ЗАКРЫТ ЯДРОМ** (шаг 25): `SYS_FUTEX_WAIT/WAKE`, FUTEX_VALUE_MISMATCH | include/abi/futex: можно вешать реальный бэкенд (не сделано — приоритет: dlopen-среда однопоточна) | — (исполнено) |
 | 8 | **проводка ЗАКРЫТА ПО КОДУ (итерация 6)**; сам прогон ждёт №5 | `tools/build-bundle.rs` + `stand-facts/` (два гостя A/B) + `tools/qemu-smoke.sh`; образы в init (include_bytes) на `loader::layout::IMAGE_BASE`, факты-страницы — фрейм из пула + RO-минт; **Kit-порт drv-net**: транш напрямую, весь ECAM-спан + слот-математика драйвера (номад минтует подокна — пробел №3-сужение); **Dev-реестр клейма NIC**: devreg (join-половина DEV_ABI) + грант `devs` в srv-net — клейм-плоскость замкнута; пункты верификации первого прогона — №5 и копия капа в ответе (ipc-зеркало требует MINT у REF-источника при копии — дом-конвенция ServerLoop/минт-ответов идёт копией по этому же пути; стенд решит вопрос для всего порта) | — (исполняется при пуле) |
 
 ## 5. VFS-оптимизации (итерация 1)
 
 ### 5.1 Сделано: адаптивный readahead (упреждающее чтение)
 
-`servers/disk/src/readahead.rs` (политика, чистая, 6 тестов) +
+`libexec/servers/disk/src/readahead.rs` (политика, чистая, 6 тестов) +
 интеграция в `BlockCache::read` (+5 интеграционных тестов):
 
 * промах, продолжающий прошлый запрос (последовательность) — окно
@@ -269,8 +269,8 @@ drv-net + Dev-реестр клейма — слова PORT.md §4 №8 и AUTH-
 1. `PORTING-GUIDE.md` — контракт порта (паттерн, правила тестов);
 2. `briefs/BATCH-D.md` — бриф на весь остаток (fs, link, net, libdrv,
    libshared, libcrt, drv-net, drv-ahci);
-3. эталоны: `servers/disk` (сервер), `fs/gio-device/src/real.rs`
-   (клиент), `servers/init/src/spawn.rs` (порождение);
+3. эталоны: `libexec/servers/disk` (сервер), `lib/gio-device/src/real.rs`
+   (клиент), `libexec/servers/init/src/spawn.rs` (порождение);
 4. `cargo test -p <crate>` — критерий готовности; фейки — приёмочные
    тесты;
 5. после порта srv-fs — вернуться к §5.2.

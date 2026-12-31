@@ -1,8 +1,0 @@
-[package]
-name = "nomad-c"
-version = "0.0.0"
-edition = "2024"
-description = "What libc.a and libc++.a take from the native runtime, given by the one inside std"
-
-[lints.rust]
-unexpected_cfgs = "allow"

@@ -2,7 +2,7 @@
 """The packages of the profile `pkg`, into out/pkg-test: make.py, then build.py usb --profile pkg.
 
 test.key is public, as this file is: only this profile's srv-keys trusts it
-(profiles/files/pkg-keys.txt). `pkg-smoke` installs them in the guest."""
+(release/files/pkg-keys.txt). `pkg-smoke` installs them in the guest."""
 
 from pathlib import Path
 import os
@@ -27,7 +27,7 @@ def main():
         folder.mkdir(parents=True, exist_ok=True)
 
     def npkg(*words):
-        subprocess.run([*tool, *map(str, words)], cwd=ROOT / "user-servers", check=True, stdout=subprocess.DEVNULL,
+        subprocess.run([*tool, *map(str, words)], cwd=ROOT, check=True, stdout=subprocess.DEVNULL,
                        env={**os.environ, "CARGO_TARGET_DIR": str(ROOT / "out/common/cargo/user")})
 
     def pack(name, version, kind, files, key="test.key", file=None):

@@ -1,5 +1,5 @@
 /* net.c over a model of srv-net: the bytes of a configuration are those of
- * abi/netsockabi, whose own tests pin the same places. */
+ * include/abi/netsockabi, whose own tests pin the same places. */
 #include <nomad/net.h>
 
 #include <nomad.h>
@@ -137,7 +137,7 @@ static void test_configuration(void) {
     door_count = 1;
     CHECK(nm_net_granted() && !nm_net_may_configure() && nm_net_open(&n, va) == 0);
 
-    /* The state, as the test of abi/netsockabi has it. */
+    /* The state, as the test of include/abi/netsockabi has it. */
     static const unsigned char bytes[72] = {
         'N', 'C', '1', 2, 10, 0, 0, 7, 24, 0, 0, 0, 10, 0, 0, 1, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         3, 0, 0, 0, 0x52, 0x54, 0, 0x12, 0x34, 0x56, 0, 0, 10, 0, 0, 8, 25, 0, 0, 0, 10, 0, 0, 2, 9, 9, 9, 9, 8, 8, 8, 8,

@@ -1,4 +1,4 @@
-//! say.c in Rust (libc/tests/say.c).
+//! say.c in Rust (lib/libc/tests/say.c).
 use std::io::{Write, stdin, stdout};
 use std::process::Command;
 use std::thread;

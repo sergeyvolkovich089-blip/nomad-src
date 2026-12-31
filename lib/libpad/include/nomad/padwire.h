@@ -1,4 +1,4 @@
-/* nomad/padwire.h: pad records on the ring of proto/pad.nidl.
+/* nomad/padwire.h: pad records on the ring of include/proto/pad.nidl.
  *
  * Both halves live here and touch only memory, so the host tests run
  * them on a heap buffer: the producer (a program's libpad, through

@@ -1,4 +1,0 @@
-add_subdirectory(raster)
-add_subdirectory(backend)
-add_subdirectory(wayland_frontend)
-add_subdirectory(window_manager)

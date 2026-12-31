@@ -76,7 +76,7 @@ def make(edition):
 
     def npkg(*words):
         subprocess.run(["cargo", "run", "--locked", "-q", "-p", "npkg-cli", "--", *map(str, words)],
-                       cwd=ROOT / "user-servers", check=True, stdout=subprocess.DEVNULL, env=env)
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, env=env)
 
     def build(name, version, text):
         (WORK / f"{name}.spec").write_text(f'[package]\nname = "{name}"\nversion = "{version}"\n{text}')

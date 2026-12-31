@@ -11,4 +11,4 @@ path = "src/main.rs"
 [dependencies]
 ed25519-compact = { version = "2", default-features = false, features = ["std"] }
 sha2 = "0.10"
-libtrust = { package = "mimoza-libtrust", path = "../../libtrust", features = ["sign"] }
+libtrust = { package = "mimoza-libtrust", path = "../../lib/libtrust", features = ["sign"] }

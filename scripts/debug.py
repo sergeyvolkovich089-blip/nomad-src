@@ -220,7 +220,7 @@ def main():
                         help="сетевая карта гостей a/b (drv-net или drv-nic)")
     launch.add_argument("--net", action="store_true",
                         help="сетевая карта с выходом в сеть хоста и интернет (без ключа гость изолирован)")
-    launch.add_argument("--profile", "--guest", default="synthetic", help="профиль из profiles/")
+    launch.add_argument("--profile", "--guest", default="synthetic", help="профиль из release/")
     launch.add_argument("--build-dir", type=Path, help="каталог с esp.img и kernel.elf (копия out/<профиль>)")
     args = parser.parse_args()
 

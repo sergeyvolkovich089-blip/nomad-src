@@ -49,7 +49,7 @@
 /// on, unseen) or brings it back.
 protocol pad version 3;
 prefix PAD;
-out rust "abi/padabi/src/proto.rs";
+out rust "include/abi/padabi/src/proto.rs";
 out c "include/nomad/proto/pad.h";
 
 /// The boot tranche entry for a pad session.
@@ -102,7 +102,7 @@ const ANSWER_MAX: usize = 255;
 const ANSWER_NONE: u64 = 0xFFFF_FFFF;
 
 /// CHILD's kinds: the child gets a pad session, or a terminal
-/// (proto/term.nidl).
+/// (include/proto/term.nidl).
 const CHILD_PAD: u64 = 0;
 const CHILD_TERMINAL: u64 = 1;
 /// The child's name for the console's panel: the shell writes it,

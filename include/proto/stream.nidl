@@ -22,7 +22,7 @@
 /// that the other is gone, however it ended.
 protocol stream version 1;
 prefix STREAM;
-out rust "libwayland/src/stream_proto.rs";
+out rust "lib/libwayland/src/stream_proto.rs";
 out c "include/nomad/proto/stream.h";
 
 /// client → public door; aux = the dialect, cap = where to answer.

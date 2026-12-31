@@ -16,6 +16,6 @@ required-features = ["boot"]
 
 [dependencies]
 talc = { version = "5.1.1", optional = true }
-nomad = { package = "libnomad", path = "../../libnomad" }
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
-inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
+inputabi = { package = "mimoza-inputabi", path = "../../../include/abi/inputabi" }

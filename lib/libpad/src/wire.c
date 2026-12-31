@@ -1,4 +1,4 @@
-/* libpad: records on the shared ring of proto/pad.nidl (padwire.h). */
+/* libpad: records on the shared ring of include/proto/pad.nidl (padwire.h). */
 #include <nomad/pad.h>
 #include <nomad/padwire.h>
 #include <nomad/proto/pad.h>

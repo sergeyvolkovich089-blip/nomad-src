@@ -24,11 +24,11 @@ required-features = ["boot"]
 [dependencies]
 # The block device seam, the GIO dispatcher and the media lane.
 ioserver-disk = { path = "../../servers/disk" }
-gio = { package = "mimoza-gio", path = "../../abi/gio" }
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+gio = { package = "mimoza-gio", path = "../../../include/abi/gio" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }
 # The device manager's exit code for "no disk here".
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi" }
 # The driver runtime: birthright discovery and the window mapper.
-drv = { package = "mimoza-drv", path = "../../libdrv" }
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
-nomad = { package = "libnomad", path = "../../libnomad" }
+drv = { package = "mimoza-drv", path = "../../../lib/libdrv" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }

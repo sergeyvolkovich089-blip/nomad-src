@@ -2,4 +2,4 @@
 name = "mimoza-displayabi"
 version = "0.1.0"
 edition = "2021"
-description = "DISPLAY_ABI — the SRV.Display protocol (proto/display.nidl) plus the word packing helpers."
+description = "DISPLAY_ABI — the SRV.Display protocol (include/proto/display.nidl) plus the word packing helpers."

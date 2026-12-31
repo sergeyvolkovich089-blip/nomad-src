@@ -1,7 +1,7 @@
 /* The rest of what Unix programs take for granted: text helpers, streams
  * over descriptors, commands for the shell, times, limits. What Nomad does
  * not have is refused, not pretended. Regular expressions, glob, getopt and
- * nftw are musl's (vendor/musl). */
+ * nftw are musl's (contrib/musl). */
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

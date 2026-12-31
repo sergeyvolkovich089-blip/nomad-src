@@ -15,7 +15,7 @@ c-abi = []
 rustc-dep-of-std = ["dep:core", "dlmalloc/rustc-dep-of-std", "nomad/rustc-dep-of-std"]
 
 [dependencies]
-dlmalloc = { path = "../vendor/dlmalloc" }
+dlmalloc = { path = "../../contrib/dlmalloc" }
 nomad = { package = "libnomad", path = "../libnomad" }
 
 [target.'cfg(target_os = "nomad")'.dependencies]

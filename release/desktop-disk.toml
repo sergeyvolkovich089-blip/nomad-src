@@ -8,7 +8,7 @@ ports = ["busybox", "make"]
 
 # No account: the first start asks for the owner's name and password.
 [facts]
-auth = ["profiles/files/auth-setup.txt"]
+auth = ["release/files/auth-setup.txt"]
 
 # The size of the image to rehearse on; an installation has the size of
 # the place it was given.

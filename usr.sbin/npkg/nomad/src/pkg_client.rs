@@ -1,4 +1,4 @@
-//! The client of `srv-pkg` (`proto/pkg.nidl`): what the `npkg` command uses, and
+//! The client of `srv-pkg` (`include/proto/pkg.nidl`): what the `npkg` command uses, and
 //! any store may.
 //!
 //! The protocol half only, behind [`PkgWire`] (see `fs_client`).

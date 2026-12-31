@@ -49,7 +49,7 @@
 
 mod proto;
 
-/// The wire shapes generated from `proto/timer.nidl`: opcodes, statuses,
+/// The wire shapes generated from `include/proto/timer.nidl`: opcodes, statuses,
 /// brands and the typed per-opcode messages ([`msg`]).
 pub use proto::*;
 

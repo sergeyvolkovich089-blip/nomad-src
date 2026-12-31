@@ -1,5 +1,5 @@
 /* nomad/net.h: TCP connections, host names and the interface's set-up
- * through srv-net (abi/netsockabi). IPv4 only.
+ * through srv-net (include/abi/netsockabi). IPv4 only.
  *
  * A program needs the service "net" in its manifest. One `nm_net` is one
  * thread's: a program that downloads from several threads opens several.

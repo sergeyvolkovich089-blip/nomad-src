@@ -1,5 +1,5 @@
 //! DISPLAY_ABI — the SRV.Display protocol (DISPLAY.md, the schema
-//! `proto/display.nidl`). The generated module carries the opcodes,
+//! `include/proto/display.nidl`). The generated module carries the opcodes,
 //! statuses, constants and typed messages. This file only adds the
 //! packing of the protocol's composite words, shared by the server and
 //! by Rust clients (the compositor).
@@ -12,7 +12,7 @@ mod proto;
 pub use proto::*;
 
 /// The private protocol between srv-display and a video card's driver
-/// (`proto/display_backend.nidl`).
+/// (`include/proto/display_backend.nidl`).
 pub mod backend {
     pub use crate::backend_proto::*;
 }

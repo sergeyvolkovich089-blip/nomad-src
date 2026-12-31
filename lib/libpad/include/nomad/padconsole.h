@@ -1,7 +1,7 @@
 /* nomad/padconsole.h: a program's pad session with its console.
  *
  * A launcher that shows records (the console's nsh) grants the program
- * a pad session (ROLE_PAD, proto/pad.nidl). pad_console_open finds it,
+ * a pad session (ROLE_PAD, include/proto/pad.nidl). pad_console_open finds it,
  * opens it and puts the pad on the shared ring; what the program prints
  * with stdio goes there too. Without a session, or when the program has
  * printed before, it returns -1 and the program prints plain text

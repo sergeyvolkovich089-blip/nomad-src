@@ -6,12 +6,12 @@ drivers = ["ahci"]
 commands = ["sysinst", "agent", "nomad-bundle"]
 ports = ["busybox", "make"]
 
-# srv-exec hands out the file server's installer plane (abi/permabi).
+# srv-exec hands out the file server's installer plane (include/abi/permabi).
 doors = ["install"]
 
 # `user`, without a password: the desktop opens by itself.
 [facts]
-auth = ["profiles/files/auth-live.txt"]
+auth = ["release/files/auth-live.txt"]
 
 [root]
 in_memory = true

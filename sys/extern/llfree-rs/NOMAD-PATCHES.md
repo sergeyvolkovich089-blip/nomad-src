@@ -4,7 +4,7 @@ Upstream: https://github.com/luhsra/llfree-rs, commit
 4990fc7c0d6c138da8d1dd899888c8d7acb783a0, the `core` crate (in `core/`)
 (package `llfree`), plus the upstream LICENSE. Copied unchanged except
 for the changes below. The kernel workspace uses it through
-`llfree = { path = "extern/llfree-rs/core" }` in `kernel/Cargo.toml`.
+`llfree = { path = "extern/llfree-rs/core" }` in `sys/Cargo.toml`.
 
 ## The global search lost its best candidates
 

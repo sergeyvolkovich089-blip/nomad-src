@@ -1,5 +1,5 @@
 //! Loading of libraries into a running Rust program. Most programs want
-//! `libloading` (ports/libloading), which stands on this.
+//! `libloading` (contrib/libloading), which stands on this.
 //!
 //! What may be loaded is said by the program's manifest: the files of the
 //! folders in `<plugin dir="…"/>`. A library stays in memory until the

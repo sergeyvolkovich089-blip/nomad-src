@@ -7,10 +7,10 @@ description = "Entry point and allocation support for freestanding Nomad Rust pr
 [dependencies]
 nomad = { package = "libnomad", path = "../libnomad" }
 libmalloc = { package = "mimoza-libmalloc", path = "../libmalloc", default-features = false }
-pipeabi = { package = "mimoza-pipeabi", path = "../abi/pipeabi" }
-permabi = { package = "mimoza-permabi", path = "../abi/permabi" }
-fsabi = { package = "mimoza-fs", path = "../abi/fs" }
-netsockabi = { package = "mimoza-netsockabi", path = "../abi/netsockabi" }
+pipeabi = { package = "mimoza-pipeabi", path = "../../include/abi/pipeabi" }
+permabi = { package = "mimoza-permabi", path = "../../include/abi/permabi" }
+fsabi = { package = "mimoza-fs", path = "../../include/abi/fs" }
+netsockabi = { package = "mimoza-netsockabi", path = "../../include/abi/netsockabi" }
 
 [target.'cfg(target_os = "nomad")'.dependencies]
 core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }

@@ -5,7 +5,7 @@
 //! [`Worker`] does the jobs on a second thread. Between them are [`Lane`] (one
 //! order out, one outcome back) and [`Progress`].
 //!
-//! Who may do what is in `proto/pkg.nidl`.
+//! Who may do what is in `include/proto/pkg.nidl`.
 
 #![no_std]
 

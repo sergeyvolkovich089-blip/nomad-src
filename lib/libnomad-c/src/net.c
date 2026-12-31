@@ -1,5 +1,5 @@
 /* TCP, host names and the interface through srv-net; the words are
- * abi/netsockabi's. */
+ * include/abi/netsockabi's. */
 #include <nomad/net.h>
 
 #include <nomad.h>

@@ -1,6 +1,0 @@
-#!/system/posix/bin/sh
-# A program of Nomad's own in C++. What it links gets a manifest.
-here=${0%/*}
-. "$here/../share/manifest.sh"
-"$here/clang" --driver-mode=g++ "$@" || exit
-manifest "$@"

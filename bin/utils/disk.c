@@ -1,5 +1,5 @@
 /* salvol and invol: the volumes of removable and secondary disks, over the
- * file server's media words (proto/fs.nidl; the manifest grants "media").
+ * file server's media words (include/proto/fs.nidl; the manifest grants "media").
  *
  *   salvol                        list the volumes
  *   salvol [-p|-a] NAME           check a volume (HLFS): -p reads every page,

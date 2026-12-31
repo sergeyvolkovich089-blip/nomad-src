@@ -1,6 +1,6 @@
 # libwayland — Wayland поверх IPC ядра nomad
 
-Дата: 2026-12-07. Крейт: `user-servers/libwayland` (lib `wayland`, `no_std + alloc`).
+Дата: 2026-12-07. Крейт: `lib/libwayland` (lib `wayland`, `no_std + alloc`).
 
 ## Что сохранено и что заменено
 
@@ -53,7 +53,7 @@
 
 Капы сообщения уходят **до** его байтов. Если получатель нашёл в кольце сообщение без капа, ему достаточно ещё раз осушить канал (`ConnError::NeedCaps`), и кап найдётся. `COPY` повторяет семантику `SCM_RIGHTS`: fd отправителя остаётся открытым.
 
-Разметка кадра и слова описаны схемой `proto/stream.nidl`. Транспорт не зависит от протокола внутри: на C его даёт `nomad/stream.h` из `libnomad.a`, им пользуется GiraffaDesktop для своих приложений ([DISPLAY.md](../DISPLAY.md) §11).
+Разметка кадра и слова описаны схемой `include/proto/stream.nidl`. Транспорт не зависит от протокола внутри: на C его даёт `nomad/stream.h` из `libnomad.a`, им пользуется GiraffaDesktop для своих приложений ([DISPLAY.md](../../share/doc/DISPLAY.md) §11).
 
 ## Рукопожатие
 
@@ -92,7 +92,7 @@ MEM_ALLOC frame; MEM_MAP; Frame::init
 - `NomadLink` (`IPC_TRY_SEND`/`IPC_RECV` с буфером капов, `CAP_MINT`, `MEM_ALLOC`/`MEM_MAP`, `CAP_INFO`, окна из `VaArena` с guard-страницей);
 - `HostKernel`/`HostLink` — модель ядра для хост-тестов: отдельные таблицы хендлов на «процесс», ограниченные каналы, общие кадры.
 
-## C ABI (`libwayland/c`, крейт `wayland-c`)
+## C ABI (`lib/libwayland/c`, крейт `wayland-c`)
 
 C-программа собирается со **стоковыми заголовками** libwayland 1.26 (`c/include/`, MIT, правка одна: `<sys/types.h>` в `wayland-server-core.h` под `__has_include`, т.к. нативный мир — чистый ISO C) и с выводом стокового `wayland-scanner`. Набор экспортируемых `wl_*` совпадает с `libwayland-client.so` + `libwayland-server.so` (проверено `nm` по системным библиотекам).
 
@@ -141,7 +141,7 @@ meson compile -C build-nomad
 
 ## Изменение ядра
 
-`CAP_INFO` для `FrameRangeKObj` теперь отдаёт число страниц в битах 32+ слова статуса (см. `kernel/CHANGES.md`, 2026-12-07). Без этого композитор узнавал бы размер буфера клиента только из протокола. `MEM_MAP` же отображает диапазон целиком, и ложный размер накрыл бы соседние окна.
+`CAP_INFO` для `FrameRangeKObj` теперь отдаёт число страниц в битах 32+ слова статуса (см. `sys/CHANGES.md`, 2026-12-07). Без этого композитор узнавал бы размер буфера клиента только из протокола. `MEM_MAP` же отображает диапазон целиком, и ложный размер накрыл бы соседние окна.
 
 ## Проверено
 

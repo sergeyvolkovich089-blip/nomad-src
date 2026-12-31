@@ -13,7 +13,7 @@ path = "main.rs"
 libloading = "0.9.0"
 
 [patch.crates-io]
-libloading = { path = "../../../../../ports/libloading" }
+libloading = { path = "../../../../contrib/libloading" }
 
 [profile.release]
 panic = "abort"

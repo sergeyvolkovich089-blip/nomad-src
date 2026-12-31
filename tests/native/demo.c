@@ -1,12 +1,12 @@
 /* Host demo: draws the lwsyslogin screen and a pad table into PPM images
  * so the look can be checked without a stand.
  *
- *     native/host-test.sh demo OUT_DIR */
+ *     tests/native/host-test.sh demo OUT_DIR */
 #include <nomad/gfx.h>
 #include <nomad/pad.h>
 
-#include "../desklogin/src/view.h"
-#include "../lwsyslogin/src/login.h"
+#include "../../sbin/desklogin/src/view.h"
+#include "../../sbin/lwsyslogin/src/login.h"
 
 #include <stdio.h>
 #include <stdlib.h>

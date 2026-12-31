@@ -12,18 +12,18 @@ path = "src/main.rs"
 required-features = ["boot"]
 
 [dependencies]
-gio = { package = "mimoza-gio", path = "../../abi/gio" }
+gio = { package = "mimoza-gio", path = "../../../include/abi/gio" }
 ioserver-disk = { path = "../../servers/disk" }
 hidparser = { version = "1.0.4", default-features = false }
-inputabi = { package = "mimoza-inputabi", path = "../../abi/inputabi" }
-devabi = { package = "mimoza-devabi", path = "../../abi/devabi", optional = true }
+inputabi = { package = "mimoza-inputabi", path = "../../../include/abi/inputabi" }
+devabi = { package = "mimoza-devabi", path = "../../../include/abi/devabi", optional = true }
 ax-crate-interface = { version = "=0.5.8", optional = true }
 ax-sync = { version = "=0.6.0", optional = true }
 crab-usb = { version = "=0.12.1", default-features = false, optional = true }
 # crab-usb's warnings and hub progress, forwarded to the system log.
 log = { version = "0.4", optional = true }
 dma-api = "0.10"
-fs = { package = "mimoza-fs", path = "../../abi/fs", optional = true }
-nomad = { package = "libnomad", path = "../../libnomad" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs", optional = true }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
 talc = { version = "5.1.1", optional = true }
-libdrv = { package = "mimoza-drv", path = "../../libdrv", optional = true }
+libdrv = { package = "mimoza-drv", path = "../../../lib/libdrv", optional = true }

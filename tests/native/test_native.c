@@ -4,13 +4,13 @@
 #include <nomad/padwire.h>
 #include <nomad/proto/pad.h>
 
-#include "../libconsole/src/keymap.h"
-#include "../desklogin/src/font.h"
-#include "../desklogin/src/view.h"
-#include "../lwsyslogin/src/login.h"
-#include "../libconsole/src/panel.h"
-#include "../libconsole/src/term.h"
-#include "../nsh/src/nsh.h"
+#include "../../lib/libconsole/src/keymap.h"
+#include "../../sbin/desklogin/src/font.h"
+#include "../../sbin/desklogin/src/view.h"
+#include "../../sbin/lwsyslogin/src/login.h"
+#include "../../lib/libconsole/src/panel.h"
+#include "../../lib/libconsole/src/term.h"
+#include "../../bin/nsh/src/nsh.h"
 
 #include <limits.h>
 #include <stdio.h>

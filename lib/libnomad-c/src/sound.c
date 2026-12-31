@@ -1,5 +1,5 @@
-/* A program's stream at srv-audio: the client of proto/audio.nidl. The
- * ring is libnomad/src/ring.rs' event frame, with this side writing. */
+/* A program's stream at srv-audio: the client of include/proto/audio.nidl. The
+ * ring is lib/libnomad/src/ring.rs' event frame, with this side writing. */
 #include <nomad/sound.h>
 
 #include <nomad.h>

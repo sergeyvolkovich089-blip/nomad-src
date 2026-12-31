@@ -2,7 +2,7 @@
 
 Upstream: crates.io `sha2` 0.10.9, copied unchanged except for the changes
 below. The workspace uses it through `[patch.crates-io]` in
-`user-servers/Cargo.toml`. The upstream tests need files that are not
+`Cargo.toml`. The upstream tests need files that are not
 copied; `edition` is 2021. The `asm` feature is out: it needs another crate.
 
 ## SHA-256 by the processor's instructions on bare targets

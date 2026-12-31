@@ -3,7 +3,7 @@
 //! `FsServer` (RamFs backing, a full-rights session) through
 //! [`FakeVfs`](crate::FakeVfs); the target rides
 //! [`RealVfs`](crate::RealVfs) — one `ClientSession` dialogue per call,
-//! the Request/Reply frames of `abi/fs` underneath.
+//! the Request/Reply frames of `include/abi/fs` underneath.
 //!
 //! The seam's contract mirrors the server's own boundary rules:
 //! absolute paths carry no `.`/`**`..`** components (libposix resolves
@@ -282,7 +282,7 @@ pub trait Vfs {
     }
 }
 
-/// The readdir end cookie — the listing's last page marker (abi/fs's
+/// The readdir end cookie — the listing's last page marker (include/abi/fs's
 /// own word; re-exported so the API's callers never name `fs::`
 /// themselves).
 pub const READDIR_END: u64 = fs::FS_READDIR_END;

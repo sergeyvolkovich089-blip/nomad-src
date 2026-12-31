@@ -13,5 +13,5 @@ path = "src/main.rs"
 required-features = ["boot"]
 
 [dependencies]
-platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
-nomad = { package = "libnomad", path = "../../libnomad", optional = true }
+platabi = { package = "mimoza-platabi", path = "../../../include/abi/platabi" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad", optional = true }

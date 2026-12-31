@@ -20,26 +20,26 @@ required-features = ["boot"]
 libmalloc = { package = "mimoza-libmalloc", path = "../libmalloc", default-features = false }
 # The userspace kit: ClientSession (the real transport's ring hybrid).
 nomad = { package = "libnomad", path = "../libnomad" }
-termabi = { package = "mimoza-termabi", path = "../abi/termabi" }
+termabi = { package = "mimoza-termabi", path = "../../include/abi/termabi" }
 # The FS wire shapes and the status row.
-fs = { package = "mimoza-fs", path = "../abi/fs" }
+fs = { package = "mimoza-fs", path = "../../include/abi/fs" }
 # The device registry's wire shapes (the /dev plane's ENUM/CLAIM row).
-devabi = { package = "mimoza-devabi", path = "../abi/devabi" }
+devabi = { package = "mimoza-devabi", path = "../../include/abi/devabi" }
 # The GIO-stream dialect (the claimed STREAM sessions' own wire).
-gio = { package = "mimoza-gio", path = "../abi/gio" }
+gio = { package = "mimoza-gio", path = "../../include/abi/gio" }
 # The datagram-socket wire shapes (the net plane's own row).
-netsock = { package = "mimoza-netsockabi", path = "../abi/netsockabi" }
+netsock = { package = "mimoza-netsockabi", path = "../../include/abi/netsockabi" }
 # The application manager's wire shapes (the process round's PM words —
 # the real task plane's transport, LAUNCH/ARGV/RESPAWN/WAIT).
-permabi = { package = "mimoza-permabi", path = "../abi/permabi" }
+permabi = { package = "mimoza-permabi", path = "../../include/abi/permabi" }
 # The cross-process pipe page and its ring (B.3).
-pipeabi = { package = "mimoza-pipeabi", path = "../abi/pipeabi" }
+pipeabi = { package = "mimoza-pipeabi", path = "../../include/abi/pipeabi" }
 # The HLFS core: the readdir cookie's own hash (the server's own word —
 # a resumed listing depends on the identity staying identical, so the
 # seam links the same implementation, never a mirror).
-hlfs = { path = "../fs/hlfs", default-features = false }
+hlfs = { path = "../hlfs", default-features = false }
 
 [dev-dependencies]
 # The gold battery: the host tests drive the REAL FsServer (RamFs
 # backing, a full-rights session) through the same Vfs seam.
-srv-fs = { package = "srv-fs", path = "../servers/fs" }
+srv-fs = { package = "srv-fs", path = "../../libexec/servers/fs" }

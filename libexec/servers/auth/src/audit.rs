@@ -1,4 +1,4 @@
-//! The account log (proto/users.nidl, `LogRecord`): who logged on, who
+//! The account log (include/proto/users.nidl, `LogRecord`): who logged on, who
 //! was refused, who changed which account. The newest
 //! [`USERS_LOG_RECORDS`] records, in memory and in a file beside the
 //! store.

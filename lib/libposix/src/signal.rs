@@ -15,7 +15,7 @@
 //! catch handler runs (it may long-jump out; returning resumes the
 //! faulting instruction), anything else — default, ignored, blocked —
 //! ends the process as killed by the signal (`task::signal_exit_word`). Armed at `posix_init_full` and by
-//! every spawned thread's trampoline. Stand check: `libc/tests/
+//! every spawned thread's trampoline. Stand check: `lib/libc/tests/
 //! posix-smoke.c` (NULL store x2 -> handler -> long jump). An
 //! asynchronous signal arrives as a `TASK_KICK` after the door word and
 //! is delivered at once outside libposix calls; inside one, the

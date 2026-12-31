@@ -16,32 +16,32 @@ required-features = ["boot"]
 
 [dependencies]
 # The process heap (frees; thread-safe): dlmalloc over MEM_ANON.
-libmalloc = { package = "mimoza-libmalloc", path = "../../libmalloc" }
+libmalloc = { package = "mimoza-libmalloc", path = "../../../lib/libmalloc" }
 # The process words this server speaks (plus the app birthright
 # contract, the service dictionary, and the AUTHORIZE consult's words).
-permabi = { package = "mimoza-permabi", path = "../../abi/permabi" }
-netsockabi = { package = "mimoza-netsockabi", path = "../../abi/netsockabi" }
+permabi = { package = "mimoza-permabi", path = "../../../include/abi/permabi" }
+netsockabi = { package = "mimoza-netsockabi", path = "../../../include/abi/netsockabi" }
 # The pipe page and its ring (PM v11 pipes the manager owns).
-pipeabi = { package = "mimoza-pipeabi", path = "../../abi/pipeabi" }
+pipeabi = { package = "mimoza-pipeabi", path = "../../../include/abi/pipeabi" }
 # The gate's shared half: the frame record, the verdict vocabulary,
 # the GateOracle seam, the local dev gate.
-permgate = { package = "mimoza-permgate", path = "../../abi/permgate" }
+permgate = { package = "mimoza-permgate", path = "../../../include/abi/permgate" }
 # The load protocol's refusal vocabulary (the load stage's codes).
-linkabi = { package = "mimoza-linkabi", path = "../../abi/linkabi" }
+linkabi = { package = "mimoza-linkabi", path = "../../../include/abi/linkabi" }
 # The ELF parser the real load drives (the loader discipline's
 # segment half).
-elfobj = { package = "mimoza-elfobj", path = "../../abi/elfobj" }
+elfobj = { package = "mimoza-elfobj", path = "../../../include/abi/elfobj" }
 # The file protocol the sidecar/image reads speak (docs/servers.md §4).
-fs = { package = "mimoza-fs", path = "../../abi/fs" }
+fs = { package = "mimoza-fs", path = "../../../include/abi/fs" }
 # The users' rights (SRV.Auth's USER_RIGHTS).
-authabi = { package = "mimoza-authabi", path = "../../abi/authabi" }
+authabi = { package = "mimoza-authabi", path = "../../../include/abi/authabi" }
 # The manifest digest (the gate request's second half).
 sha2 = { version = "0.10", default-features = false }
 # The userspace funnel: the typed wrappers and the ABI constants —
 # the real adapters' only dependency.
-nomad = { package = "libnomad", path = "../../libnomad" }
+nomad = { package = "libnomad", path = "../../../lib/libnomad" }
 
-libshared = { path = "../../libshared" }
+libshared = { path = "../../../lib/libshared" }
 
 [dev-dependencies]
 # The host tests' sidecar signing (the KeyPair identity the gate's

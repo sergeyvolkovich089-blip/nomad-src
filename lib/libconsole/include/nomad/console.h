@@ -2,9 +2,9 @@
  * drawn into a surface the host owns: the low-level login's whole screen
  * or a window of the desktop.
  *
- * It serves both planes a console program speaks: pads (proto/pad.nidl:
+ * It serves both planes a console program speaks: pads (include/proto/pad.nidl:
  * lines, tables and questions, drawn as a transcript with an input line
- * under it) and terminals (proto/term.nidl: a grid on the whole area).
+ * under it) and terminals (include/proto/term.nidl: a grid on the whole area).
  * The shell is a program with a pad; each child it starts gets a session
  * of its own, on top of the shell's. The surface shows the top one.
  *

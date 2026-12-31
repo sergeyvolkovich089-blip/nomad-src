@@ -12,4 +12,4 @@ fs_files = [
 ]
 
 [facts]
-fs = ["profiles/files/fs-toolchain.txt"]
+fs = ["release/files/fs-toolchain.txt"]

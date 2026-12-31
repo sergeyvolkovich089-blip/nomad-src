@@ -43,7 +43,7 @@
 //!
 //! Manual DER bytes (the tag/length discipline pinned from the
 //! standard's own grammar) and round-trips through the codecs — the
-//! frozen-ABI discipline every `abi/*` crate here follows.
+//! frozen-ABI discipline every `include/abi/*` crate here follows.
 
 #![no_std]
 

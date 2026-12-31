@@ -1,5 +1,5 @@
 /* nomad/pkg.h: the packages under /apps and the repositories they come from
- * (srv-pkg, the service "pkg"). proto/pkg.nidl says what the answers look like
+ * (srv-pkg, the service "pkg"). include/proto/pkg.nidl says what the answers look like
  * and who may do what. Target only. */
 #ifndef NOMAD_PKG_H
 #define NOMAD_PKG_H

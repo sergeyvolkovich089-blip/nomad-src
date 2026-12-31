@@ -39,7 +39,7 @@ pub mod wire;
 /// Re-exported as a module so `crate::ring::*` paths keep resolving.
 pub use nomad::ring;
 
-/// The connection's schema (proto/stream.nidl), for the C side and other
+/// The connection's schema (include/proto/stream.nidl), for the C side and other
 /// protocols over the same transport. The checks keep [`ring`] and
 /// [`link::door`] on it.
 #[allow(dead_code)]

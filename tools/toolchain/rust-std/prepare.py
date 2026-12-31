@@ -12,8 +12,7 @@ import tomllib
 
 
 HERE = Path(__file__).resolve().parent
-USER_SERVERS = HERE.parents[2]
-REPOSITORY = USER_SERVERS.parent
+REPOSITORY = HERE.parents[2]
 RUST = tomllib.loads((REPOSITORY / "build/versions.toml").read_text())["rust"]
 
 
@@ -42,7 +41,7 @@ def prepare(library, destination):
     manifest = std / "Cargo.toml"
     with manifest.open("a") as output:
         output.write("\n[target.'cfg(target_os = \"nomad\")'.dependencies]\n")
-        output.write(f"nomad-rt = {{ path = {json.dumps(str(USER_SERVERS / 'nomad-rt'))}, "
+        output.write(f"nomad-rt = {{ path = {json.dumps(str(REPOSITORY / 'lib/nomad-rt'))}, "
                      'features = ["rustc-dep-of-std"] }\n')
     replace_once(std / "build.rs", '        || target_os == "motor"',
                  '        || target_os == "motor"\n        || target_os == "nomad"')
@@ -175,8 +174,8 @@ def macros(library):
 
 def runtime_sources():
     """The files of nomad-rt and of every crate of the tree it is made of."""
-    workspace = tomllib.loads((USER_SERVERS / "Cargo.toml").read_text())["workspace"].get("dependencies", {})
-    crates, queue = [], [USER_SERVERS / "nomad-rt"]
+    workspace = tomllib.loads((REPOSITORY / "Cargo.toml").read_text())["workspace"].get("dependencies", {})
+    crates, queue = [], [REPOSITORY / "lib/nomad-rt"]
     while queue:
         crate = queue.pop().resolve()
         if crate in crates:
@@ -186,7 +185,7 @@ def runtime_sources():
         for name, about in manifest.get("dependencies", {}).items():
             base = crate
             if isinstance(about, dict) and about.get("workspace"):
-                base, about = USER_SERVERS, workspace[name]
+                base, about = REPOSITORY, workspace[name]
             if isinstance(about, dict) and "path" in about:
                 queue.append(base / about["path"])
     return [path for crate in sorted(crates) for path in (crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs")))]
@@ -196,7 +195,7 @@ def staged(library, parent):
     """The copy of rust-src with the Nomad PAL, made once per content."""
     # The staged std names nomad-rt by its absolute path: a copied target
     # directory must not go on building the other tree's.
-    digest = hashlib.sha256(f"{library}\0{USER_SERVERS}".encode())
+    digest = hashlib.sha256(f"{library}\0{REPOSITORY}".encode())
     # cargo does not look at the files of the crates std is made of: a
     # new place of the source is what makes it build them again.
     for path in runtime_sources():

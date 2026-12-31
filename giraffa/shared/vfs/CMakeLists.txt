@@ -1,9 +1,0 @@
-giraffa_add_module(vfs
-    SOURCES
-        src/vfs_backend.cxx
-        src/trash_policy.cxx
-        src/launch_memory.cxx
-        src/thumbnail_backend.cxx
-    DEPENDS
-        Giraffa::config
-)

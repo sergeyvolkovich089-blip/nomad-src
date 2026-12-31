@@ -33,13 +33,13 @@ fs_files = [
     { program = "librustplug.so", path = "/system/posix/lib/plug/librustplug.so" },
     { program = "librustplug.so", path = "/system/lib/plug/librustplug.so" },
     { program = "rust-dl-smoke", path = "/system/bin/rust-dl-smoke", manifest = "/system/bin/rust-dl-smoke.mf" },
-    { file = "user-servers/libc/tests/posix-root-smoke.txt", path = "/home/posix-root-smoke.txt" },
+    { file = "lib/libc/tests/posix-root-smoke.txt", path = "/home/posix-root-smoke.txt" },
     { port = "gnu-hello" },
 ]
 
 [facts]
-net = ["user-servers/tools/stand-facts/net-a.txt"]
-auth = ["user-servers/tools/stand-facts/auth-a.txt"]
+net = ["tools/stand-facts/net-a.txt"]
+auth = ["tools/stand-facts/auth-a.txt"]
 
 [qemu]
 nic = true

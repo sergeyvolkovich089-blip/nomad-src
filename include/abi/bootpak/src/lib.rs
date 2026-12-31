@@ -4,7 +4,7 @@
 //! The loader reads the file, checks this layout and hands the kernel
 //! its physical span; the kernel seeds init one read-only frame-range
 //! cap over it (`BOOT_CAP_PACK`); init maps it and finds files by name.
-//! The Zig mirror is `kernel/bootloader/core/bootpak.zig` — change both
+//! The Zig mirror is `stand/core/bootpak.zig` — change both
 //! together and bump [`VERSION`].
 //!
 //! ```text

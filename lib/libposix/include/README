@@ -1,5 +1,5 @@
 The POSIX headers of libposix: what a ported C program sees on top of
 llvm-libc's ISO C headers. The functions are bare-named wrappers
-(libposix/c/names.c) over libposix's posix_* exports; they move
+(lib/libposix/c/names.c) over libposix's posix_* exports; they move
 libposix's errno into the C errno. Layouts follow musl x86_64, as
 libposix's own structs do. Native programs never include these.
