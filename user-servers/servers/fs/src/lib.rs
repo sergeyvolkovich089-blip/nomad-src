@@ -80,6 +80,9 @@ extern crate alloc;
 
 pub mod backend;
 pub mod constfs;
+pub mod contents;
+#[cfg(test)]
+mod content_tests;
 pub mod disk;
 mod guards;
 #[cfg(test)]

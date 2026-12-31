@@ -259,6 +259,13 @@ pub const FS_OP_APPEND_BUF: u64 = 26;
 pub const FS_OP_READ_WINDOW: u64 = 11;
 /// Return one immutable, zero-padded file page from the FS cache.
 pub const FS_OP_CACHE_PAGE: u64 = 14;
+/// `CONTENT` (v17): result0 = a name for the bytes the file holds now,
+/// result1 = its size. The same name later means the same bytes; once they
+/// change it is never given again, to this file or another, by this server
+/// or the one started after it. Whoever read the whole file between two
+/// answers with one name has it whole. `E_UNSUPPORTED`: this file has no
+/// name (an old state), read it. Needs the right to read.
+pub const FS_OP_CONTENT: u64 = 27;
 /// Return a fresh read-only connection with the caller's namespace.
 pub const FS_OP_CLONE_READ_SESSION: u64 = 15;
 /// Return a fresh connection with the caller's user, rights and
@@ -1709,7 +1716,7 @@ impl Request {
                 | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
                 | FS_OP_SEARCH | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
                 | FS_OP_LOCK | FS_OP_LOCK_MOVE | FS_OP_LOCK_MOVE_PREPARE | FS_OP_LOCK_MOVE_COMMIT
-                | FS_OP_SCOPE_READ | FS_OP_SCOPE_FULL
+                | FS_OP_SCOPE_READ | FS_OP_SCOPE_FULL | FS_OP_CONTENT
         )
     }
 
@@ -1824,7 +1831,7 @@ impl Request {
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
                 | FS_OP_LOCK_MOVE | FS_OP_LOCK_MOVE_PREPARE | FS_OP_LOCK_MOVE_COMMIT
-                | FS_OP_SCOPE_READ | FS_OP_SCOPE_FULL => Ok(()),
+                | FS_OP_SCOPE_READ | FS_OP_SCOPE_FULL | FS_OP_CONTENT => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode
@@ -2228,8 +2235,9 @@ mod tests {
         // v12 adds the advisory locks (LOCK 206, LOCK_MOVE 207,
         // statuses 21-22).
         // v13 adds the scoped clones (SCOPE_READ 210, SCOPE_FULL 211), v14
-        // the history plane, v15 the locks of one handle.
-        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (15, 195));
+        // the history plane, v15 the locks of one handle, v16 the installer's
+        // plane, v17 the names of contents.
+        assert_eq!((FS_VERSION, FS_OP_SESSION_USER, FS_OP_CONTENT), (17, 195, 27));
         assert_eq!((FS_OP_SCOPE_READ, FS_OP_SCOPE_FULL), (210, 211));
         assert_eq!((FS_OP_LOCK, FS_OP_LOCK_MOVE, FS_E_LOCKED, FS_E_NOLCK), (206, 207, 21, 22));
         let rec = LockRec { cmd: 1, kind: 1, owner_kind: 0, start: 5, end: u64::MAX, pid: 9 };

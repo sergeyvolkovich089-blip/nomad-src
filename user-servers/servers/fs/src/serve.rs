@@ -740,6 +740,11 @@ impl<K: KernelSeam> FsServer<K> {
                 }
             }
             fs::FS_OP_CACHE_PAGE => self.op_cache_page(req.tag, brand, req.handle, req.offset),
+            fs::FS_OP_CONTENT if !crate::contents::seeded() => Reply::err(req.tag, fs::FS_E_UNSUPPORTED),
+            fs::FS_OP_CONTENT => match self.vfs.content(brand, req.handle) {
+                Ok((name, size)) => Reply::ok(req.tag, name, size),
+                Err(e) => Reply::err(req.tag, e),
+            },
             FS_OP_BATCH => self.op_batch(inv, async_mode, now_ms),
             // v3 — the POSIX primitives row (docs/fs-abi-v2.md §11):
             // the same frame plumbing, six more shapes.
@@ -3152,6 +3157,7 @@ fn reads_no_clock(opcode: u64) -> bool {
             | FS_OP_READ_WINDOW
             | fs::FS_OP_IMAGE_WINDOW
             | fs::FS_OP_CACHE_PAGE
+            | fs::FS_OP_CONTENT
             | fs::FS_OP_CLONE_READ_SESSION
             | fs::FS_OP_CLONE_SESSION
             | fs::FS_OP_USER_SESSION

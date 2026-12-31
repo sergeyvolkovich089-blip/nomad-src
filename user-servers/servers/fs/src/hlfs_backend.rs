@@ -85,6 +85,7 @@ use hlfs::err::HlfsError;
 use hlfs::volume::{StatOut, Volume};
 
 use crate::backend::{Fence, FsBackend, FsError, Gone, Kind, NodeId, NodeStat, State, VIEW_NODE};
+use crate::contents::Contents;
 use crate::server::{LABEL_FORK, LABEL_MAX};
 
 /// One mounted HLFS volume as a file tree.
@@ -96,6 +97,10 @@ pub struct HlfsBackend<D: BlockDevice> {
     /// each read looks the state up again.
     views: BTreeMap<NodeId, (u64, u32)>,
     next_view: NodeId,
+    contents: Contents,
+    /// `Volume::dropped` when the names were last looked at: a write that
+    /// could not be stored gives the file its old bytes back.
+    dropped: u64,
 }
 
 /// Old states one DROP destroys before it answers: the rest is the client's
@@ -110,7 +115,9 @@ impl<D: BlockDevice> HlfsBackend<D> {
     }
 
     pub(crate) fn with_read_only(vol: Volume<D>, read_only: bool) -> Self {
-        Self { vol: RefCell::new(vol), read_only, views: BTreeMap::new(), next_view: VIEW_NODE }
+        let dropped = vol.dropped;
+        let views = BTreeMap::new();
+        Self { vol: RefCell::new(vol), read_only, views, next_view: VIEW_NODE, contents: Contents::new(), dropped }
     }
 
     pub(crate) fn status(error: HlfsError) -> u64 {
@@ -286,6 +293,16 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
         }
     }
 
+    /// OIDs are never given twice, so a new file needs nothing here. A view
+    /// has no name: the state it shows may still be the present one.
+    fn content(&mut self, node: NodeId) -> Option<u64> {
+        let dropped = self.vol.get_mut().dropped;
+        if core::mem::replace(&mut self.dropped, dropped) != dropped {
+            self.contents.all_changed();
+        }
+        (node & VIEW_NODE == 0).then(|| self.contents.of(node))
+    }
+
     fn readdir(&self, dir: NodeId) -> Result<Vec<(String, NodeStat)>, FsError> {
         let mut vol = self.vol.borrow_mut();
         let entries = vol.readdir(dir as u64).map_err(Self::hlfs_err)?;
@@ -359,6 +376,7 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
 
     fn write(&mut self, node: NodeId, off: u64, data: &[u8], now_ms: u64) -> Result<u32, FsError> {
         self.require_writable()?;
+        self.contents.changed(node);
         let mut vol = self.vol.borrow_mut();
         Self::set_time(&mut vol, now_ms);
         vol.write(node as u64, off, data).map_err(Self::hlfs_err)?;
@@ -464,6 +482,7 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     /// усечения; версии (`;N`) — отказ.
     fn truncate(&mut self, node: NodeId, new_size: u64, now_ms: u64) -> Result<(), FsError> {
         self.require_writable()?;
+        self.contents.changed(node);
         let mut vol = self.vol.borrow_mut();
         Self::set_time(&mut vol, now_ms);
         vol.truncate(node as u64, new_size).map_err(Self::hlfs_err)
@@ -542,6 +561,7 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     }
 
     fn lost(&mut self, node: NodeId) -> Result<(), FsError> {
+        self.contents.changed(node);
         self.vol.borrow_mut().told(Some(node as u64)).map_err(Self::hlfs_err)
     }
 
@@ -585,10 +605,15 @@ impl<D: BlockDevice> FsBackend for HlfsBackend<D> {
     }
 
     fn group_commit(&mut self) -> Result<(), FsError> {
-        self.vol.borrow_mut().group_commit().map_err(Self::hlfs_err)
+        let done = self.vol.borrow_mut().group_commit().map_err(Self::hlfs_err);
+        if done.is_err() {
+            self.contents.all_changed();
+        }
+        done
     }
 
     fn group_abort(&mut self) {
+        self.contents.all_changed();
         self.vol.borrow_mut().group_abort();
     }
 
@@ -1187,6 +1212,19 @@ mod tests {
 
     /// The disk world: the HLFS backing as backend 0, the demo
     /// policy, one registered brand.
+    /// Which bytes came back the volume does not say: every name goes.
+    #[test]
+    fn a_dropped_write_takes_the_names_away() {
+        let mut b = backend();
+        let node = b.lookup(b.root(), "tiny").unwrap();
+        let name = b.content(node);
+        assert_eq!(b.content(node), name);
+        b.vol.get_mut().dropped += 1;
+        let after = b.content(node);
+        assert_ne!(after, name);
+        assert_eq!(b.content(node), after);
+    }
+
     fn disk_world() -> FsServer<FakeKernel> {
         let backends: Vec<Box<dyn FsBackend>> = alloc::vec![Box::new(backend())];
         let mut vfs = Vfs::new(backends);

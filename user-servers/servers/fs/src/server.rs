@@ -231,7 +231,8 @@ pub(crate) fn within(path: &str, dir: &str) -> bool {
     dir == "/" || path.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-pub(crate) type FileCacheKey = (usize, NodeId, u64, u64, [u8; fs::FS_IDENT_SIZE]);
+/// The name of a file's content ([`crate::contents`]).
+pub(crate) type FileCacheKey = u64;
 
 /// One session-made mount: the bound prefix and the binding MOUNT
 /// replaced (an overlay remembers what it covered, so UMOUNT can put
@@ -2096,11 +2097,21 @@ impl Vfs {
         Ok(entries)
     }
 
-    /// Identifies an open file and its current version for cached snapshots.
-    pub(crate) fn cache_key(&self, brand: u64, handle: u64) -> Result<FileCacheKey, u64> {
+    /// The name of what an open file holds, for those who keep its bytes.
+    pub(crate) fn cache_key(&mut self, brand: u64, handle: u64) -> Result<FileCacheKey, u64> {
+        self.content(brand, handle).map(|(name, _)| name)
+    }
+
+    /// `CONTENT`: that name and the file's size, for whoever may read it.
+    pub(crate) fn content(&mut self, brand: u64, handle: u64) -> Result<(u64, u64), u64> {
         let fid = self.fid(brand, handle)?.may(R_READ)?;
+        let (backend, node) = (fid.backend, fid.node);
         let stat = self.stat(brand, handle)?.stat;
-        Ok((fid.backend, fid.node, fid.generation, stat.version, stat.ident))
+        if stat.kind != Kind::File {
+            return Err(fs::FS_E_NOT_FILE);
+        }
+        let name = self.backends[backend].content(node).ok_or(fs::FS_E_UNSUPPORTED)?;
+        Ok((name, stat.size))
     }
 
     // -- READ / WRITE ---------------------------------------------------

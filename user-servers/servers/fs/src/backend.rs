@@ -378,6 +378,12 @@ pub trait FsBackend {
         }
     }
 
+    /// The name of what the file holds now ([`crate::contents`]). `None`: the
+    /// backing keeps none, and nothing may be kept for it.
+    fn content(&mut self, _node: NodeId) -> Option<u64> {
+        None
+    }
+
     /// Whether a Fid's captured `(node, generation)` pair still names
     /// a live node — every Fid-bearing op validates through this (a
     /// stale pair answers `FS_E_BAD_HANDLE` at the core, never a

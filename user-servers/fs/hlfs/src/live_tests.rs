@@ -592,7 +592,7 @@ fn a_page_of_a_scattered_group_is_where_both_say() {
 /// барьер. Остальные файлы ни при чём.
 #[test]
 fn a_map_damaged_while_a_write_waits_is_told_once() {
-    for (closed, by_barrier) in [(false, false), (false, true), (true, true)] {
+    for (closed, by_barrier, asked) in [(false, false, false), (false, true, false), (true, true, false), (false, false, true)] {
         let mut vol = blank();
         vol.map_limits = crate::extents::MapLimits { head: 4, leaf: 8, inner: 8, ..Default::default() };
         let oid = vol.create("/f", &alloc::vec![1; 200 * BLK]).unwrap();
@@ -613,6 +613,14 @@ fn a_map_damaged_while_a_write_waits_is_told_once() {
         if closed {
             vol.release(oid);
         }
+        if asked {
+            // Ошибка сразу досталась операции над этим файлом: пропажа не
+            // отложена, но байты пропали так же.
+            assert!(vol.keep_as(oid, b"").is_err());
+            assert_eq!((vol.losses, vol.dropped), (0, 1));
+            assert_eq!(vol.read_to_vec(oid, 0, 10).unwrap(), [2; 10]);
+            continue;
+        }
         // Чужая операция, которой понадобилось место, проходит.
         vol.settle_all().unwrap();
         assert_eq!((vol.pending_bytes, vol.owed), (0, Default::default()));
@@ -627,7 +635,7 @@ fn a_map_damaged_while_a_write_waits_is_told_once() {
             assert!(matches!(vol.sync(), Err(HlfsError::Corrupt(_))));
         }
         vol.sync().unwrap();
-        assert_eq!(vol.losses, 1);
+        assert_eq!((vol.losses, vol.dropped), (1, 1));
         vol.create("/next", b"next").unwrap();
         vol.commit().unwrap();
         let mut vol = Volume::mount(vol.into_device()).unwrap();

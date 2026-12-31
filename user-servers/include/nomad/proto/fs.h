@@ -19,7 +19,8 @@
  * v12 the advisory locks (LOCK 206, LOCK_MOVE 207 by hand in
  * `abi/fs`; statuses 21-22), v13 the scoped clones (SCOPE_READ 210,
  * SCOPE_FULL 211, by hand there too), v14 the history plane at 212+,
- * v15 the locks of one handle (by hand), v16 the installer's plane at 220+.
+ * v15 the locks of one handle (by hand), v16 the installer's plane at 220+,
+ * v17 the names of contents (CONTENT 27, by hand).
  * An older server answers a newer opcode with E_BAD_OPCODE; there is
  * no other negotiation.
  */
@@ -32,7 +33,7 @@
 extern "C" {
 #endif
 
-#define NM_FS_VERSION UINT64_C(16)
+#define NM_FS_VERSION UINT64_C(17)
 /*
  * The badge of the storage supervisor's FS sender: only it may use
  * the whole media plane.

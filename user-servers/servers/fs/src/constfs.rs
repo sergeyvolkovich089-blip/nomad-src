@@ -49,6 +49,7 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat, WindowFacts};
+use crate::contents::Contents;
 use fs::StatVfs;
 
 /// One boot file's placement: the pairing convention's N side, as the
@@ -100,6 +101,7 @@ struct Node {
 /// The immutable module backing over the loader's window grants.
 pub struct ConstFs {
     nodes: Vec<Node>,
+    contents: Contents,
 }
 
 fn file_ident(data: &[u8]) -> [u8; fs::FS_IDENT_SIZE] {
@@ -187,7 +189,7 @@ impl ConstFs {
         // sorted (name, child-ident) pairs, exactly RamFs's discipline
         // — computed once, immutable since (RamFs recomputes per stat
         // because it mutates; this tree cannot).
-        let mut fs_ = ConstFs { nodes };
+        let mut fs_ = ConstFs { nodes, contents: Contents::new() };
         fs_.dir_ident(0);
         fs_
     }
@@ -262,6 +264,10 @@ impl FsBackend for ConstFs {
 
     fn root(&self) -> NodeId {
         0
+    }
+
+    fn content(&mut self, node: NodeId) -> Option<u64> {
+        (node < self.nodes.len()).then(|| self.contents.of(node))
     }
 
     fn window(&self, node: NodeId) -> Option<WindowFacts> {

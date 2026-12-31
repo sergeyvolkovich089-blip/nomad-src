@@ -213,6 +213,9 @@ impl FsBackend for SharedBackend {
     fn node_gen(&self, node: NodeId) -> Option<u64> {
         self.0.lock().node_gen(node)
     }
+    fn content(&mut self, node: NodeId) -> Option<u64> {
+        self.0.lock().content(node)
+    }
     fn validate(&self, node: NodeId, generation: u64) -> bool {
         self.0.lock().validate(node, generation)
     }

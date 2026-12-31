@@ -704,6 +704,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             // Карта файла испорчена: этих байт на диске не будет.
             Err(HlfsError::Corrupt(_)) => {
+                self.dropped += 1;
                 self.unlog(oid);
                 None
             }

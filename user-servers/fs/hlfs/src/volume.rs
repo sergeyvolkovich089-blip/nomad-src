@@ -238,6 +238,9 @@ pub struct Volume<D: BlockDevice> {
     /// ещё не спросили, и сколько таких случаев было всего.
     pub(crate) lost: alloc::collections::BTreeMap<u64, HlfsError>,
     pub losses: u64,
+    /// Сколько раз принятые байты не легли на диск и файл снова читается
+    /// прежним, кому бы ни досталась ошибка.
+    pub dropped: u64,
     /// Сколько раз обещанного места не хватило: фиксация прошла раньше
     /// ждущего или checkpoint отказал, чтобы не потерять байты в кольце.
     pub unordered: u64,
@@ -378,6 +381,7 @@ impl<D: BlockDevice> Volume<D> {
             settling: false,
             lost: alloc::collections::BTreeMap::new(),
             losses: 0,
+            dropped: 0,
             unordered: 0,
             index: TermIndex::new(),
             index_undo: Vec::new(),

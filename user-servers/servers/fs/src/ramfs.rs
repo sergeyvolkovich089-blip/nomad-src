@@ -60,6 +60,7 @@ use core::cell::Cell;
 use sha2::{Digest, Sha256};
 
 use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat};
+use crate::contents::Contents;
 use fs::{AttrRow, AttrSet, StatVfs, TimeSet, FS_UTIME_OMIT, FS_XATTR_MAX_NAMES, FS_XATTR_MAX_VALUE};
 
 /// The symlink hop budget (v3): resolution follows at most this many
@@ -157,6 +158,7 @@ pub struct RamFs {
     /// Leave forks to the core's emulation (tests of the `.forks`
     /// tree on a writable backing).
     emulated_forks: bool,
+    contents: Contents,
 }
 
 /// A directory's entry count as clients see it: without the VFS's
@@ -200,6 +202,7 @@ impl RamFs {
             }]),
             free: Vec::new(),
             emulated_forks: false,
+            contents: Contents::new(),
         }
     }
 
@@ -472,6 +475,8 @@ impl RamFs {
                 self.nodes.len() - 1
             }
         };
+        // A slot used again is another file.
+        self.contents.changed(idx);
         let d = self.live_mut(dir)?;
         d.children.insert(String::from(name), idx);
         d.version = d.version.wrapping_add(1);
@@ -583,6 +588,7 @@ impl FsBackend for RamFs {
         if end as u64 > RAMFS_MAX_FILE_BYTES {
             return Err(FsError::BadPath);
         }
+        self.contents.changed(node);
         let n = self.live_mut(node)?;
         if end > n.data.len() {
             // A refused growth is the client's ENOSPC, never an
@@ -612,6 +618,7 @@ impl FsBackend for RamFs {
                 Kind::Dir => return Err(FsError::NotFile),
             }
         }
+        self.contents.changed(node);
         let n = self.live_mut(node)?;
         // Down and up; growth zero-fills (the sparse-write rule). The
         // size ceiling: the pre-fix resize handed an absurd word to the
@@ -716,6 +723,10 @@ impl FsBackend for RamFs {
             }
             self.free.push(node);
         }
+    }
+
+    fn content(&mut self, node: NodeId) -> Option<u64> {
+        self.live(node).is_ok().then(|| self.contents.of(node))
     }
 
     fn node_gen(&self, node: NodeId) -> Option<u64> {

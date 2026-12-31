@@ -28,6 +28,7 @@ use hadris_fs::{
 };
 
 use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat};
+use crate::contents::Contents;
 
 /// The wall clock FAT stamps times with: the latest `now_ms` a mutation
 /// carried (hadris asks a `'static` clock, the VFS hands time per call).
@@ -86,6 +87,7 @@ struct Inner<F> {
     /// Mutation counters (the qid version) and retirement generations.
     versions: BTreeMap<u64, u64>,
     generations: BTreeMap<u64, u64>,
+    contents: Contents,
 }
 
 pub struct HadrisBackend<F: FileSystem> {
@@ -213,6 +215,8 @@ impl<F: FileSystem> Inner<F> {
             *self.generations.entry(id).or_insert(0) += 1;
             self.versions.remove(&id);
         }
+        // The number may be another file's from now on.
+        self.contents.changed(id as NodeId);
     }
 }
 
@@ -226,6 +230,7 @@ impl<F: FileSystem> HadrisBackend<F> {
                 open: BTreeMap::new(),
                 versions: BTreeMap::new(),
                 generations: BTreeMap::new(),
+                contents: Contents::new(),
             }),
             read_only,
         }
@@ -268,6 +273,11 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
     fn node_gen(&self, id: NodeId) -> Option<u64> {
         let inner = self.inner.borrow();
         inner.known(id as u64).then(|| inner.generations.get(&(id as u64)).copied().unwrap_or(0))
+    }
+
+    fn content(&mut self, id: NodeId) -> Option<u64> {
+        let inner = self.inner.get_mut();
+        inner.known(id as u64).then(|| inner.contents.of(id))
     }
 
     fn readdir(&self, dir: NodeId) -> Result<Vec<(String, NodeStat)>, FsError> {
@@ -314,6 +324,9 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
         let mut inner = self.writable(now_ms)?;
         let n = node(id)?;
         inner.ensure_open(n, true)?;
+        // First: a write that fails half way has changed the file too.
+        inner.contents.changed(id);
+        inner.bump(id as u64);
         let mut done = 0;
         while done < data.len() {
             let put = inner.fs.write(n, off + done as u64, &data[done..]).map_err(|e| error(e.kind()))?;
@@ -322,7 +335,6 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
             }
             done += put;
         }
-        inner.bump(id as u64);
         Ok(done as u32)
     }
 
@@ -361,8 +373,9 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
         let mut inner = self.writable(now_ms)?;
         let n = node(id)?;
         inner.ensure_open(n, true)?;
-        inner.fs.truncate(n, new_size).map_err(|e| error(e.kind()))?;
+        inner.contents.changed(id);
         inner.bump(id as u64);
+        inner.fs.truncate(n, new_size).map_err(|e| error(e.kind()))?;
         Ok(())
     }
 
@@ -375,6 +388,7 @@ impl<F: FileSystem> FsBackend for HadrisBackend<F> {
             let target = inner.adopt(target);
             if target != id {
                 inner.close(target as u64)?;
+                inner.contents.changed(target);
             }
         }
         inner.close(id as u64)?;

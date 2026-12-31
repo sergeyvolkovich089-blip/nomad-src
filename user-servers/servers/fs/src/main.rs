@@ -322,6 +322,10 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // still served — the read plane is live whatever landed).
     let mut kernel = RealKernel::new(br.as_cap, br.pool);
     kernel.set_session_mint(br.session_mint);
+    match nomad::random::u64() {
+        Ok(random) => srv_fs::contents::seed(random),
+        Err(_) => nomad::log::log(b"fs: no randomness, contents get no names"),
+    }
     if let Some(pages) = kernel.pool_left() {
         srv_fs::media::set_cache_room(pages);
     }
