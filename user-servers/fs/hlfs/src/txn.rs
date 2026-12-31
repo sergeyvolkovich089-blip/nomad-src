@@ -242,6 +242,8 @@ impl<D: BlockDevice> Volume<D> {
         }
         if r.is_err() {
             if was_grouped {
+                // С ней уходит и принятое в группе раньше.
+                self.dropped += 1;
                 self.grouped = false;
                 self.index_rollback();
             }

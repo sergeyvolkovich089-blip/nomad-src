@@ -21,8 +21,12 @@ use srv_exec::cache::{self, WINDOWS};
 const PAGE: usize = 4096;
 /// Where the windows are, one after another.
 const BASE: usize = 0x0000_6C00_0000_0000;
-/// The largest frame: 2 MiB, one entry of the page tables.
+/// The largest frame: 2 MiB, one entry of the page tables. And the smallest
+/// but for a file's end: each costs capabilities here and a record in every
+/// process that maps it. Memory in smaller pieces than 64 KiB is for programs
+/// that are not kept.
 const ORDER: usize = 9;
+const LEAST: usize = 4;
 
 struct Piece {
     /// Its first page in the file.
@@ -66,7 +70,7 @@ impl Image {
             match image.add(first, order) {
                 Ok(()) => first += 1 << order,
                 // Fragmented memory has no big blocks: smaller ones do.
-                Err(_) if order > 0 => most = order - 1,
+                Err(_) if order > LEAST => most = order - 1,
                 Err(e) => return Err(e),
             }
         }
