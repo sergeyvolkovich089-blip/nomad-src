@@ -94,9 +94,9 @@ their manifests (MiB) is a ceiling for the program and all it starts, not a
 share put aside: cargo's rustc, their linkers and the driver's own second half
 draw on the same free pages.
 
-One job of cargo takes about 350 MiB (looked at once a second, small crates).
-4 GiB of memory are enough for four at once, 2.5 GiB are not (`Cannot allocate
-memory`): then `-j2`.
+The compiler's code is in memory once, however many run (`srv-exec` keeps it).
+Small crates, looked at once a second: `cargo -j1` takes about 380 MiB, each
+job more about 210. Four at once work with 2.5 GiB of memory.
 
 ## Not there yet
 

@@ -6,7 +6,8 @@ use core::ops::Range;
 const PAGE: u64 = 4096;
 
 /// The link addresses of a read-only segment's whole file pages: these go
-/// from the read buffer into the child as they are. The pages at its ends
+/// into the child as they are, lent by the cache or given out of the read
+/// buffer. The pages at its ends
 /// hold a neighbour's bytes too and are copied. `None`: nothing to give.
 pub fn whole_pages(seg: &elfobj::Segment) -> Option<Range<u64>> {
     if seg.kind == elfobj::KIND_RW || seg.vaddr % PAGE != seg.file_off % PAGE {

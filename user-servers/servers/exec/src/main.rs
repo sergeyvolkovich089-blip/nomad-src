@@ -31,6 +31,9 @@
 
 extern crate alloc;
 
+mod images;
+
+use alloc::rc::Rc;
 use core::cell::UnsafeCell;
 
 use permabi::VOID_CAP;
@@ -45,6 +48,8 @@ use nomad::tranche;
 use nomad::loader::layout;
 use nomad::SysResult;
 
+use images::{Image, Lent};
+use srv_exec::cache::{Cache, Digest as ImageDigest};
 use srv_exec::launch::{rights, LaunchAuthority, LaunchSeam, LoadRefusal};
 use srv_exec::registry::Apps;
 use srv_exec::serve::ArgvStore;
@@ -177,6 +182,8 @@ mod tasks {
     use nomad::tranche::Entry;
     use nomad::SysResult;
 
+    use crate::images::Lent;
+
     /// Every live child's row (grows with the children; the old fixed
     /// 16 rows silently skipped the 17th live app, whose kill then could
     /// not stop its context).
@@ -191,6 +198,8 @@ mod tasks {
         /// What was put into its space, in order, until it starts: its boot
         /// tranche, by which it finds its caps.
         given: Vec<Entry>,
+        /// The kept program it runs.
+        lent: Option<Lent>,
     }
 
     // SAFETY: single-threaded (the run loop's world).
@@ -204,7 +213,7 @@ mod tasks {
     }
 
     pub fn born(space: u64, group: CapHandle) {
-        rows().push(Row { space, group, ctx: None, given: Vec::new() });
+        rows().push(Row { space, group, ctx: None, given: Vec::new(), lent: None });
     }
 
     fn of(space: u64) -> Option<&'static mut Row> {
@@ -234,6 +243,16 @@ mod tasks {
         let t = rows();
         let at = t.iter().position(|r| r.space == space)?;
         Some(t.swap_remove(at))
+    }
+
+    pub fn runs(space: u64, lent: Lent) {
+        if let Some(row) = of(space) {
+            row.lent = Some(lent);
+        }
+    }
+
+    pub fn lent_to(space: u64) -> Option<Lent> {
+        of(space)?.lent.clone()
     }
 
     pub fn ctx_of(space: u64) -> Option<u64> {
@@ -306,6 +325,11 @@ pub struct RealSeam {
     /// rights queries); minted at boot from the unbadged door. 0 — use
     /// the door as conveyed.
     auth_self: u64,
+    /// The file server's own door: only its word about a file's content is
+    /// taken ([`Self::image`]). 0 — none, every program is read anew.
+    fs_door: u64,
+    /// The programs kept between launches.
+    images: Cache<Image>,
 }
 
 impl RealSeam {
@@ -324,6 +348,8 @@ impl RealSeam {
             pipe_slots: [0; permabi::PM_PIPES_MAX / 64],
             net_manager: 0,
             auth_self: 0,
+            fs_door: 0,
+            images: Cache::new(free_pages()),
             anchor: match nomad::sleep::sleep_handle_create() {
                 SysResult::Ok(h) => Some(nomad::cap::CapHandle(h)),
                 SysResult::Err(_) => {
@@ -1070,9 +1096,21 @@ impl LaunchSeam for RealSeam {
                 }
             }
         }
-        match snapshot {
-            SysResult::Ok(_) => Ok(proc),
-            SysResult::Err(code) => {
+        // The snapshot is of the memory that is the parent's own; the kept
+        // program they both run is mapped again.
+        let lent = tasks::lent_to(nomad::caps::owned_word(source.0)).map(|lent| lent.again(child)).transpose();
+        match (snapshot, lent) {
+            (SysResult::Ok(_), Ok(lent)) => {
+                if let Some(lent) = lent {
+                    tasks::runs(proc, lent);
+                }
+                Ok(proc)
+            }
+            (SysResult::Ok(_), Err(code)) => {
+                release_child(proc);
+                Err((permabi::PM_E_RESOURCES, code))
+            }
+            (SysResult::Err(code), _) => {
                 release_child(proc);
                 let status = match code {
                     nomad::abi::code::UNAVAILABLE => permabi::PM_E_FORK_BUSY,
@@ -1175,12 +1213,14 @@ impl LaunchSeam for RealSeam {
             }
         }
         release_child(proc);
+        self.images.trim(free_pages());
         Ok(())
     }
 
     fn task_release(&mut self, proc: u64) {
         // The main thread is dead already.
         release_child(proc);
+        self.images.trim(free_pages());
     }
 
     fn doorbell(&mut self, proc: u64) {
@@ -1448,19 +1488,25 @@ impl LaunchSeam for RealSeam {
         if self.group == 0 || self.fs_cap == VOID_CAP || self.purse == VOID_CAP {
             return Err(LoadRefusal::Other(linkabi::LINK_E_NO_AUTHORITY));
         }
-        // 1. The image: read whole into pages drawn from the purse.
-        let mut image = read_image(self, image_handle).map_err(LoadRefusal::Other)?;
-        // SAFETY: the image span covers exactly the pages the reads
-        // filled; the digest and the parse only read.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(image.base as *const u8, image.bytes as usize)
+        // 1. The image: kept from an earlier launch, or read whole.
+        let mut conn = ReadConn::open(self.fs_cap, self.as_cap, self.ring_va)
+            .ok_or(LoadRefusal::Other(linkabi::LINK_E_NO_AUTHORITY))?;
+        let (mut image, digest) = self.image(&mut conn, image_handle).map_err(LoadRefusal::Other)?;
+        let (at, len) = match &image {
+            Pages::Kept(kept) => (kept.va(), kept.len()),
+            Pages::Own(own, len) => (own.va, *len),
         };
+        // SAFETY: the image has that much mapped there and outlives the
+        // slice; the parse and the copies only read. Of `Own` pages some are
+        // given away at the very end, when nothing reads them any more.
+        let bytes = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
         // 2. The gate consult — BEFORE the first map (§3.3: no
         //    unsigned byte reaches a task's address space). The digest
         //    is of the very bytes the load would map; the oracle is
         //    either the local gate or the `PM_OP_AUTHORIZE` round-trip
-        //    (the remote gate — fail-closed is the seam's own law).
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        //    (the remote gate — fail-closed is the seam's own law). It is
+        //    asked every time, kept image or not: the manifest is this
+        //    launch's.
         match oracle.verdict(&digest, ask) {
             Admit::Refused => return Err(LoadRefusal::Gate),
             Admit::Admitted | Admit::Unsigned => {}
@@ -1563,7 +1609,7 @@ impl LaunchSeam for RealSeam {
             if dynamic {
                 let startup = unsafe {
                     libshared::entry::prepare(
-                        image.session.get(), image_handle, child, nomad::caps::Cap::from_word(self.as_cap),
+                        conn.get(), image_handle, child, nomad::caps::Cap::from_word(self.as_cap),
                         LOAD_COPY_WINDOW as usize, bytes, base, posix_root,
                     )
                 }
@@ -1597,10 +1643,22 @@ impl LaunchSeam for RealSeam {
             // Which pages go is settled before the first one does.
             let gifts: alloc::vec::Vec<_> = segments.iter().filter_map(|seg| Some((*seg, given(seg)?))).collect();
             let entry = base + parsed.entry;
+            let mut lent = match &image {
+                Pages::Kept(kept) => Some(Lent::new(kept.clone())),
+                Pages::Own(..) => None,
+            };
             for (seg, range) in gifts {
-                let at = seg.file_off + (range.start - seg.vaddr);
-                image.buffer.give(at as usize, (range.end - range.start) as usize, child, base + range.start, rights_of(&seg))
-                    .map_err(LoadRefusal::Other)?;
+                let at = (seg.file_off + (range.start - seg.vaddr)) as usize;
+                let (len, va) = ((range.end - range.start) as usize, base + range.start);
+                match (&mut image, &mut lent) {
+                    (_, Some(lent)) => lent.add(child, at, len, va, seg.kind == elfobj::KIND_RX),
+                    (Pages::Own(own, _), _) => own.give(at, len, child, va, rights_of(&seg)),
+                    (Pages::Kept(_), None) => unreachable!("lent above"),
+                }
+                .map_err(LoadRefusal::Other)?;
+            }
+            if let Some(lent) = lent {
+                tasks::runs(nomad::caps::owned_word(child.0), lent);
             }
             Ok((
                 // The child's AS handle: the unique word the registry's
@@ -1673,15 +1731,82 @@ fn release_child(proc: u64) {
 }
 
 
-/// One buffered image: the span's base VA and the total byte count
-/// (the short read's tail).
-struct LoadedImage {
-    buffer: AnonImageBuf,
-    base: u64,
-    bytes: u64,
-    /// The read's connection, kept for the load's later page asks
-    /// (closed with the image).
-    session: ReadConn,
+/// A program's file in memory.
+enum Pages {
+    /// The manager's own pages, for all who run it.
+    Kept(Rc<Image>),
+    /// Pages of who launched it, for this launch; and how many bytes.
+    Own(AnonImageBuf, usize),
+}
+
+/// The pages the manager can still draw.
+fn free_pages() -> usize {
+    match mem::pool_query(nomad::window::pool(), CapKind::Ref) {
+        SysResult::Ok(pages) => pages,
+        SysResult::Err(_) => 0,
+    }
+}
+
+impl RealSeam {
+    /// The file's bytes and their hash. A file whose content has a name is
+    /// read once and kept ([`srv_exec::cache`]).
+    fn image(&mut self, conn: &mut ReadConn, handle: u64) -> Result<(Pages, ImageDigest), u64> {
+        if self.asks_the_file_server()
+            && let Some((name, size)) = content(conn.get(), handle)
+        {
+            if let Some((image, digest)) = self.images.by_name(name) {
+                return Ok((Pages::Kept(image), digest));
+            }
+            if let Some((image, digest)) = self.read_to_keep(conn, handle, name, size) {
+                return Ok((Pages::Kept(image), digest));
+            }
+        }
+        // The buffer is order-0 anonymous pages, never one contiguous block:
+        // under fragmentation a big block is not there to be had.
+        let mut image = AnonImageBuf::new(self, IMAGE_SPAN_BASE, LOAD_IMAGE_PAGES * 4096);
+        let len = read_image(self, conn.get(), handle, &mut |needed| image.ensure(needed).map(|()| IMAGE_SPAN_BASE as usize))?;
+        // SAFETY: the reads filled that much of the span.
+        let bytes = unsafe { core::slice::from_raw_parts(IMAGE_SPAN_BASE as *const u8, len) };
+        let digest = Sha256::digest(bytes).into();
+        Ok((Pages::Own(image, len), digest))
+    }
+
+    /// Whether the session a program is read through is the file server's.
+    /// Whoever launches may name any server for it; one of their own would
+    /// say of its file that it is a program checked before.
+    fn asks_the_file_server(&self) -> bool {
+        let (own, door) = (nomad::caps::Cap::from_word(self.fs_cap), nomad::caps::Cap::from_word(self.fs_door));
+        self.fs_door != 0
+            && matches!(nomad::cap::cap_same(own.handle(), own.kind(), door.handle(), door.kind()), SysResult::Ok(1))
+    }
+
+    /// Reads the file into pages to keep. `None`: no room, or it did not
+    /// work out; it is read for this launch alone then.
+    fn read_to_keep(&mut self, conn: &mut ReadConn, handle: u64, name: u64, size: u64) -> Option<(Rc<Image>, ImageDigest)> {
+        let size = usize::try_from(size).ok().filter(|&size| size > 0 && size <= LOAD_IMAGE_PAGES * 4096)?;
+        let pages = size.div_ceil(4096);
+        self.images.trim(free_pages().saturating_sub(pages));
+        let window = self.images.room(pages)?;
+        let mut image = Image::new(nomad::caps::Cap::from_word(self.as_cap), window, LOAD_IMAGE_PAGES * 4096, size).ok()?;
+        let va = image.va();
+        let read = read_image(self, conn.get(), handle, &mut |needed| {
+            if needed <= size { Ok(va) } else { Err(linkabi::LINK_E_BOUNDS) }
+        });
+        if read != Ok(size) {
+            return None;
+        }
+        image.seal().ok()?;
+        let digest: ImageDigest = Sha256::digest(image.bytes()).into();
+        // One name before and after: these are the bytes it stands for.
+        // Otherwise the file changed meanwhile, and they go by their hash.
+        let name = Some(name).filter(|&name| content(conn.get(), handle) == Some((name, size as u64)));
+        Some((self.images.keep(image, window, pages, digest, name), digest))
+    }
+}
+
+/// The name of what the file holds now, and its size (`FS_OP_CONTENT`).
+fn content(session: &mut nomad::session::ClientSession, handle: u64) -> Option<(u64, u64)> {
+    ask_fs(session, [fs::FS_OP_CONTENT, 1, handle, 0], CapHandle(VOID_CAP as usize)).ok()
 }
 
 fn copy_fs_window(as_cap: u64, frame: u64, dest: u64, len: u64) -> Result<(), u64> {
@@ -1739,15 +1864,15 @@ impl Drop for ReadConn {
 }
 
 /// Reads the whole image file through the caller's FS session, a data
-/// area (64 KiB) at a time.
-fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
-    let mut conn = ReadConn::open(seam.fs_cap, seam.as_cap, seam.ring_va)
-        .ok_or(linkabi::LINK_E_NO_AUTHORITY)?;
-    let session = conn.get();
-    // The buffer is order-0 anonymous pages, never one contiguous block:
-    // under fragmentation a big block is not there to be had. The area is
-    // one, so it settles for a page.
-    let mut image = AnonImageBuf::new(seam, IMAGE_SPAN_BASE, LOAD_IMAGE_PAGES * 4096);
+/// area (64 KiB) at a time: its length. `room` says where the file goes, with
+/// memory there for so many bytes of it.
+fn read_image(
+    seam: &RealSeam,
+    session: &mut nomad::session::ClientSession,
+    handle: u64,
+    room: &mut dyn FnMut(usize) -> Result<usize, u64>,
+) -> Result<usize, u64> {
+    // The area is one block: with none to be had it settles for a page.
     let order = fs::FS_DATA_MAX_PAGES.trailing_zeros() as usize;
     let area = ImageMapping::new(seam, IMAGE_SCRATCH, order).or_else(|_| ImageMapping::new(seam, IMAGE_SCRATCH, 0))?;
     let void = CapHandle(VOID_CAP as usize);
@@ -1763,26 +1888,24 @@ fn read_image(seam: &mut RealSeam, handle: u64) -> Result<LoadedImage, u64> {
     let mut offset = 0usize;
     loop {
         let tag = (offset / area.len) as u64 + 2;
-        let n = ask_fs(session, [fs::FS_OP_READ_DATA, tag, word, offset as u64], void)? as usize;
+        let n = ask_fs(session, [fs::FS_OP_READ_DATA, tag, word, offset as u64], void)?.0 as usize;
         if n > area.len {
             return Err(linkabi::LINK_E_RESOURCES);
         }
         if n == 0 {
-            return Ok(LoadedImage { base: IMAGE_SPAN_BASE, bytes: offset as u64, session: conn, buffer: image });
+            return Ok(offset);
         }
-        image.ensure(offset + n)?;
-        // SAFETY: the server filled the area's first `n` bytes; `ensure`
-        // mapped the buffer that far, and the two never overlap.
-        unsafe {
-            core::ptr::copy_nonoverlapping(area.va as *const u8, (IMAGE_SPAN_BASE as usize + offset) as *mut u8, n);
-        }
+        let base = room(offset + n)?;
+        // SAFETY: the server filled the area's first `n` bytes; `room`
+        // vouched for the buffer that far, and the two never overlap.
+        unsafe { core::ptr::copy_nonoverlapping(area.va as *const u8, (base + offset) as *mut u8, n) };
         offset += n;
     }
 }
 
-/// One request of the image reader: the reply's first word. `cap` goes with
+/// One request of the image reader: the reply's two words. `cap` goes with
 /// it; one that never left is destroyed here.
-fn ask_fs(session: &mut nomad::session::ClientSession, words: [u64; 4], cap: CapHandle) -> Result<u64, u64> {
+fn ask_fs(session: &mut nomad::session::ClientSession, words: [u64; 4], cap: CapHandle) -> Result<(u64, u64), u64> {
     let void = CapHandle(VOID_CAP as usize);
     let mut msg = nomad::MsgRegs::ZEROED;
     msg.r[1..5].copy_from_slice(&words);
@@ -1798,7 +1921,7 @@ fn ask_fs(session: &mut nomad::session::ClientSession, words: [u64; 4], cap: Cap
     );
     match reply.status {
         _ if reply.tag != words[1] => Err(linkabi::LINK_E_RESOURCES),
-        fs::FS_OK => Ok(reply.result0),
+        fs::FS_OK => Ok((reply.result0, reply.result1)),
         fs::FS_E_NOT_FOUND => Err(linkabi::LINK_E_NOT_FOUND),
         fs::FS_E_BAD_HANDLE => Err(linkabi::LINK_E_BAD_HANDLE),
         _ => Err(linkabi::LINK_E_RESOURCES),
@@ -2235,6 +2358,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let mut memfds = srv_exec::memfds::Memfds::new();
     let mut seam = RealSeam::new(as_cap, group);
     seam.auth_notify = sender;
+    seam.fs_door = media_door;
     // The doors come unbadged (each app's grant gets its own badge); the
     // manager's own calls ride senders badged with its brands.
     let own_sender = |door: u64, brand: u64| -> u64 {
