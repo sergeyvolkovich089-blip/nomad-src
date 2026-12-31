@@ -52,11 +52,11 @@ The base never depends on the ports or the desktop: without the two submodules e
 ```bash
 git clone --recurse-submodules https://github.com/sergeyvolkovich089-blip/nomad-src.git
 cd nomad-src
-python3 scripts/build.py image --profile full
-python3 scripts/debug.py run --profile full
+python3 scripts/build.py usb --profile full
+python3 scripts/debug.py run --profile full --window --usb-kbd --usb-disk out/full/usb.img
 ```
 
-What the build needs and the other profiles: [scripts/README.md](scripts/README.md). Some build scripts and logs print in Russian.
+The graphical system is the profile `desktop`: `image` instead of `usb`, and `--usb-disk` is not needed. What the build needs and the other profiles: [scripts/README.md](scripts/README.md). Some build scripts and logs print in Russian.
 
 Login `sergey`, password `s3cret`.
 
