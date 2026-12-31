@@ -22,7 +22,7 @@ An experimental **microkernel operating system** written mostly in Rust (with C 
 ```bash
 git clone [https://github.com/sergeyvolkovich089-blip/nomad.git](https://github.com/sergeyvolkovich089-blip/nomad.git)
 cd nomad
-./scripts/build.py --guest full
+./scripts/build.py image --profile full
 
 (Note: some build scripts and logs currently output text in Cyrillic.)
 
