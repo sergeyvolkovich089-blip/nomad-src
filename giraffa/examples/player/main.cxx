@@ -228,7 +228,7 @@ private:
           const auto o = foundation::DataTypes::shared().open(path);
           out.sound = o ? foundation::object_cast<foundation::SoundObject>(*o) : nullptr;
           if (!out.sound) {
-            out.error = o ? "it is no sound" : reason(o.error());
+            out.error = o ? "it is no sound this system knows" : reason(o.error());
             return out;
           }
           out.told = {i, out.sound->title(), out.sound->artist(), out.sound->album(), out.sound->seconds(), false};
@@ -263,6 +263,7 @@ private:
     case Kind::NotFound: return "the file is not there any more";
     case Kind::Denied: return "this program may not read the file";
     case Kind::BadData: return "the file is damaged";
+    case Kind::Unsupported: return "it is no sound this system knows";
     default: return error.message;
     }
   }
@@ -278,6 +279,7 @@ private:
   }
 
   void trouble(std::string what) {
+    if (!what.empty() && what[0] >= 'a' && what[0] <= 'z') what[0] = static_cast<char>(what[0] - 'a' + 'A');
     m_Look.note = std::move(what);
     m_Look.bad = true;
     m_Told = std::chrono::steady_clock::now();
