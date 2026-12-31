@@ -5,7 +5,7 @@ version = "0.1"
 prefix = "system/giraffa"
 # The history of a home goes on to the shell of the Terminal window
 # (HLFS-spec §9): what lies between it and the login must hold the right.
-grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "accounts", "pkg", "install"]
+grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "accounts", "pkg", "install", "audio"]
 # The session's list of apps ([apps] below) lies beside it.
 files = [
     "giraffa-desktop",
@@ -57,7 +57,7 @@ rev = "ce3bf745eb2d2dbc14a50bf2446783f691ac4353"
 [apps]
 # Its services are the ceiling of what the shell in its window starts.
 # and its memory is theirs: every launch leaves the starter half.
-"bin/giraffa_console" = { memory = 32768, grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "pkg", "install"] }
+"bin/giraffa_console" = { memory = 32768, grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "pkg", "install", "audio"] }
 "bin/describe" = ["fs"]
 "bin/giraffa_demo_editor" = ["fs", "wayland"]
 "bin/giraffa_filer" = ["fs", "wayland"]

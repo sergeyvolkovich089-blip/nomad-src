@@ -172,7 +172,7 @@
 `logread [FILE]` (последние 50 строк журнала srv-log), `stat`, `find`,
 `du` (логический объём), `head`, `tail`, `grep -F`, `wc`, `hexdump`,
 `sha256sum`, `netstat` (IPv4, источник адреса, шлюз и DNS), `resolve`
-и `tcpcheck HOST PORT`. Сборка USB-образа описана в [scripts/README.md](../scripts/README.md).
+и `tcpcheck HOST PORT`. В образах рабочего стола есть `play` ([AUDIO.md](AUDIO.md)). Сборка USB-образа описана в [scripts/README.md](../scripts/README.md).
 
 **Минимальный набор для режима восстановления:** экран входа, `nsh`, `ld`, `catf`, `cpf`, `crd`, `dlf`, `mvf`, `chn`, `chpass`, `policyedit`, `lvolfs`, `invol`, `salvol`, `shut`, `date`, `pst`, `sigp`.
 

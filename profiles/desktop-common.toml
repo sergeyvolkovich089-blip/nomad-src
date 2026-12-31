@@ -6,6 +6,8 @@ boot = [
     { name = "ps2", role = "platform:PNP0303", priority = 115, image = "drv-ps2" },
     { name = "dev", role = "dev", priority = 105, image = "srv-dev", facts = "dev" },
     { name = "input", role = "input", priority = 112, image = "srv-input" },
+    # Smaller is more urgent: before the programs, which run at 100.
+    { name = "audio", role = "audio", priority = 76, image = "srv-audio" },
     { name = "display", role = "display", priority = 101, image = "srv-display" },
     { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
     # No facts: DHCP, until somebody sets the address by hand.
@@ -20,14 +22,14 @@ boot = [
     { name = "desklogin", role = "login", priority = 100, image = "desklogin" },
 ]
 
-drivers = ["gpu"]
+drivers = ["gpu", "hda"]
 
 # //system/binaries: the shell of the Terminal window and its programs.
 commands = [
     "nsh", "ld", "catf", "cpf", "cpt", "crd", "dlf", "mvf", "chn", "lvolfs", "head", "tail", "grep", "wc", "hexdump",
     "find", "du", "df", "stat", "date", "load", "tasks", "pst", "uptime", "free", "devtree", "visuedit", "vistaskmgr",
     "netstat", "resolve", "tcpcheck", "netcfg", "dlt", "vers", "keepv", "trash", "undel", "purge", "hist", "npkg",
-    "sha256sum",
+    "sha256sum", "play",
 ]
 
 # The desktop, its apps, themes, fonts and settings.
