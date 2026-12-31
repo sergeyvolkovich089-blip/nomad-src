@@ -286,7 +286,7 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
             // The crt runs the executable's own constructors.
             inited: true,
         };
-        stage_tls(&image, bytes, &mut main, true)?;
+        stage_tls(&image, bytes, &mut main)?;
         if let Some(tls) = &mut main.tls {
             tls.base = Some(main_tls.ok_or(SharedError::Resources)?);
         }
@@ -330,6 +330,14 @@ impl<S: SharedSource, M: SharedMemory> SharedEnv<S, M> {
             tls.base?;
             Some((obj.id, tls.clone()))
         }).collect()
+    }
+
+    /// The TLS objects without a place beside the thread pointer.
+    pub(crate) fn late_tls(&self) -> impl Iterator<Item = (u64, &TlsState)> {
+        self.objects.iter().filter_map(|obj| {
+            let tls = obj.tls.as_ref().filter(|tls| tls.base.is_none())?;
+            Some((obj.id, tls))
+        })
     }
 
     fn rollback(&mut self, count: usize, refs: &[u64]) {
@@ -733,7 +741,7 @@ fn open_object<S: SharedSource, M: SharedMemory>(
     // overwrite of the requester's pages (the monotonic-cursor rule).
     *next_base = base_page + span_pages * SHARED_PAGE;
 
-    if let Err(e) = stage_tls(&image, bytes, &mut objects[my], policy.allow_tls) {
+    if let Err(e) = stage_tls(&image, bytes, &mut objects[my]) {
         unwind!(e);
     }
     if let Err(e) = record_exports(&dyn_, &image, &mut objects[my], policy.max_exports) {
@@ -798,11 +806,8 @@ fn load_dependencies<S: SharedSource, M: SharedMemory>(
     Ok(())
 }
 
-fn stage_tls(image: &Image, bytes: &[u8], object: &mut SharedObject, allowed: bool) -> Result<(), SharedError> {
+fn stage_tls(image: &Image, bytes: &[u8], object: &mut SharedObject) -> Result<(), SharedError> {
     let Some(tls) = &image.tls else { return Ok(()) };
-    if !allowed {
-        return Err(SharedError::Format("shared: PT_TLS in an object opened after startup (not supported yet)"));
-    }
     if tls.memsz < tls.filesz {
         return Err(SharedError::Format("shared: PT_TLS memsz below filesz"));
     }
@@ -902,6 +907,13 @@ fn relocate_object<M: SharedMemory>(
                     _ => {
                         if policy.thread_pointer == 0 {
                             return Err(SharedError::Format("shared: TPOFF64 without a thread pointer (the TP seam)"));
+                        }
+                        // A startup object's block has the same distance in
+                        // every thread. A later one has no fixed place.
+                        if !policy.static_tls && objects[owner].tls.as_ref().is_none_or(|t| t.base.is_none()) {
+                            return Err(SharedError::Format(
+                                "shared: a library opened after startup needs -ftls-model=global-dynamic (TPOFF64)",
+                            ));
                         }
                         let tls = materialize_tls(memory, &mut objects[owner], tls_cursor, policy)?;
                         (tls + offset).wrapping_sub(policy.thread_pointer)
@@ -1332,16 +1344,28 @@ mod tests {
     }
 
     #[test]
-    fn a_tls_object_refuses_once_the_policy_closes_tls() {
-        let (bytes, _) = build(&SoSpec {
-            tls: Some(TlsSpec { template: vec![1, 2, 3, 4], memsz: 16, align: 8 }),
-            ..spec()
-        });
+    fn a_late_object_has_tls_but_no_fixed_place_for_it() {
+        let object = |soname, relas| {
+            build(&SoSpec {
+                soname: Some(soname),
+                tls: Some(TlsSpec { template: vec![1, 2, 3, 4], memsz: 16, align: 8 }),
+                syms: vec![SoSym { name: "counter", value: 8, size: 4, bind: 1, sym_type: 6, defined: true }],
+                relas,
+                ..spec()
+            })
+            .0
+        };
+        let rela = |ty| vec![SoRela { off: 0x2010, ty, sym: 1, addend: 0 }];
         let mut e = env();
-        e.policy_mut().allow_tls = false;
-        e.source_mut().put("/lib/t.so", &bytes);
-        assert!(matches!(e.open("/lib/t.so", 0), Err(SharedError::Format(_))));
-        assert!(e.objects().is_empty());
+        e.policy_mut().thread_pointer = 0x5000_0000_1000;
+        e.policy_mut().static_tls = false;
+        e.source_mut().put("/lib/dynamic.so", &object("dynamic.so", rela(DTPMOD64)));
+        e.source_mut().put("/lib/fixed.so", &object("fixed.so", rela(TPOFF64)));
+        let h = e.open("/lib/dynamic.so", 0).unwrap();
+        let tls = e.object(h).unwrap().tls.as_ref().unwrap();
+        assert_eq!((tls.template.as_slice(), tls.memsz, tls.base), (&[1, 2, 3, 4][..], 16, None));
+        assert!(matches!(e.open("/lib/fixed.so", 0), Err(SharedError::Format(_))));
+        assert_eq!(e.objects().len(), 1, "the refused one left nothing");
     }
 
     #[test]

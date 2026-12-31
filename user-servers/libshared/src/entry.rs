@@ -13,7 +13,7 @@ use nomad::{CapHandle, CapKind, Rights, SysResult};
 
 use crate::{
     FsSharedSource, LibraryPin, RealFs, RealKernel, SharedEnv, SharedError, SharedPolicy,
-    SysSharedMemory, runtime,
+    SysSharedMemory, late_tls, runtime,
 };
 
 /// Temporary read-only view of the main executable's raw ELF.
@@ -243,6 +243,10 @@ static STARTUP_TLS: AtomicPtr<StartupTls> = AtomicPtr::new(core::ptr::null_mut()
 // NativeThread has at most 64 auxiliary contexts. A TP is published only
 // after its TLS has been initialized, and removed before unmapping/reuse.
 static THREAD_TLS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+/// The objects opened after startup, and every thread's blocks of them:
+/// the first is the main thread's, then one for each THREAD_TLS slot.
+static LATE_MODULES: late_tls::Modules = late_tls::Modules::new();
+static LATE_BLOCKS: [late_tls::Blocks; 65] = [const { late_tls::Blocks::new() }; 65];
 
 fn startup_tls() -> Option<&'static StartupTls> {
     // The layout is immutable and leaked for the process lifetime.
@@ -281,10 +285,10 @@ pub unsafe fn register_thread_tls(region: &mut [u8], va: u64, tp: u64) -> Result
 /// # Safety
 /// The caller owns this registration and its context is no longer running.
 pub unsafe fn unregister_thread_tls(tp: u64) {
-    for slot in &THREAD_TLS {
-        if slot.compare_exchange(tp, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return;
-        }
+    if let Some(i) = THREAD_TLS.iter().position(|slot| slot.load(Ordering::Acquire) == tp) {
+        // Before the slot: the next thread in it starts with none.
+        unsafe { LATE_BLOCKS[i + 1].free() };
+        THREAD_TLS[i].store(0, Ordering::Release);
     }
 }
 
@@ -298,10 +302,22 @@ unsafe extern "sysv64" fn tls_address(module: u64, offset: u64) -> u64 {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let tp = 0;
-    if tp == 0 || (tp != layout.tp && !THREAD_TLS.iter().any(|slot| slot.load(Ordering::Acquire) == tp)) {
+    if tp == 0 {
         return 0;
     }
-    layout.address(tp, module, offset).unwrap_or(0)
+    let thread = if tp == layout.tp {
+        0
+    } else {
+        match THREAD_TLS.iter().position(|slot| slot.load(Ordering::Acquire) == tp) {
+            Some(i) => i + 1,
+            None => return 0,
+        }
+    };
+    if layout.modules.iter().any(|(id, _)| *id == module) {
+        return layout.address(tp, module, offset).unwrap_or(0);
+    }
+    // SAFETY: the thread pointer names the running thread's own blocks.
+    unsafe { LATE_BLOCKS[thread].address(&LATE_MODULES, module, offset) }.unwrap_or(0)
 }
 
 /// Startup-only program headers for the native unwinder. The loader retains
@@ -548,6 +564,10 @@ pub fn dl_open(path: &str, global: bool) -> Result<DlHandle, SharedError> {
         let opened = env.open(path, 0);
         env.source_mut().release();
         let handle = opened?;
+        // Relocated, and none of their code has run.
+        if !env.late_tls().all(|(id, tls)| LATE_MODULES.add(id, tls)) {
+            return Err(SharedError::Bounds);
+        }
         if global {
             env.set_global(handle)?;
         }
@@ -718,9 +738,9 @@ pub unsafe fn link(
         env.source_mut().release();
         let policy = env.policy_mut();
         policy.plugin_dirs = plugin_dirs;
-        // Later opens get no static TLS: the startup snapshot serves
-        // only the blocks placed now (see `tls_address`).
-        policy.allow_tls = false;
+        // The blocks beside the thread pointers are laid out: later
+        // objects get theirs from `late_tls`.
+        policy.static_tls = false;
         policy.max_exports = SharedPolicy::default().max_exports;
         *KeptGuard::take().slot() = Some(env);
     } else {

@@ -6,6 +6,7 @@ extern crate alloc;
 
 pub mod dynamic;
 pub mod entry;
+mod late_tls;
 pub mod env;
 pub mod memory;
 pub mod real;
@@ -107,9 +108,11 @@ pub struct SharedPolicy {
     /// Whether an object from a plugin directory still needs a pin (by
     /// its file name). `false`: hashless.
     pub plugins_need_pins: bool,
-    /// Whether newly opened objects may carry `PT_TLS` (the startup link
-    /// may; later opens may not until per-thread blocks exist).
-    pub allow_tls: bool,
+    /// Whether a new object's `PT_TLS` block may lie at a fixed distance
+    /// from the thread pointer (`TPOFF64`). The startup link lays such
+    /// blocks out before any other thread runs. Later opens reach theirs
+    /// through `__tls_get_addr` alone (`late_tls`).
+    pub static_tls: bool,
 }
 
 impl Default for SharedPolicy {
@@ -139,7 +142,7 @@ impl Default for SharedPolicy {
             pins: None,
             plugin_dirs: alloc::vec::Vec::new(),
             plugins_need_pins: false,
-            allow_tls: true,
+            static_tls: true,
         }
     }
 }
