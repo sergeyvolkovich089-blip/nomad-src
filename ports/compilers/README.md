@@ -59,14 +59,25 @@ compiled std in `lib/rustlib`:
   `rust-cxx-smoke`, exit code 64.
 * rustc wants an LLVM with threads: `system/include/pthread.h` gives LLVM the
   native ones.
-* `rustc` is one static program. It loads no code, so there are no procedural
-  macros (`#[derive(Serialize)]`), and an error in the source ends it with
+* `rustc` is one static program, and an error in the source ends it with
   `exit(1)`, for nothing unwinds.
+* It loads no code. A crate of procedural macros (`#[derive(Serialize)]`) is
+  linked as a program, under its usual name `lib*.so` and with a manifest, and
+  rustc talks to it over its stdin and stdout: `rust-std/proc_macro/nomad.rs`
+  has both sides. A macro cannot touch the compiler's memory, and one that
+  panics or crashes ends only itself: rustc reports it as an error in the
+  source. What a macro prints goes to stderr. The program stays for the next
+  macros and ends with rustc; one more is started when a macro expands another
+  of its crate, so `static` variables are not always the same ones. A question
+  to the compiler (a span's line, a token's text) takes about 45 µs in QEMU.
 * What rustc and cargo print goes into the shell's window: rustc's through
   the C++ side (`nomad-c`), cargo's through `rust/nomad-window`.
-* `rust/example` is a package of two crates. The profile `rust` lays it into
-  `~/hello`, beside `~/rust-std-smoke.rs`, one of the system's own programs.
-* `cargo` has no git and no network: path dependencies and vendored crates.
+* `rust/example` is a package of three crates, one of them of macros. The
+  profile `rust` lays it into `~/hello`, beside `~/rust-std-smoke.rs`, one of
+  the system's own programs.
+* `cargo` has no git and no network: path dependencies and crates in a folder made
+  by `cargo vendor` on another machine. `nsh` has no current folder to look for
+  `.cargo/config.toml` in: `cargo build --offline --config ~/x/.cargo/config.toml`.
 * rustc writes the manifest of a program it links, cargo that of the copy in
   `target/debug`. A child gets no more than its parent has, and cargo has files
   alone, as `sh` and `make`: a program whose manifest lists more (`net`) is
@@ -100,4 +111,4 @@ job more about 210. Four at once work with 2.5 GiB of memory.
 
 ## Not there yet
 
-Procedural macros, rustdoc, cargo's registry, Unix programs in C++.
+Rustdoc, cargo's registry, Unix programs in C++.

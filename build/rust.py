@@ -20,6 +20,8 @@ import fetch
 import toolchain
 from common import COMMON, OUT, PORTS, USER, BuildError, sha256
 from compilers import MEMORY, PLACE as LLVM, SDK, outdated, run
+sys.path.append(str(USER / "tools/toolchain/rust-std"))
+import prepare
 
 HERE = PORTS / "compilers/rust"
 PLACE = OUT / "rustc"
@@ -55,6 +57,20 @@ def source():
     (SOURCE / ".cargo/config.toml").write_text(
         '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "vendor"\n')
     stamp.write_text(now)
+
+
+def macros():
+    """rustc and the crates of macros it starts talk through one crate: the
+    compiler's copy is that of std (rust-std/proc_macro/nomad.rs)."""
+    made = PLACE / "library"
+    shutil.rmtree(made, ignore_errors=True)
+    shutil.copytree(prepare.rust_library() / "proc_macro", made / "proc_macro")
+    prepare.macros(made)
+    for new in made.rglob("*.rs"):
+        old = SOURCE / "library" / new.relative_to(made)
+        # cargo looks at the time of a file.
+        if not old.is_file() or old.read_bytes() != new.read_bytes():
+            shutil.copyfile(new, old)
 
 
 def std(kind):
@@ -169,6 +185,7 @@ def main():
     if args.what == "probe":
         return probe(args.jobs)
     source()
+    macros()
     stage({"rustc": rustc(args.jobs), "cargo": cargo_itself(args.jobs)})
 
 

@@ -153,6 +153,18 @@ pub fn close(slot: usize) {
     drop(old);
 }
 
+/// Takes the pipes on stdin and stdout for words between two programs. What
+/// this one prints from now on goes where its errors go.
+pub fn take() -> Option<(Pipe, Pipe)> {
+    let (taken, _old) = STDIO.with(|s| {
+        let (Stream::Pipe(input), Stream::Pipe(output)) = (&s[0], &s[1]) else { return None };
+        let taken = (input.clone(), output.clone());
+        let now = [Stream::Null, s[2].clone(), s[2].clone()];
+        Some((taken, core::mem::replace(s, now)))
+    })?;
+    Some(taken)
+}
+
 /// The streams of a child: where it would have no place for its words, this
 /// program passes them on.
 pub(crate) fn lend(mut streams: [Stdio; 3]) -> [Stdio; 3] {
