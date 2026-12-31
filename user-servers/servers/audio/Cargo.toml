@@ -1,0 +1,17 @@
+[package]
+name = "srv-audio"
+version = "0.1.0"
+edition.workspace = true
+description = "The sound server (AUDIO.md): programs write into shared rings, the server mixes them into the buffer of the one sound card. The mixing and the streams are host-tested behind ring and card seams."
+
+[features]
+# The bare-metal server binary: built for x86_64-unknown-none only.
+boot = []
+
+[lib]
+name = "srv_audio"
+path = "src/lib.rs"
+
+[dependencies]
+audioabi = { package = "mimoza-audioabi", path = "../../abi/audioabi" }
+nomad = { package = "libnomad", path = "../../libnomad" }

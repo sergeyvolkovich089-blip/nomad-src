@@ -66,6 +66,7 @@ members = [
     "npkg/server",
     "npkg/store",
     "npkg/trust",
+    "servers/audio",
     "servers/auth",
     "servers/authcore",
     "servers/dev",

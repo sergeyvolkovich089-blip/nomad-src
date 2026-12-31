@@ -1,0 +1,122 @@
+/// The sound server's protocol (AUDIO.md): a program opens streams, and
+/// srv-audio mixes them into the card's one.
+///
+/// **Sound.** 48 kHz, two channels, 16-bit little-endian samples: a
+/// frame is four bytes. Whoever has another format converts it first
+/// (libaudio does).
+///
+/// **The ring.** OPEN returns a shared frame laid out as an event frame
+/// (`nomad/ring`, "NMDRG001"): the program is the producer and the
+/// server the consumer. No message goes with the sound. A program that
+/// finds the ring full sets `want_space`, and the server wakes it when
+/// a part has been played. It sets `closed` after the last byte.
+///
+/// **Events.** The words arrive at the sender OPEN conveyed, never
+/// blocking: `stream | event << 32`. One may be lost on a full channel.
+///
+/// A stream belongs to the connection that opened it and ends with it.
+/// Streams start paused.
+///
+/// **No card.** The server looks for one when a program asks for it, and
+/// OPEN says E_NO_CARD while there is none. A card that is lost takes the
+/// streams with it (EVENT_LOST). Opening again may find it back.
+protocol audio version 1;
+prefix AUDIO;
+out rust "abi/audioabi/src/proto.rs";
+out c "include/nomad/proto/audio.h";
+
+const RATE: u64 = 48000;
+const CHANNELS: u64 = 2;
+const FRAME_BYTES: u64 = 4;
+/// The gain that changes nothing, and the highest one.
+const GAIN_ONE: u64 = 65536;
+/// The streams of one connection.
+const STREAMS_MAX: u64 = 8;
+
+/// There is room in the ring.
+const EVENT_SPACE: u64 = 1;
+/// The ring was closed, and its last byte has been played.
+const EVENT_ENDED: u64 = 2;
+/// The card is gone, and the stream with it.
+const EVENT_LOST: u64 = 3;
+
+/// Success.
+status OK = 0;
+/// The opcode is not one this server speaks.
+status E_BAD_OPCODE = 1;
+/// A malformed argument.
+status E_BAD_ARG = 2;
+/// The connection has no such stream.
+status E_NO_STREAM = 3;
+/// Too many streams, or no memory for one.
+status E_RESOURCES = 4;
+/// The program broke the ring. The stream is gone.
+status E_CORRUPT = 5;
+/// There is nothing to play on.
+status E_NO_CARD = 6;
+
+/// The output as it is now.
+op INFO = 1 {
+    reply {
+        /// JACK_* of the outputs (audio_backend), zero without a card.
+        r0 jacks: u64;
+        /// The frames between the ring and the ear.
+        r1 latency: u64;
+    }
+}
+
+/// A new stream.
+op OPEN = 2 {
+    request {
+        /// The sender for the events (moved).
+        cap0 wake: cap;
+    }
+    reply {
+        r0 stream: u64;
+        /// The bytes of the ring's frame.
+        r1 bytes: u64;
+        cap0 ring: frame;
+    }
+}
+
+/// Play. The sound fades in within a hundredth of a second.
+op START = 3 {
+    request {
+        a stream: u64;
+    }
+}
+
+/// Fade out and stop taking from the ring.
+op PAUSE = 4 {
+    request {
+        a stream: u64;
+    }
+}
+
+/// How loud: 0 to GAIN_ONE.
+op GAIN = 5 {
+    request {
+        a stream: u64;
+        b gain: u64;
+    }
+}
+
+/// Where the stream is.
+op POSITION = 6 {
+    request {
+        a stream: u64;
+    }
+    reply {
+        /// The frames taken from the ring.
+        r0 frames: u64;
+        /// How often the ring was empty in the middle of the sound.
+        r1 gaps: u64;
+    }
+}
+
+/// End the stream at once.
+op CLOSE = 7 {
+    request {
+        a stream: u64;
+    }
+}
