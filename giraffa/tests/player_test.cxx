@@ -36,7 +36,8 @@ struct Card {
   std::atomic<int> late = 0;        ///< so many calls of open() find no server yet
   std::atomic<bool> absent = false; ///< no card at all
   std::atomic<bool> stuck = false;  ///< takes nothing
-  std::atomic<std::uint64_t> lose_after = 0;
+  std::atomic<std::uint64_t> lose_after = 0; ///< once
+  std::atomic<std::uint64_t> lose_each = 0;  ///< every time so much was heard
 
   std::size_t frames() {
     std::lock_guard lock(mutex);
@@ -100,6 +101,7 @@ public:
       m_Card->lose_after = 0;
       return State::Lost;
     }
+    if (m_Card->lose_each != 0 && m_Heard >= m_Card->lose_each) return State::Lost;
     return m_End && m_Ring.empty() ? State::Over : State::On;
   }
   void wait(std::chrono::milliseconds most) override {
@@ -254,6 +256,18 @@ void trouble(SoundPlayer &p, Card &card) {
     CHECK(first > 20000 && first <= 200000);
   }
   CHECK(reaches(p, State::Playing) && p.status().position > 0.4);
+
+  // A server that dies now and then is put up with, one that cannot stay is not.
+  card.lose_each = SoundOutput::kRate * 2;
+  const int since = card.opened;
+  CHECK(until([&] { return card.opened >= since + 8 || p.status().state == State::Failed; }, 10000ms));
+  CHECK(p.status().state != State::Failed);
+  card.lose_each = SoundOutput::kRate / 4;
+  CHECK(until([&] { return p.status().state == State::Failed; }, 10000ms));
+  CHECK(p.status().error.message == "the sound card is gone");
+  card.lose_each = 0;
+  p.play();
+  CHECK(reaches(p, State::Playing));
 
   card.stuck = true;
   CHECK(reaches(p, State::Failed) && p.status().error.message == "the sound card stands still");

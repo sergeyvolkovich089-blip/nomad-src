@@ -1255,48 +1255,13 @@ SessionManager::handle_shell_click(std::string_view tid,
 
   if (tid.starts_with("dock-win-")) {
     if (const auto sid = parse_u64(tid.substr(9))) {
-      // Another tab of the maximized group: it takes over the merged header.
-      if (const auto *g = tab_group_of(*sid);
-          g != nullptr && m_MaximizedSurface != 0 &&
-          g == tab_group_of(m_MaximizedSurface)) {
-        m_MaximizedSurface = *sid;
+      claim_merged_header(*sid);
+      if (const auto *w = find_window(*sid);
+          w != nullptr && w->focused && !w->minimized &&
+          w->workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex)) {
+        return handle_shell_hook(ShellHookEvent{ShellHookKind::Minimize, *sid});
       }
-      bool restore_maximized = false;
-      for (auto &w : m_Windows) {
-        if (w.id == *sid) {
-          const bool here =
-              w.workspace == static_cast<WorkspaceId>(m_ActiveBoardIndex);
-          if (here && w.focused && !w.minimized) {
-            return handle_shell_hook(
-                ShellHookEvent{ShellHookKind::Minimize, *sid});
-          }
-          w.minimized = false;
-          if (w.was_maximized) {
-            restore_maximized = true;
-            w.was_maximized = false;
-          }
-          if (!here && static_cast<std::size_t>(w.workspace) <
-                           m_Config.boards.size()) {
-            m_ActiveBoardIndex = static_cast<std::size_t>(w.workspace);
-          }
-        }
-      }
-      for (auto &w : m_Windows) {
-        w.focused = (w.id == *sid);
-      }
-      actions.push_back(SessionActionFocusWindow{*sid});
-      if (restore_maximized) {
-        if (m_MaximizedSurface == 0 && m_Config.collapses_panel_on_max()) {
-          m_RailCollapsedBeforeMax = m_RailCollapsed;
-          m_RailCollapsed = true;
-        }
-        m_MaximizedSurface = *sid;
-        const auto wa = compute_workarea();
-        actions.push_back(SessionActionSetWorkarea{wa});
-        actions.push_back(SessionActionSetWindowMaximized{
-            *sid, true, m_Config.merges_maximized_header(), wa});
-        append_redock_actions(actions);
-      }
+      return bring_to_front(*sid);
     }
     return actions;
   }
@@ -2014,14 +1979,49 @@ std::vector<SessionAction> SessionManager::complete_file_pick(std::string_view t
   return actions;
 }
 
-std::vector<SessionAction> SessionManager::hand_over_file(std::string_view app_id,
-                                                          std::string_view uri) const {
+void SessionManager::claim_merged_header(raster::SurfaceId id) {
+  const auto *g = tab_group_of(id);
+  if (g != nullptr && m_MaximizedSurface != 0 && g == tab_group_of(m_MaximizedSurface)) {
+    m_MaximizedSurface = id;
+  }
+}
+
+std::vector<SessionAction> SessionManager::bring_to_front(raster::SurfaceId id) {
+  claim_merged_header(id);
+  bool restore_maximized = false;
+  for (auto &w : m_Windows) {
+    w.focused = w.id == id;
+    if (w.id != id) continue;
+    w.minimized = false;
+    restore_maximized = std::exchange(w.was_maximized, false);
+    if (static_cast<std::size_t>(w.workspace) < m_Config.boards.size()) {
+      m_ActiveBoardIndex = static_cast<std::size_t>(w.workspace);
+    }
+  }
+  std::vector<SessionAction> actions{SessionActionFocusWindow{id}};
+  if (restore_maximized) {
+    if (m_MaximizedSurface == 0 && m_Config.collapses_panel_on_max()) {
+      m_RailCollapsedBeforeMax = m_RailCollapsed;
+      m_RailCollapsed = true;
+    }
+    m_MaximizedSurface = id;
+    const auto wa = compute_workarea();
+    actions.push_back(SessionActionSetWorkarea{wa});
+    actions.push_back(SessionActionSetWindowMaximized{id, true, m_Config.merges_maximized_header(), wa});
+    append_redock_actions(actions);
+  }
+  return actions;
+}
+
+std::vector<SessionAction> SessionManager::hand_over_file(std::string_view app_id, std::string_view uri) {
   for (const auto &w : m_Windows) {
     const auto client = raster::client_of_surface(w.id);
     if (app_id.empty() || w.app_id != app_id || client == 0 || client >= 0xFFFF0000ULL) {
       continue; // compositor-internal and Wayland windows have no connection
     }
-    return {SessionActionFilePicked{client, 0, std::string(uri)}, SessionActionFocusWindow{w.id}};
+    auto actions = bring_to_front(w.id);
+    actions.insert(actions.begin(), SessionActionFilePicked{client, 0, std::string(uri)});
+    return actions;
   }
   return {};
 }

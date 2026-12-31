@@ -106,7 +106,7 @@ public:
     }
     (void)m_Surface.set_titlebar_widgets(widgets);
     const auto passing = m_Loop.every(200ms, [this] {
-      if (const auto now = m_Sound.status(); now.state == SoundPlayer::State::Playing && m_Held == PlayerView::Bar::None) {
+      if (const auto now = m_Sound.status(); now.state == SoundPlayer::State::Playing && m_Held != PlayerView::Bar::Seek) {
         m_Look.position = now.position;
       }
       // Trouble with a track before this one has been read by now.
@@ -411,8 +411,11 @@ private:
   void input(const protocol::InputEvent &event) {
     using Bar = PlayerView::Bar;
     if (const auto *key = event.payload_as_KeyEvent()) {
+      const auto code = static_cast<input::KeyCode>(key->key());
       if (key->state() != protocol::KeyState::Released) {
-        this->key(static_cast<input::KeyCode>(key->key()), key->modifiers(), key->state() == protocol::KeyState::Repeat);
+        this->key(code, key->modifiers(), key->state() == protocol::KeyState::Repeat);
+      } else if (code == input::KeyCode::Up || code == input::KeyCode::Down) {
+        (void)m_Kept.set("volume", m_Look.volume);
       }
     } else if (const auto *button = event.payload_as_PointerButton()) {
       if (button->button() != static_cast<std::uint32_t>(input::MouseButton::Left) || button->pos() == nullptr) return;
@@ -460,9 +463,7 @@ private:
     if (key == KeyCode::Left) return seek(m_Look.position - kSkip);
     if (key == KeyCode::Right) return seek(m_Look.position + kSkip);
     if (key == KeyCode::Up || key == KeyCode::Down) {
-      set_volume(m_Look.volume + (key == KeyCode::Up ? kLouder : -kLouder));
-      if (!again) (void)m_Kept.set("volume", m_Look.volume);
-      return;
+      return set_volume(m_Look.volume + (key == KeyCode::Up ? kLouder : -kLouder));
     }
     if (again) return;
     switch (key) {

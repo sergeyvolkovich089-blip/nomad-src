@@ -497,8 +497,7 @@ public:
   /// A file for the program `app_id` that is there already: it gets the file as
   /// one it had asked for, with the request 0, and its window comes to the
   /// front. Nothing when it has no window.
-  [[nodiscard]] std::vector<SessionAction> hand_over_file(std::string_view app_id,
-                                                          std::string_view uri) const;
+  [[nodiscard]] std::vector<SessionAction> hand_over_file(std::string_view app_id, std::string_view uri);
   /// The connection went away: forget its picks.
   void forget_client_file_picks(std::uint64_t client);
   [[nodiscard]] std::size_t pending_file_picks() const noexcept { return m_FilePicks.size(); }
@@ -599,6 +598,11 @@ public:
 
 private:
   void append_redock_actions(std::vector<SessionAction> &actions) const;
+  /// The window comes to the front, wherever it was: from its board, from
+  /// being minimized, maximized again when it had been.
+  std::vector<SessionAction> bring_to_front(raster::SurfaceId id);
+  /// Another tab of the maximized group takes over the merged header.
+  void claim_merged_header(raster::SurfaceId id);
   std::vector<SessionAction>
   execute_search_result(const raster::ShellSearchResult &res, bool pin_only);
   [[nodiscard]] const SessionWindowInfo *

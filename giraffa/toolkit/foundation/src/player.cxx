@@ -343,7 +343,7 @@ struct SoundPlayer::Core {
           shown.position = start + static_cast<double>(*heard) / kRate;
           if (shown.exact && shown.seconds > 0) shown.position = std::min(shown.position, shown.seconds);
           if (*heard != moved || !on || have == 0) {
-            if (*heard > moved + kRate) losses = 0;
+            if (*heard > kRate) losses = 0; // a second since it was opened
             moved = *heard;
             moved_at = now;
           } else if (now - moved_at > kStandsStill) {

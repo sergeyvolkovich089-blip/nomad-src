@@ -2118,6 +2118,26 @@ void test_powerbox_file_pick() {
   const auto *front = std::get_if<wm::SessionActionFocusWindow>(&acts[1]);
   CHECK_W(front && front->surface_id == window);
   CHECK_W(sm.hand_over_file("", "file:///a.mp3").empty());
+
+  // From another board, maximized and then minimized: it is all there again.
+  const auto info = [&] {
+    for (const auto &w : sm.windows()) if (w.id == window) return w;
+    return wm::SessionWindowInfo{};
+  };
+  (void)sm.handle_shell_hook({wm::ShellHookKind::ToggleMaximize, window});
+  (void)sm.handle_shell_hook({wm::ShellHookKind::Minimize, window});
+  CHECK_W(info().minimized && sm.maximized_surface() == 0);
+  (void)sm.handle_shell_click("btn-add-board");
+  CHECK_W(sm.active_board_index() != info().workspace);
+  acts = sm.hand_over_file("giraffa-player", "file:///b.mp3");
+  CHECK_W(!info().minimized && info().focused && sm.active_board_index() == info().workspace);
+  CHECK_W(sm.maximized_surface() == window);
+  fp = std::get_if<wm::SessionActionFilePicked>(&acts[0]);
+  CHECK_W(fp && fp->uri == "file:///b.mp3");
+  CHECK_W(std::any_of(acts.begin(), acts.end(), [](const auto &a) {
+    const auto *m = std::get_if<wm::SessionActionSetWindowMaximized>(&a);
+    return m != nullptr && m->maximized;
+  }));
   std::cout << "  [PASS]\n";
 }
 
