@@ -16,7 +16,7 @@ out/common/sdk/bin/nomad-clang link --libc-shared prog-pic.o -o prog-shared
 out/common/sdk/bin/nomad-clang compile --cxx -O2 prog.cpp -o prog.o
 out/common/sdk/bin/nomad-clang link --cxx prog.o -o prog
 out/common/sdk/bin/nomad-zig prog.zig -o prog
-cd user-servers
+# из корня дерева
 python3 tools/toolchain/rust-std/prepare.py --core -p nomad-rt --features smoke --bin rust-smoke --release
 python3 tools/toolchain/rust-std/prepare.py --manifest-path tools/toolchain/rust-std/smoke/Cargo.toml --release
 ```

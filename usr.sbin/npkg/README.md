@@ -105,7 +105,7 @@ npkg update && npkg upgrade
 
 ## Состав
 
-Пути — от `user-servers/`.
+Пути — от корня дерева.
 
 | Где | Что |
 |---|---|
@@ -120,7 +120,7 @@ npkg update && npkg upgrade
 ## Сборка и проверка
 
 ```sh
-# из user-servers/
+# из корня дерева
 cargo test -p mimoza-pkgabi -p npkg-format -p npkg-trust -p npkg-store -p npkg-server -p npkg-cli -p npkg-nomad
 cargo build -p npkg-cli                       # npkg для машины сборки
 python3 -B tools/toolchain/rust-std/prepare.py -p npkg-nomad --features boot --bins --release   # npkg и srv-pkg для Nomad

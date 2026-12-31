@@ -2,6 +2,8 @@
 
 Путь к образу один: `scripts/build.py` читает профиль, составляет граф зависимостей и отдаёт его Ninja. Cargo и Zig работают внутри графа отдельными шагами.
 
+Порты (`ports/`) и рабочий стол (`giraffa/`) — отдельные репозитории, здесь они подключены подмодулями. Их скачивает `git submodule update --init`. Без них собираются ядро, загрузчик, SDK без окон и профили, которым порты не нужны.
+
 ## Что нужно
 
 - Linux x86-64, Python 3.12 или новее с модулем PyYAML, Ninja, `objcopy` из GNU Binutils.
@@ -19,7 +21,7 @@ python3 scripts/build.py profiles                # какие есть проф�
 python3 scripts/build.py image --profile a       # загрузочный образ: out/a/esp.img
 python3 scripts/build.py usb --profile full      # образ флешки: out/full/usb.img
 python3 scripts/build.py iso                     # спасательный диск: out/rescue/nomad.iso
-python3 scripts/build.py test                    # тесты user-servers на машине сборки
+python3 scripts/build.py test                    # тесты пользовательской части на машине сборки
 python3 scripts/build.py fetch                   # скачать всё заранее, дальше сеть не нужна
 python3 scripts/build.py clean                   # удалить out/
 ```
@@ -43,13 +45,19 @@ python3 scripts/build.py clean                   # удалить out/
 | `out/sdk/` | SDK целиком |
 | `out/common/` | общее для всех профилей: кэш Cargo, SDK, объекты, порты |
 | `~/.cache/nomad/` | скачанные архивы (другое место — `NOMAD_CACHE`) |
-| `user-servers/sign/driver.key` | ключ подписи драйверов; создаётся первой сборкой, `clean` его не трогает |
+| `sign/driver.key` | ключ подписи драйверов; создаётся первой сборкой, `clean` его не трогает |
 
-Cargo, запущенный вручную в `kernel/` и `user-servers/`, пишет туда же, в `out/common/cargo/`.
+Cargo, запущенный вручную в `sys/`, пишет туда же, в `out/common/cargo/`. Для остального дерева настройки лежат в `build/cargo-user.toml` и передаются явно, из корня:
+
+```sh
+cargo --config build/cargo-user.toml test -p srv-fs
+```
+
+В `.cargo/` корня их нет намеренно: оттуда они попали бы и в ядро, и во всё, что собирается внутри `out/`.
 
 ## Профили
 
-Профиль — файл `profiles/<имя>.toml`. С `inherits` он продолжает другой профиль: списки дописываются в конец, таблицы сливаются, остальные значения заменяются. Так `full` добавляет к `console` два драйвера и набор команд.
+Профиль — файл `release/<имя>.toml`. С `inherits` он продолжает другой профиль: списки дописываются в конец, таблицы сливаются, остальные значения заменяются. Так `full` добавляет к `console` два драйвера и набор команд.
 
 | Ключ | Что значит |
 | --- | --- |

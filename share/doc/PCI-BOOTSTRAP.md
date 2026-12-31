@@ -31,9 +31,9 @@ UEFI-типы `MemoryMappedIO` и `MemoryMappedIOPortSpace` теперь поп�
 ## Проверка
 
 - `ZIG_GLOBAL_CACHE_DIR=/tmp/nomad-pci-zig-global zig build test` в `stand`.
-- `cargo test -p system_impl -p system_types --lib --offline` в `kernel`.
-- `cargo test -p srv-dev -p mimoza-pci --lib --offline` в `user-servers`; отдельный тест измерения endpoint BAR/IRQ и восстановления регистров.
-- `cargo run -p build-bundle --offline -- both --release` в `user-servers`.
+- `cargo test -p system_impl -p system_types --lib --offline` в `sys`.
+- `cargo test -p srv-dev -p mimoza-pci --lib --offline` в корне дерева; отдельный тест измерения endpoint BAR/IRQ и восстановления регистров.
+- `cargo run -p build-bundle --offline -- both --release` в корне дерева.
 - `zig build mkimage -Dinit=<.../srv-init>` и загрузка OVMF/QEMU с q35, IOMMU interrupt remapping, virtio-net и PCI serial.
 
 В прогоне QEMU загрузчик передал 19 платформенных записей, ядро выдало окно ECAM, `srv-init` зарегистрировал 13 PCI-ресурсов. Запустились RTC, timer, serial, network и остальные серверы; UTC синхронизирован, стенд завершился маркером `AUTH-SMOKE-OK`.

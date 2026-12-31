@@ -17,37 +17,59 @@ An experimental **microkernel operating system** written mostly in Rust (with C 
 - **Native Rust `std` & POSIX Layer:** Native Rust `std::sys` PAL (`nomad-rt`, without `libposix`), dynamic linker (`.so` / `dlopen`), `libc`, and a partial POSIX compatibility layer (`fork`, `posix_spawn`, sockets, signals) running 35+ ported C utilities.
 - **Testing:** 661 kernel host tests plus automated QEMU smoke profiles (`xAPIC`, `x2APIC`, `AMD-Vi`, `VirtIO`).
 
+## Repositories
+
+The project is split the way FreeBSD is: the base system is one repository, everything that is not the base lives beside it.
+
+| Repository | What it holds |
+| --- | --- |
+| **nomad-src** (this one) | the base system and the build of the whole project |
+| [nomad-ports](https://github.com/sergeyvolkovich089-blip/nomad-ports) | other people's programs with our patches, submodule `ports/` |
+| [nomad-desktop](https://github.com/sergeyvolkovich089-blip/nomad-desktop) | the graphical session, submodule `giraffa/`, built as a port |
+| [nomad-doc](https://github.com/sergeyvolkovich089-blip/nomad-doc) | the roadmap, plans and audits |
+
+## The tree
+
+| Directory | What it holds |
+| --- | --- |
+| `sys/` | the microkernel and its system calls |
+| `stand/` | the UEFI loader and the image maker |
+| `include/` | the protocols between programs: `abi/` (Rust), `proto/` (their source, nidl), `nomad/` (C) |
+| `lib/` | libc, libc++, libposix, libnomad, HLFS and the other libraries |
+| `libexec/` | `servers/` and `drivers/`: what the system starts by itself |
+| `bin/`, `sbin/`, `usr.bin/`, `usr.sbin/` | the shell and commands; the login programs; the agent; the package manager |
+| `contrib/` | other people's code: llvm-libc, musl, ring, uACPI and more |
+| `tools/` | the toolchain, the SDK, host tools |
+| `release/` | the profiles: what each image holds |
+| `share/doc/` | how the system is made |
+| `tests/` | host tests of the C programs |
+| `build/`, `scripts/` | the build |
+
+The base never depends on the ports or the desktop: without the two submodules everything but the images that need them still builds.
+
 ## Quick Start
 
 ```bash
-git clone [https://github.com/sergeyvolkovich089-blip/nomad.git](https://github.com/sergeyvolkovich089-blip/nomad.git)
-cd nomad
-./scripts/build.py image --profile full
+git clone --recurse-submodules https://github.com/sergeyvolkovich089-blip/nomad-src.git
+cd nomad-src
+python3 scripts/build.py image --profile full
+python3 scripts/debug.py run --profile full
+```
 
-(Note: some build scripts and logs currently output text in Cyrillic.)
+What the build needs and the other profiles: [scripts/README.md](scripts/README.md). Some build scripts and logs print in Russian.
 
-Default login credentials:
+Login `sergey`, password `s3cret`.
 
-    Login: sergey
+## Important notes and limitations
 
-    Password: s3cret
+- IOMMU is required: By design, the kernel currently refuses to boot on hardware or VM configurations with IOMMU disabled.
+- Work in progress: Most subsystems are partially implemented and still unstable. Real-hardware testing beyond basic boot/ACPI/login (e.g., full bare-metal AMD-Vi IOMMU, NVMe, audio, 3D/GPU acceleration, IPv6, full multithreaded POSIX) is still ahead.
+- Development workflow: AI tools (agentic coding) are widely used during implementation; overall architecture, protocols, and design decisions are authored and directed by the maintainer.
 
-Important Notes & Limitations
+## Documentation
 
-    IOMMU is required: By design, the kernel currently refuses to boot on hardware or VM configurations with IOMMU disabled.
-
-    Work in progress: Most subsystems are partially implemented and still unstable. Real-hardware testing beyond basic boot/ACPI/login (e.g., full bare-metal AMD-Vi IOMMU, NVMe, audio, 3D/GPU acceleration, IPv6, full multithreaded POSIX) is still ahead.
-
-    Development workflow: AI tools (agentic coding) are widely used during implementation; overall architecture, protocols, and design decisions are authored and directed by the maintainer.
-
-Documentation
-
-    ROADMAP.md — detailed subsystem status and test coverage
-
-    PLAN.md / GAPS.md — active work and known gaps
-
-    share/doc/DISPLAY.md — srv-display architecture and protocol
-
-    lib/hlfs/HLFS-spec-0.2.md — HLFS on-disk format and design spec (v0.4)
-
-    user-servers/*.md — IPC, driver model, POSIX, and Rust std porting notes
+- [ROADMAP.md](https://github.com/sergeyvolkovich089-blip/nomad-doc/blob/main/ROADMAP.md): the state of every subsystem and what is tested
+- [PLAN.md](https://github.com/sergeyvolkovich089-blip/nomad-doc/blob/main/PLAN.md), [GAPS.md](https://github.com/sergeyvolkovich089-blip/nomad-doc/blob/main/GAPS.md): the work under way and the known gaps
+- [share/doc/DISPLAY.md](share/doc/DISPLAY.md): the display server and its protocol
+- [lib/hlfs/HLFS-spec-0.2.md](lib/hlfs/HLFS-spec-0.2.md): the on-disk format of HLFS
+- [share/doc](share/doc): IPC, the driver model, POSIX, the port of Rust `std`
