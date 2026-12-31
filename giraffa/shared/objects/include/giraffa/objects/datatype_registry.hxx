@@ -36,7 +36,7 @@ struct DecodedRgba {
 /// `OpenLibrary`, or an in-memory mock loader).
 ///
 /// Loaded plugins stay alive via `shared_ptr<IDynamicLibrary>` so callers that
-/// wrap a datatype in e.g. `raster::IImageDecoder` cannot dangle.
+/// wrap a datatype in e.g. `imaging::IDecoder` cannot dangle.
 class DatatypeRegistry {
 public:
   explicit DatatypeRegistry(std::shared_ptr<const IDynamicLibraryLoader> loader);

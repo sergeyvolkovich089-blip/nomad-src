@@ -5,7 +5,7 @@
 #include <giraffa/objects/flow_transformer.hxx>
 #include <giraffa/objects/library_loader.hxx>
 #include <giraffa/protocol/codec.hxx>
-#include <giraffa/raster/image_decoder.hxx>
+#include <giraffa/imaging/decoder.hxx>
 #include <giraffa/raster/raster_engine.hxx>
 #include <giraffa/vfs/vfs_backend.hxx>
 #include <giraffa/wm/grouping_policy.hxx>
@@ -1464,7 +1464,7 @@ void test_pluggable_wallpaper_backend_and_config() {
   assert(listed.size() == 2);
 
   // Register a custom decoder at runtime -> VfsWallpaperBackend picks it up automatically.
-  struct DummyGfxDecoder final : raster::IImageDecoder {
+  struct DummyGfxDecoder final : imaging::IDecoder {
     std::string_view name() const noexcept override { return "dummy-gfx"; }
     bool sniff(std::span<const std::uint8_t> b) const override {
       return b.size() >= 4 && b[0] == 'G' && b[1] == 'F' && b[2] == 'X' &&
@@ -1477,7 +1477,7 @@ void test_pluggable_wallpaper_backend_and_config() {
       return true;
     }
   };
-  raster::ImageDecoderRegistry::instance().add(std::make_shared<DummyGfxDecoder>());
+  imaging::DecoderRegistry::instance().add(std::make_shared<DummyGfxDecoder>());
   const std::vector<std::uint8_t> custom_bytes = {'G', 'F', 'X', '1', 0};
   assert(vfs->write_bytes("/wp/custom.gfx", custom_bytes));
   const auto custom_res = wb->resolve("/wp/custom.gfx");
@@ -1604,7 +1604,7 @@ void test_action_registry_downscaler_and_datatypes() {
     src.rgba[i * 4 + 3] = 255;
   }
   raster::ImageBitmap dst;
-  assert(raster::downscale_rgba(src, 4, 4, dst));
+  assert(imaging::downscale(src, 4, 4, dst));
   assert(dst.width == 4 && dst.height == 4 && dst.rgba.size() == 64);
   assert(dst.rgba[0] == 40 && dst.rgba[1] == 120 && dst.rgba[2] == 200 &&
          dst.rgba[3] == 255);

@@ -1,4 +1,4 @@
-#include <giraffa/raster/image_decoder.hxx>
+#include <giraffa/imaging/decoder.hxx>
 #include <giraffa/raster/resource_store.hxx>
 
 #include <lunasvg.h>
@@ -165,9 +165,9 @@ std::optional<ResourceStore::ImageEntry> ResourceStore::load(const std::string &
   // Format comes from the bytes; the client's ResourceKind is only a hint.
   ImageEntry entry;
   entry.uri = uri;
-  entry.is_svg = looks_like_svg(bytes);
+  entry.is_svg = imaging::looks_like_svg(bytes);
   if (entry.is_svg) {
-    // LunaSVG rejects a UTF-8 BOM; looks_like_svg() accepts it.
+    // LunaSVG rejects a UTF-8 BOM; imaging::looks_like_svg() accepts it.
     if (bytes.size() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB &&
         bytes[2] == 0xBF) {
       bytes = bytes.subspan(3);
@@ -185,12 +185,10 @@ std::optional<ResourceStore::ImageEntry> ResourceStore::load(const std::string &
         std::max(1.0f, std::ceil(entry.svg_doc->height())));
   } else {
     ImageBitmap bitmap;
-    const auto decoder = ImageDecoderRegistry::instance().find(bytes);
-    if (measure_only && decoder &&
-        decoder->measure(bytes, entry.intrinsic_w, entry.intrinsic_h)) {
+    if (measure_only && imaging::measure(bytes, entry.intrinsic_w, entry.intrinsic_h)) {
       return entry;
     }
-    if (!decoder || !decoder->decode(bytes, bitmap) || !bitmap.valid()) {
+    if (!imaging::decode(bytes, bitmap)) {
       return std::nullopt;
     }
     entry.intrinsic_w = bitmap.width;
@@ -406,7 +404,7 @@ ResourceStore::acquire_bitmap(ImageId id, std::uint32_t target_w,
       trim_pixels();
       return bitmap;
     }
-    if (!downscale_rgba(*source->bitmap, w, h, out)) {
+    if (!imaging::downscale(*source->bitmap, w, h, out)) {
       return source->bitmap;
     }
   }

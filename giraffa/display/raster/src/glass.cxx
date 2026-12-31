@@ -1,6 +1,6 @@
 #include <giraffa/raster/glass.hxx>
 
-#include <giraffa/raster/image_decoder.hxx>
+#include <giraffa/imaging/decoder.hxx>
 #include <giraffa/raster/shell_surface.hxx>
 
 #include <algorithm>
@@ -93,7 +93,7 @@ ImageBitmap shrink(const ImageBitmap &src, RectF rect, Color base, float sw, flo
   const auto tw = static_cast<std::uint32_t>(std::max(1.0f, std::round(rect.width * kx)));
   const auto th = static_cast<std::uint32_t>(std::max(1.0f, std::round(rect.height * ky)));
   const ImageBitmap *from =
-      downscale_rgba(src, std::min(tw, src.width), std::min(th, src.height), small) ? &small
+      imaging::downscale(src, std::min(tw, src.width), std::min(th, src.height), small) ? &small
                                                                                    : &src;
   ImageBitmap out = blank(w, h);
   for (std::uint32_t y = 0; y < h; ++y) {

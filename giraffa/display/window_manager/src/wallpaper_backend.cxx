@@ -1,6 +1,6 @@
 #include <giraffa/wm/wallpaper_backend.hxx>
 
-#include <giraffa/raster/image_decoder.hxx>
+#include <giraffa/imaging/decoder.hxx>
 
 #include <algorithm>
 #include <filesystem>
@@ -31,10 +31,10 @@ std::string sniff_codec(std::span<const std::uint8_t> bytes) {
   if (bytes.empty()) {
     return {};
   }
-  if (raster::looks_like_svg(bytes)) {
+  if (imaging::looks_like_svg(bytes)) {
     return "svg";
   }
-  if (const auto dec = raster::ImageDecoderRegistry::instance().find(bytes)) {
+  if (const auto dec = imaging::DecoderRegistry::instance().find(bytes)) {
     return std::string(dec->name());
   }
   return {};

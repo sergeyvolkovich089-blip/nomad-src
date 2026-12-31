@@ -5,7 +5,7 @@
 #include <giraffa/raster/display_list.hxx>
 #include <giraffa/raster/document_surface.hxx>
 #include <giraffa/raster/font_engine.hxx>
-#include <giraffa/raster/image_decoder.hxx>
+#include <giraffa/imaging/decoder.hxx>
 #include <giraffa/raster/resource_store.hxx>
 #include <giraffa/raster/shell_surface.hxx>
 #include <giraffa/raster/window_chrome.hxx>
@@ -110,7 +110,7 @@ void test_forks_in_memory() {
 }
 
 /// Native GiraffaOS codec stand-in: "GIRA" + w + h, solid white pixels.
-class FakeNativeDecoder final : public raster::IImageDecoder {
+class FakeNativeDecoder final : public imaging::IDecoder {
 public:
   std::string_view name() const noexcept override { return "fake-gira"; }
   bool sniff(std::span<const std::uint8_t> b) const override {
@@ -128,10 +128,10 @@ public:
 
 void test_content_based_decoding() {
   std::cout << "2) Image format is detected from bytes, not from kind/extension...\n";
-  CHECK(raster::looks_like_svg(span_of(bytes_of(kSvg))));
-  CHECK(!raster::looks_like_svg(span_of(kPng)));
-  CHECK(!raster::looks_like_svg(span_of(bytes_of("<html><svg></svg></html>"))));
-  CHECK(!raster::looks_like_svg(span_of(bytes_of("<svgfoo/>"))));
+  CHECK(imaging::looks_like_svg(span_of(bytes_of(kSvg))));
+  CHECK(!imaging::looks_like_svg(span_of(kPng)));
+  CHECK(!imaging::looks_like_svg(span_of(bytes_of("<html><svg></svg></html>"))));
+  CHECK(!imaging::looks_like_svg(span_of(bytes_of("<svgfoo/>"))));
 
   raster::ResourceStore store;
   // PNG registered with the WRONG kind still decodes as raster.
@@ -159,7 +159,7 @@ void test_content_based_decoding() {
   CHECK(store.resolve_image("c.ico") == 0);
 
   // A platform codec registered at startup is used by sniffing.
-  raster::ImageDecoderRegistry::instance().add(
+  imaging::DecoderRegistry::instance().add(
       std::make_shared<FakeNativeDecoder>());
   const Bytes gira = {'G', 'I', 'R', 'A', 3, 2};
   CHECK(store.register_resource("d.ico", protocol::ResourceKind::Image,
@@ -406,7 +406,7 @@ void test_bundled_app_manifests_and_icons() {
 }
 
 /// "FLAT" + width/2 + height/2 + red + one more byte: a picture of one colour.
-class FlatDecoder final : public raster::IImageDecoder {
+class FlatDecoder final : public imaging::IDecoder {
 public:
   static inline int decoded = 0;
   bool measure(std::span<const std::uint8_t> b, std::uint32_t &w,
@@ -443,7 +443,7 @@ void test_image_store_sizes_limit_and_changes() {
     int reads = 0;
   };
   std::map<std::string, File, std::less<>> files;
-  raster::ImageDecoderRegistry::instance().add(std::make_shared<FlatDecoder>());
+  imaging::DecoderRegistry::instance().add(std::make_shared<FlatDecoder>());
   const auto use_files = [&](raster::ResourceStore &store) {
     store.set_uri_loader(
         [&](std::string_view uri) -> std::optional<Bytes> {

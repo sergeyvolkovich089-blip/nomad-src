@@ -14,7 +14,7 @@
 #include <giraffa/objects/flow_transformer.hxx>
 #include <giraffa/objects/library_loader.hxx>
 #include <giraffa/protocol/codec.hxx>
-#include <giraffa/raster/image_decoder.hxx>
+#include <giraffa/imaging/decoder.hxx>
 #include <giraffa/raster/raster_engine.hxx>
 #include <giraffa/raster/shell_surface.hxx>
 #include <giraffa/raster/window_theme.hxx>
@@ -315,7 +315,7 @@ int main(int argc, char **argv) {
         }
       }
     }
-    struct DatatypeImageDecoderAdapter final : raster::IImageDecoder {
+    struct DatatypeImageDecoderAdapter final : imaging::IDecoder {
       objects::LoadedDatatype dt;
       explicit DatatypeImageDecoderAdapter(objects::LoadedDatatype d)
           : dt(std::move(d)) {}
@@ -337,7 +337,7 @@ int main(int argc, char **argv) {
     };
     for (const auto &dt : datatype_registry.all()) {
       if (dt.vtable && dt.vtable->decode_rgba != nullptr) {
-        raster::ImageDecoderRegistry::instance().add(
+        imaging::DecoderRegistry::instance().add(
             std::make_shared<DatatypeImageDecoderAdapter>(dt));
       }
     }

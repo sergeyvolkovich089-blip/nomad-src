@@ -6,7 +6,6 @@ giraffa_add_module(raster
         src/frame_damage.cxx
         src/font_engine.cxx
         src/resource_store.cxx
-        src/image_decoder.cxx
         src/glass.cxx
         src/document_surface.cxx
         src/surface_content.cxx
@@ -21,6 +20,7 @@ giraffa_add_module(raster
         Giraffa::ipc
         Giraffa::i18n
         Giraffa::objects
+        Giraffa::imaging
         Giraffa::input
         Giraffa::config
         litehtml::litehtml
@@ -28,8 +28,3 @@ giraffa_add_module(raster
         lunasvg::lunasvg
         nanovg::nanovg
 )
-
-if(TARGET WebP::webpdecoder)
-    target_link_libraries(raster PRIVATE WebP::webpdecoder)
-    target_compile_definitions(raster PUBLIC GIRAFFA_HAS_WEBP=1)
-endif()

@@ -19,13 +19,13 @@ struct WallpaperEntry {
 };
 
 /// Pluggable, OS-agnostic wallpaper backend (follows the same contract style
-/// as `IVfsBackend`, `ITrashPolicy`, and `raster::IImageDecoder`).
+/// as `IVfsBackend`, `ITrashPolicy`, and `imaging::IDecoder`).
 ///
 /// Supported image formats are NEVER hardcoded to file extensions: the default
-/// VFS backend inspects file bytes via `raster::ImageDecoderRegistry` (PNG,
-/// JPEG, BMP, GIF, ...) and `raster::looks_like_svg`. Programmers may swap in
+/// VFS backend inspects file bytes via `imaging::DecoderRegistry` (PNG,
+/// JPEG, BMP, GIF, ...) and `imaging::looks_like_svg`. Programmers may swap in
 /// a custom `IWallpaperBackend` (e.g. remote/gallery, procedural, custom OS
-/// fork store) or register extra `raster::IImageDecoder` codecs at startup.
+/// fork store) or register extra `imaging::IDecoder` codecs at startup.
 class IWallpaperBackend {
 public:
   virtual ~IWallpaperBackend() = default;
@@ -47,7 +47,7 @@ public:
 };
 
 /// Default VFS-backed wallpaper backend: scans `search_dirs` through `vfs` and
-/// validates content via `raster::ImageDecoderRegistry` + `raster::looks_like_svg`.
+/// validates content via `imaging::DecoderRegistry` + `imaging::looks_like_svg`.
 [[nodiscard]] std::unique_ptr<IWallpaperBackend>
 create_vfs_wallpaper_backend(vfs::IVfsBackend &vfs,
                              std::vector<std::string> search_dirs);

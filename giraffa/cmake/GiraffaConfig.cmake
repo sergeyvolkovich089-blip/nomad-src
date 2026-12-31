@@ -5,7 +5,7 @@
 #   Giraffa::libdisplay — windows (connection.hxx, surface.hxx)
 #   Giraffa::ui         — fields the user types into (ui/text_field.hxx)
 #   Giraffa::config     — an app's settings and the themes
-#   Giraffa::ipc, Giraffa::i18n, Giraffa::objects, Giraffa::protocol — what they stand on
+#   Giraffa::ipc, Giraffa::i18n, Giraffa::imaging, Giraffa::objects, Giraffa::protocol — what they stand on
 get_filename_component(_giraffa_root "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
 
 function(_giraffa_library name)
@@ -29,7 +29,12 @@ _giraffa_library(ipc Giraffa::protocol "${_giraffa_root}/lib/libnomad.a")
 set_target_properties(Giraffa::ipc PROPERTIES INTERFACE_COMPILE_DEFINITIONS GIRAFFA_HAS_SESSION_IPC=1)
 _giraffa_library(i18n Giraffa::protocol)
 _giraffa_library(objects)
+if(EXISTS "${_giraffa_root}/lib/giraffa/libwebpdecoder.a")
+    _giraffa_library(imaging "${_giraffa_root}/lib/giraffa/libwebpdecoder.a")
+else()
+    _giraffa_library(imaging)
+endif()
 _giraffa_library(config)
-_giraffa_library(foundation Giraffa::config Giraffa::i18n Giraffa::objects "${_giraffa_root}/lib/libnomad.a")
+_giraffa_library(foundation Giraffa::config Giraffa::i18n Giraffa::imaging Giraffa::objects "${_giraffa_root}/lib/libnomad.a")
 _giraffa_library(ui)
 _giraffa_library(libdisplay Giraffa::protocol Giraffa::ipc Giraffa::i18n Giraffa::objects)

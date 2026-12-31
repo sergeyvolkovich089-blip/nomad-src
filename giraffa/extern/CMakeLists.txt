@@ -17,7 +17,7 @@ endif()
 # ---------------------------------------------------------------------------
 # nanovg (extern/nanovg) — своя CMake-обёртка, premake не используется.
 #
-#   nanovg::nanovg  — ядро (nanovg.c + fontstash + stb_image/stb_truetype)
+#   nanovg::nanovg  — ядро (nanovg.c + fontstash + stb_truetype; картинки разбирает shared/imaging)
 #   nanovg::gl      — OpenGL-бэкенд из nanovg_gl.h (только если найден OpenGL).
 #                     Реализацию подключайте в одном .cpp:
 #                       #define NANOVG_GL3_IMPLEMENTATION
@@ -38,6 +38,7 @@ target_include_directories(nanovg SYSTEM PUBLIC "${GIRAFFA_EXTERN_DIR}/nanovg/sr
 set_target_properties(nanovg PROPERTIES
     C_STANDARD 99
     POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(nanovg PRIVATE NVG_NO_STB)
 if(NOT MSVC)
     target_compile_options(nanovg PRIVATE -w)   # чужой код: без предупреждений
     target_link_libraries(nanovg PUBLIC m)
@@ -194,7 +195,7 @@ if(NOT MSVC AND TARGET harfbuzz)
 endif()
 
 # ---------------------------------------------------------------------------
-# libwebp (extern/libwebp) — декодирование WebP (подключается в ImageDecoderRegistry).
+# libwebp (extern/libwebp) — декодирование WebP (подключает shared/imaging).
 #   WebP::webpdecoder — #include <webp/decode.h>
 # ---------------------------------------------------------------------------
 if(EXISTS "${GIRAFFA_EXTERN_DIR}/libwebp/CMakeLists.txt")

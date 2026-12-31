@@ -1,7 +1,7 @@
 # The part of this project that other programs build on, for the Nomad SDK:
 #   cmake --install <build> --component toolkit --prefix <dir>
 # leaves headers, static libraries and the CMake package `Giraffa` there.
-set(_toolkit protocol ipc i18n objects config foundation libdisplay ui)
+set(_toolkit protocol ipc i18n objects imaging config foundation libdisplay ui)
 
 foreach(_module ${_toolkit})
     get_target_property(_dir ${_module} SOURCE_DIR)
@@ -11,6 +11,10 @@ foreach(_module ${_toolkit})
         install(TARGETS ${_module} ARCHIVE DESTINATION lib/giraffa COMPONENT toolkit)
     endif()
 endforeach()
+# The decoder Giraffa::imaging is built with.
+if(TARGET WebP::webpdecoder)
+    install(FILES "$<TARGET_FILE:WebP::webpdecoder>" DESTINATION lib/giraffa COMPONENT toolkit)
+endif()
 # What flatc made of the protocol, and the header library it includes.
 get_target_property(_dir protocol BINARY_DIR)
 install(DIRECTORY "${_dir}/generated/" DESTINATION include COMPONENT toolkit FILES_MATCHING PATTERN "*.h")
