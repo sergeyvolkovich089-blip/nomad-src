@@ -2,13 +2,14 @@
 //! Birth cwd is a name in the granted FS namespace, not extra authority.
 use crate::fs::{PAGE, wire};
 use crate::lock::Lock;
+use nomad::host::OneOf;
 
-struct Cwd { bytes: [u8; PAGE], len: usize }
-static CWD: Lock<Cwd> = Lock::new({
+pub(crate) struct Cwd { bytes: [u8; PAGE], len: usize }
+pub(crate) static CWD: OneOf<Lock<Cwd>> = OneOf::new(Lock::new({
     let mut bytes = [0u8; PAGE];
     bytes[0] = b'/';
     Cwd { bytes, len: 1 }
-});
+}));
 
 pub(crate) fn adopt(path: &str) {
     // Birth::parse already checked the canonical pathname shape.

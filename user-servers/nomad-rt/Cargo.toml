@@ -7,7 +7,6 @@ description = "Entry point and allocation support for freestanding Nomad Rust pr
 [dependencies]
 nomad = { package = "libnomad", path = "../libnomad" }
 libmalloc = { package = "mimoza-libmalloc", path = "../libmalloc", default-features = false }
-libshared = { path = "../libshared", optional = true }
 pipeabi = { package = "mimoza-pipeabi", path = "../abi/pipeabi" }
 permabi = { package = "mimoza-permabi", path = "../abi/permabi" }
 fsabi = { package = "mimoza-fs", path = "../abi/fs" }
@@ -26,7 +25,7 @@ bench = false
 
 [features]
 smoke = []
-c-abi = ["dep:libshared"]
+c-abi = []
 rustc-dep-of-std = ["dep:core", "dep:alloc", "libmalloc/rustc-dep-of-std", "nomad/rustc-dep-of-std", "fsabi/rustc-dep-of-std", "permabi/rustc-dep-of-std", "pipeabi/rustc-dep-of-std", "netsockabi/rustc-dep-of-std"]
 
 [lints.rust]

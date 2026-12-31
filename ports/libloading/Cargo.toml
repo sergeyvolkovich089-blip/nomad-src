@@ -1,0 +1,48 @@
+# libloading 0.9.0 with Nomad beside Unix and Windows: src/os/nomad.rs, and
+# `target_os = "nomad"` where lib.rs, safe.rs, as_filename.rs and os/mod.rs
+# choose a system.
+# The rest is upstream's. A program takes it with
+#
+#     [patch.crates-io]
+#     libloading = { path = "…/ports/libloading" }     # SDK: share/rust/libloading
+[package]
+name = "libloading"
+# When bumping
+# * Don’t forget to add an entry to `src/changelog.rs`
+# * If bumping to an incompatible version, adjust the documentation in `src/lib.rs`
+version = "0.9.0"
+authors = ["Simonas Kazlauskas <libloading@kazlauskas.me>"]
+license = "ISC"
+repository = "https://github.com/nagisa/rust_libloading/"
+documentation = "https://docs.rs/libloading/"
+readme = "README.mkd"
+description = "Bindings around the platform's dynamic library loading primitives with greatly improved memory safety."
+keywords = ["dlopen", "load", "shared", "dylib"]
+categories = ["api-bindings"]
+rust-version = "1.88.0"
+edition = "2021"
+
+[features]
+default = ["std"]
+std = []
+
+[target.'cfg(windows)'.dependencies.windows-link]
+version = "0.2"
+
+[target.'cfg(unix)'.dependencies.cfg-if]
+version = "1"
+
+[target.'cfg(target_os = "nomad")'.dependencies]
+nomad-dl = { path = "../../user-servers/nomad-dl" }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "libloading_docs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(libloading_docs)',
+    'cfg(target_os, values("cygwin", "nomad"))',
+] }
+
+[workspace]

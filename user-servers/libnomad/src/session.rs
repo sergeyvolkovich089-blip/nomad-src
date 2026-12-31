@@ -49,7 +49,10 @@
 //! The kernel's channel carries one capability per message, the Mimoza
 //! wire carries four slots — so a request with `k` caps is announced by
 //! one `REQ` word (cap 0 riding it) followed by `k-1` `TRAIN` words
-//! (caps 1..k riding each). Replies are symmetric. `IPC_SEND` blocks
+//! (caps 1..k riding each). Replies are symmetric. A cap whose object
+//! died on the way leaves its word without one: the word still counts (the
+//! reply's place stays `VOID_CAP`, the request's gets `DEAD_CAP`).
+//! `IPC_SEND` blocks
 //! on a full channel, so one sender's train stays in order; other
 //! clients' words may land inside it on the shared doorbell — the
 //! server loop holds those aside until the train is in; `MOVE` (transfer) is used
@@ -470,27 +473,17 @@ impl ClientSession {
         }
         let index = u64::from(counter as u32);
         if (kind, reply_seq, aux) != (wire::door::DONE, seq, index)
-            || count > 4 || capbuf[0] as u64 > count
+            || count > 4 || capbuf[0] as u64 > count.min(1)
         {
             discard_reply_caps(&capbuf);
             return Err(SessionError::Protocol);
         }
 
         let mut got = [CapHandle(wire::VOID_CAP as usize); 4];
-        let first = capbuf[0];
-        for i in 0..first {
-            got[i] = CapHandle(capbuf[1 + i]);
-        }
         let reply = (|| {
-            for cap in &mut got[first..count as usize] {
-                capbuf = [0; 5];
-                let word = receive_reply(self.reply, &mut capbuf, &mut progress)?;
-                if wire::doorbell_split(word as u64) != (wire::door::TRAIN, 1, seq, index) || capbuf[0] != 1 {
-                    discard_reply_caps(&capbuf);
-                    return Err(SessionError::Protocol);
-                }
-                *cap = CapHandle(capbuf[1]);
-            }
+            collect_caps(&mut got[..count as usize], capbuf, (seq, index), |buf| {
+                receive_reply(self.reply, buf, &mut progress)
+            })?;
             // SAFETY: DONE names this call's slot, and the session has
             // not published another frame since starting the call.
             unsafe { RingConsume::bind(RingHeader::at(self.ring_va)).peek(counter, None) }
@@ -787,6 +780,33 @@ fn discard_reply_caps(buf: &[usize; 5]) {
     }
 }
 
+/// The caps a DONE word announced, each into its place in `got`: the first
+/// rode DONE itself (`first`), every other one has a TRAIN word of its own
+/// (`next` receives it). A word whose cap died on the way leaves the place
+/// as it is. After an error `got` holds what had come.
+fn collect_caps(
+    got: &mut [CapHandle],
+    first: [usize; 5],
+    (seq, index): (u64, u64),
+    mut next: impl FnMut(&mut [usize; 5]) -> Result<usize, SessionError>,
+) -> Result<(), SessionError> {
+    let mut buf = first;
+    for (i, cap) in got.iter_mut().enumerate() {
+        if i > 0 {
+            buf = [0; 5];
+            let word = next(&mut buf)?;
+            if wire::doorbell_split(word as u64) != (wire::door::TRAIN, 1, seq, index) || buf[0] > 1 {
+                discard_reply_caps(&buf);
+                return Err(SessionError::Protocol);
+            }
+        }
+        if let Some(ridden) = wire::ridden_cap(&buf) {
+            *cap = CapHandle(ridden as usize);
+        }
+    }
+    Ok(())
+}
+
 fn receive_reply(
     reply: CapHandle,
     caps: &mut [usize; 5],
@@ -1014,6 +1034,44 @@ mod tests {
         assert_eq!(t.len(), 201);
         assert!(t.rows() >= 201);
         assert_eq!(t.get(0xB).map(|s| s.ring_va), Some(0x1000));
+    }
+
+    /// Runs [`collect_caps`] for a reply that announced `count` caps:
+    /// `words` = what each word's buffer held, DONE's first. Answers the
+    /// places and how many TRAIN words were waited for.
+    fn collected(count: usize, words: &[[usize; 5]]) -> (Result<(), SessionError>, [usize; 4], usize) {
+        let mut got = [CapHandle(wire::VOID_CAP as usize); 4];
+        let mut waited = 0;
+        let result = collect_caps(&mut got[..count], words[0], (7, 3), |buf| {
+            waited += 1;
+            *buf = *words.get(waited).expect("waits for a word nobody sends");
+            Ok(wire::doorbell(wire::door::TRAIN, 1, 7, 3) as usize)
+        });
+        (result, got.map(|cap| cap.0), waited)
+    }
+
+    #[test]
+    fn a_reply_waits_for_words_not_for_caps() {
+        const V: usize = wire::VOID_CAP as usize;
+        const DEAD: [usize; 5] = [0; 5];
+        let cap = |handle| [1, handle, 0, 0, 0];
+        assert_eq!(collected(0, &[DEAD]), (Ok(()), [V; 4], 0));
+        assert_eq!(collected(1, &[cap(11)]), (Ok(()), [11, V, V, V], 0));
+        // The program ended before its launch was read: DONE says one cap
+        // and brings none. There is no other word to wait for.
+        assert_eq!(collected(1, &[DEAD]), (Ok(()), [V; 4], 0));
+        // Any place may be the empty one, the others keep theirs.
+        assert_eq!(collected(3, &[DEAD, cap(12), cap(13)]), (Ok(()), [V, 12, 13, V], 2));
+        assert_eq!(collected(3, &[cap(11), DEAD, cap(13)]), (Ok(()), [11, V, 13, V], 2));
+        assert_eq!(collected(4, &[cap(11), cap(12), cap(13), DEAD]), (Ok(()), [11, 12, 13, V], 3));
+    }
+
+    #[test]
+    fn a_reply_refuses_another_calls_train() {
+        let mut got = [CapHandle(wire::VOID_CAP as usize); 2];
+        let other = |_: &mut [usize; 5]| Ok(wire::doorbell(wire::door::TRAIN, 1, 8, 3) as usize);
+        assert_eq!(collect_caps(&mut got, [1, 11, 0, 0, 0], (7, 3), other), Err(SessionError::Protocol));
+        assert_eq!(got[0].0, 11, "the caller frees what had come");
     }
 
     #[test]

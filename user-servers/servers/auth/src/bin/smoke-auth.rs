@@ -244,7 +244,10 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // executable. A profile without that optional image skips this case.
     let rust_birth_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/rust-std-smoke",
         b"/system/bin/rust-std-smoke.mf", 7, 0, 0);
-    let dyn_ok = dyn_ok && shared_crt_ok && shared_cxx_ok && posix_root_ok && hello_ok && posix_ok && cxx_ok && rust_birth_ok;
+    let rust_dl_ok = run_dyn_smoke(&tranche, pool_cap, as_cap, b"/system/bin/rust-dl-smoke",
+        b"/system/bin/rust-dl-smoke.mf", 8, 0, 0);
+    nomad::log::log(if rust_dl_ok { b"RUST-DL-EXIT-OK" } else { b"RUST-DL-EXIT-FAIL" });
+    let dyn_ok = dyn_ok && rust_dl_ok && shared_crt_ok && shared_cxx_ok && posix_root_ok && hello_ok && posix_ok && cxx_ok && rust_birth_ok;
     // 4. The platform epilogue (optional roles): the wall clock's
     //    word on the log, then the power-off — the machine ends the
     //    stand itself instead of the harness's timeout.
@@ -341,6 +344,10 @@ fn run_dyn_smoke(
     let Some(img_h) = open_fs_buf(&mut fs_session, pool_cap, as_cap, 0x91, img_path) else {
         if rust_birth {
             nomad::log::log(b"RUST-STD-BIRTH-SKIP");
+            return true;
+        }
+        if img_path == b"/system/bin/rust-dl-smoke" {
+            nomad::log::log(b"RUST-DL-SKIP");
             return true;
         }
         nomad::log::log(b"smoke: dyn-smoke no img");

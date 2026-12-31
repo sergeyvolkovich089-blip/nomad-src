@@ -88,7 +88,5 @@ The early executable retains the loader and one heap. The loader copies
 relocated startup TLS templates for every native worker, and the unwinder
 uses an immutable snapshot of the startup objects' ELF program headers.
 The CRT adopts its birth record before running DSO constructors.
-The shared runtime supports startup DSOs, not exceptions/TLS through
-later dlopen/dlclose or general DSO finalizer/unload lifecycle. The
-separate Rust dynamic sysroot/entry, panic/TLS/allocator ABI and
-`libstd` are still work in progress.
+The shared runtime supports startup DSOs, not exceptions through later
+dlopen/dlclose or general DSO finalizer/unload lifecycle.

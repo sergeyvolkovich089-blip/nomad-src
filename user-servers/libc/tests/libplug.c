@@ -9,6 +9,15 @@ __attribute__((constructor)) static void plug_init(void) {
     ready = dl_host_bump(38);
 }
 
+/* A block in every thread that comes here: the plugin was opened after
+ * the program's threads were laid out. */
+static _Thread_local int visits = 40;
+static _Thread_local int untouched;
+
+int plug_visit(void) {
+    return ++visits + untouched;
+}
+
 int plug_answer(void) {
     return dl_host_bump(ready);
 }

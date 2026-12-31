@@ -4,6 +4,7 @@ use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use nomad::cap::{CapHandle, CapKind, Rights};
+use nomad::host::OneOf;
 use nomad::tranche::{ROLE_SELF_AS, ROLE_TLS};
 use nomad::{SysResult, cap, ipc, mem, sleep as ks, task, time, tls};
 
@@ -13,7 +14,7 @@ const STACK_MAX: usize = 32 * 1024 * 1024;
 // Room for 32 MiB stack (only what is touched takes memory), 16 MiB startup DSO TLS surplus, main TLS and TCB.
 const BASE: usize = 0x0000_4400_0000_0000;
 const STRIDE: usize = 64 * 1024 * 1024;
-static SLOTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SLOTS: OneOf<AtomicU64> = OneOf::new(AtomicU64::new(0));
 const RW: Rights = Rights::READ.union(Rights::WRITE);
 
 fn value(result: SysResult) -> Result<usize, u32> {
@@ -28,8 +29,8 @@ struct Region {
     aspace: CapHandle,
     stack: usize,
     tls_len: usize,
-    #[cfg(feature = "c-abi")]
-    registered_tp: Option<u64>,
+    /// Set once the TCB is there.
+    tp: u64,
 }
 
 impl Region {
@@ -46,9 +47,11 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        #[cfg(feature = "c-abi")]
-        if let Some(tp) = self.registered_tp.take() {
-            unsafe { libshared::entry::unregister_thread_tls(tp) };
+        if let Some(loader) = tls::loader()
+            && self.tp != 0
+        {
+            // SAFETY: the context is gone or never was; the page goes below.
+            unsafe { (loader.bury)(self.tp) };
         }
         let stack_ok = self.stack == 0
             || matches!(
@@ -111,8 +114,7 @@ impl NativeThread {
             aspace,
             stack: 0,
             tls_len: 0,
-            #[cfg(feature = "c-abi")]
-            registered_tp: None,
+            tp: 0,
         };
         value(mem::mem_reserve(
             pool,
@@ -124,10 +126,7 @@ impl NativeThread {
             RW,
         ))?;
         region.stack = stack;
-        #[cfg(feature = "c-abi")]
-        let prefix = libshared::entry::thread_tls_prefix();
-        #[cfg(not(feature = "c-abi"))]
-        let prefix: usize = 0;
+        let prefix = tls::loader().map_or(0, |loader| (loader.prefix)());
         let tls_len = prefix.checked_add(template.region_len() as usize).ok_or(invalid)?;
         if tls_len > STRIDE - STACK_MAX - 2 * PAGE {
             return Err(invalid);
@@ -157,13 +156,13 @@ impl NativeThread {
             init,
         )
         .map_err(|_| invalid)?;
-        #[cfg(feature = "c-abi")]
-        if unsafe { libshared::entry::register_thread_tls(
-            core::slice::from_raw_parts_mut(ptr, tls_len),
-            region.tls_base() as u64, tp,
-        ) }.map_err(|_| invalid)? {
-            region.registered_tp = Some(tp);
+        // SAFETY: the new mapping, where nothing runs yet.
+        if let Some(loader) = tls::loader()
+            && !unsafe { (loader.lay_out)(region.tls_base(), tls_len, tp) }
+        {
+            return Err(invalid);
         }
+        region.tp = tp;
         let death = CapHandle(value(ipc::ipc_channel_create(2))?);
         let tcb = match value(task::task_create(aspace, CapKind::Ref)) {
             Ok(h) => CapHandle(h),

@@ -6,6 +6,7 @@ extern crate alloc;
 
 pub mod dynamic;
 pub mod entry;
+mod late_tls;
 pub mod env;
 pub mod memory;
 pub mod real;
@@ -74,9 +75,11 @@ pub struct SharedPolicy {
     /// Max simultaneously-live objects on the link map.
     pub max_objects: usize,
     /// Max recorded exports per object (the recorded table is what
-    /// `sym` and relocation resolution search).
+    /// `sym` and relocation resolution search). By default the table of
+    /// symbols is the bound.
     pub max_exports: usize,
-    /// Max pages per object.
+    /// Max pages per object: a word against a header that lies. The memory
+    /// itself is bounded by the program's pool.
     pub max_pages: u64,
     /// Where `DT_NEEDED` names resolve: `needed_root + soname`.
     pub needed_root: &'static str,
@@ -107,9 +110,11 @@ pub struct SharedPolicy {
     /// Whether an object from a plugin directory still needs a pin (by
     /// its file name). `false`: hashless.
     pub plugins_need_pins: bool,
-    /// Whether newly opened objects may carry `PT_TLS` (the startup link
-    /// may; later opens may not until per-thread blocks exist).
-    pub allow_tls: bool,
+    /// Whether a new object's `PT_TLS` block may lie at a fixed distance
+    /// from the thread pointer (`TPOFF64`). The startup link lays such
+    /// blocks out before any other thread runs. Later opens reach theirs
+    /// through `__tls_get_addr` alone (`late_tls`).
+    pub static_tls: bool,
 }
 
 impl Default for SharedPolicy {
@@ -123,8 +128,8 @@ impl Default for SharedPolicy {
             arena_floor: 0x0000_2000_0000_0000,
             arena_ceiling: 0x0000_3000_0000_0000,
             max_objects: 64,
-            max_exports: 512,
-            max_pages: 1024,
+            max_exports: dynamic::MAX_SYMS,
+            max_pages: (1 << 30) / memory::SHARED_PAGE,
             needed_root: "/lib/",
             // One gigabyte of static surplus below the window: any
             // block in it stays within disp32 of TP (the window's
@@ -139,7 +144,7 @@ impl Default for SharedPolicy {
             pins: None,
             plugin_dirs: alloc::vec::Vec::new(),
             plugins_need_pins: false,
-            allow_tls: true,
+            static_tls: true,
         }
     }
 }

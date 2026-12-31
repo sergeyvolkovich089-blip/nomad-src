@@ -4,6 +4,7 @@
 pub use fsabi as wire;
 
 use nomad::cap::{CapHandle, CapKind, Rights};
+use nomad::host::OneOf;
 use nomad::{
     SysResult, cap, mem,
     session::ClientSession,
@@ -203,6 +204,12 @@ impl Client {
         Ok(r)
     }
 
+    /// A session of its own, to read only: the caller's capability.
+    pub(crate) fn read_door(&mut self) -> Result<u64, u64> {
+        let door = self.request(wire::FS_OP_CLONE_READ_SESSION, 0, 0, None)?.window_cap;
+        if door == VOID_CAP { Err(IO) } else { Ok(door) }
+    }
+
     /// How many of `bytes` the shared area takes; `None`: a page a call.
     /// Only a transfer longer than a page asks for the area.
     fn data_room(&mut self, bytes: usize) -> Option<usize> {
@@ -339,13 +346,13 @@ impl Client {
 
 // The scratch page, handles and ring have one owner per process. No PAL
 // may retain a slice of page() beyond its closure.
-struct SessionSlot {
+pub(crate) struct SessionSlot {
     base: usize,
     session: Option<Result<Client, u64>>,
 }
-static SESSION: crate::lock::Lock<SessionSlot> = crate::lock::Lock::new(SessionSlot {
+pub(crate) static SESSION: OneOf<crate::lock::Lock<SessionSlot>> = OneOf::new(crate::lock::Lock::new(SessionSlot {
     base: RING_VA, session: None,
-});
+}));
 
 /// # Safety
 /// In the child of a fork: the session is the parent's, and is not closed.

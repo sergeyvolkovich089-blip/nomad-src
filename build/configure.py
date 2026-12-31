@@ -22,7 +22,8 @@ import ports
 import profiles
 import toolchain
 from disk import STICK_GUID
-from common import BUILD, COMMON, KERNEL, OUT, PORTS, PROFILES, ROOT, SETTINGS, TARGET, USER, BuildError, write_if_changed
+from common import BUILD, COMMON, KERNEL, OUT, PORTS, PROFILES, ROOT, SDK_CRATES, SETTINGS, TARGET, USER, BuildError, \
+    write_if_changed
 
 sys.path += [str(USER / "libc"), str(USER / "libcxx")]
 
@@ -494,7 +495,7 @@ class Build:
         std = self.cargo(rust / "libraries.txt", USER, [str(rust)], rule="rust_std",
                          tool=[sys.executable, "-B", "tools/toolchain/rust-std/prepare.py", "--sysroot"])
         version = toolchain.VERSIONS["rust"]
-        crates = [f for d in ("native/libpad/rust", "abi/padabi", "vendor/ring") for f in files_in(USER / d)]
+        crates = [USER / "Cargo.toml", *(f for crate in SDK_CRATES.values() for f in files_in(crate))]
         self.sources += [p for p in (USER / "sdk", *(USER / "sdk").rglob("*")) if p.is_dir()]
         done = COMMON / "sdk-full.stamp"
         self.step(done, "full-sdk",

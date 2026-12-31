@@ -2,9 +2,10 @@
 name = "hello"
 version = "0.1.0"
 edition = "2024"
-description = "Two crates for the cargo that runs on Nomad"
+description = "Crates for the cargo that runs on Nomad"
 
 [workspace]
 
 [dependencies]
 greeting = { path = "greeting" }
+macros = { path = "macros" }

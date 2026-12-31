@@ -61,9 +61,10 @@ pub const RELAENT: u64 = 24;
 pub const MAX_DYNAMIC_ENTRIES: usize = 64;
 /// How many `DT_NEEDED` entries one object may carry.
 pub const MAX_NEEDED: usize = 16;
-/// How many relocations one object may carry (both tables together) —
-/// an executable linked with `--export-dynamic` carries its whole libc.
-pub const MAX_RELAS: usize = 65_536;
+/// How many relocations one object may carry (both tables together). Each
+/// is 24 bytes of the file, so the file's size is the real bound; a large
+/// Rust or C++ library has hundreds of thousands.
+pub const MAX_RELAS: usize = 1 << 22;
 /// How many dynamic symbols one object may carry (the sizing sources
 /// may not claim more).
 pub const MAX_SYMS: usize = 65_536;

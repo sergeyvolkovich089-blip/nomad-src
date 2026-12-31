@@ -54,8 +54,9 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         ["facts", out, rest @ ..] => {
             let page = var_table_of(&collect_facts(rest)?);
-            // init and the servers map one page.
-            if page.len() > 4096 {
+            // init and the servers map one page. SRV.FS maps as many as its
+            // table of boot files takes.
+            if page.len() > 4096 && !rest.contains(&"--fs-file") {
                 return Err(format!("{out}: the facts outgrow their page ({} bytes)", page.len()));
             }
             write(out, &page)
@@ -577,6 +578,30 @@ mod tests {
         assert!(agreeing(&facts("u64 a 1\nstr b x\nu64 a 1\n")).is_ok());
         assert!(agreeing(&facts("u64 a 1\nu64 a 2\n")).is_err());
         assert!(agreeing(&facts("u64 a 1\nstr a 1\n")).is_err());
+    }
+
+    /// Only the table of boot files may take several pages: every other
+    /// reader maps one.
+    #[test]
+    fn a_table_of_files_outgrows_a_page() {
+        let dir = std::env::temp_dir().join(format!("nomad-bundle-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let (file, text, out) = (at("file"), at("text"), at("out"));
+        fs::write(&file, "four").unwrap();
+        let served: Vec<String> = (0..60).map(|n| format!("/system/bin/program-{n}={file}")).collect();
+        let mut args = vec!["facts", &out];
+        served.iter().for_each(|f| args.extend(["--fs-file", f.as_str()]));
+        run(&args).unwrap();
+        let table = fs::read(&out).unwrap();
+        assert_eq!(table.len(), 8192);
+        let vars = boot_protocol::vars::VarWindow::open(&table).unwrap();
+        assert_eq!(vars.str_var(var_id("fs.file.59")), Ok("/system/bin/program-59"));
+        assert_eq!(vars.u64_var(var_id("fs.len.59")), Ok(4));
+
+        fs::write(&text, (0..120).map(|n| format!("u64 probe.{n} {n}\n")).collect::<String>()).unwrap();
+        assert!(run(&["facts", &out, &text]).unwrap_err().contains("outgrow"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -929,9 +929,10 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // The boot files (the srv-fs mode-1 world): the config page
             // names them (`fs.file.N`/`fs.len.N`), one READ|MAP module
             // window per file follows in the same order. An entry
-            // without files serves the bundled mount table alone.
+            // without files serves the bundled mount table alone. Every
+            // file adds a row, so this table takes the pages it needs.
             if let Some(names) = entry.facts {
-                let facts = facts_page(pool, world.self_as, names)?;
+                let (facts, pages) = module_frames(pool, world.self_as, names)?;
                 push(
                     &mut grants,
                     &mut n,
@@ -939,7 +940,7 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                         kind: tranche::ROLE_CONFIG,
                         handle: facts.0 as u64,
                         badge: 0,
-                        aux: 1,
+                        aux: pages,
                     },
                 );
                 for name in entry.modules.split(',').filter(|m| !m.is_empty()) {

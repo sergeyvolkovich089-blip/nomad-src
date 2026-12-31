@@ -12,5 +12,3 @@ trees = { "home/sergey/sdk" = "out/rustc/stage", "home/sergey/hello" = "ports/co
 # One of the system's own programs, to be built by the system itself.
 "home/sergey/rust-std-smoke.rs" = "user-servers/tools/toolchain/rust-std/smoke/main.rs"
 "home/sergey/rust-std-smoke.mf" = "out/common/files/rust-std-smoke.mf"
-# What cargo makes of ~/hello needs a manifest to be started.
-"home/sergey/hello/target/debug/hello.mf" = "out/common/files/rust-std-smoke.mf"

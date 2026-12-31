@@ -9,7 +9,7 @@
 | `include/foundation` | Foundation — основа для программ на C++20: значения и JSON, объекты со свойствами, файлы, настройки, HTTP, DataTypes |
 | `include/giraffa`, `lib/giraffa`, `lib/cmake/Giraffa` | окна GiraffaDesktop; Foundation и окна вместе — пакет CMake `Giraffa` |
 | `bin` | компиляторы и `nomad-bundle`, который пишет манифест программы |
-| `rust`, `share/rust` | готовая `std` Rust для Nomad; крейты `nomad-pad` (окно оболочки) и `ring` (порт для TLS) |
+| `rust`, `share/rust` | готовая `std` Rust для Nomad; крейты `nomad-pad` (окно оболочки), `ring` (порт для TLS), `libloading` и `nomad-dl` (загрузка библиотек) |
 | `share/cmake/nomad.cmake` | файл инструментов CMake |
 | `share/nomad/zig` | модуль для Zig |
 | `share/examples` | примеры |
@@ -85,6 +85,7 @@ cmake --build /tmp/foundation
 - Таблицы, стили и вопросы в окне оболочки — крейт `nomad-pad`: `nomad-pad = { path = "$SDK/share/rust/nomad-pad" }`.
 - `std::net` работает по IPv4, программе нужен сервис `net` в манифесте. Половинное закрытие (`shutdown(Write)`), `peek` и часть настроек сокета отвечают `Unsupported`.
 - Крейтам поверх `ring` (например, `rustls`) нужны порт из SDK и источник случайных чисел. Порт подключает `[patch.crates-io] ring = { path = "$SDK/share/rust/ring" }`, источник — `getrandom` 0.2 с признаком `custom`, см. `share/rust/ring/NOMAD-PATCHES.md`.
+- Библиотеки `.so` на Rust (`crate-type = ["cdylib"]`) собираются как обычно. Загружает их `libloading` 0.9 из SDK: `[patch.crates-io] libloading = { path = "$SDK/share/rust/libloading" }`. Каталоги, из которых программе можно загружать, перечисляет её манифест: `nomad-bundle manifest … --plugin-dir /apps/имя/plugins`. Программу и библиотеку собирают одной версией SDK и компилятора, иначе загрузчик откажет. Библиотека на C, которой нужна libc, в программу на Rust не загрузится. `close` код не выгружает.
 - Вызовы самой системы — в `std::os::nomad::rt`, под `#![feature(nomad_ext, rustc_private)]`. Этот интерфейс ещё меняется.
 - Код C внутри крейтов (`cc`) собирает `nomad-rust-cc`, ему доступны только заголовки libc и функции `mem*`.
 

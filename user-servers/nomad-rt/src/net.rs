@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 
 use nomad::cap::{self, CapHandle, CapKind, Rights};
+use nomad::host::OneOf;
 use nomad::session::ClientSession;
 use nomad::tranche::{ROLE_SELF_AS, ROLE_SERVICE};
 use nomad::wire::{MsgRegs, VOID_CAP};
@@ -48,7 +49,7 @@ fn value(r: SysResult) -> Result<usize, Error> {
     }
 }
 
-struct Client {
+pub(crate) struct Client {
     session: ClientSession,
     scratch: CapHandle,
     /// The session's generation the lane was registered with.
@@ -180,7 +181,7 @@ fn drop_lane(lane: CapHandle) {
     let _ = cap::cap_destroy_owned(lane);
 }
 
-static CLIENT: crate::lock::Lock<Option<Client>> = crate::lock::Lock::new(None);
+pub(crate) static CLIENT: OneOf<crate::lock::Lock<Option<Client>>> = OneOf::new(crate::lock::Lock::new(None));
 
 fn with<T>(f: impl FnOnce(&mut Client) -> Result<T, Error>) -> Result<T, Error> {
     CLIENT.with(|slot| {
@@ -193,7 +194,7 @@ fn with<T>(f: impl FnOnce(&mut Client) -> Result<T, Error>) -> Result<T, Error> 
 }
 
 /// Threads inside [`until`].
-static WAITERS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static WAITERS: OneOf<AtomicUsize> = OneOf::new(AtomicUsize::new(0));
 
 /// Asks `step` until it has an answer.
 fn until<T>(wait: Wait, mut step: impl FnMut(&mut Client) -> Result<Option<T>, Error>) -> Result<T, Error> {

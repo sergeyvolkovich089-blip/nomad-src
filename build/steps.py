@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import uuid
 
 sys.dont_write_bytecode = True
@@ -26,7 +27,7 @@ import disk
 import fetch
 import libcxx
 import ports
-from common import BOOTLOADER, ROOT, USER, BuildError, clean_env, sync_tree, write_if_changed
+from common import BOOTLOADER, ROOT, SDK_CRATES, USER, BuildError, clean_env, sync_tree, write_if_changed
 
 
 def quiet(command, cwd, env, outputs):
@@ -167,6 +168,27 @@ def sdk(args):
     stamp(args.stamp, changed)
 
 
+def sdk_manifest(crate):
+    """Cargo.toml of a crate for the SDK: there all of them lie side by side,
+    in no workspace."""
+    places = {source.resolve(): name for name, source in SDK_CRATES.items()}
+    shared = tomllib.loads((USER / "Cargo.toml").read_text())["workspace"]["package"]
+
+    def beside(found):
+        place = (crate / found[1]).resolve()
+        if not (place / "Cargo.toml").is_file():
+            return found[0]  # `path` of [lib]: a file
+        if place not in places:
+            raise BuildError(f"{crate.name}/Cargo.toml: {found[1]} нет в SDK (build/common.py, SDK_CRATES)")
+        return f'path = "../{places[place]}"'
+
+    text = re.sub(r'\bpath = "([^"]+)"', beside, (crate / "Cargo.toml").read_text())
+    text = re.sub(r"(?m)^(\w+)\.workspace = true$", lambda found: f'{found[1]} = "{shared[found[1]]}"', text)
+    if "workspace = true" in text:
+        raise BuildError(f"{crate.name}/Cargo.toml: в SDK нет рабочей области")
+    return text.encode()
+
+
 def sdk_rust(args):
     """std for Nomad, compiled, and the crates that are not on crates.io."""
     toolchain = USER / "tools/toolchain"
@@ -175,17 +197,10 @@ def sdk_rust(args):
     files["share/rust-version"] = f"{args.rust_version} {std}\n".encode()
     files["rust/x86_64-unknown-nomad.json"] = toolchain / "x86_64-unknown-nomad.json"
     files |= {f"rust/{path.relative_to(args.rust)}": path for path in sorted(args.rust.rglob("*.rlib"))}
-    for source, name in ((USER / "native/libpad/rust", "nomad-pad"), (USER / "abi/padabi", "padabi"),
-                         (USER / "vendor/ring", "ring")):
+    for name, source in SDK_CRATES.items():
         files |= {f"share/rust/{name}/{path.relative_to(source)}": path
                   for path in sorted(source.rglob("*")) if path.is_file() and "target" not in path.parts}
-    # In the tree the crates stand elsewhere, and padabi is one of a workspace.
-    for name, old, new in (("nomad-pad", "../../../abi/padabi", "../padabi"),
-                           ("padabi", "edition.workspace = true", 'edition = "2024"')):
-        manifest = files[f"share/rust/{name}/Cargo.toml"].read_text()
-        if old not in manifest:
-            raise BuildError(f"{name}/Cargo.toml: нет строки «{old}»")
-        files[f"share/rust/{name}/Cargo.toml"] = manifest.replace(old, new).encode()
+        files[f"share/rust/{name}/Cargo.toml"] = sdk_manifest(source)
     return files
 
 

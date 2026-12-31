@@ -4131,7 +4131,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // the application's requested stack size.
         let stack_mapping_len = stack_size + crate::thread::UPCALL_STACK_SIZE;
         let tmpl = self.tls_template();
-        let region_len = tmpl.region_len() as usize;
+        let loader = nomad::tls::loader();
+        let prefix = loader.map_or(0, |l| (l.prefix)());
+        let region_len = prefix + tmpl.region_len() as usize;
         let stack = self.mmap(
             0,
             stack_mapping_len,
@@ -4163,11 +4165,13 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             } else {
                 core::slice::from_raw_parts(tmpl.vaddr as usize as *const u8, tmpl.filesz as usize)
             };
-            nomad::tls::fill_region(dst, region as u64, &tmpl, init)
+            nomad::tls::fill_region(&mut dst[prefix..], (region + prefix) as u64, &tmpl, init)
+                .ok()
+                .filter(|&tp| loader.is_none_or(|l| (l.lay_out)(region, region_len, tp)))
         };
         let tls = match built {
-            Ok(tp) => tp as usize,
-            Err(_) => {
+            Some(tp) => tp as usize,
+            None => {
                 let _ = self.munmap(region, region_len);
                 let _ = self.munmap(stack, stack_mapping_len);
                 return Err(Errno::InVal);
@@ -4293,7 +4297,14 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         self.planes.thread().thread_reap(row.handles);
         let _ = self.munmap(row.stack_base as usize, row.stack_size);
         let tmpl = self.tls_template();
-        let _ = self.munmap(row.tls as usize - tmpl.tp_offset() as usize, tmpl.region_len() as usize);
+        let mut prefix = 0;
+        if let Some(loader) = nomad::tls::loader() {
+            // SAFETY: the kernel has said that the thread is gone.
+            unsafe { (loader.bury)(row.tls) };
+            prefix = (loader.prefix)();
+        }
+        let start = row.tls as usize - tmpl.tp_offset() as usize - prefix;
+        let _ = self.munmap(start, prefix + tmpl.region_len() as usize);
     }
 
     /// `pthread_self(3)`: the plane's own word (the real reads

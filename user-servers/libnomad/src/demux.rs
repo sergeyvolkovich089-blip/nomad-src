@@ -261,10 +261,9 @@ pub fn worker_loop(cfg: &WorkerCfg, lane: &mut impl WorkerLane) -> ! {
     }
 }
 
-/// The worker's entry (arg0 — the config pointer). `no_mangle` keeps
-/// the symbol's address the spawn pins; the trampoline contract wants
-/// a 16-aligned entry, which [`spawn`] verifies before it starts.
-#[unsafe(no_mangle)]
+/// The worker's entry (arg0 — the config pointer). The trampoline
+/// contract wants a 16-aligned entry, which [`spawn`] verifies before it
+/// starts.
 pub extern "C" fn drv_demux_entry(arg0: u64) -> ! {
     // SAFETY: arg0 is the spawn's own static below — written before
     // TASK_START, read-only after (frozen by construction).

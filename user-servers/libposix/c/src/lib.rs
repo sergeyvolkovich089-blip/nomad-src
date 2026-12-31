@@ -80,9 +80,14 @@ pub unsafe extern "C" fn __nomad_link_startup(tranche_va: u64) -> i32 {
         ("__stack_chk_guard", core::ptr::addr_of!(__stack_chk_guard) as u64),
         ("__stack_chk_fail", __stack_chk_fail as *const () as u64),
     ]));
+    let host = nomad_rt::shared::host();
+    // SAFETY: this program's own runtime, before its first library.
+    unsafe { libshared::entry::set_runtime(host.id, host.process) };
     if unsafe { libshared::entry::link(&tranche, exports, true) }.is_err() {
         return 127;
     }
+    // A Rust library here may want to load others itself.
+    host.loader.store((&raw const libshared::entry::DL).cast_mut(), core::sync::atomic::Ordering::Release);
     // libposix first, then the startup libraries' constructors (they
     // may already use stdio and files), then the crt runs the program's.
     let rc = posix_birth(&tranche, tranche_va);

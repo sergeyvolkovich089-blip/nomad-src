@@ -34,7 +34,7 @@ python3 scripts/build.py image --profile toolchain
 python3 scripts/debug.py run --profile toolchain
 ```
 
-В журнале `serial.log` должны появиться `C-SMOKE-OK`, `ZIG-SMOKE-OK`, `RUST-SMOKE-OK`, `RUST-STD-SMOKE-OK`, `RUST-NATIVE-CHILD-OK`, `RUST-NATIVE-PROCESS-OK`, а для динамических нативных рантаймов — `DYN-THREAD-TLS-OK`, `SHARED-CRT-THREAD-TLS-OK`, `SHARED-CRT-SMOKE-OK`, `SHARED-CRT-ATEXIT-OK`, `SHARED-CRT-EXIT-OK`, `CXX-SHARED-SMOKE-OK` и `CXX-SHARED-EXIT-OK`.
+В журнале `serial.log` должны появиться `C-SMOKE-OK`, `ZIG-SMOKE-OK`, `RUST-SMOKE-OK`, `RUST-STD-SMOKE-OK`, `RUST-NATIVE-CHILD-OK`, `RUST-NATIVE-PROCESS-OK`, `RUST-NATIVE-BUSY-LAUNCH-OK`, а для динамических нативных рантаймов — `DYN-THREAD-TLS-OK`, `SHARED-CRT-THREAD-TLS-OK`, `SHARED-CRT-SMOKE-OK`, `SHARED-CRT-ATEXIT-OK`, `SHARED-CRT-EXIT-OK`, `CXX-SHARED-SMOKE-OK` и `CXX-SHARED-EXIT-OK`.
 
 Независимая приёмка нативных языков (профиль не включает POSIX-программы и `libposix.so`):
 

@@ -80,6 +80,7 @@ pub use libuserspace::{
 pub mod birth;
 pub mod caps;
 pub mod demux;
+pub mod host;
 pub mod loader;
 pub mod log;
 pub mod pad;

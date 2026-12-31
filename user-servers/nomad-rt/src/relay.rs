@@ -4,6 +4,7 @@
 extern crate alloc as heap;
 use self::heap::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use nomad::host::OneOf;
 use core::time::Duration;
 
 use crate::{futex, lock::Lock, pipe::{self, Pipe}, thread::NativeThread};
@@ -40,7 +41,7 @@ struct Start {
 }
 
 /// The relays in use: the window, a file for each of two streams.
-static ALL: Lock<[Option<&'static Relay>; 3]> = Lock::new([None; 3]);
+pub(crate) static ALL: OneOf<Lock<[Option<&'static Relay>; 3]>> = OneOf::new(Lock::new([None; 3]));
 
 /// The address a thread starts [`run`] at, aligned as the kernel wants it.
 fn entry() -> usize {

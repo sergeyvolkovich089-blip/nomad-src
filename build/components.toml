@@ -181,6 +181,15 @@ rust-std = ["--core", "-p", "nomad-rt", "--features", "smoke", "--bin", "rust-sm
 grants = ["fs"]
 rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-std-smoke"]
 
+# A library in Rust, and a static program that loads it (and libplug.so).
+[program."librustplug.so"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/plug/Cargo.toml"]
+
+[program.rust-dl-smoke]
+grants = ["fs"]
+plugin_dirs = ["/system/lib/plug"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/dl/Cargo.toml"]
+
 # std::net; net_peer.py beside it is the other side.
 [program.rust-net-smoke]
 grants = ["fs", "net"]

@@ -19,6 +19,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use nomad::cap::{CapHandle, CapKind, Rights};
+use nomad::host::{OneOf, Part};
 use nomad::SysResult;
 
 use crate::arena::{Arena, Frames};
@@ -75,7 +76,7 @@ pub const fn heap_shift(word: u64) -> usize {
     (word as usize % SLOTS) * STEP
 }
 
-static GLOBAL: Global = Global {
+static GLOBAL: OneOf<Global> = OneOf::new(Global {
     lock: AtomicU32::new(0),
     armed: AtomicBool::new(false),
     heap: UnsafeCell::new(Heap::new(Arena::new(
@@ -88,7 +89,12 @@ static GLOBAL: Global = Global {
         DEFAULT_BASE,
         DEFAULT_CEILING,
     ))),
-};
+});
+
+/// The heap as a part of the process: a library uses the program's.
+pub const fn part() -> &'static dyn Part {
+    &GLOBAL
+}
 
 fn with_heap<T>(unarmed: T, f: impl FnOnce(&mut ProcessHeap) -> T) -> T {
     if !GLOBAL.armed.load(Ordering::Acquire) {

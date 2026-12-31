@@ -129,18 +129,20 @@
          }
 --- a/compiler/rustc_codegen_ssa/src/back/link.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/link.rs
-@@ -397,6 +397,10 @@ pub fn link_binary(
+@@ -397,6 +397,12 @@ pub fn link_binary(
                          path.as_ref(),
                          codegen_backend,
                      );
 +                    #[cfg(target_os = "nomad")]
-+                    if crate_type == CrateType::Executable && !output.is_stdout() {
++                    if (crate_type == CrateType::Executable || is_macro_program(sess, crate_type))
++                        && !output.is_stdout()
++                    {
 +                        write_manifest(sess, &out_filename);
 +                    }
                  }
              }
              if sess.opts.json_artifact_notifications {
-@@ -1225,6 +1229,29 @@ fn report_linker_output(
+@@ -1225,6 +1231,29 @@ fn report_linker_output(
      }
  }
  
@@ -170,6 +172,42 @@
  /// Create a dynamic library or executable.
  ///
  /// This will invoke the system linker/cc to create the resulting file. This links to all upstream
+@@ -2265,9 +2294,16 @@ fn exec_linker(
+     }
+ }
+ 
++/// On Nomad a crate of macros is a program that rustc talks to
++/// (proc_macro::bridge::nomad).
++fn is_macro_program(sess: &Session, crate_type: CrateType) -> bool {
++    crate_type == CrateType::ProcMacro && sess.target.os == Os::Nomad
++}
++
+ fn link_output_kind(sess: &Session, crate_type: CrateType) -> LinkOutputKind {
+     let kind = match (crate_type, sess.crt_static(Some(crate_type)), sess.relocation_model()) {
+         (CrateType::Executable, _, _) if sess.is_wasi_reactor() => LinkOutputKind::WasiReactorExe,
++        _ if is_macro_program(sess, crate_type) => LinkOutputKind::StaticPicExe,
+         (CrateType::Executable, false, RelocModel::Pic | RelocModel::Pie) => {
+             LinkOutputKind::DynamicPicExe
+         }
+@@ -2963,7 +2999,17 @@ fn linker_with_args(
+     // dynamic library.
+     // Must be passed before any libraries to prevent the symbols to export from being thrown away,
+     // at least on some platforms (e.g. windows-gnu).
+-    cmd.export_symbols(tmpdir, crate_type, &export_symbols);
++    if is_macro_program(sess, crate_type) {
++        // Its `main` comes from the crate proc_macro and serves this table.
++        let decls = export_symbols
++            .iter()
++            .find(|symbol| symbol.name.starts_with("__rustc_proc_macro_decls_"))
++            .expect("a proc-macro crate without a table of its macros");
++        cmd.link_arg("--defsym=main=__nomad_proc_macro_main");
++        cmd.link_arg(format!("--defsym=__nomad_proc_macro_decls={}", decls.name));
++    } else {
++        cmd.export_symbols(tmpdir, crate_type, &export_symbols);
++    }
+ 
+     // Can be used for adding custom CRT objects or overriding order-dependent options above.
+     // FIXME: In practice built-in target specs use this for arbitrary order-independent options,
 --- a/compiler/rustc_codegen_ssa/src/back/linker.rs
 +++ b/compiler/rustc_codegen_ssa/src/back/linker.rs
 @@ -57,6 +57,12 @@ pub(crate) fn get_linker<'a>(
@@ -301,11 +339,85 @@
  #[cfg(windows)]
  pub fn path_to_c_string(p: &Path) -> CString {
      CString::new(p.to_str().unwrap()).unwrap()
+--- a/compiler/rustc_interface/src/passes.rs
++++ b/compiler/rustc_interface/src/passes.rs
+@@ -45,6 +45,7 @@ use rustc_session::{IncrCompSession, Session};
+ use rustc_span::{
+     DUMMY_SP, ErrorGuaranteed, ExpnKind, SourceFileHash, SourceFileHashAlgorithm, Span, Symbol, sym,
+ };
++use rustc_target::spec::Os;
+ use rustc_structures::{CrateType, Limit};
+ use rustc_trait_selection::{solve, traits};
+ use tracing::{info, instrument};
+@@ -291,7 +292,8 @@ fn configure_and_expand(
+         sess.dcx().emit_err(diagnostics::CannotSanitizeProcMacro);
+     }
+ 
+-    if is_proc_macro_crate && !sess.panic_strategy().unwinds() {
++    // On Nomad it is a program of its own, and only that one would end.
++    if is_proc_macro_crate && !sess.panic_strategy().unwinds() && sess.target.os != Os::Nomad {
+         sess.dcx().emit_warn(diagnostics::ProcMacroCratePanicAbort);
+     }
+ 
+--- a/compiler/rustc_metadata/src/creader.rs
++++ b/compiler/rustc_metadata/src/creader.rs
+@@ -21,7 +21,6 @@ use rustc_lint_defs as lint;
+ use rustc_lint_defs::builtin::UNUSED_CRATE_DEPENDENCIES;
+ use rustc_middle::ty::data_structures::IndexSet;
+ use rustc_middle::ty::{TyCtxt, TyCtxtFeed};
+-use rustc_proc_macro::bridge::client::Client as ProcMacroClient;
+ use rustc_session::Session;
+ use rustc_session::config::mitigation_coverage::DeniedPartialMitigationLevel;
+ use rustc_session::config::{
+@@ -630,16 +629,12 @@ impl CStore {
+         )?;
+ 
+         let raw_proc_macros = if crate_root.is_proc_macro_crate() {
+-            let temp_root;
+-            let (dlsym_source, dlsym_root) = match &host_lib {
+-                Some(host_lib) => (&host_lib.source, {
+-                    temp_root = host_lib.metadata.get_root();
+-                    &temp_root
+-                }),
+-                None => (&source, &crate_root),
++            let (dlsym_source, dlsym_metadata) = match &host_lib {
++                Some(host_lib) => (&host_lib.source, &host_lib.metadata),
++                None => (&source, &metadata),
+             };
+             let dlsym_dylib = dlsym_source.dylib.as_ref().expect("no dylib for a proc-macro crate");
+-            Some(self.dlsym_proc_macros(dlsym_dylib, dlsym_root.stable_crate_id())?)
++            Some(crate::host_dylib::dlsym_proc_macros(dlsym_dylib, dlsym_metadata)?)
+         } else {
+             None
+         };
+@@ -954,14 +949,6 @@ impl CStore {
+         Ok(crate_num_map)
+     }
+ 
+-    fn dlsym_proc_macros(
+-        &self,
+-        path: &Path,
+-        stable_crate_id: StableCrateId,
+-    ) -> Result<&'static [ProcMacroClient], CrateError> {
+-        Ok(crate::host_dylib::dlsym_proc_macros(path, stable_crate_id)?)
+-    }
+-
+     fn inject_panic_runtime(&mut self, tcx: TyCtxt<'_>, krate: &ast::Crate) {
+         let is_std = attr::contains_name(&krate.attrs, sym::needs_panic_runtime);
+         // If we're only compiling an rlib, then there's no need to select a
 --- a/compiler/rustc_metadata/src/host_dylib.rs
 +++ b/compiler/rustc_metadata/src/host_dylib.rs
-@@ -9,10 +9,12 @@ use tracing::debug;
+@@ -4,15 +4,19 @@ use std::time::Duration;
+ 
+ use rustc_fs_util::try_canonicalize;
+ use rustc_proc_macro::bridge::client::Client as ProcMacroClient;
+-use rustc_session::StableCrateId;
++#[cfg(target_os = "nomad")]
++use rustc_proc_macro::bridge::nomad::Program;
+ use tracing::debug;
  
  use crate::locator::CrateError;
++use crate::rmeta::MetadataBlob;
  
 +#[cfg(not(target_os = "nomad"))]
  fn format_dlopen_err(e: &(dyn std::error::Error + 'static)) -> String {
@@ -316,11 +428,11 @@
  fn attempt_load_dylib(path: &Path) -> Result<libloading::Library, libloading::Error> {
      #[cfg(target_os = "aix")]
      if let Some(ext) = path.extension()
-@@ -36,10 +38,23 @@ fn attempt_load_dylib(path: &Path) -> Result<libloading::Library, libloading::Er
+@@ -36,10 +40,23 @@ fn attempt_load_dylib(path: &Path) -> Result<libloading::Library, libloading::Er
      unsafe { libloading::Library::new(path) }
  }
  
-+/// A static program loads no code yet: no procedural macros, no backends.
++/// rustc is a static program here and loads no code: no other backends.
 +#[cfg(target_os = "nomad")]
 +pub unsafe fn load_symbol_from_dylib<T: Copy>(
 +    path: &Path,
@@ -328,7 +440,7 @@
 +) -> Result<T, DylibError> {
 +    Err(DylibError::DlOpen(
 +        path.display().to_string(),
-+        "rustc on Nomad cannot load libraries (procedural macros)".to_string(),
++        "rustc on Nomad cannot load libraries".to_string(),
 +    ))
 +}
 +
@@ -340,7 +452,7 @@
  fn load_dylib(path: &Path, max_attempts: usize) -> Result<libloading::Library, String> {
      assert!(max_attempts > 0);
  
-@@ -103,6 +118,7 @@ impl From<DylibError> for CrateError {
+@@ -103,6 +120,7 @@ impl From<DylibError> for CrateError {
      }
  }
  
@@ -348,6 +460,45 @@
  pub unsafe fn load_symbol_from_dylib<T: Copy>(
      path: &Path,
      sym_name: &str,
+@@ -123,10 +141,24 @@ pub unsafe fn load_symbol_from_dylib<T: Copy>(
+     Ok(*sym)
+ }
+ 
++/// A crate of macros is a program here. It is not started yet: a crate is
++/// often looked at and its macros never called.
++#[cfg(target_os = "nomad")]
++pub(crate) fn dlsym_proc_macros(
++    path: &Path,
++    metadata: &MetadataBlob,
++) -> Result<&'static [ProcMacroClient], DylibError> {
++    let path = try_canonicalize(path)
++        .map_err(|err| DylibError::DlOpen(path.display().to_string(), err.to_string()))?;
++    Ok(Program::macros(path, metadata.get_proc_macro_info().len()))
++}
++
++#[cfg(not(target_os = "nomad"))]
+ pub(crate) fn dlsym_proc_macros(
+     path: &Path,
+-    stable_crate_id: StableCrateId,
++    metadata: &MetadataBlob,
+ ) -> Result<&'static [ProcMacroClient], DylibError> {
++    let stable_crate_id = metadata.get_root().stable_crate_id();
+     let sym_name = rustc_session::generate_proc_macro_decls_symbol(stable_crate_id);
+     debug!("trying to dlsym proc_macros {} for symbol `{}`", path.display(), sym_name);
+ 
+--- a/compiler/rustc_metadata/src/locator.rs
++++ b/compiler/rustc_metadata/src/locator.rs
+@@ -994,9 +994,7 @@ pub fn get_proc_macros(
+     let metadata =
+         get_metadata_section(&host, CrateFlavor::Dylib, path, metadata_loader, cfg_version, None)
+             .map_err(|err| io::Error::other(err.to_string()))?;
+-    let stable_crate_id = metadata.get_root().stable_crate_id();
+-
+-    let clients = crate::host_dylib::dlsym_proc_macros(path, stable_crate_id).map_err(|err| {
++    let clients = crate::host_dylib::dlsym_proc_macros(path, &metadata).map_err(|err| {
+         let (crate::DylibError::DlOpen(path, err) | crate::DylibError::DlSym(path, err)) = err;
+         io::Error::other(format!("{path}{err}"))
+     })?;
 --- a/compiler/rustc_session/src/filesearch.rs
 +++ b/compiler/rustc_session/src/filesearch.rs
 @@ -257,6 +257,19 @@ pub unsafe fn dll_path(function: *mut std::ffi::c_void) -> Result<PathBuf, Strin
@@ -413,7 +564,7 @@
          NuttX = "nuttx",
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/x86_64_unknown_nomad.rs
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,54 @@
 +//! Nomad: a capability system with a small kernel, its servers in user
 +//! space. The same words as tools/toolchain/x86_64-unknown-nomad.json of
 +//! its source tree.
@@ -440,7 +591,12 @@
 +            os: Os::Nomad,
 +            cpu: "x86-64".into(),
 +            code_model: Some(CodeModel::Small),
++            // Programs are static; libraries for dlopen are not.
++            crt_static_allows_dylibs: true,
++            crt_static_default: true,
++            crt_static_respected: true,
 +            disable_redzone: true,
++            dynamic_linking: true,
 +            has_thread_local: true,
 +            linker: Some("rust-lld".into()),
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
@@ -452,12 +608,13 @@
 +            pre_link_args: TargetOptions::link_args(
 +                LinkerFlavor::Gnu(Cc::No, Lld::No),
 +                &[
-+                    "--no-dynamic-linker", "-e", "_start", "-z", "max-page-size=4096", "-z", "noexecstack",
++                    "-z", "max-page-size=4096", "-z", "noexecstack",
 +                ],
 +            ),
 +            stack_probes: StackProbeType::Inline,
 +            static_position_independent_executables: true,
-+            tls_model: TlsModel::LocalExec,
++            // In a program lld turns it into the direct access.
++            tls_model: TlsModel::GeneralDynamic,
 +            ..Default::default()
 +        },
 +    }
@@ -1202,30 +1359,86 @@
  fn list_files_gix(
      pkg: &Package,
      repo: &gix::Repository,
+--- /dev/null
++++ b/src/tools/cargo/src/sources/registry/git_remote_none.rs
+@@ -0,0 +1,67 @@
++//! Nomad's cargo has no git: a registry with a git index can be named, and a
++//! folder of vendored crates put in its place, but nothing comes from it.
++
++use crate::sources::registry::{LoadResponse, MaybeLock, RegistryConfig, RegistryData};
++use crate::util::errors::CargoResult;
++use crate::util::{Filesystem, GlobalContext};
++use crate::workspace::{PackageId, SourceId};
++use std::fs::File;
++use std::path::Path;
++
++pub struct GitRegistry {
++    source_id: SourceId,
++    index_path: Filesystem,
++    cache_path: Filesystem,
++}
++
++impl GitRegistry {
++    pub fn new(source_id: SourceId, gctx: &GlobalContext, name: &str) -> GitRegistry {
++        GitRegistry {
++            source_id,
++            index_path: gctx.registry_index_path().join(name),
++            cache_path: gctx.registry_cache_path().join(name),
++        }
++    }
++
++    fn refuse<T>(&self) -> CargoResult<T> {
++        anyhow::bail!(
++            "registry `{}`: cargo on Nomad has no git and no network; \
++             bring the crates in a folder made by `cargo vendor`",
++            self.source_id.url()
++        )
++    }
++}
++
++#[async_trait::async_trait(?Send)]
++impl RegistryData for GitRegistry {
++    fn prepare(&self) -> CargoResult<()> {
++        Ok(())
++    }
++    fn index_path(&self) -> &Filesystem {
++        &self.index_path
++    }
++    fn cache_path(&self) -> &Filesystem {
++        &self.cache_path
++    }
++    async fn load(&self, _: &Path, _: &Path, _: Option<&str>) -> CargoResult<LoadResponse> {
++        self.refuse()
++    }
++    async fn config(&self) -> CargoResult<Option<RegistryConfig>> {
++        self.refuse()
++    }
++    fn invalidate_cache(&self) {}
++    fn set_quiet(&mut self, _: bool) {}
++    fn is_updated(&self) -> bool {
++        true
++    }
++    async fn download(&self, _: PackageId, _: &str) -> CargoResult<MaybeLock> {
++        self.refuse()
++    }
++    async fn finish_download(&self, _: PackageId, _: &str, _: &[u8]) -> CargoResult<File> {
++        self.refuse()
++    }
++    fn assert_index_locked<'a>(&self, path: &'a Filesystem) -> &'a Path {
++        // Nothing is ever written there.
++        path.as_path_unlocked()
++    }
++}
 --- a/src/tools/cargo/src/sources/registry/mod.rs
 +++ b/src/tools/cargo/src/sources/registry/mod.rs
 @@ -402,6 +402,7 @@ mod download;
  mod http_remote;
  pub(crate) mod index;
  pub use index::IndexSummary;
-+#[cfg(not(target_os = "nomad"))]
++#[cfg_attr(target_os = "nomad", path = "git_remote_none.rs")]
  mod git_remote;
  mod local;
  
-@@ -441,7 +442,12 @@ impl<'gctx> RegistrySource<'gctx> {
-         let ops = if source_id.is_sparse() {
-             Box::new(http_remote::HttpRegistry::new(source_id, gctx, &name)?) as Box<_>
-         } else {
--            Box::new(git_remote::GitRegistry::new(source_id, gctx, &name)) as Box<_>
-+            #[cfg(target_os = "nomad")]
-+            anyhow::bail!("registry `{}`: cargo on Nomad has no git", source_id.url());
-+            #[cfg(not(target_os = "nomad"))]
-+            {
-+                Box::new(git_remote::GitRegistry::new(source_id, gctx, &name)) as Box<_>
-+            }
-         };
- 
-         Ok(RegistrySource::new(source_id, gctx, &name, ops))
 --- a/src/tools/cargo/src/util/errors.rs
 +++ b/src/tools/cargo/src/util/errors.rs
 @@ -1,4 +1,5 @@

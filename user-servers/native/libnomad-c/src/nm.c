@@ -456,19 +456,21 @@ int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const
             s->peer_gone = 1;
         return -1;
     }
+    /* One cap a word: the first rode DONE itself, every other one has a
+     * TRAIN word of its own. A cap whose object died on the way leaves its
+     * word without one (a launch whose program has already ended): the
+     * word still counts, and no other comes for it. */
     uint64_t announced = nm_doorbell_caps((uint64_t)word);
-    uint64_t got = capbuf[0] < announced ? capbuf[0] : announced;
-    if (got > 4)
-        got = 4;
-    for (uint64_t i = 0; i < got; i++) {
-        if (i == 0 && reply_cap)
+    if (announced >= 1 && capbuf[0] >= 1) {
+        if (reply_cap)
             *reply_cap = capbuf[1];
         else
-            nomad_cap_destroy(capbuf[1 + i]);
+            nomad_cap_destroy(capbuf[1]);
     }
-    for (uint64_t i = got; i < announced; i++) {
+    for (uint64_t i = 1; i < announced; i++) {
         capbuf[0] = 0;
-        if (failed(chan_recv(s->reply, capbuf, deadline)) || capbuf[0] < 1) {
+        word = chan_recv(s->reply, capbuf, deadline);
+        if (failed(word) || nm_doorbell_kind((uint64_t)word) != NM_DOOR_TRAIN) {
             /* The rest of the train may still come and would answer the
              * next call; a failed call hands out no cap. */
             s->broken = 1;
@@ -478,9 +480,7 @@ int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const
             }
             return -1;
         }
-        if (i == 0 && reply_cap)
-            *reply_cap = capbuf[1];
-        else
+        if (capbuf[0] >= 1)
             nomad_cap_destroy(capbuf[1]);
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);

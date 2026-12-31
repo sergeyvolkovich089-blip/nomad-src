@@ -3,6 +3,7 @@
 extern crate alloc as heap;
 use self::heap::sync::Arc;
 use crate::{exec, SysResult};
+use nomad::host::OneOf;
 use core::{sync::atomic::{AtomicBool, AtomicU64, Ordering}, time::Duration};
 use nomad::{cap::{self, CapHandle, CapKind, Rights}, ipc, mem, sleep, time};
 use pipeabi::ring::{Done, Fault, Ring};
@@ -10,7 +11,7 @@ use exec::wire as w;
 
 const BASE: usize = 0x0000_4003_0000_0000;
 const SPAN: usize = 4096 << pipeabi::PIPE_RING_ORDER;
-static SLOTS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SLOTS: OneOf<AtomicU64> = OneOf::new(AtomicU64::new(0));
 
 /// In the child of a fork: no pipe is mapped there.
 pub(crate) fn reset_after_fork() { SLOTS.store(0, Ordering::Release); }

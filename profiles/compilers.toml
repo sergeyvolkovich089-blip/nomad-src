@@ -1,7 +1,8 @@
 description = "консоль с компиляторами, которые работают в самой системе"
 inherits = "console"
 
-commands = ["big-smoke", "free", "head", "tail", "logread", "stat"]
+# nomad-bundle writes the manifests of what they make.
+commands = ["big-smoke", "free", "head", "tail", "logread", "stat", "nomad-bundle"]
 
 [root]
 size_mib = 768

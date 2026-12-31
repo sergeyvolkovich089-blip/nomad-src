@@ -158,7 +158,8 @@ impl Reply {
 pub trait Handler {
     /// A request arrived (`badge` = the caller's identity, the old
     /// brand). The caps are the server's own handles (moved by the
-    /// train); `VOID_CAP` marks empty slots.
+    /// train); `VOID_CAP` marks empty slots, `DEAD_CAP` one whose object
+    /// died on the way (every use of it is refused).
     fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Reply;
     /// The request with its reply token: a handler that answers later
     /// keeps `token` and returns [`Reply::Deferred`]. The default
@@ -264,7 +265,7 @@ fn drop_dead_pending(
 /// slots, 0 and `VOID_CAP`, are skipped).
 fn drop_caps(caps: impl IntoIterator<Item = u64>) {
     for c in caps {
-        if c != wire::VOID_CAP && c != 0 {
+        if c != wire::VOID_CAP && c != wire::DEAD_CAP && c != 0 {
             let _ = crate::cap::cap_destroy(CapHandle(c as usize));
         }
     }
@@ -627,10 +628,11 @@ impl ServerLoop {
                         have: 0,
                         caps: [wire::VOID_CAP; 4],
                     };
-                    // The first cap rode the word itself.
-                    for (slot, c) in train.caps.iter_mut().zip(ridden(&capbuf)) {
-                        *slot = c;
-                        train.have += 1;
+                    // The first cap rode the word itself, or died on the
+                    // way: its place is taken either way.
+                    if caps > 0 || capbuf[0] > 0 {
+                        train.caps[0] = wire::ridden_cap(&capbuf).unwrap_or(wire::DEAD_CAP);
+                        train.have = 1;
                     }
                     if train.want > train.caps.len() {
                         drop_caps(train.caps);
@@ -649,16 +651,13 @@ impl ServerLoop {
                         drop_caps(ridden(&capbuf));
                         return Err(LoopError::Protocol);
                     };
-                    let mut more = ridden(&capbuf);
-                    let cap = more.next().filter(|_| (seq, aux) == (train.seq, train.aux));
-                    let Some(cap) = cap else {
+                    if (seq, aux) != (train.seq, train.aux) {
                         drop_caps(ridden(&capbuf));
                         self.abandon_train(badge, &session);
                         return Err(LoopError::Protocol);
-                    };
-                    drop_caps(more);
+                    }
                     // `have < want <= 4` for every stored train.
-                    train.caps[train.have] = cap;
+                    train.caps[train.have] = wire::ridden_cap(&capbuf).unwrap_or(wire::DEAD_CAP);
                     train.have += 1;
                     if train.have < train.want {
                         self.table.set_train(badge, Some(train));
@@ -1104,11 +1103,11 @@ mod tests {
         // More than a message holds.
         rings[0].publish(1, 1);
         assert_eq!(l.dispatch(&mut h, msg(door::NOTIFY, 5, 1, 0), A, cap(0)), bad);
-        // Another message's car, then a car without a cap.
-        for (aux, cap_seq, capbuf) in [(1, 9, cap(0)), (2, 2, [0; 5])] {
+        // Another message's car, by its number and by its slot.
+        for (aux, car) in [(1, (9, 1)), (2, (2, 1))] {
             rings[0].publish(2, 2);
             l.dispatch(&mut h, msg(door::NOTIFY, 2, 2, aux), A, cap(0)).unwrap();
-            assert_eq!(l.dispatch(&mut h, msg(door::TRAIN, 1, cap_seq, aux), A, capbuf), bad);
+            assert_eq!(l.dispatch(&mut h, msg(door::TRAIN, 1, car.0, car.1), A, cap(0)), bad);
             assert!(l.table.get(A).unwrap().train.is_none());
         }
         assert!(h.0.is_empty());
@@ -1116,6 +1115,32 @@ mod tests {
         rings[0].publish(3, 4);
         l.dispatch(&mut h, msg(door::NOTIFY, 0, 4, 3), A, [0; 5]).unwrap();
         assert_eq!(h.0, [(3, [V; 4])]);
+    }
+
+    #[test]
+    fn a_cap_that_died_on_the_way_is_not_an_absent_one() {
+        const D: u64 = wire::DEAD_CAP;
+        let dead = crate::caps::Cap::from_word(D);
+        assert!(!dead.is_void() && !dead.is_owned());
+        assert!(dead.raw() >> 48 > 0xFFF, "no type the kernel knows");
+        let (mut l, rings) = served(1);
+        let mut h = Log::default();
+        // The only cap: served at once, there is no other word to wait for.
+        rings[0].publish(1, 1);
+        l.dispatch(&mut h, msg(door::NOTIFY, 1, 1, 0), A, [0; 5]).unwrap();
+        assert_eq!(h.0, [(1, [D, V, V, V])]);
+        // The first of three, then the last of three.
+        for (seq, words, places) in [
+            (2, [[0; 5], cap(12), cap(13)], [D, 12, 13, V]),
+            (3, [cap(11), cap(12), [0; 5]], [11, 12, D, V]),
+        ] {
+            rings[0].publish(seq, seq);
+            l.dispatch(&mut h, msg(door::NOTIFY, 3, seq, seq - 1), A, words[0]).unwrap();
+            l.dispatch(&mut h, msg(door::TRAIN, 1, seq, seq - 1), A, words[1]).unwrap();
+            assert_eq!(h.0.len(), seq as usize - 1, "one word is still out");
+            l.dispatch(&mut h, msg(door::TRAIN, 1, seq, seq - 1), A, words[2]).unwrap();
+            assert_eq!(h.0.last(), Some(&(seq, places)));
+        }
     }
 
     const A: u64 = wire::CONN_BADGE | 1;

@@ -135,6 +135,42 @@ def prepare(library, destination):
     replace_once(sys.parent / "os/mod.rs", '#[cfg(target_os = "motor")]\npub mod motor;',
                  '#[cfg(target_os = "motor")]\npub mod motor;\n#[cfg(target_os = "nomad")]\npub mod nomad;')
     shutil.copyfile(HERE / "os/nomad.rs", sys.parent / "os/nomad.rs")
+    macros(destination / "library")
+
+
+def macros(library):
+    """A crate of macros is a program that the compiler talks to:
+    proc_macro/nomad.rs. rustc is built with this proc_macro too
+    (build/rust.py)."""
+    crate = library / "proc_macro/src"
+    shutil.copyfile(HERE / "proc_macro/nomad.rs", crate / "bridge/nomad.rs")
+    replace_once(crate / "lib.rs", "#![feature(rustdoc_internals)]\n",
+                 "#![feature(rustdoc_internals)]\n#![feature(linkage, nomad_ext, rustc_private)]\n")
+    replace_once(crate / "bridge/mod.rs", "#[allow(unsafe_code)]\nmod selfless_reify;",
+                 "#[allow(unsafe_code)]\npub mod nomad;\n#[allow(unsafe_code)]\nmod selfless_reify;")
+    client = crate / "bridge/client.rs"
+    run = "    pub(super) run: extern \"C\" fn(BridgeConfig<'_>) -> Buffer,\n"
+    replace_once(client, run, run + "    /// Set in the compiler: the macro is in another program.\n"
+                 "    pub(super) away: Option<super::nomad::Away>,\n")
+    for call in ("run_client(bridge, f)", "run_client(bridge, |(input, input2)| f(input, input2))"):
+        made = f"                {call}\n            }}),\n"
+        replace_once(client, made, made + "            away: None,\n")
+    # nomad.rs sends a panic's words to the compiler: nothing unwinds here.
+    replace_once(client, "if force_show_panics || !is_available() || !info.can_unwind() {\n                prev(info)\n"
+                 "            }", "prev(info)")
+    server = crate / "bridge/server.rs"
+    contents = server.read_text().replace("let client::Client { run } = *self;", "let run = *self;")
+    server.write_text(contents)
+    replace_once(server, "    run_client: extern \"C\" fn(BridgeConfig<'_>) -> Buffer,\n    force_show_panics: bool,\n"
+                 ") -> Result<O, PanicMessage> {", "    run_client: client::Client,\n    force_show_panics: bool,\n"
+                 ") -> Result<O, PanicMessage> {")
+    replace_once(server, "    buf = strategy.run_bridge_and_client(&mut dispatcher, buf, run_client, force_show_panics);",
+                 """    buf = match run_client.away {
+        Some(away) => away.run(buf, force_show_panics, |asked| dispatcher.dispatch(asked))?,
+        None => {
+            strategy.run_bridge_and_client(&mut dispatcher, buf, run_client.run, force_show_panics)
+        }
+    };""")
 
 
 def runtime_sources():
@@ -166,7 +202,7 @@ def staged(library, parent):
     for path in runtime_sources():
         digest.update(str(path.relative_to(REPOSITORY)).encode())
         digest.update(path.read_bytes())
-    for path in [HERE / "prepare.py", *sorted((HERE / "sys").rglob("*.rs")), HERE / "os/nomad.rs"]:
+    for path in [HERE / "prepare.py", *sorted((HERE / "sys").rglob("*.rs")), HERE / "os/nomad.rs", HERE / "proc_macro/nomad.rs"]:
         digest.update(str(path.relative_to(HERE)).encode())
         digest.update(path.read_bytes())
     source = parent / f"nomad-rust-src-{digest.hexdigest()[:16]}"
