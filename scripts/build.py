@@ -10,11 +10,12 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tomllib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "build"))
 
-from common import COMMON, OUT, ROOT, SETTINGS, USER, BuildError, clean_env, write_if_changed
+from common import BUILD, COMMON, KERNEL, OUT, ROOT, SETTINGS, USER, BuildError, clean_env, write_if_changed
 import fetch
 import ports
 import profiles
@@ -90,8 +91,17 @@ def fetch_all():
         sources += ports.load(name)["source"]
     for source in sources:
         print(fetch.archive(source))
-    for directory in ("kernel", "user-servers"):
-        subprocess.run(["cargo", "fetch", "--locked"], cwd=ROOT / directory, env=clean_env(), check=True)
+    manifests = [KERNEL / "Cargo.toml", USER / "Cargo.toml"]
+    # Programs that are a workspace, and so have a lock file, of their own.
+    for program in tomllib.loads((BUILD / "components.toml").read_text())["program"].values():
+        words = program.get("rust-std", ())
+        if "--manifest-path" in words:
+            manifests.append(USER / words[words.index("--manifest-path") + 1])
+    for manifest in dict.fromkeys(manifests):
+        subprocess.run(["cargo", "fetch", "--locked", "--manifest-path", manifest], cwd=manifest.parent, env=clean_env(),
+                       check=True)
+    subprocess.run([sys.executable, "-B", "tools/toolchain/rust-std/prepare.py", "--fetch"], cwd=USER,
+                   env=clean_env(CARGO_TARGET_DIR=COMMON / "cargo/user"), check=True)
 
 
 def run_tests(args):

@@ -198,9 +198,23 @@ KINDS = {
 }
 
 
-def build(args, core_only=False, sysroot=None, kind="sdk"):
+def workplace():
     parent = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "out/common/cargo/user"))
     parent.mkdir(parents=True, exist_ok=True)
+    return parent
+
+
+def fetch():
+    """Downloads the crates of std. nomad-rt's own are not in the lock file of
+    rust-src: cargo writes them into the copy's, else every build would ask
+    the registry for them."""
+    source = staged(rust_library(), workplace())
+    return subprocess.call(["cargo", "fetch", "--manifest-path", str(source / "library/Cargo.toml")],
+                           env={**os.environ, "RUSTC_BOOTSTRAP": "1"})
+
+
+def build(args, core_only=False, sysroot=None, kind="sdk"):
+    parent = workplace()
     env = os.environ.copy()
     env["RUSTC_BOOTSTRAP"] = "1"
     env["CARGO_UNSTABLE_JSON_TARGET_SPEC"] = "true"
@@ -262,6 +276,8 @@ def build(args, core_only=False, sysroot=None, kind="sdk"):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args == ["--fetch"]:
+        sys.exit(fetch())
     if args[:1] == ["--sysroot"]:
         # The compiled std by itself: --sysroot DIR [KIND].
         smoke = str(HERE / "smoke/Cargo.toml")
