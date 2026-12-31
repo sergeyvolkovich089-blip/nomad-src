@@ -1004,6 +1004,25 @@ int main(int argc, char **argv) {
     refresh_shell_locked();
   };
 
+  // A program of one window gets the file in the one it has.
+  auto hand_over_locked = [&](const apps::LaunchRequest &rq, std::string_view uri) {
+    const auto *app = app_registry.find(rq.app_id);
+    if (app == nullptr || !app->single_instance || !uri.starts_with("file://")) {
+      return false;
+    }
+    auto actions = session.hand_over_file(rq.app_id, uri);
+    if (actions.empty()) {
+      return false;
+    }
+    wm_thread.post_command([actions = std::move(actions)](raster::RasterEngine &eng,
+                                                          wm::WindowManager &wm) {
+      for (const auto &a : actions) {
+        (void)wm::apply_wm_action(a, eng, wm, kDesktopSurfaceId);
+      }
+    });
+    return true;
+  };
+
   auto dispatch_actions_locked = [&](std::vector<wm::SessionAction> actions) {
     if (actions.empty()) {
       return;
@@ -1121,7 +1140,7 @@ int main(int argc, char **argv) {
                 : ou.mime_type;
         if (auto rq = apps::plan_object_open(ou.uri, mime, "", app_registry,
                                              socket_path)) {
-          if (app_launcher && app_launcher->launch(*rq)) {
+          if (hand_over_locked(*rq, ou.uri) || (app_launcher && app_launcher->launch(*rq))) {
             session.set_status("Opened " + p.filename().string());
           } else {
             session.set_status("Failed to launch " + rq->app_id);
@@ -1240,7 +1259,8 @@ int main(int argc, char **argv) {
       if (const auto launch_rq = apps::plan_object_open(
               req.target_uri, req.mime_type, req.preferred_app_id, app_registry,
               socket_path)) {
-        if (app_launcher && app_launcher->launch(*launch_rq)) {
+        if (hand_over_locked(*launch_rq, req.target_uri) ||
+            (app_launcher && app_launcher->launch(*launch_rq))) {
           session.set_status("Opened " + target_path.filename().string() +
                              " via " + launch_rq->app_id);
         } else {

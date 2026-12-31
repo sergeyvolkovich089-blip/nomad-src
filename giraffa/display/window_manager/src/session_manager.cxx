@@ -2014,6 +2014,18 @@ std::vector<SessionAction> SessionManager::complete_file_pick(std::string_view t
   return actions;
 }
 
+std::vector<SessionAction> SessionManager::hand_over_file(std::string_view app_id,
+                                                          std::string_view uri) const {
+  for (const auto &w : m_Windows) {
+    const auto client = raster::client_of_surface(w.id);
+    if (app_id.empty() || w.app_id != app_id || client == 0 || client >= 0xFFFF0000ULL) {
+      continue; // compositor-internal and Wayland windows have no connection
+    }
+    return {SessionActionFilePicked{client, 0, std::string(uri)}, SessionActionFocusWindow{w.id}};
+  }
+  return {};
+}
+
 void SessionManager::forget_client_file_picks(std::uint64_t client) {
   std::erase_if(m_FilePicks, [client](const PendingFilePick &p) { return p.client == client; });
 }

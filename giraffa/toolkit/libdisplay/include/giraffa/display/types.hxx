@@ -215,6 +215,8 @@ struct EventCallbacks {
   /// re-read config::app_settings_path(page_id).
   std::function<void(const std::string &page_id)> on_settings_changed;
   /// Answer to Connection::request_file_pick: file:// URI, empty = cancelled.
+  /// With the request 0 nobody was asked: the desktop opens a file in this
+  /// program, whose manifest says `single_instance` and which has a window.
   std::function<void(std::uint64_t request_id, const std::string &uri)> on_file_picked;
 };
 

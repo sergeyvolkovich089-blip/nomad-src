@@ -280,7 +280,8 @@ table SettingsChanged {
   page_id: string;
 }
 
-/// Answer to RequestFilePick: a file:// URI, or empty when cancelled.
+/// Answer to RequestFilePick: a file:// URI, or empty when cancelled. With the
+/// request 0: a file the desktop opens in a program of one instance.
 table FilePicked {
   request_id: uint64;
   uri: string;

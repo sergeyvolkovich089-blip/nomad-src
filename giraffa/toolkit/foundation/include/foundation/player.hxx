@@ -70,6 +70,7 @@ public:
     double position = 0, seconds = 0; ///< `seconds` 0: not known
     bool exact = true;                ///< `seconds` is no estimate
     Error error{};
+    bool output = false; ///< it is the sound card that failed, not this sound
   };
 
   explicit SoundPlayer(std::unique_ptr<SoundOutput> output = SoundOutput::standard());

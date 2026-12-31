@@ -731,6 +731,18 @@ std::string infer_mime_type(std::string_view filename, EntryKind kind) {
   if (ext == "bmp") {
     return "image/bmp";
   }
+  if (ext == "mp3" || ext == "mp2" || ext == "mpga") {
+    return "audio/mpeg";
+  }
+  if (ext == "flac") {
+    return "audio/flac";
+  }
+  if (ext == "ogg" || ext == "oga") {
+    return "audio/ogg";
+  }
+  if (ext == "wav") {
+    return "audio/wav";
+  }
   if (ext == "json") {
     return "application/json";
   }

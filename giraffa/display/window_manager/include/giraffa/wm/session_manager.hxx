@@ -494,6 +494,11 @@ public:
   /// file:// URIs are passed on; unknown tokens do nothing.
   [[nodiscard]] std::vector<SessionAction> complete_file_pick(std::string_view token,
                                                               std::string uri);
+  /// A file for the program `app_id` that is there already: it gets the file as
+  /// one it had asked for, with the request 0, and its window comes to the
+  /// front. Nothing when it has no window.
+  [[nodiscard]] std::vector<SessionAction> hand_over_file(std::string_view app_id,
+                                                          std::string_view uri) const;
   /// The connection went away: forget its picks.
   void forget_client_file_picks(std::uint64_t client);
   [[nodiscard]] std::size_t pending_file_picks() const noexcept { return m_FilePicks.size(); }

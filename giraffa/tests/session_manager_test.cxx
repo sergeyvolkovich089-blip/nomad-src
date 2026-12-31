@@ -2106,6 +2106,18 @@ void test_powerbox_file_pick() {
   (void)sm.begin_file_pick(9, 1, "", {}, false, t2);
   sm.forget_client_file_picks(9);
   CHECK_W(sm.pending_file_picks() == 0 && sm.complete_file_pick(t2, "file:///y").empty());
+
+  // A file for a program that runs goes to its window.
+  const auto window = raster::surface_id_base(7) + 3;
+  CHECK_W(sm.hand_over_file("giraffa-player", "file:///a.mp3").empty());
+  (void)sm.on_window_created(window, "Music", "giraffa-player");
+  acts = sm.hand_over_file("giraffa-player", "file:///a.mp3");
+  CHECK_W(acts.size() == 2);
+  fp = std::get_if<wm::SessionActionFilePicked>(&acts[0]);
+  CHECK_W(fp && fp->client == 7 && fp->request_id == 0 && fp->uri == "file:///a.mp3");
+  const auto *front = std::get_if<wm::SessionActionFocusWindow>(&acts[1]);
+  CHECK_W(front && front->surface_id == window);
+  CHECK_W(sm.hand_over_file("", "file:///a.mp3").empty());
   std::cout << "  [PASS]\n";
 }
 

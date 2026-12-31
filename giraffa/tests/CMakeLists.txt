@@ -288,6 +288,25 @@ giraffa_add_module(viewer_test EXECUTABLE
 target_include_directories(viewer_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/viewer)
 add_test(NAME viewer_test COMMAND viewer_test)
 
+# The music player without its window; the page is laid out as the desktop does.
+giraffa_add_module(music_test EXECUTABLE
+    SOURCES
+        music_test.cxx
+        ${CMAKE_SOURCE_DIR}/examples/player/cover.cxx
+        ${CMAKE_SOURCE_DIR}/examples/player/player_view.cxx
+        ${CMAKE_SOURCE_DIR}/examples/player/playlist.cxx
+    DEPENDS
+        Giraffa::foundation
+        Giraffa::raster
+        Giraffa::ui
+)
+target_include_directories(music_test PRIVATE ${CMAKE_SOURCE_DIR}/examples/player)
+target_compile_definitions(music_test PRIVATE
+    SOUND_FILES="${CMAKE_CURRENT_SOURCE_DIR}/sounds/"
+    GIRAFFA_THEMES="${CMAKE_SOURCE_DIR}/themes"
+    GIRAFFA_FONT="${CMAKE_SOURCE_DIR}/fonts/Roboto-Regular.ttf")
+add_test(NAME music_test COMMAND music_test)
+
 # The installer: Nomad's engine over disks in memory.
 giraffa_add_module(installer_test EXECUTABLE
     SOURCES

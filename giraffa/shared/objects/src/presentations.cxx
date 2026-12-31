@@ -54,6 +54,10 @@ TypeRegistry::TypeRegistry() {
   register_subtype("image/png", "image/*");
   register_subtype("image/jpeg", "image/*");
   register_subtype("image/webp", "image/*");
+  register_subtype("audio/mpeg", "audio/*");
+  register_subtype("audio/flac", "audio/*");
+  register_subtype("audio/ogg", "audio/*");
+  register_subtype("audio/wav", "audio/*");
 
   // Built-in Genera-style translator: fs.file -> fs.dir (extracts parent directory)
   register_translator(

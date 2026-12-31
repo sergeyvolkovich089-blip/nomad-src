@@ -127,7 +127,7 @@ std::string format_bytes(std::uint64_t bytes) {
 }
 
 struct FileVisual {
-  const char *category; // "folder" | "code" | "doc" | "image" | "config" | "project" | "file"
+  const char *category; // "folder" | "code" | "doc" | "image" | "audio" | "config" | "project" | "file"
   const char *color;
   std::string kind_label;
   std::string ext_tag;
@@ -150,6 +150,9 @@ FileVisual classify_entry(const vfs::DirEntry &e) {
       e.mime_type.starts_with("image/")) {
     return FileVisual{"image", "#7DC399",
                       ext == ".svg" ? "SVG Vector" : "Image", tag, false, true};
+  }
+  if (e.mime_type.starts_with("audio/")) {
+    return FileVisual{"audio", "#C79AD6", "Sound", tag, false, false};
   }
   if (ext == ".giraffa-project" || e.mime_type == "giraffa/project.snapshot") {
     return FileVisual{"project", "#7798BD", "Project", "PROJ", false, false};
@@ -240,6 +243,11 @@ std::string svg_icon(std::string_view kind, std::string_view color, int px) {
       << "<circle cx=\"8.5\" cy=\"9.5\" r=\"1.6\" fill=\"" << color << "\"/>"
       << "<path d=\"M4.5 17L9.5 12L13 15.5L15.8 12.5L19.5 17\" fill=\"none\" stroke=\""
       << color << "\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/>";
+  } else if (kind == "audio") {
+    s << "<path d=\"M9 17.5V6L19 4V15.5\" fill=\"none\" stroke=\"" << color
+      << "\" stroke-width=\"1.8\" stroke-linejoin=\"round\"/>"
+      << "<circle cx=\"6.5\" cy=\"17.5\" r=\"2.6\" fill=\"" << color << "\"/>"
+      << "<circle cx=\"16.5\" cy=\"15.5\" r=\"2.6\" fill=\"" << color << "\"/>";
   } else if (kind == "config") {
     s << "<line x1=\"4\" y1=\"7\" x2=\"20\" y2=\"7\" stroke=\"" << color
       << "\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>"

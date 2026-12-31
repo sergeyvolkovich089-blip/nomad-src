@@ -87,8 +87,9 @@ struct SoundPlayer::Core {
     show(playing ? State::Opening : State::Paused);
     wake();
   }
-  void fail(Error error) {
+  void fail(Error error, bool of_output = false) {
     active = playing = false;
+    shown.output = of_output;
     shown.error = std::move(error);
     show(State::Failed);
     wake();
@@ -292,7 +293,7 @@ struct SoundPlayer::Core {
           moved_at = looked_at = Clock::now();
         } else if (mine == epoch && active) {
           if (opened.error().kind != Error::Kind::TimedOut || Clock::now() - *asked_since > kPatience) {
-            fail(opened.error());
+            fail(opened.error(), true);
           } else {
             apart([&] { output->wait(200ms); });
           }
@@ -346,7 +347,7 @@ struct SoundPlayer::Core {
             moved = *heard;
             moved_at = now;
           } else if (now - moved_at > kStandsStill) {
-            fail({Error::Kind::Io, "the sound card stands still", {}});
+            fail({Error::Kind::Io, "the sound card stands still", {}}, true);
             continue;
           }
         }
@@ -358,7 +359,7 @@ struct SoundPlayer::Core {
       }
       if (lost || state == SoundOutput::State::Lost) {
         if (++losses > kLosses) {
-          fail({Error::Kind::Io, "the sound card is gone", {}});
+          fail({Error::Kind::Io, "the sound card is gone", {}}, true);
         } else {
           close();
           apart([&] { output->wait(200ms); });

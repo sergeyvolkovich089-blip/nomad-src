@@ -264,13 +264,13 @@ void trouble(SoundPlayer &p, Card &card) {
 
   card.absent = true;
   p.open(sound->source());
-  CHECK(reaches(p, State::Failed) && p.status().error.message == "no card");
+  CHECK(reaches(p, State::Failed) && p.status().error.message == "no card" && p.status().output);
   card.absent = false;
   p.play();
   CHECK(reaches(p, State::Playing) && until([&] { return in_order(card, 0, 1000); }));
 
   p.open([]() -> Result<std::unique_ptr<SoundReader>> { return Error{Error::Kind::NotFound, "gone", {}}; });
-  CHECK(reaches(p, State::Failed) && p.status().error.message == "gone");
+  CHECK(reaches(p, State::Failed) && p.status().error.message == "gone" && !p.status().output);
 }
 
 void real_files(SoundPlayer &p, Card &card) {

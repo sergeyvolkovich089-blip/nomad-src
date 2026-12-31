@@ -13,6 +13,7 @@ files = [
     "apps/giraffa-demo-editor.giraffa-app",
     "apps/giraffa-filer.giraffa-app",
     "apps/giraffa-filer.giraffa-settings",
+    "apps/giraffa-player.giraffa-app",
     "apps/giraffa-settings.giraffa-app",
     "apps/giraffa-store.giraffa-app",
     "apps/giraffa-viewer.giraffa-app",
@@ -65,6 +66,7 @@ rev = "ce3bf745eb2d2dbc14a50bf2446783f691ac4353"
 "bin/describe" = ["fs"]
 "bin/giraffa_demo_editor" = ["fs", "wayland"]
 "bin/giraffa_filer" = ["fs", "wayland"]
+"bin/giraffa_player" = { memory = 512, grants = ["fs", "wayland", "audio"] }
 "bin/giraffa_settings" = ["fs", "wayland", "net", "netconf", "accounts"]
 "bin/giraffa_store" = ["fs", "wayland", "net", "pkg"]
 # Two photos of 64 million pixels, one shown and one being decoded: about 1.2 GiB.
@@ -95,15 +97,15 @@ cmake -S "$TREE" -B desktop -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$TREE/cmake/nomad.cmake" -DNOMAD_SDK="$NOMAD_SDK" \
     -DGIRAFFA_EXTERN_DIR="$WORK/extern" -DGIRAFFA_HOST_FLATC="$PWD/flatc/flatc" -DGIRAFFA_BUILD_TESTS=OFF
 cmake --build desktop --parallel "$JOBS" \
-    --target window_manager giraffa_console giraffa_demo_editor giraffa_describe giraffa_filer giraffa_installer giraffa_settings \
+    --target window_manager giraffa_console giraffa_demo_editor giraffa_describe giraffa_filer giraffa_installer giraffa_player giraffa_settings \
         giraffa_store giraffa_viewer giraffa_widget_clock
 mkdir -p "$DEST/apps" "$DEST/bin"
 cp desktop/display/window_manager/window_manager "$DEST/giraffa-desktop"
 cp desktop/examples/describe/describe "$DEST/bin/"
-for app in console demo_editor filer installer settings store viewer widgets/clock; do
+for app in console demo_editor filer installer player settings store viewer widgets/clock; do
     cp desktop/examples/$app/giraffa_* "$DEST/bin/"
 done
-for app in console demo-editor filer installer settings store viewer widget-clock; do
+for app in console demo-editor filer installer player settings store viewer widget-clock; do
     cp desktop/apps/giraffa-$app.giraffa-* "$DEST/apps/"
 done
 rm -rf toolkit
