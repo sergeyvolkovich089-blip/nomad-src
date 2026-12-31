@@ -23,7 +23,6 @@ files = [
 toolkit = "toolkit.tar"
 tools = ["git", "cmake", "ninja", "c++", "tar"]
 sdk = ["libc++.a", "libnomad.a", "libkeymap.a", "libconsole.a"]
-prepare = []
 # The desktop's own code (giraffa/README.md).
 tree = "giraffa"
 
@@ -47,6 +46,11 @@ rev = "005234db77be4cd52f7728b1c56678dd34491f57"
 dir = "extern/litehtml"
 git = "https://github.com/litehtml/litehtml.git"
 rev = "646872a412feebcf57c247041a5436629b021986"
+
+# A class set on an element that is shown finds the rules it did not fit before.
+[[prepare]]
+in = "extern/litehtml"
+patch = "litehtml.patch"
 
 [[source]]
 dir = "extern/nanovg"

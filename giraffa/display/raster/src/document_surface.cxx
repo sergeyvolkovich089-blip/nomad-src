@@ -1474,11 +1474,11 @@ bool DocumentSurface::update_presentation_state(std::string_view object_uri,
       m_Document->append_children_from_string(*el, escaped.c_str(),
                                               /*replace_existing=*/true);
     }
-    el->parse_attributes();
-    el->refresh_styles(true);
+    m_Document->restyle(*el);
   }
 
   m_Document->root()->compute_styles(true);
+  m_Document->append_children_from_string(*m_Document->root(), "", false);
   m_Document->invalidate_layout_cache();
   m_LayoutDirty = true;
   mark_dirty();
@@ -1493,7 +1493,14 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
   bool any_changed = false;
   bool style_recompute_needed = false;
   bool render_tree_dirty = false;
+  bool new_elements = false;
   auto root = m_Document->root();
+  // Its attributes say which rules fit it, and whether it is shown at all.
+  const auto restyled = [&](const litehtml::element::ptr &el) {
+    m_Document->restyle(*el);
+    style_recompute_needed = true;
+    render_tree_dirty = true;
+  };
 
   for (const auto *entry : *patch.ops()) {
     if (entry == nullptr) {
@@ -1508,7 +1515,9 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
                 normalize_selector(op->target_id()->string_view()))) {
           const std::string escaped = escape_html(op->text()->string_view());
           m_Document->append_children_from_string(*el, escaped.c_str(),
-                                                  /*replace_existing=*/true);
+                                                  /*replace_existing=*/true,
+                                                  /*rebuild=*/false);
+          render_tree_dirty = true;
           any_changed = true;
         }
       }
@@ -1521,9 +1530,7 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
         if (auto el = root->select_one(
                 normalize_selector(op->target_id()->string_view()))) {
           el->set_attr(op->name()->c_str(), op->value()->c_str());
-          el->parse_attributes();
-          el->refresh_styles(true);
-          style_recompute_needed = true;
+          restyled(el);
           any_changed = true;
         }
       }
@@ -1536,9 +1543,7 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
         if (auto el = root->select_one(
                 normalize_selector(op->target_id()->string_view()))) {
           el->remove_attr(op->name()->c_str());
-          el->parse_attributes();
-          el->refresh_styles(true);
-          style_recompute_needed = true;
+          restyled(el);
           any_changed = true;
         }
       }
@@ -1552,9 +1557,7 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
                 normalize_selector(op->target_id()->string_view()))) {
           toggle_class_on_element(el, op->class_name()->string_view(),
                                   op->enabled());
-          el->parse_attributes();
-          el->refresh_styles(true);
-          style_recompute_needed = true;
+          restyled(el);
           any_changed = true;
         }
       }
@@ -1586,8 +1589,9 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
         if (auto el = root->select_one(
                 normalize_selector(op->target_id()->string_view()))) {
           m_Document->append_children_from_string(*el, op->html()->c_str(),
-                                                  /*replace_existing=*/true);
-          apply_translations();
+                                                  /*replace_existing=*/true,
+                                                  /*rebuild=*/false);
+          new_elements = true;
           any_changed = true;
         }
       }
@@ -1602,12 +1606,14 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
           if (op->position() == protocol::InsertPosition::BeforeEnd ||
               op->position() == protocol::InsertPosition::AfterBegin) {
             m_Document->append_children_from_string(*el, op->html()->c_str(),
-                                                    /*replace_existing=*/false);
+                                                    /*replace_existing=*/false,
+                                                    /*rebuild=*/false);
           } else if (auto par = el->parent()) {
             m_Document->append_children_from_string(*par, op->html()->c_str(),
-                                                    /*replace_existing=*/false);
+                                                    /*replace_existing=*/false,
+                                                    /*rebuild=*/false);
           }
-          apply_translations();
+          new_elements = true;
           any_changed = true;
         }
       }
@@ -1635,11 +1641,7 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
         m_UserCss.append("\n");
         m_UserCss.append(op->css()->string_view());
 
-        litehtml::css extra;
-        const std::string css_str = op->css()->str();
-        extra.parse_css_stylesheet(css_str, m_BaseUri, m_Document);
-        extra.sort_selectors();
-        root->apply_stylesheet(extra);
+        m_Document->add_user_styles(op->css()->str(), m_BaseUri);
         style_recompute_needed = true;
         any_changed = true;
       }
@@ -1653,6 +1655,10 @@ bool DocumentSurface::apply_dom_patch(const protocol::ApplyDomPatch &patch) {
   }
 
   if (any_changed) {
+    if (new_elements) {
+      apply_translations();
+      render_tree_dirty = true;
+    }
     if (style_recompute_needed) {
       root->compute_styles(true);
     }

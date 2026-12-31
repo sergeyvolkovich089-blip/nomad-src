@@ -36,7 +36,9 @@ run_suite() { # <build-dir> [extra cmake args...]
   ctest --test-dir "$dir" --output-on-failure -j"$JOBS"
 }
 
-if [[ ! -f "$EXTERN/harfbuzz/CMakeLists.txt" ]]; then
+# Not there yet, or the recipe or a patch of it is newer.
+PREPARED="$OUT/common/ports/giraffa/prepared.stamp"
+if [[ ! -f "$PREPARED" || -n "$(find "$ROOT/../ports/giraffa" -type f -newer "$PREPARED")" ]]; then
   step "Prepare the port"
   python3 "$ROOT/../scripts/build.py" port giraffa
 fi

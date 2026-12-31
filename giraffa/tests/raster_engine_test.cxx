@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -223,6 +225,62 @@ void test_click_across_documents() {
   doc.on_pointer_button(0, false, x, y);
   CHECK(clicked().empty());
   std::cout << "   [PASS] click across documents\n";
+}
+
+/// A class no element had when the document came: its rules are found, and are
+/// gone with it. The rest of the cascade stays as it was.
+void test_classes_that_come_later() {
+  std::cout << "2c) Testing classes set on a shown document...\n";
+  raster::FontEngine fonts;
+  CHECK(fonts.register_font_file("Roboto", 400, false, GIRAFFA_TEST_FONT_PATH));
+  fonts.set_default_family("Roboto");
+  raster::DocumentSurface doc(fonts);
+  doc.set_viewport(400, 300);
+  CHECK(doc.load_document("<div id='a' class='box' style='height: 20px'><div id='in' class='part'>x</div></div>"
+                          "<div id='b' class='box'>y</div><div id='gone'>z</div>",
+                          ".on { width: 77px; } .box { width: 100px; } .box.wide { width: 200px; }"
+                          ".wide .part { width: 50px; } .wide::before { content: 'mark'; display: block; height: 9px; }"
+                          ".away { display: none; } .part { width: 30px; }"));
+  const auto set = [&](std::initializer_list<std::tuple<const char *, const char *, bool>> classes, const char *css = nullptr) {
+    flatbuffers::FlatBufferBuilder b;
+    std::vector<flatbuffers::Offset<protocol::DomPatch>> ops;
+    if (css != nullptr) {
+      ops.push_back(protocol::CreateDomPatch(b, protocol::DomPatchOp::PatchAppendCss,
+                                             protocol::CreatePatchAppendCss(b, b.CreateString(css)).Union()));
+    }
+    for (const auto &[id, name, on] : classes) {
+      const auto i = b.CreateString(id), n = b.CreateString(name);
+      ops.push_back(protocol::CreateDomPatch(b, protocol::DomPatchOp::PatchToggleClass,
+                                             protocol::CreatePatchToggleClass(b, i, n, on).Union()));
+    }
+    b.Finish(protocol::CreateApplyDomPatch(b, 1, b.CreateVector(ops)));
+    CHECK(doc.apply_dom_patch(*flatbuffers::GetRoot<protocol::ApplyDomPatch>(b.GetBufferPointer())));
+    (void)doc.layout();
+  };
+  const auto rect = [&](const char *id) { return doc.query_element_rect(id); };
+  (void)doc.layout();
+  const float top = rect("#in").y, last = rect("#gone").y;
+  CHECK(rect("#a").width == 100 && rect("#in").width == 30);
+  set({{"a", "wide", true}});
+  CHECK(rect("#a").width == 200 && rect("#a").height == 20 && rect("#in").width == 50 && rect("#in").y == top + 9);
+  CHECK(rect("#b").width == 100);
+  // `.box` comes after `.on` in the sheet, and so it wins.
+  set({{"b", "on", true}, {"b", "box", false}});
+  CHECK(rect("#b").width == 77);
+  set({{"b", "box", true}});
+  CHECK(rect("#b").width == 100);
+  // What is taken away leaves nothing, also what the rules had made.
+  set({{"a", "wide", false}});
+  CHECK(rect("#a").width == 100 && rect("#in").width == 30 && rect("#in").y == top);
+  set({{"b", "away", true}});
+  CHECK(rect("#gone").y < last);
+  set({{"b", "away", false}});
+  CHECK(rect("#gone").y == last);
+  // A sheet that was added holds for what is styled later.
+  set({}, ".late { width: 44px; }");
+  set({{"a", "late", true}});
+  CHECK(rect("#a").width == 44);
+  std::cout << "   [PASS] classes that come later\n";
 }
 
 void test_hybrid_client_to_raster_engine() {
@@ -1373,6 +1431,7 @@ int main() {
   test_font_engine_harfbuzz();
   test_document_surface_html_css_svg();
   test_click_across_documents();
+  test_classes_that_come_later();
   test_hybrid_client_to_raster_engine();
   test_native_shell_surface();
   test_glass_themes();
