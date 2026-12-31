@@ -9,6 +9,11 @@ import sys
 
 
 def main():
+    # --print COMMAND...: the command itself, one word a line, for a build
+    # that runs it thousands of times.
+    show = sys.argv[1:2] == ["--print"]
+    if show:
+        del sys.argv[1]
     if len(sys.argv) < 3 or sys.argv[1] not in ("compile", "link", "shared"):
         sys.exit("usage: nomad-clang {compile [--pic]|link [--dynamic|--libc-shared|--shared]|shared [--soname NAME]} INPUT... -o OUTPUT")
 
@@ -143,6 +148,9 @@ def main():
             *(["--eh-frame-hdr"] if cxx else []),
             crt, *args, *posix_dso, *libcxx, libc, malloc,
         ]
+    if show:
+        print("\n".join(map(str, command)))
+        return
     os.execvp(zig, command)
 
 

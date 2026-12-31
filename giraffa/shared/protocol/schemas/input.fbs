@@ -1,0 +1,105 @@
+include "common.fbs";
+
+namespace giraffa.protocol;
+
+enum KeyState : uint8 {
+  Released = 0,
+  Pressed = 1,
+  Repeat = 2,
+}
+
+enum ButtonState : uint8 {
+  Released = 0,
+  Pressed = 1,
+}
+
+enum ModifierFlag : uint32 (bit_flags) {
+  Shift = 0,
+  Control = 1,
+  Alt = 2,
+  Super = 3,
+  CapsLock = 4,
+  NumLock = 5,
+}
+
+table PointerMove {
+  pos: PointF;
+  modifiers: uint32 = 0;
+}
+
+table PointerButton {
+  /// Platform-neutral button code (0=left, 1=right, 2=middle, 3+=extra).
+  button: uint32;
+  state: ButtonState = Pressed;
+  pos: PointF;
+  modifiers: uint32 = 0;
+}
+
+table PointerScroll {
+  delta_x: float32;
+  delta_y: float32;
+  pos: PointF;
+  modifiers: uint32 = 0;
+}
+
+table KeyEvent {
+  /// Hardware/evdev-style scancode (backend-normalized).
+  scancode: uint32;
+  /// Keysym / logical key identifier (e.g. XKB keysym or OS keycode).
+  keysym: uint32;
+  state: KeyState = Pressed;
+  modifiers: uint32 = 0;
+  /// Backend-independent logical key (`giraffa::input::KeyCode`, USB HID usage).
+  /// 0 = Unknown. Use this rather than scancode/keysym, which differ per backend.
+  key: uint16 = 0;
+}
+
+table TextInput {
+  utf8: string (required);
+}
+
+table FocusEvent {
+  focused: bool = false;
+}
+
+union RawInputPayload {
+  PointerMove,
+  PointerButton,
+  PointerScroll,
+  KeyEvent,
+  TextInput,
+  FocusEvent,
+}
+
+/// Low-level input event delivered to either Mode 1 or Mode 2 surfaces.
+table InputEvent {
+  surface_id: uint64;
+  timestamp_ns: uint64;
+  payload: RawInputPayload (required);
+}
+
+/// High-level semantic UI event produced by the compositor's HTML+CSS engine in Mode 2.
+enum UiEventKind : uint8 {
+  Click = 0,
+  DoubleClick = 1,
+  HoverEnter = 2,
+  HoverLeave = 3,
+  InputChange = 4,
+  Submit = 5,
+  Scroll = 6,
+  FocusIn = 7,
+  FocusOut = 8,
+}
+
+table UiEvent {
+  surface_id: uint64;
+  timestamp_ns: uint64;
+  kind: UiEventKind = Click;
+  /// DOM element `id` (or compositor-assigned handle) that originated the event.
+  target_id: string (required);
+  /// Optional value payload (e.g. input text, checkbox state, link href).
+  value: string;
+  /// Event position in surface-local logical coordinates.
+  local_pos: PointF;
+  modifiers: uint32 = 0;
+}

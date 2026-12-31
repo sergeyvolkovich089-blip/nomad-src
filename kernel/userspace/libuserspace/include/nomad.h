@@ -160,7 +160,8 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_POOL_QUERY        79 /* pool, kind -> pages left */
 #define NOMAD_SYS_CPU_STATS         80 /* cpu -> busy, rdx = idle (MAX: count) */
 #define NOMAD_SYS_AS_CPU_TIME       81 /* as, kind -> ticks the process ran */
-#define NOMAD_SYS_POOL_SPLIT        82 /* parent, kind, pages, max_order -> owned subpool */
+#define NOMAD_SYS_POOL_SPLIT        82 /* parent, kind, pages, max_order, keep -> owned subpool */
+#define NOMAD_POOL_CEILING          0x100 /* with the kind: nothing is taken until used, `keep` pages stay the parent's */
 #define NOMAD_SYS_TASK_INTERRUPT    83 /* task, kind -> 1 woke a parked wait, 0 latched */
 #define NOMAD_SYS_THREAD_UPCALL_SET 84 /* entry, alt_base, alt_len: exceptions/kicks of THIS thread */
 #define NOMAD_SYS_UPCALL_RETURN     85 /* frame: restore regs + block from a (possibly edited) frame */
@@ -168,6 +169,8 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_UPCALL_BLOCK      87 /* on (0/1) -> old */
 #define NOMAD_SYS_MEM_RESERVE       88 /* pool, kinds, as, va, len, rights: commit on first touch */
 #define NOMAD_SYS_MEM_UNRESERVE     89 /* as, kind, va, len: drop reserves + their committed pages */
+#define NOMAD_SYS_AS_SNAPSHOT       91 /* source, destination, pool, kind, skip_page: copy the private pages */
+#define NOMAD_SYS_AS_SNAPSHOT_RANGE 92 /* source, destination, pool, kind, start, end */
 #define NOMAD_STATS_MEMORY          (UINT64_MAX - 1) /* CPU_STATS: free, rdx = total frames */
 #define NOMAD_SYS_TIME_REALTIME     66
 #define NOMAD_SYS_TIME_SET_REALTIME 67
@@ -198,6 +201,7 @@ typedef struct nomad_resdesc {
 #define NOMAD_SYS_IPC_TRY_RECV        26
 #define NOMAD_SYS_IPC_CHANNEL_CLOSE   27
 #define NOMAD_SYS_IPC_CHANNEL_ORPHAN_CLOSE 93 /* 2026-12-18: закрыть, когда ссылок не останется */
+#define NOMAD_SYS_PANIC_WRITE         94 /* 2026-12-23: the register store a dying kernel does first */
 #define NOMAD_SYS_IPC_UPCALL_REGISTER  13 /* шаг 23: точка входа доната */
 #define NOMAD_SYS_IPC_WORKER_DONATE   14 /* шаг 23: Processor.Donate (URPC) */
 #define NOMAD_SYS_IPC_WORKER_RETURN   15 /* шаг 23: возврат воркера */
@@ -328,12 +332,15 @@ typedef struct nomad_resdesc {
 #define NOMAD_E_MSI_NOT_ALLOCATED   917 /* free/route по невыделенной линии */
 #define NOMAD_E_MSI_EXHAUSTED       918 /* домен MSI-линий исчерпан (пул) */
 #define NOMAD_E_MSI_INVALID_CPU     919 /* целевой CPU недопустим */
+/* DMA_ATTACH, MSI_ALLOC: another device behind the same PCI bridge, which
+   the IOMMU cannot tell from this one, has a domain or interrupts. */
+#define NOMAD_E_DMA_GROUP_BUSY      920
 
 /* ------------------------------------------------------------------ */
 /* Права, теги KOBJ, хендлы                                            */
 /* ------------------------------------------------------------------ */
 
-/** Права capability (12 бит; неизвестные биты ядро отвергает). */
+/** Права capability (14 бит; неизвестные биты ядро отвергает). */
 #define NOMAD_RIGHT_READ    (1u << 0)
 #define NOMAD_RIGHT_WRITE   (1u << 1)
 #define NOMAD_RIGHT_EXEC    (1u << 2)
@@ -346,8 +353,10 @@ typedef struct nomad_resdesc {
 #define NOMAD_RIGHT_SIGNAL  (1u << 9)
 #define NOMAD_RIGHT_ACK     (1u << 10)
 #define NOMAD_RIGHT_SCHED   (1u << 11)
+#define NOMAD_RIGHT_DONATE  (1u << 12) /* на AS-капе: nomad_worker_donate */
+#define NOMAD_RIGHT_CAPS    (1u << 13) /* на AS-капе: nomad_cap_mint_into */
 /** Маска всех известных прав ядра. */
-#define NOMAD_RIGHT_ALL     0xFFFu
+#define NOMAD_RIGHT_ALL     0x3FFFu
 
 /** Тип KOBJ из хендла (старшие 16 бит). */
 #define NOMAD_CAP_KOBJ(h)   ((uint64_t)(h) >> 48)
@@ -404,8 +413,12 @@ typedef struct nomad_resdesc {
  * списывается из WORKERS приёмника: воркер остаётся в квоте донора
  * (work-conserving), но предел займов защищает группу от донат-шторма. */
 #define NOMAD_TG_QUOTA_LOANS      7
+/* Самый важный приоритет (меньше — важнее), который могут просить задачи
+ * группы (TASK_CTX_CREATE, TASK_SET_PRIO). Действует строжайший лимит
+ * цепочки. Не счётчик: usage для вида не ведётся. */
+#define NOMAD_TG_QUOTA_PRIO       8
 /* Число видов. */
-#define NOMAD_TG_QUOTA_KINDS      8
+#define NOMAD_TG_QUOTA_KINDS      9
 /* «Без лимита» (значение по умолчанию). */
 #define NOMAD_TG_QUOTA_UNLIMITED  UINT64_MAX
 /* Шаг 24: флаги и слова новых сисколлов. */
@@ -760,13 +773,13 @@ static inline int64_t nomad_sleep_wake(nomad_cap_t handle,
     return nomad_syscall3(NOMAD_SYS_SLEEP_WAKE, handle, (uint64_t)kind, badge);
 }
 
-/** `IRQ_BIND(irq, OWNED, sync, OWNED, badge)`: линия IRQ (GSI) получает
- *  право будить очередь ожидания. */
+/** `IRQ_BIND(irq, OWNED, sync, OWNED, badge, mode = 0)`: линия IRQ (GSI)
+ *  получает право будить очередь ожидания; её режим не трогается. */
 static inline int64_t nomad_irq_bind(nomad_cap_t irq, nomad_cap_t sync,
                                      uint64_t badge)
 {
-    return nomad_syscall5(NOMAD_SYS_IRQ_BIND, irq, NOMAD_CAP_OWNED, sync,
-                          NOMAD_CAP_OWNED, badge);
+    return nomad_syscall6(NOMAD_SYS_IRQ_BIND, irq, NOMAD_CAP_OWNED, sync,
+                          NOMAD_CAP_OWNED, badge, 0);
 }
 
 /** `IRQ_UNBIND(irq, kind)` (право WRITE; шаг 24): парность к
@@ -777,8 +790,9 @@ static inline int64_t nomad_irq_unbind(nomad_cap_t irq,
     return nomad_syscall2(NOMAD_SYS_IRQ_UNBIND, irq, (uint64_t)kind);
 }
 
-/** `IRQ_ACK(irq, kind)` (право ACK; шаг 24): EOI от драйвера
- *  (level-triggered/MSI с обслуживанием вне handler'а). */
+/** `IRQ_ACK(irq, kind)` (право ACK): драйвер обслужил устройство,
+ *  уровневая линия открывается снова. EOI ядро сделало само; у MSI
+ *  открывать нечего, ответ — 0. */
 static inline int64_t nomad_irq_ack(nomad_cap_t irq,
                                      enum nomad_cap_kind kind)
 {
@@ -946,6 +960,11 @@ static inline int64_t nomad_mem_move(nomad_cap_t src,
                           dst, src_va, dst_va, len);
 }
 
+/* MEM_MAP, bit 34 of the rights word: the mapping outlives the frame
+ * owner's revoke or death (map a peer's frame with it, or a peer that
+ * takes its memory back faults you). */
+#define NOMAD_MAP_PIN (UINT64_C(1) << 34)
+
 /* MEM_MAP memory type: bits 32..34 of the rights word. */
 #define NOMAD_MAP_CACHE_SHIFT   32
 #define NOMAD_MAP_CACHE_DEFAULT 0u /* the range's own (pool: WB) */
@@ -1038,7 +1057,8 @@ static inline int64_t nomad_dma_attach_bits(nomad_cap_t device, uint64_t kind,
 }
 
 /** `DMA_MAP(device, OWNED, frame, OWNED, rights) -> map_handle`:
- *  IOVA из арены устройства, отображение кадра в домен. */
+ *  IOVA из арены устройства, отображение кадра в домен. Адрес выровнен
+ *  на степень двойки не меньше длины диапазона. */
 static inline int64_t nomad_dma_map(nomad_cap_t device, nomad_cap_t frame,
                                    uint64_t rights)
 {
@@ -1064,7 +1084,7 @@ static inline int64_t nomad_dma_unmap(nomad_cap_t map)
  *  WRITE на устройстве): выделяет линию домена MSI + IRTE (SVT =
  *  ValidateSid по BDF); сообщение — драйверу для таблицы MSI-X
  *  устройства (запись создаётся замаскированной), кап линии — в
- *  таблицу вызывающего (привязка nomad_irq_bind, EOI nomad_irq_ack).
+ *  таблицу вызывающего (привязка nomad_irq_bind).
  *  cpu — логический номер ядра-цели (NOMAD_MSI_CPU_DEFAULT — на
  *  усмотрение ядра). rax = адрес, *aux = данные сообщения. */
 static inline int64_t nomad_msi_alloc(nomad_cap_t device,
@@ -1078,7 +1098,8 @@ static inline int64_t nomad_msi_alloc(nomad_cap_t device,
 /** `MSI_FREE(irq, kind)` (право WRITE; шаг 25): гасит IRTE, снимает
  *  привязку, возвращает линию в пул. Таблицу устройства раз маскирует
  *  драйвер сам; кап линии и ссылки на неё гаснут (линия может уйти
- *  другому драйверу). */
+ *  другому драйверу). То же делают nomad_cap_destroy_owned и
+ *  nomad_cap_revoke капа линии. */
 static inline int64_t nomad_msi_free(nomad_cap_t irq,
                                      enum nomad_cap_kind kind)
 {
@@ -1271,7 +1292,9 @@ static inline int64_t nomad_task_yield(void)
     return nomad_syscall0(NOMAD_SYS_TASK_YIELD);
 }
 
-/** `TASK_SET_PRIO(task, kind, prio)` (право SCHED): базовый приоритет. */
+/** `TASK_SET_PRIO(task, kind, prio)` (право SCHED): базовый приоритет.
+ *  Важнее, чем разрешено группе задачи (NOMAD_TG_QUOTA_PRIO), —
+ *  TASK_GROUP_QUOTA. */
 static inline int64_t nomad_task_set_prio(nomad_cap_t task,
                                            enum nomad_cap_kind kind,
                                            uint64_t prio)
@@ -1516,6 +1539,26 @@ static inline int64_t nomad_ipc_recv_buf(nomad_cap_t chan,
     return (int64_t)rax;
 }
 
+/** `IPC_TRY_RECV(chan, kind, cap_buf, cap_buf_len, &badge) -> value` — то же
+ *  без ожидания: пустое кольцо — NOMAD_E_IPC_WOULD_BLOCK. */
+static inline int64_t nomad_ipc_try_recv_buf(nomad_cap_t chan,
+                                              enum nomad_cap_kind kind,
+                                              uint64_t cap_buf,
+                                              uint64_t cap_buf_len,
+                                              uint64_t *badge)
+{
+    register uint64_t r10 __asm__("r10") = cap_buf_len;
+    uint64_t rax, rdx;
+    __asm__ volatile(
+        "syscall"
+        : "=a"(rax), "=d"(rdx)
+        : "a"((uint64_t)NOMAD_SYS_IPC_TRY_RECV), "D"(chan),
+          "S"((uint64_t)kind), "d"(cap_buf), "r"(r10)
+        : "rcx", "r11", "memory");
+    *badge = rdx;
+    return (int64_t)rax;
+}
+
 /** `IPC_CHANNEL_NOTIFY`: доставки в канал и его close будят хендл сна
  *  `sync` словом `badge` (ненулевым) — wait-any по многим каналам. */
 static inline int64_t nomad_ipc_channel_notify(nomad_cap_t chan,
@@ -1636,6 +1679,16 @@ static inline int64_t nomad_mem_slice(uint64_t range, enum nomad_cap_kind kind,
                                      uint64_t physical_base, uint64_t bytes)
 {
     return nomad_syscall4(NOMAD_SYS_MEM_SLICE, range, (uint64_t)kind, physical_base, bytes);
+}
+
+/* The register store the kernel does first when it dies: the one that takes
+ * the screen back from a video driver, so that the panic text can be seen.
+ * `range` is an owned range of device memory; `offset` counts from its start
+ * and is aligned by `size` (1, 2, 4 or 8). One record for the machine, the
+ * last wins; `size` = 0 forgets it if it lies in `range`. */
+static inline int64_t nomad_panic_write(uint64_t range, uint64_t offset, uint64_t size, uint64_t value)
+{
+    return nomad_syscall5(NOMAD_SYS_PANIC_WRITE, range, (uint64_t)NOMAD_CAP_OWNED, offset, size, value);
 }
 
 /* The boot root group registers a measured device resource. */

@@ -30,14 +30,11 @@ fn main() -> ExitCode {
         }
     };
 
-    // Монтирование с воспроизведением журнала (§8.3) требует записи
-    // образов по местам — открываем на запись; при отказе падаем явно.
-    let dev = match FileDevice::open(std::path::Path::new(image), false) {
+    // Журнал воспроизводится в память (§4.9): проверка том не меняет.
+    let dev = match FileDevice::open(std::path::Path::new(image), true) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("не удалось открыть {image} на запись: {e}");
-            eprintln!("(воспроизведение журнала требует записи; образ без");
-            eprintln!(" незафиксированных транзакций можно проверить на чтение)");
+            eprintln!("не удалось открыть {image}: {e}");
             return ExitCode::from(1);
         }
     };

@@ -358,8 +358,8 @@ pub fn spawn_demux_lines(
     };
     match nomad::demux::spawn(&mut RealDemuxSys, &plan) {
         Ok(_) => true,
-        Err(_) => {
-            log::log(b"demux: refused, the poll discipline stays\n");
+        Err(why) => {
+            log::log(alloc::format!("demux: refused, {why:?}").as_bytes());
             false
         }
     }

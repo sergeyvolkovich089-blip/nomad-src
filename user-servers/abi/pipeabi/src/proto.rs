@@ -72,6 +72,7 @@ pub mod ops {
 /// `[44..48]` `room_wanted`
 /// `[48..52]` `readers`
 /// `[52..56]` `writers`
+/// `[56..60]` `shown`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PipeHeader {
     pub magic: u64,
@@ -95,6 +96,9 @@ pub struct PipeHeader {
     pub readers: u32,
     /// Processes holding the write end (srv-exec's count).
     pub writers: u32,
+    /// 1: the reader shows the words in its window, for programs it
+    /// started. Without that reader they go to the log, not EPIPE.
+    pub shown: u32,
 }
 
 impl Default for PipeHeader {
@@ -104,7 +108,7 @@ impl Default for PipeHeader {
 }
 
 impl PipeHeader {
-    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, write_lock: 0, read_lock: 0, data_wanted: 0, room_wanted: 0, readers: 0, writers: 0 };
+    pub const ZERO: Self = Self { magic: 0, version: 0, capacity: 0, head: 0, tail: 0, write_lock: 0, read_lock: 0, data_wanted: 0, room_wanted: 0, readers: 0, writers: 0, shown: 0 };
     /// The largest encoding.
     pub const LEN: usize = 64;
 
@@ -130,6 +134,7 @@ impl PipeHeader {
         out[44..48].copy_from_slice(&self.room_wanted.to_le_bytes());
         out[48..52].copy_from_slice(&self.readers.to_le_bytes());
         out[52..56].copy_from_slice(&self.writers.to_le_bytes());
+        out[56..60].copy_from_slice(&self.shown.to_le_bytes());
         Some(len)
     }
 
@@ -148,6 +153,7 @@ impl PipeHeader {
         value.room_wanted = u32::from_le_bytes(bytes.get(44..48)?.try_into().ok()?);
         value.readers = u32::from_le_bytes(bytes.get(48..52)?.try_into().ok()?);
         value.writers = u32::from_le_bytes(bytes.get(52..56)?.try_into().ok()?);
+        value.shown = u32::from_le_bytes(bytes.get(56..60)?.try_into().ok()?);
         bytes.get(..Self::LEN)?;
         Some(value)
     }

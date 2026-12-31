@@ -11,10 +11,10 @@ from common import PROFILES, BuildError
 # key -> type of every profile key; an unknown key is an error, not silence.
 SCHEMA = {
     "description": str, "abstract": bool, "inherits": str, "boot": list, "drivers": list, "fs_files": list,
-    "commands": list, "ports": list, "facts": dict, "root": dict, "qemu": dict,
+    "commands": list, "ports": list, "facts": dict, "doors": list, "root": dict, "qemu": dict,
 }
 BOOT_KEYS = {"name", "role", "priority", "image", "facts", "modules"}
-TABLE_KEYS = {"root": {"size_mib", "dirs", "files"}, "qemu": {"nic", "usb"}}
+TABLE_KEYS = {"root": {"size_mib", "in_memory", "dirs", "files", "trees", "installs"}, "qemu": {"nic", "usb"}}
 # Not inherited: they speak of one profile.
 OWN = ("description", "abstract", "inherits")
 
@@ -47,6 +47,10 @@ def check(name, data):
             raise BuildError(f"profiles/{name}.toml: boot: неизвестный ключ «{wrong.pop()}»")
         if missing := {"name", "role", "priority", "image"} - entry.keys():
             raise BuildError(f"profiles/{name}.toml: boot: нет ключа «{missing.pop()}» в {entry}")
+    # What srv-exec hands out beyond the usual (srv_init::facts::parse_plan_line).
+    if wrong := set(data.get("doors", ())) - {"install"}:
+        raise BuildError(f"profiles/{name}.toml: doors: неизвестная дверь «{wrong.pop()}»")
+    # `installs` = the profile that goes to a disk: its files are in this image.
     for table, keys in TABLE_KEYS.items():
         if wrong := data.get(table, {}).keys() - keys:
             raise BuildError(f"profiles/{name}.toml: {table}: неизвестный ключ «{wrong.pop()}»")

@@ -9,6 +9,12 @@ pub type HlfsResult<T> = Result<T, HlfsError>;
 pub enum HlfsError {
     /// Нет такого объекта/имени (ENOENT).
     Noent,
+    /// Имя (или метка версии) уже занято.
+    Exists,
+    /// Каталог не пуст.
+    NotEmpty,
+    /// Состояние держит другое: его удаляют раньше.
+    Held,
     /// Операция требует каталог.
     NotDir,
     /// Операция требует файла.
@@ -39,6 +45,9 @@ impl fmt::Display for HlfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HlfsError::Noent => write!(f, "E_NOENT"),
+            HlfsError::Exists => write!(f, "E_EXISTS"),
+            HlfsError::NotEmpty => write!(f, "E_NOTEMPTY"),
+            HlfsError::Held => write!(f, "E_HELD: сначала — более ранние состояния того же файла"),
             HlfsError::NotDir => write!(f, "E_NOTDIR"),
             HlfsError::IsDir => write!(f, "E_ISDIR"),
             HlfsError::Range => write!(f, "E_RANGE"),
@@ -59,6 +68,9 @@ impl HlfsError {
     pub fn abi_code(&self) -> &'static str {
         match self {
             HlfsError::Noent => "E_NOENT",
+            HlfsError::Exists => "E_EXISTS",
+            HlfsError::NotEmpty => "E_NOTEMPTY",
+            HlfsError::Held => "E_HELD",
             HlfsError::NotDir => "E_NOTDIR",
             HlfsError::IsDir => "E_ISDIR",
             HlfsError::Range => "E_RANGE",

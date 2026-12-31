@@ -191,11 +191,23 @@ pub struct LockRelease {
     /// Кому блокировка передана (handoff); None — ждущих не осталось.
     pub woken: Option<TaskId>,
 }
+/// What cuts a wait short besides a kill.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Park {
+    /// Nothing.
+    Deaf,
+    /// `TASK_INTERRUPT` and `TASK_KICK`.
+    Sleep,
+    /// `TASK_INTERRUPT` only; the woken task runs its call again.
+    Ipc,
+}
+
 /// Исход [`NotificationTable::wait`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaitOutcome {
     /// Слово бейджей было накоплено: забрали сразу, задача НЕ парковалась
-    /// (остаётся Running) — сисколл возвращает бейдж.
+    /// (остаётся Running) — сисколл возвращает бейдж. Ноль — слова нет, но
+    /// ждать уже нечего ([`NotificationTable::wait_ipc`]).
     Delivered(usize),
     /// Задача переведена в Blocked и стоит в списке ожидания; разбудит
     /// [`NotificationTable::signal`] / [`NotificationTable::signal_irq`].
@@ -505,7 +517,7 @@ impl<A: Arch> NotificationTable<A> {
         cpu: CpuId,
         id: TaskId,
     ) -> Result<WaitOutcome, NotifyError> {
-        self.wait_with(reg, qid, cpu, id, false, false)
+        self.wait_with(reg, qid, cpu, id, Park::Deaf, || false)
     }
 
     /// То же, но прерываемое (`TASK_INTERRUPT`): накопленное слово
@@ -520,20 +532,26 @@ impl<A: Arch> NotificationTable<A> {
         cpu: CpuId,
         id: TaskId,
     ) -> Result<WaitOutcome, NotifyError> {
-        self.wait_with(reg, qid, cpu, id, true, true)
+        self.wait_with(reg, qid, cpu, id, Park::Sleep, || false)
     }
 
     /// Прерываемое только явным `TASK_INTERRUPT`, не толчком: парковка
     /// IPC. Обмен с сервером — протокол; обрыв его посередине
     /// оставил бы поздний ответ следующему запросу.
-    pub fn wait_interruptible_ipc(
+    ///
+    /// `ready` is asked under the queue's lock and says that there is no
+    /// reason to sleep any more ([`WaitOutcome::Delivered`]). Two waiters
+    /// that both saw an empty channel would otherwise share one wake: two
+    /// signals that find nobody parked leave a single word behind.
+    pub fn wait_ipc(
         &self,
         reg: &TaskRegistry<A>,
         qid: WaitQueueId,
         cpu: CpuId,
         id: TaskId,
+        ready: impl FnOnce() -> bool,
     ) -> Result<WaitOutcome, NotifyError> {
-        self.wait_with(reg, qid, cpu, id, true, false)
+        self.wait_with(reg, qid, cpu, id, Park::Ipc, ready)
     }
 
     fn wait_with(
@@ -542,13 +560,16 @@ impl<A: Arch> NotificationTable<A> {
         qid: WaitQueueId,
         cpu: CpuId,
         id: TaskId,
-        interruptible: bool,
-        by_kick: bool,
+        park: Park,
+        ready: impl FnOnce() -> bool,
     ) -> Result<WaitOutcome, NotifyError> {
         let mut st = self.live(qid)?;
         if st.badge_word != 0 {
             let word = core::mem::take(&mut st.badge_word);
             return Ok(WaitOutcome::Delivered(word));
+        }
+        if ready() {
+            return Ok(WaitOutcome::Delivered(0));
         }
         // Запись ещё не блокирована — сначала легальный переход, потом
         // список ожидания (всё под локом очереди, одной операцией).
@@ -560,15 +581,16 @@ impl<A: Arch> NotificationTable<A> {
                 // Приговорённая задача не засыпает: её добьёт собственная
                 // безопасная точка после возврата сисколла (аудит 2026-12-19).
                 interrupted = true;
-            } else if interruptible && rec.task.intr_pending {
+            } else if park != Park::Deaf && rec.task.intr_pending {
                 rec.task.intr_pending = false;
                 interrupted = true;
-            } else if by_kick && rec.task.kick_ready() {
+            } else if park == Park::Sleep && rec.task.kick_ready() {
                 // Толчок пришёл до парковки: не засыпать поверх него.
                 interrupted = true;
             } else if matches!(rec.task.state, TaskState::Running) {
                 rec.task.transition_running_to_blocked(qid);
                 rec.wait_seq = rec.wait_seq.wrapping_add(1);
+                rec.task.ipc_turn = (park == Park::Ipc).then_some(qid);
                 // SAFETY: запись pinned в slab'е и жива, пока припаркована
                 // (reap отцепляет узел до освобождения); UnsafeRef
                 // невладеющий —Drop записи остаётся за slab-боксом.
@@ -591,7 +613,7 @@ impl<A: Arch> NotificationTable<A> {
     ///
     /// * Приговорённая (`kill_pending`) задача не трогается — kill
     ///   сильнее.
-    /// * Припаркованная IPC-путём (`restart_syscall`): защёлка остаётся,
+    /// * Припаркованная IPC-путём (`ipc_turn`): защёлка остаётся,
     ///   сисколл переисполнится, сначала заберёт данные (они выигрывают),
     ///   иначе его прерываемая парковка заберёт защёлку.
     /// * Припаркованная SLEEP/FUTEX: защёлка снимается здесь, результат
@@ -618,7 +640,7 @@ impl<A: Arch> NotificationTable<A> {
             }
             rec.task.intr_pending = true;
             if let TaskState::Blocked { queue } = rec.task.state {
-                parked = Some((queue, rec.wait_seq, rec.task.restart_syscall));
+                parked = Some((queue, rec.wait_seq, rec.task.ipc_turn.is_some()));
             }
         })?;
         if doomed {
@@ -633,7 +655,7 @@ impl<A: Arch> NotificationTable<A> {
 
     /// Толчок потоку (`TASK_KICK`): разбудить из SLEEP/FUTEX-парковки.
     /// Защёлку не взводит (её забрал бы посторонний IPC) и IPC-парковку
-    /// не трогает — см. [`Self::wait_interruptible_ipc`]. Гонку «толчок
+    /// не трогает — см. [`Self::wait_ipc`]. Гонку «толчок
     /// до парковки» закрывает проверка `kick_ready` в самой парковке.
     /// Пинок ядру напрямую (PLAN 5.3, 2026-12-12): `TASK_KICK` задачи,
     /// бегущей на ДРУГОМ ядре, — wake-IPI заставляет то ядро пройти
@@ -653,7 +675,7 @@ impl<A: Arch> NotificationTable<A> {
     ) -> Result<Option<TaskId>, RegistryError> {
         let mut parked: Option<(WaitQueueId, u64)> = None;
         reg.update_task(id, |rec| {
-            if !rec.task.kick_ready() || rec.task.restart_syscall {
+            if !rec.task.kick_ready() || rec.task.ipc_turn.is_some() {
                 return;
             }
             if let TaskState::Blocked { queue } = rec.task.state {
@@ -999,10 +1021,8 @@ impl<A: Arch> NotificationTable<A> {
     /// дерево — под локом PI-очереди (порядок queue→registry сохранён).
     ///
     /// Возвращает true, если задача стояла в PI-очереди (дерево
-    /// переставлено). Задача уже в ready-очереди (klsm) — ключ на месте
-    /// не меняется: буст готовой задачи = повторный push с новым
-    /// приоритетом, старая запись отбракуется при pop (состояние уже
-    /// Running); это сторона ready-очереди, здесь не обслуживается.
+    /// переставлено). Очередь готовых переставит задачу сама: реестр
+    /// отметит её CPU ([`TaskRegistry::take_new_prio`]).
     pub fn boost(
         &self,
         reg: &TaskRegistry<A>,
@@ -1073,39 +1093,62 @@ impl<A: Arch> NotificationTable<A> {
         reg: &TaskRegistry<A>,
         cpu: CpuId,
         id: TaskId,
+        local_q: &mut impl crate::ReadyQueueOps,
     ) -> Result<RecordBox<A>, RegistryError> {
-        // Где припаркована задача (если вообще)? Заодно запоминаем
-        // указатель на живую запись — она ещё в директории.
-        let mut parked: Option<(WaitQueueId, *const TaskRecord<A>)> = None;
+        let mut parked = None;
+        reg.with_task_mut(cpu, id, |rec| parked = Self::parked_in(rec))?;
+        self.unlink_parked(parked);
+        let mut dead = reg.exit(cpu, id)?;
+        self.bequeath_turn(reg, &mut dead, cpu, local_q);
+        Ok(dead)
+    }
 
-        reg.with_task_mut(cpu, id, |rec| {
-            if let TaskState::Blocked { queue } = rec.task.state {
-                parked = Some((queue, rec as *const TaskRecord<A>));
+    /// The queue the task is blocked on, and its record, which stays where
+    /// it is until `exit`.
+    fn parked_in(rec: &TaskRecord<A>) -> Option<(WaitQueueId, *const TaskRecord<A>)> {
+        match rec.task.state {
+            TaskState::Blocked { queue } => Some((queue, rec as *const TaskRecord<A>)),
+            _ => None,
+        }
+    }
+
+    /// Take a record out of the queue it is parked in, if a wake has not
+    /// done it already.
+    fn unlink_parked(&self, parked: Option<(WaitQueueId, *const TaskRecord<A>)>) {
+        let Some((qid, ptr)) = parked else { return };
+        // Id общий для FIFO и PI — диапазон однозначно говорит,
+        // где отцеплять: PI-дерево или FIFO-список.
+        if let Some(pq) = self.pi_queue_opt(qid) {
+            let mut st = pq.lock();
+            // SAFETY: как в FIFO-ветке — запись жива (exit после), лок
+            // очереди держим, конкурентный wake_best не вклинится.
+            if unsafe { &(*ptr).pi_link }.is_linked() {
+                unsafe { st.tree.cursor_mut_from_ptr(ptr) }.remove();
             }
-        })?;
-
-        if let Some((qid, ptr)) = parked {
-            // Id общий для FIFO и PI — диапазон однозначно говорит,
-            // где отцеплять: PI-дерево или FIFO-список.
-            if let Some(pq) = self.pi_queue_opt(qid) {
-                let mut st = pq.lock();
-                // SAFETY: как в FIFO-ветке — запись жива (exit ниже),
-                // лок очереди держим, конкурентный wake_best не вклинится.
-                if unsafe { &(*ptr).pi_link }.is_linked() {
-                    unsafe { st.tree.cursor_mut_from_ptr(ptr) }.remove();
-                }
-            } else if let Ok(q) = self.queue(qid) {
-                let mut st = q.lock();
-                // SAFETY: ptr указывает на живую запись (она ещё в
-                // директории, exit ниже), припаркованную ровно в этой
-                // очереди; и чтение is_linked, и cursor — под локом
-                // очереди, конкурентный pop сюда не вклинится.
-                if unsafe { &(*ptr).wait_link }.is_linked() {
-                    unsafe { st.waiters.cursor_mut_from_ptr(ptr) }.remove();
-                }
+        } else if let Ok(q) = self.queue(qid) {
+            let mut st = q.lock();
+            // SAFETY: ptr указывает на живую запись (она ещё в
+            // директории, exit после), припаркованную ровно в этой
+            // очереди; и чтение is_linked, и cursor — под локом
+            // очереди, конкурентный pop сюда не вклинится.
+            if unsafe { &(*ptr).wait_link }.is_linked() {
+                unsafe { st.waiters.cursor_mut_from_ptr(ptr) }.remove();
             }
         }
-        reg.exit(cpu, id)
+    }
+
+    /// See [`Self::pass_turn`]. A task that dies in the queue has had no
+    /// wake; passing one on all the same costs a waiter one look.
+    fn bequeath_turn(
+        &self,
+        reg: &TaskRegistry<A>,
+        dead: &mut RecordBox<A>,
+        local_cpu: CpuId,
+        local_q: &mut impl crate::ReadyQueueOps,
+    ) {
+        if let Some(turn) = dead.task.ipc_turn.take() {
+            self.pass_turn(reg, turn, local_cpu, local_q);
+        }
     }
 
     /// Таймаут ожидания (будильник FUTEX_WAIT): снять задачу с FIFO
@@ -1160,30 +1203,15 @@ impl<A: Arch> NotificationTable<A> {
         &self,
         reg: &TaskRegistry<A>,
         id: TaskId,
+        local_cpu: CpuId,
+        local_q: &mut impl crate::ReadyQueueOps,
     ) -> Result<RecordBox<A>, RegistryError> {
-        let mut parked: Option<(WaitQueueId, *const TaskRecord<A>)> = None;
-        reg.update_task(id, |rec| {
-            if let TaskState::Blocked { queue } = rec.task.state {
-                parked = Some((queue, rec as *const TaskRecord<A>));
-            }
-        })?;
-        if let Some((qid, ptr)) = parked {
-            if let Some(pq) = self.pi_queue_opt(qid) {
-                let mut st = pq.lock();
-                // SAFETY: как в reap — запись жива (exit ниже), лок
-                // очереди держим, конкурентный wake_best не вклинится.
-                if unsafe { &(*ptr).pi_link }.is_linked() {
-                    unsafe { st.tree.cursor_mut_from_ptr(ptr) }.remove();
-                }
-            } else if let Ok(q) = self.queue(qid) {
-                let mut st = q.lock();
-                // SAFETY: ptr — живая припаркованная запись, лок очереди.
-                if unsafe { &(*ptr).wait_link }.is_linked() {
-                    unsafe { st.waiters.cursor_mut_from_ptr(ptr) }.remove();
-                }
-            }
-        }
-        reg.exit_any(id)
+        let mut parked = None;
+        reg.update_task(id, |rec| parked = Self::parked_in(rec))?;
+        self.unlink_parked(parked);
+        let mut dead = reg.exit_any(id)?;
+        self.bequeath_turn(reg, &mut dead, local_cpu, local_q);
+        Ok(dead)
     }
 
     /// Привязать IRQ-линию к очереди: обработчик линии будет делать
@@ -1281,6 +1309,19 @@ impl<A: Arch> NotificationTable<A> {
                 report
             }
         }
+    }
+
+    /// A wake let a task out of an IPC wait for one message or one
+    /// free place, and it ends without having used it: the next waiter has
+    /// the wake. A waiter woken for nothing just parks again.
+    pub fn pass_turn(
+        &self,
+        reg: &TaskRegistry<A>,
+        turn: WaitQueueId,
+        local_cpu: CpuId,
+        local_q: &mut impl crate::ReadyQueueOps,
+    ) {
+        let _ = self.signal(reg, turn, 1, local_cpu, local_q);
     }
 
     /// Home-диспетчер забирает разбужённые чужими ядрами задачи из
@@ -1582,7 +1623,7 @@ mod tests {
         assert_eq!(nt.wait(&reg, qid, me, a).unwrap(), WaitOutcome::Parked);
         assert_eq!(nt.wait(&reg, qid, me, b).unwrap(), WaitOutcome::Parked);
         // Задача умирает, не дождавшись сигнала: reap отцепляет узел.
-        let rec = nt.reap(&reg, me, a).unwrap();
+        let rec = nt.reap(&reg, me, a, &mut q).unwrap();
         assert!(matches!(rec.task.state, TaskState::Blocked { .. }));
         drop(rec); // слот возвращается в slab — в списке висящих узлов нет
         let rep = nt.signal(&reg, qid, 0b111, me, &mut q).unwrap();
@@ -1672,7 +1713,7 @@ mod tests {
         let me = cpu(0);
         let a = running_task(&reg, &mut q, me, 1);
         assert_eq!(nt.wait(&reg, qid, me, a).unwrap(), WaitOutcome::Parked);
-        drop(nt.reap(&reg, me, a).unwrap());
+        drop(nt.reap(&reg, me, a, &mut q).unwrap());
         // Список пуст: сигнал не будит никого, биты копятся.
         assert_eq!(
             nt.signal(&reg, qid, 0b101, me, &mut q).unwrap(),
@@ -1861,7 +1902,7 @@ mod tests {
         nt.park_pi(&reg, pq, me, a).unwrap();
         nt.park_pi(&reg, pq, me, b).unwrap();
         // Смерть старшего ждущего: reap отцепляет узел из дерева.
-        drop(nt.reap(&reg, me, a).unwrap());
+        drop(nt.reap(&reg, me, a, &mut q).unwrap());
         assert_eq!(nt.wake_best(&reg, pq, me, &mut q).unwrap().woken, Some(b));
         assert_eq!(
             nt.wake_best(&reg, pq, me, &mut q).unwrap(),
@@ -2006,7 +2047,7 @@ mod tests {
         nt.lock_acquire(&reg, qid, me, doomed).unwrap();
         nt.lock_acquire(&reg, qid, me, survivor).unwrap();
         // reap — единственный безопасный способ убрать припаркованную задачу
-        nt.reap(&reg, me, doomed).unwrap();
+        nt.reap(&reg, me, doomed, &mut q).unwrap();
         let rel = nt.lock_release(&reg, qid, me, holder, &mut q).unwrap();
         assert_eq!(rel.woken, Some(survivor), "умерший ждущий не получает блокировку");
         assert_eq!(nt.lock_holder(qid), Some(survivor));

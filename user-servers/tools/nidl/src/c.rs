@@ -192,6 +192,15 @@ fn elem_size(schema: &Schema, f: &Field) -> usize {
     schema.field_size(&FieldType { elem: f.ty.elem.clone(), len: None })
 }
 
+/// The lower half of a counter's check. None for zero: a comparison that is
+/// always false is a warning in whoever includes the header.
+fn at_least(by: &str, min: &u64) -> String {
+    match min {
+        0 => String::new(),
+        min => format!("v->{by} < {min}u || "),
+    }
+}
+
 fn record(out: &mut String, schema: &Schema, s: &Struct) {
     let proto = &schema.name;
     let name = format!("nm_{proto}_{}", snake(&s.name));
@@ -222,7 +231,7 @@ fn record(out: &mut String, schema: &Schema, s: &Struct) {
     match counted {
         Some(f) => {
             let (by, min) = f.count.as_ref().unwrap();
-            let _ = writeln!(out, "    if (v->{by} < {min}u || v->{by} > {}u) return 0;", f.ty.len.unwrap());
+            let _ = writeln!(out, "    if ({}v->{by} > {}u) return 0;", at_least(by, min), f.ty.len.unwrap());
             let _ = writeln!(out, "    return {} + (size_t)v->{by} * {};", f.offset, elem_size(schema, f));
         }
         None => {
@@ -293,7 +302,7 @@ fn record(out: &mut String, schema: &Schema, s: &Struct) {
             (elem, Some(len)) => {
                 let bound = match &f.count {
                     Some((by, min)) => {
-                        let _ = writeln!(out, "    if (v->{by} < {min}u || v->{by} > {len}u) return false;");
+                        let _ = writeln!(out, "    if ({}v->{by} > {len}u) return false;", at_least(by, min));
                         format!("(size_t)v->{by}")
                     }
                     None => len.to_string(),

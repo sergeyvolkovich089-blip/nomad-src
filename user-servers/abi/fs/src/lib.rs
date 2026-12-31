@@ -167,10 +167,18 @@ pub const FS_PAGE_SIZE: u64 = 4096;
 /// const grammar cannot express).
 pub const FS_VIRTIO_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"vblk") as u64) << 32;
 
-/// Whether a media id is a VirtIO Block volume (the low 16 bits carry
-/// the BDF; ids with anything else below bit 16 are other planes).
-pub const fn is_virtio_media(id: u64) -> bool {
-    id & !0xffff == FS_VIRTIO_MEDIA_PREFIX
+/// Stable media IDs of SATA disks: this prefix, the port of the
+/// controller above bit 16, the controller's PCI BDF below it.
+pub const FS_SATA_MEDIA_PREFIX: u64 = (u32::from_le_bytes(*b"sata") as u64) << 32;
+
+/// The disk that srv-fs keeps in memory (the boot pack's root volume).
+pub const FS_MEMORY_MEDIA_ID: u64 = (u32::from_le_bytes(*b"mem\0") as u64) << 32;
+
+/// Whether a media id names a place in the machine (a VirtIO Block
+/// function, a SATA port) and so comes back when its driver is restarted.
+/// The other providers count their media up.
+pub const fn is_fixed_media(id: u64) -> bool {
+    id & !0xffff == FS_VIRTIO_MEDIA_PREFIX || id & !0x1f_ffff == FS_SATA_MEDIA_PREFIX
 }
 
 /// The inline path capacity: two data slots, NUL-terminated
@@ -251,6 +259,13 @@ pub const FS_OP_APPEND_BUF: u64 = 26;
 pub const FS_OP_READ_WINDOW: u64 = 11;
 /// Return one immutable, zero-padded file page from the FS cache.
 pub const FS_OP_CACHE_PAGE: u64 = 14;
+/// `CONTENT` (v17): result0 = a name for the bytes the file holds now,
+/// result1 = its size. The same name later means the same bytes; once they
+/// change it is never given again, to this file or another, by this server
+/// or the one started after it. Whoever read the whole file between two
+/// answers with one name has it whole. `E_UNSUPPORTED`: this file has no
+/// name (an old state), read it. Needs the right to read.
+pub const FS_OP_CONTENT: u64 = 27;
 /// Return a fresh read-only connection with the caller's namespace.
 pub const FS_OP_CLONE_READ_SESSION: u64 = 15;
 /// Return a fresh connection with the caller's user, rights and
@@ -260,11 +275,21 @@ pub const FS_OP_CLONE_READ_SESSION: u64 = 15;
 /// lives until FS_OP_END_SESSION. caps[0] of the reply = the sender,
 /// result0 = its brand.
 pub const FS_OP_CLONE_SESSION: u64 = 17;
-/// Offset flag for both clone operations. View `/system/posix` as `/`
+/// The folder of the POSIX runtime: `/` of the programs that ask for it.
+pub const FS_POSIX_ROOT: &str = "/system/posix";
+
+/// Offset flag for both clone operations. View [`FS_POSIX_ROOT`] as `/`
 /// and bind the source session's `/home` at `/home` in the clone.
 pub const FS_CLONE_POSIX: u64 = 1;
 /// Clone live file handles with their existing numbers for a forked process.
+/// Alone: the copy is the same program and holds the same rights.
 pub const FS_CLONE_HANDLES: u64 = 2;
+/// The clone may read old states and what was removed, and restore it (v14).
+/// A clone that does not ask for a right does not get it, and none gets what
+/// its source does not hold.
+pub const FS_CLONE_HISTORY: u64 = 4;
+/// The clone may destroy history as well; implies [`FS_CLONE_HISTORY`].
+pub const FS_CLONE_PURGE: u64 = 8;
 /// SRV.Auth only (the `fsau` brand): a fresh connection for a logged-on
 /// user — user `u<uid>`, full rights, the one label `u<uid>` (the
 /// user's home is labeled so; nobody else sees it). The handle word
@@ -288,7 +313,8 @@ pub const FS_OP_SESSION_LIMITS: u64 = 194;
 /// conveys. With handle 1, result0 is the auth session ID (0 for system sessions).
 pub const FS_OP_SESSION_USER: u64 = 195;
 /// Publish a POSIX open file description before cloning handles. The offset
-/// argument is the current byte offset (or directory cookie).
+/// argument is the current byte offset (or directory cookie). `GIVE` and the
+/// session's clones carry it along.
 pub const FS_OP_OFD_INIT: u64 = 201;
 /// Claim the open file description and return its position and status flags.
 pub const FS_OP_OFD_BEGIN: u64 = 202;
@@ -307,7 +333,8 @@ pub const FS_OP_GIVE: u64 = 205;
 /// request frame holds one [`LockRec`]; `GET` writes the answer back
 /// into it. Locks belong to the session (POSIX `fcntl` record locks:
 /// the process); they never ride a CLOSE, only `UNLOCK_ALL`, the
-/// session's end, or the node's last open reference.
+/// session's end, or the node's last open reference. Or they belong to
+/// the handle (v15) and end with it.
 pub const FS_OP_LOCK: u64 = 206;
 /// `LOCK_MOVE` (v12): the caller's locks become the session's whose
 /// brand is `offset` (one cloned from the caller): an `execve` keeps
@@ -318,6 +345,15 @@ pub const FS_OP_LOCK_MOVE: u64 = 207;
 pub const FS_OP_LOCK_MOVE_PREPARE: u64 = 208;
 /// Finalize the prepared lock move to the clone named by `offset`.
 pub const FS_OP_LOCK_MOVE_COMMIT: u64 = 209;
+/// `SCOPE_READ` (v13): `handle` = a directory of the caller's session,
+/// `offset` = the brand of a session cloned from it, before it runs. The
+/// clone sees that directory, to read only, and from the first such word
+/// on nothing but the directories so named. The directories above one can
+/// be walked and list only the way to it. What the clone is cloned into
+/// sees no more. A handle handed over with [`FS_OP_GIVE`] keeps working.
+pub const FS_OP_SCOPE_READ: u64 = 210;
+/// `SCOPE_FULL` (v13): the same, with all the rights the caller has there.
+pub const FS_OP_SCOPE_FULL: u64 = 211;
 
 /// [`LockRec::cmd`]: take, change or drop the range.
 pub const FS_LOCK_SET: u32 = 1;
@@ -335,8 +371,12 @@ pub const FS_LOCK_EXCLUSIVE: u32 = 1;
 /// [`LockRec::kind`]: none (POSIX `F_UNLCK`).
 pub const FS_LOCK_UNLOCK: u32 = 2;
 /// [`LockRec::owner_kind`]: the session (POSIX `fcntl` record locks).
-/// Other kinds (`flock`'s open description) are refused for now.
 pub const FS_LOCK_OWNER_SESSION: u32 = 0;
+/// [`LockRec::owner_kind`]: the handle the word came on (v15; Rust's
+/// `File::lock`). Two handles exclude each other within one program too.
+/// `LOCK_MOVE` leaves such a lock where it is. Not yet `flock`, whose
+/// owner is shared with a `fork` child.
+pub const FS_LOCK_OWNER_HANDLE: u32 = 1;
 /// A [`LockRec`]'s bytes.
 pub const FS_LOCK_REC_FIXED: usize = 40;
 
@@ -427,8 +467,8 @@ pub const FS_OP_WRITE_DATA: u64 = 20;
 /// another at the same offset, without the bytes crossing IPC. The
 /// handle word is [`copy_arg`] (source, destination); the offset word
 /// is where both start. One call copies up to [`FS_COPY_MAX`] bytes and
-/// answers the count (0 — the source's end): the client loops, so one
-/// big copy never holds the server for long.
+/// answers the count (0 — the source's end): the client loops. To a disk
+/// the bytes go on its worker, so a big copy holds up nobody else.
 pub const FS_OP_COPY: u64 = 21;
 /// The most one `COPY` moves.
 pub const FS_COPY_MAX: u64 = 4 << 20;
@@ -703,10 +743,31 @@ impl SearchRow<'_> {
     }
 }
 
+/// The `IRQ` line of the root's word "the machine is about to stop": the
+/// file server puts every volume on its medium and says so on its parent
+/// lane (`platabi::window::Request::Synced`).
+pub const FS_LINE_SYNC: u64 = 0xF6;
+
 /// Media opcodes. Generated in `proto.rs`, listed here for the
 /// dispatcher: every one of them needs the `FS_MEDIA_BRAND` badge.
 pub const fn is_media_opcode(opcode: u64) -> bool {
-    ops::known(opcode)
+    ops::known(opcode) && !is_history_opcode(opcode) && !is_install_opcode(opcode)
+}
+
+/// The installer's plane (v16): only the [`is_installer_brand`] badges.
+pub const fn is_install_opcode(opcode: u64) -> bool {
+    matches!(opcode, FS_OP_DISKS | FS_OP_INSTALL | FS_OP_INSTALLED)
+}
+
+/// An installer's badge: `fi` in the top 16 bits, the pid below.
+pub const fn is_installer_brand(brand: u64) -> bool {
+    brand >> 48 == FS_INSTALL_USER_TAG
+}
+
+/// The history plane (v14, HLFS 0.6), generated too: file words, under the
+/// session's own rights.
+pub const fn is_history_opcode(opcode: u64) -> bool {
+    matches!(opcode, FS_OP_VERSIONS..=FS_OP_REMOVE_TREE)
 }
 
 const _: () = assert!(!is_media_opcode(FS_OP_WRITE_BUF));
@@ -764,7 +825,10 @@ pub fn valid_media_name(name: &str) -> bool {
         && name.len() <= 64
         && !name.contains(':')
         && !name.chars().any(char::is_control)
-        && !matches!(name, "dev" | "proc" | "system" | "drv" | "lib" | "tmp" | "home" | "etc")
+        && !matches!(
+            name,
+            "dev" | "proc" | "system" | "releases" | "state" | "apps" | "drv" | "lib" | "tmp" | "home" | "etc"
+        )
 }
 
 /// The node was written (a file subscription's own body).
@@ -885,6 +949,14 @@ pub const FS_SERVICE_BRAND: u64 = u32::from_le_bytes(*b"fses") as u64;
 /// namespace that holds the `auth` visibility label — the user store
 /// lives in entries labeled so, invisible to every other session.
 pub const FS_AUTH_BRAND: u64 = u32::from_le_bytes(*b"fsau") as u64;
+/// SRV.Pkg's own FS door (2026-12-28): the one session that may change
+/// `/apps`. Not `fses`: that one is shared by every server without a door of
+/// its own.
+pub const FS_PKG_BRAND: u64 = u32::from_le_bytes(*b"fspk") as u64;
+/// SRV.Net's own FS door (2026-12-29): `/state/net` and nothing else of the
+/// tree. The server parses what comes off the wire: broken into, it holds no
+/// files of anybody.
+pub const FS_NET_BRAND: u64 = u32::from_le_bytes(*b"fsnt") as u64;
 /// The label SRV.Auth's store carries.
 pub const FS_AUTH_LABEL: &str = "auth";
 /// The label that holds every label (SRV.Auth's session: it labels the
@@ -1631,7 +1703,7 @@ impl Request {
 
     /// Whether the opcode is one this protocol defines.
     pub const fn known_opcode(&self) -> bool {
-        is_media_opcode(self.opcode) || matches!(
+        ops::known(self.opcode) || matches!(
             self.opcode,
             FS_OP_OPEN | FS_OP_READ | FS_OP_WRITE | FS_OP_WRITE_BUF | FS_OP_CLOSE | FS_OP_OPEN_BUF
                 | FS_OP_WALK | FS_OP_STAT | FS_OP_READDIR | FS_OP_CREATE | FS_OP_REMOVE | FS_OP_MOUNT | FS_OP_UMOUNT | FS_OP_LINK | FS_OP_APPEND | FS_OP_APPEND_BUF
@@ -1644,6 +1716,7 @@ impl Request {
                 | FS_OP_BIND_DATA | FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY
                 | FS_OP_SEARCH | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
                 | FS_OP_LOCK | FS_OP_LOCK_MOVE | FS_OP_LOCK_MOVE_PREPARE | FS_OP_LOCK_MOVE_COMMIT
+                | FS_OP_SCOPE_READ | FS_OP_SCOPE_FULL | FS_OP_CONTENT
         )
     }
 
@@ -1747,11 +1820,18 @@ impl Request {
             FS_OP_MEDIA_ARRIVE | FS_OP_MEDIA_REMOVE | FS_OP_MEDIA_EJECT
                 | FS_OP_FORMAT | FS_OP_MEDIA_MOUNT | FS_OP_PARTITION
                 | FS_OP_MEDIA_LIST | FS_OP_FSCK => Ok(()),
+            // v14: the history plane. The frames that may be absent (KEEP's
+            // label, RESTORE's other place) are the server's to look at.
+            FS_OP_VERSIONS | FS_OP_TRASH if self.frame_cap == VOID_CAP => Err(FS_E_BOUNDS),
+            FS_OP_HISTORY if self.offset > FS_HISTORY_INHERIT => Err(FS_E_BAD_PATH),
+            FS_OP_VERSIONS | FS_OP_KEEP | FS_OP_DROP | FS_OP_TRASH | FS_OP_RESTORE | FS_OP_PURGE | FS_OP_HISTORY
+                | FS_OP_REMOVE_TREE => Ok(()),
             FS_OP_CACHE_PAGE if decode_cache_page(self.offset).is_none() => Err(FS_E_BOUNDS),
             FS_OP_CLOSE | FS_OP_REMOVE | FS_OP_READ_WINDOW | FS_OP_IMAGE_WINDOW | FS_OP_CACHE_PAGE
                 | FS_OP_CLONE_READ_SESSION | FS_OP_CLONE_SESSION | FS_OP_USER_SESSION | FS_OP_END_SESSION | FS_OP_SESSION_LIMITS | FS_OP_SESSION_USER | FS_OP_TRUNCATE | FS_OP_DUP
                 | FS_OP_FSYNC | FS_OP_OFD_INIT | FS_OP_OFD_BEGIN | FS_OP_OFD_END | FS_OP_OFD_FLAGS | FS_OP_GIVE
-                | FS_OP_LOCK_MOVE | FS_OP_LOCK_MOVE_PREPARE | FS_OP_LOCK_MOVE_COMMIT => Ok(()),
+                | FS_OP_LOCK_MOVE | FS_OP_LOCK_MOVE_PREPARE | FS_OP_LOCK_MOVE_COMMIT
+                | FS_OP_SCOPE_READ | FS_OP_SCOPE_FULL | FS_OP_CONTENT => Ok(()),
             // The byte count is the server's check (the area's size).
             FS_OP_READ_DATA | FS_OP_WRITE_DATA | FS_OP_COPY => Ok(()),
             _ => Err(FS_E_BAD_OPCODE), // unreachable past known_opcode
@@ -2154,7 +2234,11 @@ mod tests {
         // v11 adds SESSION_USER (195).
         // v12 adds the advisory locks (LOCK 206, LOCK_MOVE 207,
         // statuses 21-22).
-        assert_eq!((FS_VERSION, FS_OP_SESSION_USER), (12, 195));
+        // v13 adds the scoped clones (SCOPE_READ 210, SCOPE_FULL 211), v14
+        // the history plane, v15 the locks of one handle, v16 the installer's
+        // plane, v17 the names of contents.
+        assert_eq!((FS_VERSION, FS_OP_SESSION_USER, FS_OP_CONTENT), (17, 195, 27));
+        assert_eq!((FS_OP_SCOPE_READ, FS_OP_SCOPE_FULL), (210, 211));
         assert_eq!((FS_OP_LOCK, FS_OP_LOCK_MOVE, FS_E_LOCKED, FS_E_NOLCK), (206, 207, 21, 22));
         let rec = LockRec { cmd: 1, kind: 1, owner_kind: 0, start: 5, end: u64::MAX, pid: 9 };
         let mut b = [0u8; FS_LOCK_REC_FIXED];
@@ -2326,6 +2410,26 @@ mod tests {
         let mut lying = tbuf;
         lying[12..20].copy_from_slice(&1_000_000_001u64.to_le_bytes());
         assert!(TimeSet::decode(&lying).is_none(), "nsec past a second is a lie");
+    }
+
+    #[test]
+    fn the_history_ops_are_file_words_with_their_shapes() {
+        let request = |opcode, offset, frame_cap| Request { opcode, tag: 0, handle: 1, offset, path: [0, 0], frame_cap };
+        let ask = |opcode, offset, frame_cap| request(opcode, offset, frame_cap).validate();
+        for op in FS_OP_VERSIONS..=FS_OP_REMOVE_TREE {
+            assert!(request(op, 0, 1).known_opcode() && is_history_opcode(op) && !is_media_opcode(op), "{op}");
+            assert_eq!(ask(op, 0, 1), Ok(()), "{op}");
+            let listed = matches!(op, FS_OP_VERSIONS | FS_OP_TRASH);
+            assert_eq!(ask(op, 0, VOID_CAP), if listed { Err(FS_E_BOUNDS) } else { Ok(()) }, "{op}");
+        }
+        for op in [FS_OP_VERSIONS - 1, FS_OP_REMOVE_TREE + 1] {
+            assert!(!is_history_opcode(op), "{op}");
+        }
+        assert_eq!(ask(FS_OP_HISTORY, FS_HISTORY_INHERIT, VOID_CAP), Ok(()));
+        assert_eq!(ask(FS_OP_HISTORY, FS_HISTORY_INHERIT + 1, VOID_CAP), Err(FS_E_BAD_PATH));
+        // The clone's bits do not run into each other.
+        let bits = [FS_CLONE_POSIX, FS_CLONE_HANDLES, FS_CLONE_HISTORY, FS_CLONE_PURGE];
+        assert_eq!(bits.iter().fold(0, |all, bit| all ^ bit).count_ones(), 4);
     }
 
     #[test]

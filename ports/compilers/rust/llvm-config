@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""What rustc_llvm's build script asks of llvm-config, answered from the
+folder LLVM for Nomad was built in: a built llvm-config runs on Nomad."""
+from pathlib import Path
+import sys
+
+LLVM = Path(__file__).resolve().parents[3] / "out/llvm"
+SKIP = ("LLVMLineEditor", "LLVMTableGen")
+args = sys.argv[1:]
+if "--version" in args:
+    text = (LLVM / "nomad/include/llvm/Config/llvm-config.h").read_text()
+    print(next(line.split('"')[1] for line in text.splitlines() if "define LLVM_VERSION_STRING" in line))
+elif "--components" in args:
+    print("x86 ipo bitreader bitwriter linker asmparser lto coverage instrumentation")
+elif "--cxxflags" in args:
+    system = Path(__file__).resolve().parents[1] / "system/include"  # LLVM's <pthread.h>
+    print(f"-I{system} -I{LLVM}/src/llvm/include -I{LLVM}/nomad/include -std=c++17 -fno-exceptions -fno-rtti "
+          "-ffunction-sections -fdata-sections")
+elif "--libs" in args:
+    names = sorted(p.stem[3:] for p in (LLVM / "nomad/lib").glob("libLLVM*.a"))
+    print(" ".join(f"-l{n}" for n in names if n not in SKIP))
+elif "--ldflags" in args:
+    print(f"-L{LLVM}/nomad/lib")
+elif "--help" not in args:
+    sys.exit(f"llvm-config: {args}")

@@ -8,14 +8,25 @@
 //! The core never touches pixels. PRESENT validates the request, clips
 //! the damage to the output and hands the backend the buffer.
 //!
+//! **Waiting.** A card may need a refresh or more to show an image. The
+//! server does not wait with it: a PRESENT is answered when it is over
+//! ([`Served::Later`], [`Display::take_answer`]), and a PRESENT_QUEUE's
+//! owner gets a wake word.
+//!
 //! **Freeing.** A card reads the buffers by DMA, so a buffer dies in
 //! order: the card lets go and confirms it, then the client's access is
 //! revoked and the frames return to the pool. The kernel refuses to
 //! take a frame the card still maps. Such frames wait in `stuck` and
 //! are tried again later: they never go back while a device can read
 //! them.
+//!
+//! **A lost card.** The clients' buffers outlive it. [`Display::restart`]
+//! puts another card in its place, which to a client is a changed
+//! monitor: it reads the outputs again and commits.
 
-use crate::modeset::{Active, Backend, Buffers, Event, Image, ModeInfo, Modeset, Refusal, ShowError, Transaction};
+use crate::modeset::{
+    Active, Backend, Buffers, Event, Flight, Image, ModeInfo, Modeset, Refusal, ShowError, Topology, Transaction,
+};
 use alloc::vec::Vec;
 use displayabi::*;
 
@@ -51,6 +62,8 @@ pub trait Memory {
     /// Sends one wake word into a client's lane, without waiting.
     /// `false`: the lane is dead.
     fn wake(&mut self, lane: u64) -> bool;
+    /// The clock clients see: `TIME_NOW` ticks.
+    fn now(&mut self) -> u64;
     /// Drops a cap this server holds but will not keep (a stray cap a
     /// request carried, a minted ref whose reply was refused).
     fn drop_cap(&mut self, cap: u64);
@@ -84,6 +97,9 @@ pub struct Buffer {
     pub pages: u64,
     /// The card has access to it.
     pub attached: bool,
+    /// The outputs show its format (a cursor's image is for them no
+    /// picture, and another card may know other formats).
+    pub screen: bool,
 }
 
 impl Buffer {
@@ -126,6 +142,14 @@ pub const fn role_of(badge: u64) -> u64 {
     badge & 0xFFFF_FFFF
 }
 
+/// Which of the masters a badge names: its high half.
+pub const fn master_of(badge: u64) -> u64 {
+    badge >> 32
+}
+
+/// The master that lends the screen and takes it back.
+const KEEPER: u64 = 0;
+
 /// Whether the badge carries the master role.
 pub const fn is_master(badge: u64) -> bool {
     role_of(badge) == DISPLAY_MASTER_BRAND
@@ -149,6 +173,33 @@ impl Answer {
     }
 }
 
+/// What a request gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Served {
+    Now(Answer),
+    /// The present of this number is on its way, and
+    /// [`Display::take_answer`] has the answer when it is over.
+    Later(u64),
+}
+
+/// A present the clients have not heard the end of.
+struct Asked {
+    sequence: u64,
+    badge: u64,
+    /// The PRESENT that waits for its answer, by tag. `None`: a
+    /// PRESENT_QUEUE.
+    tag: Option<u64>,
+}
+
+/// The latest finished present of an output.
+struct Finished {
+    output: u32,
+    sequence: u64,
+    /// A STATUS word.
+    outcome: u64,
+    time: u64,
+}
+
 /// The display server's state.
 pub struct Display<M: Memory, B: Backend> {
     pub memory: M,
@@ -163,9 +214,19 @@ pub struct Display<M: Memory, B: Backend> {
     /// Frames of dead buffers the kernel would not take back yet.
     stuck: Vec<u64>,
     subscribers: Vec<Subscriber>,
-    /// What the subscribers were last told: the topology revision and
-    /// whether the card is lost.
-    told: (u32, bool),
+    asked: Vec<Asked>,
+    finished: Vec<Finished>,
+    /// The answers of the PRESENTs that are over, by number.
+    answers: Vec<(u64, Answer)>,
+    /// What the subscribers were last told: the generation and revision
+    /// of the topology, and whether the card is lost.
+    told: ((u32, u32), bool),
+    /// The master the screen belongs to: the high half of its badge,
+    /// zero for the keeper.
+    holder: u64,
+    /// The holder has spoken since the screen was given to it. Until then
+    /// a master of the same badge that goes is its predecessor.
+    came: bool,
 }
 
 /// An identity with a wake lane.
@@ -174,6 +235,8 @@ struct Subscriber {
     lane: u64,
     /// EVENT_* bits it has not asked for yet.
     events: u64,
+    /// There is news of its own: a wake word is due.
+    due: bool,
 }
 
 /// The newest commit outcomes kept for ATOMIC_STATUS.
@@ -185,7 +248,7 @@ struct View<'a>(&'a [Option<Buffer>]);
 impl Buffers for View<'_> {
     fn size_of(&self, owner: u64, id: u32) -> Option<(u32, u32)> {
         let b = self.0.get((id & 0xFF) as usize)?.as_ref()?;
-        (b.id == id && b.owner == owner).then_some((b.width, b.height))
+        (b.id == id && b.owner == owner && b.screen).then_some((b.width, b.height))
     }
 }
 
@@ -193,7 +256,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
     pub fn new(memory: M, card: B) -> Self {
         let mut slots = Vec::new();
         slots.resize_with(SLOTS, || None);
-        let told = (card.topology().revision, false);
+        let told = (stamp(card.topology()), false);
         Display {
             memory,
             card: Modeset::new(card),
@@ -203,19 +266,91 @@ impl<M: Memory, B: Backend> Display<M, B> {
             results: Vec::new(),
             stuck: Vec::new(),
             subscribers: Vec::new(),
+            asked: Vec::new(),
+            finished: Vec::new(),
+            answers: Vec::new(),
             told,
+            holder: KEEPER,
+            came: false,
         }
     }
 
     /// The driver's wake word: something about the card changed.
     pub fn card_event(&mut self) {
         self.card.refresh();
+        if self.card.improve() {
+            self.adopt();
+        }
         self.announce();
+    }
+
+    /// The driver's other wake word, or a look after a silence: some
+    /// pending present may be over, or the card may be gone.
+    pub fn flip_event(&mut self) {
+        self.card.poll_flights(false);
+        self.announce();
+    }
+
+    /// Puts another card in the place of a lost one, if there is one. It
+    /// may take seconds: whoever waits for an answer should have it.
+    pub fn restart(&mut self) {
+        if self.card.restart() {
+            self.adopt();
+            self.announce();
+        }
+    }
+
+    /// Fits the buffers to the screen that has just taken over.
+    fn adopt(&mut self) {
+        let formats = self.card.backend.formats();
+        for b in self.slots.iter_mut().flatten() {
+            b.attached = false;
+            b.screen = formats.contains(&b.format);
+        }
+        // The old driver is gone, and its mappings with it.
+        self.reclaim();
+    }
+
+    /// Whether the card still has a present to finish.
+    pub fn is_waiting(&self) -> bool {
+        self.card.pending(None)
+    }
+
+    /// The answer of a PRESENT that said [`Served::Later`].
+    pub fn take_answer(&mut self) -> Option<(u64, Answer)> {
+        self.answers.pop()
+    }
+
+    /// Books the presents that are over.
+    fn land(&mut self) {
+        for (flight, shown) in self.card.take_landed() {
+            let (outcome, time) = match shown {
+                Ok(0) => (DISPLAY_OK, self.memory.now()),
+                Ok(time) => (DISPLAY_OK, time),
+                Err(why) => (show_status(why), self.memory.now()),
+            };
+            let done = Finished { output: flight.output, sequence: flight.sequence, outcome, time };
+            match self.finished.iter_mut().find(|f| f.output == flight.output) {
+                Some(f) => *f = done,
+                None => self.finished.push(done),
+            }
+            let Some(at) = self.asked.iter().position(|a| a.sequence == flight.sequence) else { continue };
+            let asked = self.asked.swap_remove(at);
+            if let Some(tag) = asked.tag {
+                let r0 = if outcome == DISPLAY_OK { flight.sequence } else { 0 };
+                let answer = Answer { data: [tag, outcome, r0, 0], caps: [VOID_CAP; 4] };
+                self.answers.push((flight.sequence, answer));
+            } else if let Some(s) = self.subscribers.iter_mut().find(|s| s.badge == asked.badge) {
+                s.events |= DISPLAY_EVENT_PRESENT;
+                s.due = true;
+            }
+        }
     }
 
     /// Tells the subscribers what changed since they were last told.
     fn announce(&mut self) {
-        let now = (self.card.backend.topology().revision, self.card.is_lost());
+        self.land();
+        let now = (stamp(self.card.backend.topology()), self.card.is_lost());
         let mut events = 0;
         if now.0 != self.told.0 {
             events |= DISPLAY_EVENT_HOTPLUG;
@@ -224,12 +359,12 @@ impl<M: Memory, B: Backend> Display<M, B> {
             events |= DISPLAY_EVENT_DEVICE_LOST;
         }
         self.told = now;
-        if events == 0 {
-            return;
-        }
         let memory = &mut self.memory;
         self.subscribers.retain_mut(|s| {
             s.events |= events;
+            if !core::mem::take(&mut s.due) && events == 0 {
+                return true;
+            }
             let alive = memory.wake(s.lane);
             if !alive {
                 memory.drop_cap(s.lane);
@@ -249,7 +384,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
             self.memory.drop_cap(lane);
             return Answer::status(tag, DISPLAY_E_LIMIT);
         } else {
-            self.subscribers.push(Subscriber { badge, lane, events: 0 });
+            self.subscribers.push(Subscriber { badge, lane, events: 0, due: false });
         }
         Answer::ok(tag, 0, 0)
     }
@@ -276,11 +411,37 @@ impl<M: Memory, B: Backend> Display<M, B> {
 
     /// Serves one request from `badge`. Every cap the request carried
     /// is dropped before the answer leaves.
-    pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
-        let answer = self.dispatch(badge, data, caps);
+    pub fn request(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Served {
+        self.came |= is_master(badge) && master_of(badge) == self.holder;
+        let served = match data {
+            [DISPLAY_OP_PRESENT | DISPLAY_OP_PRESENT_OUTPUT, tag, ..] => {
+                self.drop_caps(caps);
+                self.present_and_answer(badge, tag, data)
+            }
+            _ => Served::Now(self.dispatch(badge, data, caps)),
+        };
         // The request may have found the card changed or lost.
         self.announce();
-        answer
+        served
+    }
+
+    /// [`Display::request`] that waits for the card.
+    pub fn serve(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
+        match self.request(badge, data, caps) {
+            Served::Now(answer) => answer,
+            Served::Later(sequence) => {
+                self.card.poll_flights(true);
+                self.announce();
+                let at = self.answers.iter().position(|(s, _)| *s == sequence);
+                at.map_or(Answer::status(data[1], DISPLAY_E_DEVICE_LOST), |at| self.answers.swap_remove(at).1)
+            }
+        }
+    }
+
+    fn drop_caps(&mut self, caps: [u64; 4]) {
+        for cap in caps.into_iter().filter(|&c| c != VOID_CAP) {
+            self.memory.drop_cap(cap);
+        }
     }
 
     fn dispatch(&mut self, badge: u64, data: [u64; 4], caps: [u64; 4]) -> Answer {
@@ -311,14 +472,16 @@ impl<M: Memory, B: Backend> Display<M, B> {
             DISPLAY_OP_BUF_CREATE => self.buf_create(badge, tag, a, b),
             DISPLAY_OP_BUF_PIECES => self.buf_pieces(badge, tag, a, b),
             DISPLAY_OP_BUF_DESTROY => self.buf_destroy(badge, tag, a),
-            DISPLAY_OP_PRESENT => {
-                let damage = Rect::from_word(b);
-                self.present(badge, tag, a, None, (b != 0).then_some(damage))
-            }
-            DISPLAY_OP_PRESENT_OUTPUT => {
-                let (output, damage) = place_of_word(b);
-                let empty = damage == Rect { x: 0, y: 0, w: 0, h: 0 };
-                self.present(badge, tag, a, Some(output), (!empty).then_some(damage))
+            DISPLAY_OP_PRESENT_QUEUE => match self.present(badge, None, data) {
+                Ok(sequence) => Answer::ok(tag, sequence, 0),
+                Err(status) => Answer::status(tag, status),
+            },
+            DISPLAY_OP_PRESENT_STATE => self.present_state(badge, tag, a),
+            DISPLAY_OP_SCREEN_GIVE => self.screen_give(badge, tag, a),
+            DISPLAY_OP_CURSOR_SET => self.cursor(badge, tag, Cursor::from_words(a, b), true),
+            DISPLAY_OP_CURSOR_MOVE => {
+                let output = u32::try_from(a).unwrap_or(0);
+                self.cursor(badge, tag, Cursor { output, buffer: 0, hot: (0, 0), at: size_of_word(b) }, false)
             }
             _ => Answer::status(tag, DISPLAY_E_BAD_OPCODE),
         }
@@ -333,10 +496,60 @@ impl<M: Memory, B: Backend> Display<M, B> {
         }
         let ids: Vec<u32> = self.buffers().filter(|b| b.owner == badge).map(|b| b.id).collect();
         self.card.retire(&|id| ids.contains(&id));
+        self.land();
         for id in ids {
             self.destroy(id);
         }
+        // The screen of a master that is gone is the keeper's again. So is
+        // anybody's when the keeper goes: its successor decides.
+        let held = master_of(badge) == self.holder && self.came;
+        if is_master(badge) && (held || master_of(badge) == KEEPER) {
+            self.hand_screen(KEEPER);
+        }
         self.announce();
+    }
+
+    /// Whether `badge` may change what the outputs show.
+    fn may_show(&self, badge: u64) -> Result<(), u64> {
+        if !is_master(badge) {
+            return Err(DISPLAY_E_DENIED);
+        }
+        if master_of(badge) != self.holder {
+            return Err(DISPLAY_E_NOT_HOLDER);
+        }
+        Ok(())
+    }
+
+    fn screen_give(&mut self, badge: u64, tag: u64, to: u64) -> Answer {
+        let caller = master_of(badge);
+        let allowed = caller == KEEPER || (caller == self.holder && to == KEEPER);
+        if !is_master(badge) || !allowed {
+            return Answer::status(tag, DISPLAY_E_DENIED);
+        }
+        if to > u32::MAX as u64 {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        }
+        self.hand_screen(to);
+        Answer::ok(tag, 0, 0)
+    }
+
+    /// The screen goes to the master `to`; both sides are told.
+    fn hand_screen(&mut self, to: u64) {
+        self.came = false;
+        if to == self.holder {
+            return;
+        }
+        let from = core::mem::replace(&mut self.holder, to);
+        let theirs = |badge: u64| is_master(badge) && master_of(badge) == from;
+        let ids: Vec<u32> = self.buffers().filter(|b| theirs(b.owner)).map(|b| b.id).collect();
+        self.card.hand_over(&|id| ids.contains(&id));
+        self.land();
+        for s in self.subscribers.iter_mut().filter(|s| is_master(s.badge)) {
+            if master_of(s.badge) == from || master_of(s.badge) == to {
+                s.events |= DISPLAY_EVENT_SCREEN;
+                s.due = true;
+            }
+        }
     }
 
     fn get_info(&mut self, badge: u64, tag: u64) -> Answer {
@@ -346,7 +559,10 @@ impl<M: Memory, B: Backend> Display<M, B> {
         for (on, bit) in [
             (traits.sync, DISPLAY_FEATURE_PRESENT_SYNC),
             (is_master(badge), DISPLAY_FEATURE_MASTER),
+            (self.may_show(badge).is_ok(), DISPLAY_FEATURE_SCREEN),
             (!traits.copies, DISPLAY_FEATURE_HARDWARE),
+            (traits.vblank, DISPLAY_FEATURE_VBLANK),
+            (traits.cursor, DISPLAY_FEATURE_CURSOR),
         ] {
             if on {
                 features |= bit;
@@ -362,10 +578,12 @@ impl<M: Memory, B: Backend> Display<M, B> {
     fn buf_create(&mut self, badge: u64, tag: u64, size: u64, format: u64) -> Answer {
         let (width, height) = size_of_word(size);
         let max = DISPLAY_DIMENSION_MAX as u32;
-        if width == 0 || height == 0 || width > max || height > max || !format_known(format) {
+        let cursor = format == DISPLAY_FORMAT_ARGB8888;
+        if width == 0 || height == 0 || width > max || height > max || !(format_known(format) || cursor) {
             return Answer::status(tag, DISPLAY_E_BAD_ARG);
         }
-        if !self.card.backend.formats().contains(&format) {
+        let shown = self.card.backend.formats().contains(&format);
+        if !(shown || cursor && self.card.backend.traits().cursor) {
             return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
         }
         self.reclaim();
@@ -398,6 +616,7 @@ impl<M: Memory, B: Backend> Display<M, B> {
             pages: pieces.iter().enumerate().map(|(i, _)| piece_pages(pages, piece_order, i)).sum(),
             pieces,
             attached: false,
+            screen: shown,
         };
         // The server's own view: every piece at its fixed stride.
         let va = buffer.va();
@@ -539,8 +758,8 @@ impl<M: Memory, B: Backend> Display<M, B> {
     /// ATOMIC_TEST / ATOMIC_COMMIT: read the configuration frame, hand
     /// it to the card's modeset, and (commit) run the accepted commit.
     fn atomic(&mut self, badge: u64, op: u64, tag: u64, revision: u64, config: u64, frame: u64) -> Answer {
-        if op == DISPLAY_OP_ATOMIC_COMMIT && !is_master(badge) {
-            return Answer::status(tag, DISPLAY_E_DENIED);
+        if op == DISPLAY_OP_ATOMIC_COMMIT && let Err(status) = self.may_show(badge) {
+            return Answer::status(tag, status);
         }
         let mut raw = [0u8; AtomicFrame::LEN];
         if frame == VOID_CAP || self.memory.read_frame(frame, &mut raw).is_err() {
@@ -636,14 +855,10 @@ impl<M: Memory, B: Backend> Display<M, B> {
 
     /// The status of a card's refusal; a lost card is given up.
     fn show_failed(&mut self, why: ShowError) -> u64 {
-        match why {
-            ShowError::Refused => DISPLAY_E_NOT_SUPPORTED,
-            ShowError::NoMemory => DISPLAY_E_NO_MEMORY,
-            ShowError::Lost => {
-                self.card.give_up();
-                DISPLAY_E_DEVICE_LOST
-            }
+        if why == ShowError::Lost {
+            self.card.give_up();
         }
+        show_status(why)
     }
 
     fn atomic_status(&mut self, tag: u64, operation: u64) -> Answer {
@@ -687,69 +902,159 @@ impl<M: Memory, B: Backend> Display<M, B> {
         self.free_all(stuck);
     }
 
-    /// Shows a buffer on `output` (`None`: the one PRESENT means).
-    /// `damage` is `None` for the whole buffer.
-    fn present(&mut self, badge: u64, tag: u64, target: u64, output: Option<u32>, damage: Option<Rect>) -> Answer {
-        if !is_master(badge) {
-            return Answer::status(tag, DISPLAY_E_DENIED);
+    /// PRESENT and PRESENT_OUTPUT: the answer is the completion.
+    fn present_and_answer(&mut self, badge: u64, tag: u64, data: [u64; 4]) -> Served {
+        let sequence = match self.present(badge, Some(tag), data) {
+            Ok(sequence) => sequence,
+            Err(status) => return Served::Now(Answer::status(tag, status)),
+        };
+        self.land();
+        match self.answers.iter().position(|(s, _)| *s == sequence) {
+            Some(at) => Served::Now(self.answers.swap_remove(at).1),
+            None => Served::Later(sequence),
         }
+    }
+
+    /// Starts showing a buffer and returns the present's number. `tag`
+    /// is the request that waits for the end, if one does.
+    fn present(&mut self, badge: u64, tag: Option<u64>, data: [u64; 4]) -> Result<u64, u64> {
+        let [op, _, target, place] = data;
+        let (output, damage) = match op {
+            DISPLAY_OP_PRESENT => (None, Rect::from_word(place)),
+            _ => {
+                let (output, damage) = place_of_word(place);
+                (Some(output), damage)
+            }
+        };
+        self.may_show(badge)?;
         if (target >> 32) as u32 != self.card.config {
-            return Answer::status(tag, DISPLAY_E_STALE);
+            return Err(DISPLAY_E_STALE);
         }
         if self.card.is_lost() {
-            return Answer::status(tag, DISPLAY_E_DEVICE_LOST);
+            return Err(DISPLAY_E_DEVICE_LOST);
         }
-        let Some(buffer) = self.owned(badge, target & 0xFFFF_FFFF) else {
-            return Answer::status(tag, DISPLAY_E_BAD_BUFFER);
+        let Some(buffer) = self.owned(badge, target & 0xFFFF_FFFF).filter(|b| b.screen) else {
+            return Err(DISPLAY_E_BAD_BUFFER);
         };
-        let (id, image, whole) = (buffer.id, buffer.image(), buffer.whole());
-        let rect = damage.unwrap_or(whole);
-        if rect.w == 0 || rect.h == 0 || whole.intersect(rect) != Some(rect) {
-            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        let (image, whole) = (buffer.image(), buffer.whole());
+        // An empty rectangle is the whole buffer.
+        let rect = if damage == (Rect { x: 0, y: 0, w: 0, h: 0 }) { whole } else { damage };
+        if whole.intersect(rect) != Some(rect) {
+            return Err(DISPLAY_E_BAD_ARG);
         }
         let route = match output {
             None => self.card.primary(),
             Some(o) => self.card.lit_mode(o).map(|m| (o, m)),
         };
-        let Some((output, mode)) = route else {
-            return Answer::status(tag, DISPLAY_E_BAD_ARG);
-        };
-        match self.show(badge, id, &image, output, mode, rect) {
+        let (output, mode) = route.ok_or(DISPLAY_E_BAD_ARG)?;
+        if self.card.pending(Some(output)) {
+            return Err(DISPLAY_E_BUSY);
+        }
+        let flight = Flight { output, buffer: image.id, sequence: self.sequence + 1 };
+        self.asked.push(Asked { sequence: flight.sequence, badge, tag });
+        match self.show(badge, flight, &image, mode, rect) {
             Ok(()) => {
-                self.sequence += 1;
-                Answer::ok(tag, self.sequence, 0)
+                self.sequence = flight.sequence;
+                Ok(flight.sequence)
             }
-            Err(status) => Answer::status(tag, status),
+            Err(status) => {
+                self.asked.retain(|a| a.sequence != flight.sequence);
+                Err(status)
+            }
         }
     }
 
-    fn show(&mut self, badge: u64, id: u32, image: &Image, output: u32, mode: ModeInfo, rect: Rect) -> Result<(), u64> {
+    fn show(&mut self, badge: u64, flight: Flight, image: &Image, mode: ModeInfo, rect: Rect) -> Result<(), u64> {
         let visible = screen(mode).intersect(rect);
         if self.card.backend.traits().copies {
-            return match visible {
-                Some(visible) => {
-                    self.card.backend.present(output, image, visible).map_err(|why| self.show_failed(why))
-                }
-                None => Ok(()),
+            let Some(visible) = visible else {
+                self.card.landed_at_once(flight);
+                return Ok(());
             };
+            return self.card.present(flight, image, visible).map_err(show_status);
         }
         // The card scans the buffer itself, so it must cover the mode.
         if image.width < mode.width || image.height < mode.height {
             return Err(DISPLAY_E_BAD_BUFFER);
         }
-        self.attach(id)?;
+        self.attach(image.id)?;
         if self.card.live().is_empty() {
-            return self.card.light_default(badge, id, &View(&self.slots)).map_err(refusal_status);
+            self.card.light_default(badge, image.id, &View(&self.slots)).map_err(refusal_status)?;
+            self.card.landed_at_once(flight);
+            return Ok(());
         }
         // Damage past the mode's edge shows nothing, but the flip counts.
         let corner = Rect { x: 0, y: 0, w: 1, h: 1 };
-        match self.card.backend.present(output, image, visible.unwrap_or(corner)) {
-            Ok(()) => {
-                self.card.flipped(output, id);
-                Ok(())
-            }
-            Err(why) => Err(self.show_failed(why)),
+        self.card.present(flight, image, visible.unwrap_or(corner)).map_err(show_status)
+    }
+
+    fn present_state(&mut self, badge: u64, tag: u64, output: u64) -> Answer {
+        if !is_master(badge) {
+            return Answer::status(tag, DISPLAY_E_DENIED);
         }
+        if self.card.backend.topology().outputs.iter().all(|o| o.id as u64 != output) {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        }
+        // Whoever asks may have grown tired of waiting: the driver looks
+        // whether the card still answers.
+        self.card.poll_flights(false);
+        self.land();
+        match self.finished.iter().find(|f| f.output as u64 == output) {
+            Some(f) => Answer::ok(tag, finished_word(f.sequence, f.outcome), f.time),
+            None => Answer::ok(tag, 0, 0),
+        }
+    }
+
+    /// CURSOR_SET (`set`) and CURSOR_MOVE.
+    fn cursor(&mut self, badge: u64, tag: u64, cursor: Cursor, set: bool) -> Answer {
+        if let Err(status) = self.may_show(badge) {
+            return Answer::status(tag, status);
+        }
+        if self.card.is_lost() {
+            return Answer::status(tag, DISPLAY_E_DEVICE_LOST);
+        }
+        if !self.card.backend.traits().cursor {
+            return Answer::status(tag, DISPLAY_E_NOT_SUPPORTED);
+        }
+        let size = DISPLAY_CURSOR_SIZE as u32;
+        let inside = self.card.lit_mode(cursor.output).is_some_and(|m| cursor.at.0 < m.width && cursor.at.1 < m.height);
+        if !inside || cursor.hot.0 >= size || cursor.hot.1 >= size {
+            return Answer::status(tag, DISPLAY_E_BAD_ARG);
+        }
+        if cursor.buffer != 0 {
+            let fits = |b: &&Buffer| b.format == DISPLAY_FORMAT_ARGB8888 && (b.width, b.height) == (size, size);
+            if self.owned(badge, cursor.buffer as u64).filter(fits).is_none() {
+                return Answer::status(tag, DISPLAY_E_BAD_BUFFER);
+            }
+            if let Err(status) = self.attach(cursor.buffer) {
+                return Answer::status(tag, status);
+            }
+        }
+        let done = if set {
+            self.card.cursor_set(cursor)
+        } else {
+            match self.card.cursor_move(cursor.output, cursor.at) {
+                Some(done) => done,
+                None => return Answer::status(tag, DISPLAY_E_BAD_ARG),
+            }
+        };
+        match done {
+            Ok(()) => Answer::ok(tag, 0, 0),
+            Err(why) => Answer::status(tag, show_status(why)),
+        }
+    }
+}
+
+fn stamp(topology: &Topology) -> (u32, u32) {
+    (topology.generation, topology.revision)
+}
+
+/// The status a card's refusal travels as.
+fn show_status(why: ShowError) -> u64 {
+    match why {
+        ShowError::Refused => DISPLAY_E_NOT_SUPPORTED,
+        ShowError::NoMemory => DISPLAY_E_NO_MEMORY,
+        ShowError::Lost => DISPLAY_E_DEVICE_LOST,
     }
 }
 

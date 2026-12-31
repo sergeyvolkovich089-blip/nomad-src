@@ -407,6 +407,13 @@ pub fn pool_split(pool: CapHandle, kind: CapKind, pages: usize, max_order: usize
     crate::syscall::syscall4(abi::SYS_POOL_SPLIT, pool.0, kind.to_arg(), pages, max_order)
 }
 
+/// A sub-pool that may draw up to `pages` from `pool` and takes nothing
+/// beforehand; whatever it and those under it do, `pool` keeps `keep`
+/// pages for itself.
+pub fn pool_ceiling(pool: CapHandle, kind: CapKind, pages: usize, keep: usize) -> SysResult {
+    crate::syscall::syscall5(abi::SYS_POOL_SPLIT, pool.0, kind.to_arg() | abi::POOL_CEILING, pages, usize::MAX, keep)
+}
+
 /// Derive a REF confined to a page-aligned physical subrange of the source.
 pub fn mem_slice(
     frame: crate::cap::CapHandle,

@@ -179,13 +179,17 @@ pub struct Task<A: Arch> {
     pub fault_bind: Option<NotifyTarget>,
 
     /// Шаг 15 (IPC): parked-restart протокол. Сисколл, который припаркован
-    /// с этим флагом, при пробуждении НЕ получает бейдж в кадр
+    /// с этим полем, при пробуждении НЕ получает бейдж в кадр
     /// (преамбула диспетчера кадр не трогает — номер и аргументы сисколла
     /// должны пережить переисполнение), а ядро-точка переисполняет ВЕСЬ
     /// сисколл с тем же кадром. Так блокирующий IPC_SEND/IPC_RECV
     /// дожимается до результата без возврата «retry»-кода юзерспейсу.
-    /// `false` — семантика SLEEP_WAIT (бейдж = результат, И4).
-    pub restart_syscall: bool,
+    /// `None` — семантика SLEEP_WAIT (бейдж = результат, И4).
+    ///
+    /// The queue it parked in. A wake takes one waiter out, for one message
+    /// or one free place; a task that ends without having used it owes the
+    /// wake to the next waiter (`NotificationTable::pass_turn`).
+    pub ipc_turn: Option<WaitQueueId>,
 
     /// `TASK_INTERRUPT` (2026-12-11): прерывание ожидания, защёлка.
     /// Ставится вызовом; снимается тем прерываемым ожиданием
@@ -324,7 +328,7 @@ impl<A: Arch> Task<A> {
             death_word: 0,
             death_bind: None,
             fault_bind: None,
-            restart_syscall: false,
+            ipc_turn: None,
             intr_pending: false,
             upcall: crate::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
             kick_pending: false,
@@ -1374,14 +1378,6 @@ impl<A: Arch> Process<A> {
         self.refs.take(id)
     }
 
-    pub fn take_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Option<CapabilityReference> {
-        self.refs.take_pending_raw(O::OBJID, id.index())
-    }
-
-    pub fn finish_reference_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) {
-        self.refs.finish_pending_raw(O::OBJID, id.index());
-    }
-
     /// For a release/revoke which can fail after the process lock is dropped.
     pub fn take_owned_pending<O: KernelObjectIndex>(&mut self, id: CapId<O>) -> Option<CapabilityData> {
         self.owned.take_pending_raw(O::OBJID, id.index())
@@ -1929,6 +1925,37 @@ impl<A: Arch> Process<A> {
         Ok(())
     }
 
+    /// Install an eager snapshot one 4 KiB page at a time. The caller
+    /// owns all frames and charges until success. Reserve worst-case
+    /// extent growth up front; undo in reverse order so even a page
+    /// bridging two old extents can be removed without further growth.
+    pub fn map_anon_snapshot(
+        &mut self,
+        layout: &[(usize, Rights)],
+        frames: &[(PhysicalAddress, AnonOwner)],
+    ) -> Result<(), MapError> {
+        if layout.len() != frames.len() {
+            return Err(MapError::InvalidLength);
+        }
+        self.anon.prepare_move_growth(layout.len())?;
+        let page = PageSize::Kb4.bytes();
+        for (index, (&(va, rights), &(phys, owner))) in layout.iter().zip(frames).enumerate() {
+            if let Err(error) = self.map_anon(VirtualAddress::new(va), &[phys], rights, owner) {
+                for &(mapped, _) in layout[..index].iter().rev() {
+                    // Exactly one 4 KiB leaf was installed here, under
+                    // this process lock. Its unmap requires no split
+                    // frame, and the prepared extent array has room
+                    // for every intermediate (reverse-order) state.
+                    self.unmap_user(VirtualAddress::new(mapped), page)
+                        .expect("snapshot owns the just-installed 4 KiB leaf");
+                    self.anon.remove_prepared(mapped, page);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Снять `[va, va + len)` (`MEM_UNMAP`, `MEM_MOVE`) и собрать
     /// анонимные страницы интервала в `freed` (физадрес + владелец):
     /// их возвращает пулу вызывающий — после барьера shootdown. Кадры
@@ -2214,6 +2241,55 @@ mod tests {
         assert_eq!(p.anon().bytes(), 0);
         p.map_anon(va, &frames, Rights::READ, owner).unwrap();
         assert_eq!(p.anon().bytes(), 4096);
+    }
+
+    #[test]
+    fn anon_snapshot_metadata_oom_precedes_first_mapping() {
+        let (vm, state) = MockVm::new(0);
+        let mut p = Process::<TestArch>::with_vm(vm);
+        let owner = AnonOwner { pool: 1, group: None };
+        let layout = [(0x2000, Rights::READ), (0x9000, Rights::WRITE)];
+        let frames = [(PhysicalAddress::new(0x8000), owner), (PhysicalAddress::new(0xa000), owner)];
+        crate::fallible::fail_next_growth();
+        assert_eq!(p.map_anon_snapshot(&layout, &frames), Err(MapError::OutOfMemory));
+        assert_eq!(state.lock().unwrap().calls, 0);
+        assert_eq!(p.anon().bytes(), 0);
+        p.map_anon_snapshot(&layout, &frames).unwrap();
+        assert_eq!(p.anon().bytes(), 8192);
+    }
+
+    #[test]
+    fn anon_snapshot_unwinds_a_bridge_between_existing_extents() {
+        let (vm, state) = MockVm::new(0);
+        let mut p = Process::<TestArch>::with_vm(vm);
+        let owner = AnonOwner { pool: 1, group: Some(2) };
+        for (va, phys) in [(0x1000, 0x8000), (0x3000, 0xa000), (0x8000, 0xf000)] {
+            p.map_anon(VirtualAddress::new(va), &[PhysicalAddress::new(phys)], Rights::READ, owner).unwrap();
+        }
+        let before = state.lock().unwrap().entries.clone();
+        // The first page bridges the old extents. The second creates a
+        // new extent, the third map fails.
+        let layout = [(0x2000, Rights::WRITE), (0x5000, Rights::READ), (0x6000, Rights::READ)];
+        let frames = [
+            (PhysicalAddress::new(0x9000), owner), (PhysicalAddress::new(0xb000), owner),
+            (PhysicalAddress::new(0xc000), owner),
+        ];
+        state.lock().unwrap().fail_on_call = 6;
+        // Reserve the batch's capacity, then refuse any new growth.
+        // Reverse-order rollback must not consume that failure hook.
+        p.anon.prepare_move_growth(layout.len()).unwrap();
+        crate::fallible::fail_next_growth();
+        assert_eq!(p.map_anon_snapshot(&layout, &frames), Err(MapError::OutOfMemory));
+        assert_eq!(state.lock().unwrap().calls, 6);
+        assert_eq!(state.lock().unwrap().entries, before);
+        assert_eq!(p.anon().extents(), 3);
+        assert_eq!(p.anon().bytes(), 3 * 4096);
+        assert_eq!(state.lock().unwrap().flushes, alloc::vec![(0x5000, 4096), (0x2000, 4096)]);
+        // A fresh Vec still triggers the hook: there was no growth
+        // during the failed map or its rollback.
+        assert_eq!(crate::fallible::reserve(&mut Vec::<usize>::new(), 1), Err(MapError::OutOfMemory));
+        p.map_anon_snapshot(&layout, &frames).unwrap();
+        assert_eq!(p.anon().bytes(), 6 * 4096);
     }
 
     #[test]

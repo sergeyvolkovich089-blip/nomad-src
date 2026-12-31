@@ -100,7 +100,9 @@ pub const SYS_TASK_CREATE: usize = 8;
 /// регистров у него ещё НЕТ — до [`SYS_TASK_CTX_REGS`] контекст
 /// неотличим от неинициализированного. Счётчик задач владельца + 1
 /// (контракт п.7: kill-путь владельца). Результат — владельческий кап
-/// `TaskKObj` у ВЫЗЫВАЮЩЕГО. `prio <= 2^20-1` (полоса тени реестра).
+/// `TaskKObj` у ВЫЗЫВАЮЩЕГО. `prio <= 2^20-1` (полоса тени реестра);
+/// важнее, чем разрешено группе владельца (`TG_QUOTA_PRIO`), —
+/// `TASK_GROUP_QUOTA`.
 pub const SYS_TASK_CTX_CREATE: usize = 9;
 
 /// Настроить регистры контекста:
@@ -133,10 +135,9 @@ pub const SYS_TASK_TLS: usize = 11;
 ///
 /// Требует настроенных регистров ([`SYS_TASK_CTX_REGS`]) — иначе
 /// `TASK_NO_REGS`: ядро не парсит ELF, вход должен быть сообщён явно.
-/// `Init → Ready` + постановка в ready-очередь. Контекст приписан (home)
-/// ядру, где его создали: очередь у точки входа одна, поэтому вызов с
-/// чужого ядра честно отклоняется `REG_NOT_OWNER`. Повторный старт уже
-/// запущенного/умершего контекста — `TASK_NOT_INIT`.
+/// `Init → Ready` + постановка в ready-очередь CPU вызывающего; на каком
+/// CPU контекст создан, неважно. Повторный старт уже запущенного/умершего
+/// контекста — `TASK_NOT_INIT`.
 pub const SYS_TASK_START: usize = 12;
 
 // ---------- URPC-транспорт (шаг 23): донат воркера по идеям URPC ----------
@@ -245,7 +246,9 @@ pub const SYS_TASK_GROUP_DESTROY: usize = 29;
 /// допустим (cgroups-семантика: живое не отнимается, отказ получают
 /// новые заряды). Нулевой `TG_QUOTA_CAPS` — `BAD_ARGUMENT` (нулевые
 /// кап-таблицы бессмысленны); лимиты прочих видов в 0 допустимы
-/// (полный запрет новых зарядов).
+/// (полный запрет новых зарядов). `TG_QUOTA_PRIO` — номер приоритета
+/// (до 2^20-1): важнее него задачи группы не заводятся
+/// ([`SYS_TASK_CTX_CREATE`]) и не становятся ([`SYS_TASK_SET_PRIO`]).
 pub const SYS_TASK_GROUP_LIMIT: usize = 30;
 
 /// Запросить квоту: `TASK_GROUP_QUERY(group_handle, group_kind, quota_kind)`
@@ -423,12 +426,11 @@ pub const SYS_TASK_YIELD: usize = 43;
 /// Смена приоритета задачи: `TASK_SET_PRIO(task, task_kind, prio)` —
 /// право `SCHED`.
 ///
-/// Приоритет задаётся только при создании — хук `reprio` моста carbon
-/// уже есть (boost/unboost из PI им пользуются). Меняет БАЗОВЫЙ
-/// приоритет; бустнутая (PI) задача сохраняет эффективный до снятия
-/// буста. На home-ядре задачи — сразу переставка ключей куч
-/// (`RunQueue::reprio`); с чужого — запись и тень, ключи куч
-/// переставит ближайший requeue (блок/пробуждение).
+/// Меняет БАЗОВЫЙ приоритет; бустнутая (PI) задача сохраняет
+/// эффективный до снятия буста. Очередь задачи на этом же CPU
+/// переставляется сразу, на чужом — на его ближайшем тике. Важнее, чем
+/// разрешено группе владельца задачи (`TG_QUOTA_PRIO`), —
+/// `TASK_GROUP_QUOTA`.
 pub const SYS_TASK_SET_PRIO: usize = 44;
 
 /// Убить всё поддерево сервиса: `TASK_GROUP_KILL(group, group_kind)` —
@@ -437,7 +439,8 @@ pub const SYS_TASK_SET_PRIO: usize = 44;
 /// Остановка сервиса больше не зависит от держателей капов: группа —
 /// структурный якорь поддерева (свои + дочерние группы), задача каждого
 /// процесса поддерева получает kill-приговор той же safe-point-механикой,
-/// что и TASK_KILL (возврат — число приговорённых задач). Записи групп
+/// что и TASK_KILL. Возврат — число впервые приговорённых; потоки, которые
+/// группа успела завести за время вызова, входят в него. Записи групп
 /// НЕ снимаются — квоты и структура остаются супервизору для разбора
 /// (смерть последней задачи каждого процесса сработает сама).
 pub const SYS_TASK_GROUP_KILL: usize = 45;
@@ -471,13 +474,9 @@ pub const SYS_CAP_INFO: usize = 47;
 /// в очереди): ждущие пробуждаются следующей парой bind/signal.
 pub const SYS_IRQ_UNBIND: usize = 53;
 /// Подтвердить прерывание драйверу: `IRQ_ACK(irq_handle, irq_kind)` —
-/// право `ACK` (EOI от драйвера, бит в наборе `IRQKObj::RIGHTS` с
-/// первого шага — сисколла не было).
-///
-/// EOI локального контроллера от юзера: level-triggered линии драйвер
-/// обслуживает ДЛИННО (маску сняли только после обработки в юзере),
-/// kernel-диспетчер EOI делает сам сразу — этот сисколл нужен
-/// level-triggered/MSI-источникам с обслуживанием вне handler'а.
+/// право `ACK`. Драйвер обслужил устройство: уровневая линия, которую
+/// ядро погасило на приёме, открывается снова. EOI ядро сделало само;
+/// у MSI открывать нечего, ответ — 0.
 pub const SYS_IRQ_ACK: usize = 54;
 
 // ---------- Шаг 25: футекс (ключ — sync-объект), MSI-X, IRQ affinity ----------
@@ -517,7 +516,7 @@ pub const SYS_FUTEX_WAKE: usize = 56;
 /// таблицу MSI-X устройства (`MsixRawEntry::from(MsiMessage)` создаёт
 /// запись замаскированной). В таблицу вызывающего вставляется
 /// владельческий кап `IRQKObj` линии — привязка к хендлу сна обычным
-/// `IRQ_BIND`, EOI — `IRQ_ACK`. `cpu` — логический номер ядра-цели
+/// `IRQ_BIND`. `cpu` — логический номер ядра-цели
 /// (MSI приходит на LAPIC этого ядра); `usize::MAX` — на усмотрение
 /// ядра (CPU 0).
 pub const SYS_MSI_ALLOC: usize = 57;
@@ -528,6 +527,8 @@ pub const SYS_MSI_ALLOC: usize = 57;
 /// линию в пулы. Таблицу устройства раз маскирует драйвер сам. Кап
 /// линии и ссылки на неё гаснут: линия может уйти другому драйверу
 /// (аудит 2026-12-19; прежняя семантика оставляла кап вызывающему).
+/// То же делают `CAP_DESTROY_OWNED` и `CAP_REVOKE` капа линии
+/// (2026-12-22); у линии IO-APIC они снимают привязку.
 pub const SYS_MSI_FREE: usize = 58;
 /// Перенаправить линию на CPU: `IRQ_AFFINITY(irq_handle, irq_kind, cpu)`
 /// — право `WRITE` на капе линии.
@@ -659,6 +660,10 @@ pub const SYS_AS_CPU_TIME: usize = 81;
 /// нового пула с этой квотой (`max_order == usize::MAX` наследует потолок
 /// родителя). Уничтожение/ревокация субпула возвращает остаток родителю.
 pub const SYS_POOL_SPLIT: usize = 82;
+/// Флаг `POOL_SPLIT` в слове вида капа: субпул - потолок
+/// (`system_types::pool`). Ничего не списывается сразу, пятый аргумент -
+/// `keep`: сколько страниц ребёнок всегда оставит родителю.
+pub const POOL_CEILING: usize = 1 << 8;
 /// `TASK_INTERRUPT(task, task_kind)` (2026-12-11) — право `SCHED`.
 ///
 /// Обрывает ОДНО блокирующее ожидание задачи: SLEEP_WAIT/FUTEX_WAIT
@@ -796,6 +801,11 @@ pub const SYS_DMA_ATTACH: usize = 49;
 /// Отобразить кадр в домен устройства:
 /// `DMA_MAP(device_handle, device_kind, frame_handle, frame_kind, rights_bits)
 /// -> map_handle`. Rights: 1 = READ, 2 = WRITE (биты DmaFlags).
+///
+/// Диапазон — любой длины в страницах; шинный адрес выровнен на
+/// степень двойки не меньше неё. Владелец кадров не может вернуть их
+/// в пул, пока мапа жива; если он умирает, кадры уходят в пул с
+/// последней мапой.
 pub const SYS_DMA_MAP: usize = 50;
 /// Шинный адрес мапы: `DMA_ADDRESS(map_handle, kind) -> iova` (READ-право).
 pub const SYS_DMA_ADDRESS: usize = 51;
@@ -865,6 +875,24 @@ pub const SYS_IPC_CHANNEL_CLOSE: usize = 27;
 /// Почему в ядре: момент смерти ссылки (в том числе со смертью чужого
 /// процесса) знает только ядро.
 pub const SYS_IPC_CHANNEL_ORPHAN_CLOSE: usize = 93;
+
+/// The register store the kernel does first when it dies:
+/// `PANIC_WRITE(range, kind, offset, size, value)` (2026-12-23). The
+/// panic text is drawn into the boot framebuffer; once a video driver has
+/// the card, the screen shows the driver's picture instead. Whoever starts
+/// that driver says here which store gives the firmware's screen back
+/// (virtio-vga: 0 into `device_status`).
+///
+/// `range` is an owned (`kind` = `CAP_KIND_OWNED`, right WRITE) range of
+/// device memory: a driver, which holds references, cannot take the
+/// record. `offset` counts from its start and is aligned by `size` (1, 2,
+/// 4 or 8). There is one record, the last wins; `size` = 0 forgets it if it
+/// lies in this range. It stays when the caller dies: device memory never
+/// becomes RAM, and a restarted device server says it again.
+///
+/// In the kernel because nobody else runs any more; what the store means
+/// the kernel does not know.
+pub const SYS_PANIC_WRITE: usize = 94;
 
 /// Значение аргумента `kind` для записи владения.
 pub const CAP_KIND_OWNED: usize = 0;
@@ -995,6 +1023,7 @@ mod tests {
             SYS_IPC_TRY_RECV,
             SYS_IPC_CHANNEL_CLOSE,
             SYS_IPC_CHANNEL_ORPHAN_CLOSE,
+            SYS_PANIC_WRITE,
             SYS_TASK_KILL,
             SYS_TASK_EXIT_BIND,
             SYS_TASK_FAULT_BIND,

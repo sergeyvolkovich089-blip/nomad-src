@@ -47,6 +47,8 @@ pub const SYS_IPC_TRY_RECV: usize = 26;
 pub const SYS_IPC_CHANNEL_CLOSE: usize = 27;
 /// Закрыть канал, когда у него не останется ссылок (только владелец).
 pub const SYS_IPC_CHANNEL_ORPHAN_CLOSE: usize = 93;
+/// The register store the kernel does first when it dies (2026-12-23).
+pub const SYS_PANIC_WRITE: usize = 94;
 /// Зарегистрировать upcall-точку своего процесса (шаг 23: донат-приём).
 pub const SYS_IPC_UPCALL_REGISTER: usize = 13;
 /// Задонатить текущий воркер приёмнику (Processor.Donate, URPC).
@@ -100,7 +102,7 @@ pub const SYS_WORKER_RECALL: usize = 46;
 pub const SYS_CAP_INFO: usize = 47;
 /// Снять привязку линии IRQ (право WRITE).
 pub const SYS_IRQ_UNBIND: usize = 53;
-/// Подтвердить прерывание драйверу (EOI; право ACK).
+/// Драйвер обслужил устройство: открыть уровневую линию (право ACK).
 pub const SYS_IRQ_ACK: usize = 54;
 
 pub const SYS_DEVICE_REGISTER: usize = 48;
@@ -126,7 +128,8 @@ pub const SYS_FUTEX_WAKE: usize = 56;
 /// Выделить MSI-X вектор устройства:
 /// `MSI_ALLOC(device_handle, device_kind, cpu) -> (msi_address, msi_data)`.
 pub const SYS_MSI_ALLOC: usize = 57;
-/// Освободить MSI-X вектор: `MSI_FREE(irq_handle, irq_kind)`.
+/// Освободить MSI-X вектор: `MSI_FREE(irq_handle, irq_kind)`; то же
+/// делают `CAP_DESTROY_OWNED` и `CAP_REVOKE` капа линии.
 pub const SYS_MSI_FREE: usize = 58;
 /// Перенаправить линию на CPU: `IRQ_AFFINITY(irq_handle, irq_kind, cpu)`.
 pub const SYS_IRQ_AFFINITY: usize = 59;
@@ -200,6 +203,10 @@ pub const SYS_AS_CPU_TIME: usize = 81;
 /// inherits the parent's max_order). Destroying/revoking the sub-pool
 /// refunds remaining pages back to the parent.
 pub const SYS_POOL_SPLIT: usize = 82;
+/// `POOL_SPLIT` flag in the cap kind's word: the sub-pool is a ceiling. It
+/// takes nothing from the parent until it is drawn from, and then no more
+/// than leaves the parent `keep` pages (the fifth argument).
+pub const POOL_CEILING: usize = 1 << 8;
 /// `TASK_INTERRUPT(task, kind)` (2026-12-11, право SCHED): оборвать одно
 /// блокирующее ожидание задачи — см. `system_impl::abi::SYS_TASK_INTERRUPT`.
 pub const SYS_TASK_INTERRUPT: usize = 83;
@@ -275,8 +282,12 @@ pub const TG_QUOTA_CAPS: usize = 6;
 /// Одалженные воркеры (шаг 23, URPC): заряд — WORKER_DONATE (группе
 /// приёмника), возврат — WORKER_RETURN и смерть донат-воркера.
 pub const TG_QUOTA_LOANS: usize = 7;
+/// Самый важный приоритет (меньше — важнее), который могут просить задачи
+/// группы (TASK_CTX_CREATE, TASK_SET_PRIO). Действует строжайший лимит
+/// цепочки. Не счётчик: usage для вида не ведётся.
+pub const TG_QUOTA_PRIO: usize = 8;
 /// Число видов квот.
-pub const TG_QUOTA_KINDS: usize = 8;
+pub const TG_QUOTA_KINDS: usize = 9;
 /// «Без лимита» (значение по умолчанию).
 pub const TG_QUOTA_UNLIMITED: u64 = u64::MAX;
 
@@ -470,6 +481,10 @@ pub mod code {
     pub const MSI_EXHAUSTED: u32 = 918;
     /// Целевой CPU недопустим (шаг 25).
     pub const MSI_INVALID_CPU: u32 = 919;
+    /// `DMA_ATTACH`, `MSI_ALLOC`: another device the IOMMU cannot tell
+    /// from this one (both are behind a bridge to conventional PCI) has a
+    /// domain or interrupts.
+    pub const DMA_GROUP_BUSY: u32 = 920;
 }
 
 /// Род капа в аргументе `kind`.
@@ -542,6 +557,7 @@ mod tests {
             SYS_IPC_TRY_RECV,
             SYS_IPC_CHANNEL_CLOSE,
             SYS_IPC_CHANNEL_ORPHAN_CLOSE,
+            SYS_PANIC_WRITE,
             SYS_IPC_CHANNEL_NOTIFY,
             SYS_MEM_MAP_RANGE,
             SYS_MEM_SLICE_AT,

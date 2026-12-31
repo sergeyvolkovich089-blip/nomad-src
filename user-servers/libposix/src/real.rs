@@ -665,6 +665,11 @@ impl Vfs for RealVfs {
         Ok(())
     }
 
+    fn fsync(&mut self, handle: u64) -> Result<(), VfsError> {
+        Self::checked(self.dialogue(fs::FS_OP_FSYNC, handle, 0, false)?)?;
+        Ok(())
+    }
+
     fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError> {
         Self::checked(self.dialogue(fs::FS_OP_TRUNCATE, handle, len, false)?)?;
         Ok(())
@@ -2037,16 +2042,28 @@ fn pm_errno(status: u64) -> Result<(), Errno> {
         s if s == permabi::PM_OK => Ok(()),
         s if s == permabi::PM_E_NO_TASK => Err(Errno::Srch),
         s if s == permabi::PM_E_FORK_UNSUPPORTED => Err(Errno::NoSys),
-        s if s == permabi::PM_E_FORK_BUSY => Err(Errno::Again),
+        // As many programs as there may be is over by itself.
+        s if s == permabi::PM_E_FORK_BUSY || s == permabi::PM_E_TABLE_FULL => Err(Errno::Again),
         s if s == permabi::PM_E_ARGS => Err(Errno::InVal),
         s if s == permabi::PM_E_SIGNATURE => Err(Errno::Acces),
-        s if s == permabi::PM_E_RESOURCES || s == permabi::PM_E_TABLE_FULL => Err(Errno::NoMem),
+        s if s == permabi::PM_E_RESOURCES => Err(Errno::NoMem),
         s if s == permabi::PM_E_NO_AUTHORITY => Err(Errno::Perm),
         s if s == permabi::PM_E_NO_SERVICE => Err(Errno::NoEnt),
         s if s == permabi::PM_E_EXECD => Err(Errno::Acces),
-        // No manifest fork on the image, or one that does not parse.
-        s if s == permabi::PM_E_BAD_HANDLE || s == permabi::PM_E_BAD_MANIFEST => Err(Errno::NoExec),
+        // No manifest fork on the image, or one that does not parse: nobody
+        // allowed the program anything. Not ENOEXEC, at which a shell runs
+        // the file as a script.
+        s if s == permabi::PM_E_BAD_HANDLE || s == permabi::PM_E_BAD_MANIFEST => Err(Errno::Acces),
         _ => Err(Errno::Io),
+    }
+}
+
+/// The console's door for a child, which may pass it on in turn (MINT).
+fn console_copy(door: CapHandle) -> Option<CapHandle> {
+    let rights = Rights::WRITE.union(Rights::TRANSFER).union(Rights::MINT);
+    match nomad::cap::cap_mint(door, CapKind::Ref, rights, 0) {
+        SysResult::Ok(h) => Some(CapHandle(h)),
+        SysResult::Err(_) => None,
     }
 }
 
@@ -2103,7 +2120,7 @@ impl RealTask {
     /// Send the startup blob, image and sidecar handles, and the purse
     /// to `LAUNCH` and return the new pid.
     fn do_spawn(&mut self, req: &crate::task::SpawnRequest, terminal: Option<(CapHandle, u64)>) -> Result<u64, Errno> {
-        self.do_spawn_inner(req, terminal, None)
+        self.do_spawn_inner(req, terminal, None, (None, None))
     }
 
     fn do_spawn_inner(
@@ -2111,32 +2128,45 @@ impl RealTask {
         req: &crate::task::SpawnRequest,
         terminal: Option<(CapHandle, u64)>,
         respawn_pid: Option<u64>,
+        // The shell's window goes to the next image (`execve`) alone, and
+        // so does the pipe of whoever shows this program's words.
+        (window, lent): (Option<CapHandle>, Option<u64>),
     ) -> Result<u64, Errno> {
         // The controlling terminal goes on unless the child starts a
-        // session of its own (it may pass it on in turn: MINT).
+        // session of its own.
         let minted = terminal.is_none();
         let terminal = terminal.or_else(|| {
-            let door = self.terminal?;
+            let (door, opcode) = match (self.terminal, window) {
+                (Some(door), _) => (door, permabi::PM_OP_LAUNCH_TERMINAL),
+                (None, Some(door)) => (door, permabi::PM_OP_LAUNCH_PAD),
+                (None, None) => return None,
+            };
             if matches!(req.group, crate::task::SpawnGroup::NewSession) {
                 return None;
             }
-            match nomad::cap::cap_mint(
-                door,
-                CapKind::Ref,
-                Rights::WRITE.union(Rights::TRANSFER).union(Rights::MINT),
-                0,
-            ) {
-                SysResult::Ok(h) => Some((CapHandle(h), permabi::PM_OP_LAUNCH_TERMINAL)),
-                SysResult::Err(_) => None,
-            }
+            Some((console_copy(door)?, opcode))
         });
+        // Without a terminal a child has no place for its words: they come
+        // back through a pipe, and this program's runtime shows them. Not
+        // after `execve`: the runtime goes with the old image, and only
+        // the pipe it had for itself stays.
+        let mut fd_map = req.fd_map.clone();
+        if terminal.is_none() {
+            crate::task::lend_console(&mut fd_map, || {
+                let id = match respawn_pid {
+                    None => (crate::stdio::native()?.children)()?,
+                    Some(_) => lent?,
+                };
+                self.pm_word(permabi::PM_OP_PIPE_PASS, id, permabi::PM_PIPE_WRITE).ok().map(|_| id)
+            });
+        }
         let Some(pm) = self.pm.as_mut() else {
             if let Some((copy, _)) = terminal {
                 let _ = nomad::cap::cap_destroy(copy);
             }
             return Err(Errno::NoSys); // no psrv grant: the honest word
         };
-        let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &req.fd_map, &req.signals);
+        let blob = crate::task::encode_birth_blob_signals(&req.argv, &req.envp, &fd_map, &req.cwd, &req.signals);
         // The session's handles are its brand's, whatever connection
         // carries them: `fexecve`'s copy of its descriptor's handle is
         // good on this one too, and closes with the launch below.
@@ -2217,7 +2247,15 @@ impl RealTask {
     /// stream the replacement's blob, launch — `Ok(())` = the caller
     /// may exit (the server suppresses the relay's own death word).
     fn do_respawn(&mut self, pid: u64, req: &crate::task::SpawnRequest) -> Result<(), Errno> {
-        self.do_spawn_inner(req, None, Some(pid)).map(|_| ())
+        let Some(native) = crate::stdio::native() else {
+            return self.do_spawn_inner(req, None, Some(pid), (None, None)).map(|_| ());
+        };
+        let mut launched = Err(Errno::NoSys);
+        (native.hand_over)(&mut |window, lent| {
+            launched = self.do_spawn_inner(req, None, Some(pid), (window, lent)).map(|_| ());
+            launched.is_ok()
+        });
+        launched
     }
 
     /// One `WAIT` poll: `Ok(Some((pid, death_word)))` when reaped,
@@ -2274,6 +2312,10 @@ impl RealTask {
         }
         pm_errno(reply.status)?;
         if reply.word0 != 0 {
+            // Its words stand before what its parent says next.
+            if let Some(native) = crate::stdio::native() {
+                (native.drain)();
+            }
             Ok(Some(crate::task::WaitWord {
                 // An any-child or group wait answers the reaped pid.
                 pid: if pid == 0 || group != 0 { reply.word0 } else { pid },
@@ -2331,11 +2373,15 @@ impl crate::task::TaskPlane for RealTask {
         let linked = u64::from(tranche.first(nomad::tranche::ROLE_STARTUP_LINK).is_some());
         args[8..].copy_from_slice(&linked.to_le_bytes());
         pm.send_blob(&args)?;
+        let mut caps = [CapHandle(VOID_CAP as usize); 4];
+        if let Some(door) = self.terminal {
+            caps[0] = console_copy(door).ok_or(Errno::NoMem)?;
+        }
         let reply = pm.call(
             permabi::PM_OP_FORK,
             c::posix_fork_child as *const () as u64,
             continuation.frame as *const _ as u64,
-            [CapHandle(VOID_CAP as usize); 4],
+            caps,
         )?;
         if reply.status == permabi::PM_E_BAD_OPCODE {
             return Err(Errno::NoSys);
@@ -2505,6 +2551,10 @@ impl crate::task::TaskPlane for RealTask {
 
     fn pipe_forget(&mut self, pipe: &crate::task::SharedPipe) {
         pipes::unmap(pipe);
+    }
+
+    fn launch_dropped(&mut self) {
+        let _ = self.pm_word(permabi::PM_OP_ARGV_RESET, 0, 0);
     }
 
     fn file_pass(&mut self, handle: u64) -> Result<(), Errno> {
@@ -4718,10 +4768,9 @@ pub mod c {
                 CapHandle(entry.handle as usize), CapHandle(aspace.handle as usize), pid,
             ) {
                 Ok(terminal) => st.attach_terminal(alloc::boxed::Box::new(terminal)),
-                Err(e) => {
-                    set_errno(e.code());
-                    return -1;
-                }
+                // It is on its way out. A program without a screen still has
+                // its arguments and files.
+                Err(_) => nomad::log::log(b"posix: no terminal"),
             }
         }
         let Some(entry) = tranche.first(nomad::tranche::ROLE_ARGV) else {
@@ -4731,8 +4780,8 @@ pub mod c {
             set_errno(0);
             return 0;
         };
-        let len = (entry.badge as usize).min(4096);
-        // SAFETY: the blob's window — the mapped page the manager
+        let len = (entry.badge as usize).min(nomad::birth::MAX_BLOB);
+        // SAFETY: the blob's window — the mapped pages the manager
         // baked (the entry's aux word).
         let blob = unsafe { core::slice::from_raw_parts(entry.aux as *const u8, len) };
         match answer(st.adopt_birth_blob(blob)) {
@@ -5409,6 +5458,31 @@ pub mod c {
         call(|st| crate::api::blocking::poll_wait(st, rows, timeout)).map_or(-1, |n| n as i32)
     }
 
+    /// `ppoll(2)`, its time in ms: [`posix_poll`] with the signals in `set`
+    /// blocked instead of the caller's.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_ppoll(fds: *mut PollFd, nfds: usize, timeout: i32, set: *const u32) -> i32 {
+        if set.is_null() {
+            return posix_poll(fds, nfds, timeout);
+        }
+        if fds.is_null() && nfds > 0 {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        let rows = if nfds == 0 {
+            &mut []
+        } else {
+            // SAFETY: the caller's pollfd array, `nfds` rows of it.
+            unsafe { core::slice::from_raw_parts_mut(fds, nfds) }
+        };
+        // SAFETY: the caller's set word.
+        let mask = crate::signal::Sigset::from_bits(unsafe { core::ptr::read(set) });
+        call(|st| {
+            crate::api::blocking::under_mask(st, mask, |st| crate::api::blocking::poll_wait(st, rows, timeout))
+        })
+        .map_or(-1, |n| n as i32)
+    }
+
     /// `clock_gettime(2)`.
     #[unsafe(no_mangle)]
     pub extern "C" fn posix_clock_gettime(
@@ -6004,6 +6078,27 @@ pub mod c {
         }
     }
 
+    /// `sigsuspend(2)`: `-1`/`EINTR` once a handler ran.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_sigsuspend(set: *const u32) -> i32 {
+        if set.is_null() {
+            set_errno(Errno::InVal.code());
+            return -1;
+        }
+        // SAFETY: the caller's set word.
+        let mask = crate::signal::Sigset::from_bits(unsafe { core::ptr::read(set) });
+        match state() {
+            Ok(mut st) => match answer(crate::api::blocking::under_mask(&mut st, mask, crate::api::blocking::pause)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
     // -- the spawn plane (v9) -------------------------------------------
 
     /// One `posix_spawn_file_actions` entry in the C shape.
@@ -6299,17 +6394,23 @@ pub mod c {
             set_errno(Errno::Again.code());
             return -1;
         }
-        if st.planes().task.pm.is_none() || !fork_tranche().is_some_and(|t| {
-            t.first(nomad::tranche::ROLE_TERMINAL).is_none()
-                && t.first(nomad::tranche::ROLE_PAD).is_none()
-        }) || !st.planes().sessions.is_empty()
+        // A terminal two processes draw on is one that both share.
+        let own_terminal = st.planes().task.terminal.is_some() && !st.shares_terminal();
+        if st.planes().task.pm.is_none() || own_terminal || !st.planes().sessions.is_empty()
             || st.planes().task.fs_service != st.planes().task.boot_fs
         {
             set_errno(Errno::NoSys.code());
             return -1;
         }
         let continuation = crate::task::ForkContinuation { frame, resume };
-        match answer(st.prepare_fork_descriptors().and_then(|()| st.fork(continuation))) {
+        let native = crate::stdio::native();
+        let forked = st.prepare_fork_descriptors().and_then(|()| {
+            native.inspect(|native| (native.before_fork)());
+            let forked = st.fork(continuation);
+            native.inspect(|native| (native.after_fork)());
+            forked
+        });
+        match answer(forked) {
             Ok(pid) => pid as i64,
             Err(_) => -1,
         }
@@ -6359,6 +6460,8 @@ pub mod c {
             return Err(Errno::Io);
         }
         nomad::window::set_pool(pool);
+        // SAFETY: the child has this thread alone, and its tranche.
+        let shown_by = crate::stdio::native().and_then(|native| unsafe { (native.forked)() });
 
         let mut st = state().map_err(|_| Errno::Io)?;
         let old = st.vfs_mut();
@@ -6374,11 +6477,20 @@ pub mod c {
         if let Some(va) = planes.take_va(fs::FS_DATA_MAX_PAGES as usize * PAGE) {
             let _ = vfs.bind_data(pool, va);
         }
-        let console = if old.dev_armed() {
-            Some(planes.claim_console()?)
-        } else {
-            None
-        };
+        if let Some(id) = shown_by {
+            // The parent reads it, and nobody when the parent is gone.
+            let _ = planes.task.pm_word(permabi::PM_OP_PIPE_CLOSE, id, permabi::PM_PIPE_READ);
+        }
+        let console: Option<alloc::boxed::Box<dyn crate::stdio::Console>> =
+            if let Some(entry) = tranche.first(termabi::TERM_ROLE_TERMINAL) {
+                let terminal = CapHandle(entry.handle as usize);
+                planes.task.terminal = Some(terminal);
+                Some(alloc::boxed::Box::new(crate::terminal::Terminal::open(terminal, aspace, door.badge)?))
+            } else if old.dev_armed() {
+                Some(planes.claim_console()?)
+            } else {
+                None
+            };
         st.reconnect_after_fork(vfs, planes, console);
         pipes::reset_after_fork();
         st.rebind_fork_pipes()?;
@@ -6934,6 +7046,21 @@ pub mod c {
     pub extern "C" fn posix_ftruncate(fd: i32, len: i64) -> i32 {
         match state() {
             Ok(mut st) => match answer(st.ftruncate(fd, len)) {
+                Ok(()) => 0,
+                Err(_) => -1,
+            },
+            Err(code) => {
+                set_errno(code);
+                -1
+            }
+        }
+    }
+
+    /// `fsync(2)` (and `fdatasync(2)`: a journal commit has no cheaper half).
+    #[unsafe(no_mangle)]
+    pub extern "C" fn posix_fsync(fd: i32) -> i32 {
+        match state() {
+            Ok(mut st) => match answer(st.fsync(fd)) {
                 Ok(()) => 0,
                 Err(_) => -1,
             },

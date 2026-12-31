@@ -8,6 +8,7 @@ use ksync::Mutex;
 use system_types::boot::*;
 use system_types::capability::{CapabilityData, KernelObjectIndex, Rights, encode_object_id};
 use system_types::frames::CacheAttr;
+use system_types::process_table::ProcessError;
 use system_types::kobject::{FrameRangeKObj, IOPortKObj, IRQKObj, TaskGroupKObj};
 use system_types::task::{ProcessId, cap_handle_index, cap_handle_type};
 use system_types::traits::arch::Arch;
@@ -55,6 +56,9 @@ fn validate_mmio(base: u64, len: u64, flags: u64, regions: &[MemoryRegion]) -> b
 
 impl<'a, A: Arch> Syscall<'a, A> {
     /// Returns an owned cap. Exact retries return the same live cap.
+    /// While it lives, nobody else gets the resource; once the owner has
+    /// died or dropped the cap, the next holder of the root group (a
+    /// restarted device server) may claim it again.
     pub(crate) fn resource_claim(
         &self,
         ctx: &SyscallCtx<'a>,
@@ -98,20 +102,24 @@ impl<'a, A: Arch> Syscall<'a, A> {
         let previous = entries.iter().position(|entry| entry.key == key);
         if let Some(index) = previous {
             let entry = &entries[index];
-            if entry.owner != ctx.proc {
-                return Err(SysError::BadArgument);
-            }
-            let live = self.procs.with_process_ref(ctx.proc, |process| {
+            // A dead process is not in the table: its caps are gone.
+            let live = self.procs.with_process_ref(entry.owner, |process| {
                 process
                     .owned_cap_raw(
                         cap_handle_type(entry.handle),
                         cap_handle_index(entry.handle),
                     )
                     .is_some_and(|(object, _)| object == entry.object)
-            })?;
-            if live {
-                return Ok(entry.handle);
+            });
+            if live == Ok(true) {
+                return if entry.owner == ctx.proc {
+                    Ok(entry.handle)
+                } else {
+                    Err(SysError::BadArgument)
+                };
             }
+        } else {
+            entries.try_reserve(1).map_err(|_| SysError::from(ProcessError::OutOfMemory))?;
         }
         if resource == RES_MMIO {
             let incompatible = entries.iter().any(|entry| {
@@ -208,5 +216,60 @@ mod tests {
         assert!(!validate_mmio(0xf001, 0x1000, flags, &regions));
         assert!(!validate_mmio((1u64 << 52) - 0x1000, 0x2000, flags, &regions));
         assert!(!validate_mmio(0xf000, 0x1000, RES_R | RES_W, &regions));
+    }
+
+    #[test]
+    fn a_resource_passes_on_when_its_owner_is_gone() {
+        use crate::bootinfo::{BootCapBinding, BootCaps};
+        use crate::mock::{MockVm, setup};
+        use system_types::task::Process;
+
+        let c = setup();
+        let caps = BootCaps {
+            owner: c.pid,
+            entries: std::vec![BootCapBinding {
+                key: [abi::BOOT_CAP_ROOT_GROUP, 0, 0, 0],
+                handle: c.group,
+                object_id: c.env.root_group,
+            }],
+        };
+        let taken = Err(SysError::BadArgument.code());
+        let claims = ResourceClaims::new();
+        let sc = c.env.syscall().with_boot_caps(&caps).with_resource_claims(&claims, &[]);
+        let server = || {
+            let pid = c.env.procs.create(Process::with_vm(MockVm::new(0).0)).unwrap();
+            let insert = |p: &mut Process<_>| {
+                let root = CapabilityData::new(c.env.root_group);
+                p.insert_owned::<TaskGroupKObj>(root).unwrap().handle()
+            };
+            (pid, c.env.procs.with_process(pid, insert).unwrap())
+        };
+        let bar = [RES_MMIO, 0xF000_0000, 0x2000, RES_R | RES_W | RES_CACHE_UC];
+        let port = [RES_IOPORT, 0x60, 8, RES_R | RES_W];
+        let claim = |(pid, group): (ProcessId, usize), k: [u64; 4]| {
+            let kind = abi::CAP_KIND_OWNED;
+            let args = [group, kind, k[0] as usize, k[1] as usize, k[2] as usize, k[3] as usize];
+            sc.resource_claim(&c.env.ctx(c.task, pid), &args).map_err(|e| e.code())
+        };
+        let object = |pid, handle| {
+            let raw = |p: &Process<_>| p.owned_cap_raw(cap_handle_type(handle), cap_handle_index(handle));
+            c.env.procs.with_process_ref(pid, raw).unwrap().unwrap().0
+        };
+
+        let (first, second) = (server(), server());
+        for key in [bar, port] {
+            let mine = claim(first, key).unwrap();
+            assert_eq!(claim(first, key), Ok(mine), "a retry is the same cap");
+            assert_eq!(claim(second, key), taken, "the owner lives");
+        }
+        let range = object(first.0, claim(first, bar).unwrap());
+        c.env.procs.destroy(first.0).unwrap();
+        for key in [bar, port] {
+            let mine = claim(second, key).unwrap();
+            assert_eq!(claim(second, key), Ok(mine));
+            assert_eq!(claim(server(), key), taken, "and lives again");
+        }
+        assert_eq!(object(second.0, claim(second, bar).unwrap()), range, "the same range, not a second one");
+        assert_eq!(claims.entries.lock().len(), 2);
     }
 }

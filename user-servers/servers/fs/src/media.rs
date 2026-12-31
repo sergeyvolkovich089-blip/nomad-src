@@ -22,7 +22,9 @@
 //! (table copies at both ends, the three HLFS superblocks), so a stale
 //! layout can never win over the new one.
 
-use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, string::String, sync::Weak, vec, vec::Vec};
+
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fs::{FormatFrame, PartitionFrame};
 use hadris_fat::exfat::sync::ExFatFs;
@@ -32,9 +34,10 @@ use hadris_part::{DiskLayout, MbrType, PartitionKind, PartitionSpec, PartitionTa
 use hlfs::{block::BlockDevice, consts::BLK, mkfs, volume::Volume};
 
 use crate::backend::FsBackend;
-use crate::disk::{Sectors, Slice};
+use crate::disk::{Disk, Gather, Kept, Sectors, Slice};
 use crate::hadris_backend::{CLOCK, HadrisBackend, MutationClock};
 use crate::hlfs_backend::HlfsBackend;
+use crate::install::{Claim, Listing};
 use crate::server::Vfs;
 use crate::shared::{BackendCell, SharedBackend};
 
@@ -56,28 +59,51 @@ type Backing = Box<dyn FsBackend + Send>;
 
 type Opened = Result<Backing, u64>;
 
-struct Vol {
-    name: String,
+pub(crate) struct Vol {
+    pub(crate) name: String,
     /// 0 for the whole disk, else the table slot plus one.
-    part: u32,
+    pub(crate) part: u32,
     /// The GPT unique partition GUID (on-disk bytes), when there is one.
-    guid: Option<[u8; 16]>,
-    slice: Slice,
-    backend: Option<usize>,
+    pub(crate) guid: Option<[u8; 16]>,
+    pub(crate) slice: Slice,
+    pub(crate) backend: Option<usize>,
     /// The mounted engine, shared with the VFS's face of it.
     cell: Option<BackendCell>,
 }
 
-struct Medium {
-    name: String,
-    whole: Slice,
+/// A medium is either the system's as a whole ([`fs::FS_MEDIA_WHOLE`]) or
+/// protected: `whole` and all its slices refuse writes, except the root
+/// volume's partition, and that is the only one mounted unasked. A provider
+/// that says nothing, or a root GUID the disk does not have, leaves a disk
+/// nobody can write to.
+///
+/// While an installer has a place on it ([`crate::install`]), its two
+/// partitions are the only writable ones of either kind.
+pub(crate) struct Medium {
+    pub(crate) name: String,
+    /// What the maker calls the disk; may be empty.
+    pub(crate) model: String,
+    pub(crate) protected: bool,
+    /// The device refuses writes by itself.
+    pub(crate) media_ro: bool,
+    pub(crate) whole: Slice,
     slot: usize,
-    volumes: Vec<Vol>,
+    pub(crate) volumes: Vec<Vol>,
+    pub(crate) claim: Option<Claim>,
+    /// For the installer's plane; `None`: to be read.
+    pub(crate) listing: Option<Listing>,
+    /// How many times in a row it could not be read.
+    pub(crate) misread: u8,
 }
 
 #[derive(Default)]
 pub struct Media {
-    entries: BTreeMap<u64, Medium>,
+    pub(crate) entries: BTreeMap<u64, Medium>,
+    /// The disk the system was started from, by GUID, when its own root is
+    /// elsewhere (`fs.boot.disk`): no place for another system.
+    pub(crate) started_from: Option<[u8; 16]>,
+    /// The connection slots of removed media, until their disks are closed.
+    leaving: Vec<(usize, Weak<()>)>,
 }
 
 /// The text form of a GUID (`fs.root.guid`) as its 16 on-disk bytes.
@@ -85,7 +111,7 @@ pub fn parse_guid(text: &str) -> Option<[u8; 16]> {
     text.parse::<hadris_part::Guid>().ok().map(|g| g.to_bytes())
 }
 
-fn hadris_status(kind: ErrorKind) -> u64 {
+pub(crate) fn hadris_status(kind: ErrorKind) -> u64 {
     match kind {
         ErrorKind::NoSpace | ErrorKind::FileTooLarge => fs::FS_E_NOSPC,
         ErrorKind::InvalidInput | ErrorKind::LimitExceeded | ErrorKind::NameTooLong => fs::FS_E_BAD_PATH,
@@ -98,7 +124,7 @@ fn hadris_status(kind: ErrorKind) -> u64 {
 /// Whether the slice is an HLFS volume, damaged or not: the first
 /// superblock's magic, or either copy parsing (a wiped first block must
 /// still reach the checker, which reports it).
-fn hlfs_signature(slice: &Slice) -> bool {
+pub(crate) fn hlfs_signature(slice: &Slice) -> bool {
     use hlfs::format::superblock::Superblock;
     let mut dev = slice.clone();
     let mut buf = [0u8; BLK];
@@ -111,11 +137,44 @@ fn hlfs_signature(slice: &Slice) -> bool {
     })
 }
 
+fn say(line: &str) {
+    nomad::log::log(line.as_bytes());
+}
+
+/// Blocks a volume's cache may grow to: a share of the memory the server is
+/// born with ([`set_cache_room`]).
+static CACHE_BLOCKS: AtomicUsize = AtomicUsize::new(hlfs::cache::DEFAULT_CACHE_BLOCKS);
+
+/// A 16th of `pages`, from 4 MiB to 1 GiB: a program started again and the
+/// libraries that each run of a compiler reads should come from memory.
+pub fn set_cache_room(pages: u64) {
+    let blocks = (pages / 16).clamp(hlfs::cache::DEFAULT_CACHE_BLOCKS as u64, 1 << 18);
+    CACHE_BLOCKS.store(blocks as usize, Ordering::Relaxed);
+}
+
 fn open_hlfs(slice: &Slice) -> Option<Backing> {
     // The block cache (2026-12-09): directories, heads and group
     // headers re-read from the cache; sequential reads ride readahead.
-    let volume = Volume::mount(hlfs::cache::CachedDevice::new(slice.clone())).ok()?;
-    Some(Box::new(HlfsBackend::with_read_only(volume, slice.read_only())))
+    match Volume::mount(hlfs::cache::CachedDevice::with_capacity(slice.clone(), CACHE_BLOCKS.load(Ordering::Relaxed))) {
+        Ok(volume) => {
+            if let Some(txn) = volume.log_damaged {
+                say(&format!("fs: hlfs journal damaged at {txn}: what came after is gone"));
+            }
+            if volume.losses > 0 {
+                say(&format!("fs: hlfs: synced bytes of {} files have nowhere to go: a page or a map is damaged", volume.losses));
+            }
+            if volume.unkept > 0 {
+                say("fs: hlfs: the history is damaged: earlier states of files are not kept");
+            }
+            Some(Box::new(HlfsBackend::with_read_only(volume, slice.read_only())))
+        }
+        Err(error) => {
+            if hlfs_signature(slice) {
+                say(&format!("fs: hlfs volume refused: {error}"));
+            }
+            None
+        }
+    }
 }
 
 fn mount_options(slice: &Slice) -> MountOptions {
@@ -124,10 +183,10 @@ fn mount_options(slice: &Slice) -> MountOptions {
 }
 
 fn open_fat(slice: &Slice) -> Option<Backing> {
-    if let Ok(fat) = FatFs::mount(slice.clone(), mount_options(slice)) {
+    if let Ok(fat) = FatFs::mount(Kept::new(slice.clone()), mount_options(slice)) {
         return Some(Box::new(HadrisBackend::new(fat)));
     }
-    let exfat = ExFatFs::mount(slice.clone(), mount_options(slice)).ok()?;
+    let exfat = ExFatFs::mount(Kept::new(slice.clone()), mount_options(slice)).ok()?;
     Some(Box::new(HadrisBackend::new(exfat)))
 }
 
@@ -140,7 +199,8 @@ fn layout(whole: &Slice) -> Vec<(u32, Option<[u8; 16]>, Slice, Option<Backing>)>
     if let Some(backend) = open_hlfs(whole) {
         return vec![(0, None, whole.clone(), Some(backend))];
     }
-    let table = hadris_part::sync::read(&mut whole.clone()).ok();
+    // Of a table with an unreadable copy the other one is enough to mount.
+    let (table, _) = crate::install::read_table(whole);
     let gpt = table.as_ref().is_some_and(|disk| !matches!(disk.table(), PartitionTable::Mbr(_)));
     if !gpt && let Some(backend) = open_fat(whole) {
         return vec![(0, None, whole.clone(), Some(backend))];
@@ -158,7 +218,7 @@ fn layout(whole: &Slice) -> Vec<(u32, Option<[u8; 16]>, Slice, Option<Backing>)>
 
 /// Erases what the probe would recognize: both ends (tables, boot
 /// sectors) and the HLFS superblock copies.
-fn wipe(slice: &Slice) -> Result<(), u64> {
+pub(crate) fn wipe(slice: &Slice) -> Result<(), u64> {
     let sector = u64::from(slice.sector_size());
     let edge = WIPE_BYTES / sector;
     let io = |_| fs::FS_E_IO;
@@ -175,6 +235,68 @@ fn wipe(slice: &Slice) -> Result<(), u64> {
     slice.flush_disk().map_err(io)
 }
 
+/// Writes an empty file system of `engine`, its request checked before the
+/// first write. `fresh`: no volume ever had this UUID.
+pub(crate) fn make(slice: &mut Slice, engine: u64, frame: &FormatFrame, now_ms: u64, fresh: bool) -> Result<(), u64> {
+        let label = frame.label_text();
+        let serial = u32::from_le_bytes(frame.uuid[..4].try_into().unwrap());
+        let time = DateTime::new((now_ms / 1000) as i64, 0).map_err(|_| fs::FS_E_BAD_PATH)?;
+        let offset = slice.start() * u64::from(slice.sector_size());
+        match engine {
+            fs::FS_FORMAT_HLFS => {}
+            fs::FS_FORMAT_FAT => {
+                if label.is_some_and(|l| hadris_fat::VolumeLabel::new(l).is_err()) {
+                    return Err(fs::FS_E_BAD_PATH);
+                }
+            }
+            fs::FS_FORMAT_EXFAT => {
+                if label.is_some_and(|l| hadris_fat::exfat::VolumeLabel::new(l).is_err()) {
+                    return Err(fs::FS_E_BAD_PATH);
+                }
+            }
+            _ => return Err(fs::FS_E_UNSUPPORTED),
+        }
+        wipe(slice)?;
+        MutationClock::set(now_ms);
+        match engine {
+            fs::FS_FORMAT_HLFS => {
+                let options = mkfs::MkfsOpts {
+                    vol_blocks: BlockDevice::nblocks(slice),
+                    journal_len_blocks: 0,
+                    ag_size_blocks: 0,
+                    cluster_cap: 0,
+                    uuid: frame.uuid,
+                    time_ns: hlfs::consts::EPOCH_OFFSET_UNIX_NS.saturating_add(now_ms.saturating_mul(1_000_000)),
+                    embed: Vec::new(),
+                };
+                let made = if fresh { mkfs::mkfs_fresh(slice, &options) } else { mkfs::mkfs(slice, &options) };
+                made.map_err(HlfsBackend::<Slice>::status)?;
+            }
+            fs::FS_FORMAT_FAT => {
+                let mut options = hadris_fat::FatOptions::new()
+                    .with_serial(serial)
+                    .with_time(time)
+                    .with_partition_offset(offset);
+                if let Some(label) = label.and_then(|l| hadris_fat::VolumeLabel::new(l).ok()) {
+                    options = options.with_label(label);
+                }
+                hadris_fat::sync::format(&mut Gather::new(slice), &options).map_err(|e| hadris_status(e.kind()))?;
+            }
+            _ => {
+                let mut options = hadris_fat::exfat::ExFatOptions::new()
+                    .with_serial(serial)
+                    .with_time(time)
+                    .with_volume_guid(Some(Guid::from_bytes(frame.uuid)))
+                    .with_partition_offset(offset);
+                if let Some(label) = label.and_then(|l| hadris_fat::exfat::VolumeLabel::new(l).ok()) {
+                    options = options.with_label(label);
+                }
+                hadris_fat::exfat::sync::format(&mut Gather::new(slice), &options).map_err(|e| hadris_status(e.kind()))?;
+            }
+        }
+        slice.flush_disk().map_err(|_| fs::FS_E_IO)
+}
+
 impl Medium {
     fn volume_name(&self, part: u32) -> String {
         if part == 0 { self.name.clone() } else { format!("{}.{part}", self.name) }
@@ -184,9 +306,25 @@ impl Medium {
         self.volumes.iter().any(|v| v.backend.is_some())
     }
 
-    /// Replaces the volumes from a fresh probe and mounts them.
-    fn rescan(&mut self, vfs: &mut Vfs) -> Result<(), u64> {
-        let found = layout(&self.whole);
+    /// Replaces the volumes from a fresh probe. The engines it opened by the
+    /// way, and the only partition to mount, if there is a choice.
+    pub(crate) fn probe(&mut self, vfs: &Vfs) -> (Vec<Option<Backing>>, Option<u32>) {
+        let mut found = layout(&self.whole);
+        let mut only = None;
+        if let Some(claim) = &self.claim {
+            for (_, _, slice, _) in &mut found {
+                let read_only = self.media_ro || !claim.covers(slice);
+                *slice = slice.clone().with_read_only(read_only);
+            }
+        } else if self.protected {
+            // The first match: a second partition with this GUID is a copy.
+            let root = found.iter_mut().find(|(_, guid, ..)| vfs.wants_root(*guid));
+            const NONE: u32 = u32::MAX;
+            only = Some(root.as_ref().map_or(NONE, |(part, ..)| *part));
+            if let Some((_, _, slice, _)) = root.filter(|_| !self.media_ro) {
+                *slice = slice.clone().unprotected();
+            }
+        }
         let mut opened = Vec::with_capacity(found.len());
         self.volumes = found
             .into_iter()
@@ -195,12 +333,18 @@ impl Medium {
                 Vol { name: self.volume_name(part), part, guid, slice, backend: None, cell: None }
             })
             .collect();
-        self.mount(vfs, opened, None)
+        (opened, only)
+    }
+
+    /// A fresh probe, and the volumes mounted.
+    pub(crate) fn rescan(&mut self, vfs: &mut Vfs) -> Result<(), u64> {
+        let (opened, only) = self.probe(vfs);
+        self.mount(vfs, opened, only)
     }
 
     /// Mounts every unmounted volume (or only partition `only`).
     /// Succeeds if any volume is mounted.
-    fn mount(&mut self, vfs: &mut Vfs, mut opened: Vec<Option<Backing>>, only: Option<u32>) -> Result<(), u64> {
+    pub(crate) fn mount(&mut self, vfs: &mut Vfs, mut opened: Vec<Option<Backing>>, only: Option<u32>) -> Result<(), u64> {
         opened.resize_with(self.volumes.len(), || None);
         let mut failure = None;
         for (vol, opened) in self.volumes.iter_mut().zip(opened) {
@@ -210,7 +354,7 @@ impl Medium {
             let attempt = vfs.check_media_name(&vol.name).and_then(|()| opened.map_or_else(|| open(&vol.slice), Ok));
             match attempt {
                 Ok(backend) => {
-                    let cell = crate::shared::cell(backend);
+                    let cell = crate::shared::cell_on(backend, vol.slice.clone());
                     let face: Box<dyn FsBackend> = Box::new(SharedBackend(cell.clone()));
                     vol.backend = Some(if vfs.wants_root(vol.guid) {
                         vfs.mount_root(&vol.name, face)
@@ -225,12 +369,14 @@ impl Medium {
             }
         }
         match failure {
-            Some(status) if !self.mounted() => Err(status),
-            _ => Ok(()),
+            _ if self.mounted() => Ok(()),
+            Some(status) => Err(status),
+            None if self.protected => Err(fs::FS_E_NOT_FOUND),
+            None => Ok(()),
         }
     }
 
-    fn unmount(&mut self, vfs: &mut Vfs, eject: bool) -> Result<(), u64> {
+    pub(crate) fn unmount(&mut self, vfs: &mut Vfs, eject: bool) -> Result<(), u64> {
         if eject && self.volumes.iter().filter_map(|v| v.backend).any(|b| vfs.media_busy(b)) {
             return Err(fs::FS_E_BUSY);
         }
@@ -265,6 +411,7 @@ impl Media {
         vfs: &mut Vfs,
         id: u64,
         name: &str,
+        flags: u64,
         connect: impl FnOnce(usize) -> Result<Device, u64>,
     ) -> Result<Result<usize, u64>, u64> {
         let taken = |m: &Medium| m.name == name || m.volumes.iter().any(|v| v.name == name);
@@ -275,35 +422,60 @@ impl Media {
         // The lowest free connection slot — no count of its own
         // (2026-12-09; it was 16): the slot picks the device ring's VA,
         // and the connect answers BUSY when that window is spent.
-        let slot = (0..)
-            .find(|&slot| self.entries.values().all(|m| m.slot != slot))
-            .ok_or(fs::FS_E_BUSY)?;
+        // A removed medium keeps its window while a worker is still in it.
+        self.leaving.retain(|(_, open)| open.strong_count() != 0);
+        let taken = |slot| self.entries.values().any(|m| m.slot == slot) || self.leaving.iter().any(|&(s, _)| s == slot);
+        let slot = (0..).find(|&slot| !taken(slot)).ok_or(fs::FS_E_BUSY)?;
         let Device { disk, read_only } = connect(slot)?;
+        let protected = flags & fs::FS_MEDIA_WHOLE == 0;
         let mut medium = Medium {
             name: String::from(name),
-            whole: Slice::whole(Arc::new(crate::sync::Lock::new(disk)), read_only),
+            model: String::new(),
+            protected,
+            media_ro: read_only,
+            whole: Slice::whole(Disk::shared(disk), read_only || protected),
             slot,
             volumes: Vec::new(),
+            claim: None,
+            listing: None,
+            misread: 0,
         };
         let status = medium.rescan(vfs).map(|()| medium.volumes.iter().find_map(|v| v.backend).unwrap_or(0));
         self.entries.insert(id, medium);
         Ok(status)
     }
 
-    fn medium(&mut self, id: u64) -> Result<&mut Medium, u64> {
+    /// The maker's name of a disk that arrived.
+    pub fn describe(&mut self, id: u64, model: String) {
+        if let Some(medium) = self.entries.get_mut(&id) {
+            medium.model = model;
+        }
+    }
+
+    pub(crate) fn medium(&mut self, id: u64) -> Result<&mut Medium, u64> {
         self.entries.get_mut(&id).ok_or(fs::FS_E_NOT_FOUND)
     }
 
     pub fn mount(&mut self, vfs: &mut Vfs, id: u64) -> Result<(), u64> {
-        self.medium(id)?.mount(vfs, Vec::new(), None)
+        let medium = self.medium(id)?;
+        if medium.claim.is_some() {
+            return Err(fs::FS_E_BUSY);
+        }
+        medium.mount(vfs, Vec::new(), None)
     }
 
     pub fn eject(&mut self, vfs: &mut Vfs, id: u64) -> Result<(), u64> {
-        self.medium(id)?.unmount(vfs, true)
+        let medium = self.medium(id)?;
+        medium.unmount(vfs, true)?;
+        if medium.claim.take().is_some() {
+            let _ = medium.probe(vfs);
+        }
+        Ok(())
     }
 
     pub fn remove(&mut self, vfs: &mut Vfs, id: u64) -> Result<(), u64> {
         let mut medium = self.entries.remove(&id).ok_or(fs::FS_E_NOT_FOUND)?;
+        self.leaving.push((medium.slot, medium.whole.disk().open()));
         medium.unmount(vfs, false)
     }
 
@@ -414,62 +586,8 @@ impl Media {
         // Check before writing: a conflicting path must not lead to a
         // successful format followed by a predictable mount refusal.
         vfs.check_media_name(&name)?;
-        let label = frame.label_text();
-        let serial = u32::from_le_bytes(frame.uuid[..4].try_into().unwrap());
-        let time = DateTime::new((now_ms / 1000) as i64, 0).map_err(|_| fs::FS_E_BAD_PATH)?;
-        let offset = slice.start() * u64::from(slice.sector_size());
-        match engine {
-            fs::FS_FORMAT_HLFS => {}
-            fs::FS_FORMAT_FAT => {
-                if label.is_some_and(|l| hadris_fat::VolumeLabel::new(l).is_err()) {
-                    return Err(fs::FS_E_BAD_PATH);
-                }
-            }
-            fs::FS_FORMAT_EXFAT => {
-                if label.is_some_and(|l| hadris_fat::exfat::VolumeLabel::new(l).is_err()) {
-                    return Err(fs::FS_E_BAD_PATH);
-                }
-            }
-            _ => return Err(fs::FS_E_UNSUPPORTED),
-        }
-        wipe(&slice)?;
-        MutationClock::set(now_ms);
-        match engine {
-            fs::FS_FORMAT_HLFS => {
-                let options = mkfs::MkfsOpts {
-                    vol_blocks: BlockDevice::nblocks(&slice),
-                    journal_len_blocks: 0,
-                    ag_size_blocks: 0,
-                    cluster_cap: 0,
-                    uuid: frame.uuid,
-                    time_ns: hlfs::consts::EPOCH_OFFSET_UNIX_NS.saturating_add(now_ms.saturating_mul(1_000_000)),
-                    embed: Vec::new(),
-                };
-                mkfs::mkfs(&mut slice, &options).map_err(HlfsBackend::<Slice>::status)?;
-            }
-            fs::FS_FORMAT_FAT => {
-                let mut options = hadris_fat::FatOptions::new()
-                    .with_serial(serial)
-                    .with_time(time)
-                    .with_partition_offset(offset);
-                if let Some(label) = label.and_then(|l| hadris_fat::VolumeLabel::new(l).ok()) {
-                    options = options.with_label(label);
-                }
-                hadris_fat::sync::format(&mut slice, &options).map_err(|e| hadris_status(e.kind()))?;
-            }
-            _ => {
-                let mut options = hadris_fat::exfat::ExFatOptions::new()
-                    .with_serial(serial)
-                    .with_time(time)
-                    .with_volume_guid(Some(Guid::from_bytes(frame.uuid)))
-                    .with_partition_offset(offset);
-                if let Some(label) = label.and_then(|l| hadris_fat::exfat::VolumeLabel::new(l).ok()) {
-                    options = options.with_label(label);
-                }
-                hadris_fat::exfat::sync::format(&mut slice, &options).map_err(|e| hadris_status(e.kind()))?;
-            }
-        }
-        slice.flush_disk().map_err(|_| fs::FS_E_IO)?;
+        medium.changed();
+        make(&mut slice, engine, frame, now_ms, false)?;
         if frame.partition == 0 {
             medium.rescan(vfs)
         } else {
@@ -503,6 +621,7 @@ impl Media {
         let whole = medium.whole.clone();
         let geometry = hadris_storage::sync::BlockDevice::block_size(&whole);
         layout.build(whole.sectors(), geometry).map_err(|e| hadris_status(e.kind()))?;
+        medium.changed();
         wipe(&whole)?;
         hadris_part::sync::create(&mut whole.clone(), &layout).map_err(|e| hadris_status(e.kind()))?;
         whole.flush_disk().map_err(|_| fs::FS_E_IO)?;

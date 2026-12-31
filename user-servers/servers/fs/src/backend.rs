@@ -152,6 +152,9 @@ pub enum FsError {
     /// page budget, plan #15): the backing is fine, the *server*
     /// refuses to spend another page right now.
     Busy,
+    /// Something else holds the node; it goes first (HLFS: a former file
+    /// of a document whose own older versions are still there).
+    Held,
     /// No such attribute (v4, the attribute plane): a named attribute
     /// the node does not carry — the POSIX `ENODATA` word.
     NoAttr,
@@ -171,7 +174,7 @@ impl FsError {
             FsError::ReadOnly => FS_E_READ_ONLY,
             FsError::Unsupported => FS_E_UNSUPPORTED,
             FsError::NoSpace => FS_E_NOSPC,
-            FsError::Busy => FS_E_BUSY,
+            FsError::Busy | FsError::Held => FS_E_BUSY,
             FsError::NoAttr => FS_E_NOATTR,
         }
     }
@@ -191,6 +194,51 @@ pub struct NodeStat {
     pub ident: [u8; fs::FS_IDENT_SIZE],
     pub size: u64,
     pub mtime_ms: u64,
+}
+
+/// The bit of a [`NodeId`] that marks a view of an old state
+/// ([`FsBackend::view`]). No backing numbers anything else so high.
+pub const VIEW_NODE: NodeId = 1 << (NodeId::BITS - 1);
+
+/// One state of a file ([`FsBackend::states`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub no: u32,
+    pub kept: bool,
+    pub present: bool,
+    pub size: u64,
+    pub mtime_ms: u64,
+    /// When the next one took its place; 0 for the present one.
+    pub until_ms: u64,
+    /// Empty: none.
+    pub label: Vec<u8>,
+}
+
+/// Something removed from a directory ([`FsBackend::trash`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gone {
+    pub id: u64,
+    pub name: String,
+    pub kind: Kind,
+    pub time_ms: u64,
+    /// The room it takes; `None`: not counted yet.
+    pub bytes: Option<u64>,
+    pub kept: bool,
+    /// The label it was hidden by when it was removed; an unreadable one is
+    /// `Some` of nothing, which no session holds.
+    pub label: Option<Vec<u8>>,
+}
+
+/// Where a fence is ([`FsBackend::fence`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    /// Everything written before it began is on the media.
+    Done,
+    /// The disk must be flushed, then [`FsBackend::fence_passed`] called
+    /// with this step.
+    Flush(u64),
+    /// Not now: a group of changes is open.
+    Later,
 }
 
 /// One backing. All positions are node ids; all names are single
@@ -312,6 +360,10 @@ pub trait FsBackend {
     /// close and a no-op.
     fn release(&mut self, _node: NodeId) {}
 
+    /// The same close when the disk is busy: only what needs memory alone.
+    /// The rest waits for the next fence.
+    fn closed(&mut self, _node: NodeId) {}
+
     /// The node's generation word, when the node is alive — the
     /// stale-Fid guard's other half. A backing that recycles slots
     /// bumps the generation on every free, so a Fid that captured
@@ -324,6 +376,12 @@ pub trait FsBackend {
         } else {
             None
         }
+    }
+
+    /// The name of what the file holds now ([`crate::contents`]). `None`: the
+    /// backing keeps none, and nothing may be kept for it.
+    fn content(&mut self, _node: NodeId) -> Option<u64> {
+        None
     }
 
     /// Whether a Fid's captured `(node, generation)` pair still names
@@ -385,13 +443,83 @@ pub trait FsBackend {
 
     /// The durability fence (FSYNC, plan #1 2026-11-15): flush the
     /// backing's dirty state to its media — the disk backing's
-    /// checkpoint, `Ok(())` for the backings whose durability is
+    /// journal commit, `Ok(())` for the backings whose durability is
     /// structural (RamFs is RAM — always durable; ConstFs is
     /// immutable — always durable; exactly the old no-op contract,
     /// now an honest implementation of it). A poisoned disk backing
     /// answers `Io`.
     fn flush(&mut self) -> Result<(), FsError> {
         Ok(())
+    }
+
+    /// [`Self::flush`] in steps, for a backing whose disk may be flushed
+    /// while other calls go on ([`Self::tend`], `shared::Engine::fence`).
+    fn fence(&mut self) -> Result<Fence, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The disk flush [`Fence::Flush`] asked for is over.
+    fn fence_passed(&mut self, _step: u64, _flushed: Result<(), FsError>) -> Result<Fence, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Whether a write to `node` that was accepted could not be stored later
+    /// (its file's map is damaged). Told once, to whoever asks for this file's
+    /// durability: after a fence, which by itself says nothing of it.
+    fn lost(&mut self, _node: NodeId) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// How many times that has happened: for the log.
+    fn losses(&self) -> u64 {
+        0
+    }
+
+    /// The backing keeps earlier states of its files, and some of them grow
+    /// old: in how many milliseconds [`Self::tidy`] should have its turn.
+    /// `None`: there is nothing to thin out. `now_ms`: the wall clock, if
+    /// there is one; while nobody asks for anything, this is how the backing
+    /// learns that time goes on.
+    fn tidy_due(&mut self, _now_ms: Option<u64>) -> Option<u64> {
+        None
+    }
+
+    /// A bounded piece of that work, for a moment when the volume is quiet.
+    fn tidy(&mut self) -> Result<(), FsError> {
+        Ok(())
+    }
+
+    /// Changes whose earlier state should have been kept and was not (the
+    /// history is damaged): for the log.
+    fn unkept(&self) -> u64 {
+        0
+    }
+
+    /// Enough changes wait for a fence that it should not wait for its time.
+    fn pressed(&self) -> bool {
+        false
+    }
+
+    /// Somebody will make the changes durable in time: the backing need
+    /// not. `true`: it knows [`Self::fence`], a read that fails for want of
+    /// the disk leaves no trace, and [`Self::release`] may be skipped: it
+    /// only does early what the next fence does anyway. (Not quite, for a
+    /// file that keeps its versions: a close nobody told of costs one.)
+    fn tend(&mut self) -> bool {
+        false
+    }
+
+    /// The fence of an unmount: [`Self::flush`], and the volume is left
+    /// clean.
+    fn unmount(&mut self) -> Result<(), FsError> {
+        self.flush()
+    }
+
+    /// Changes that no fence covers yet: a number that moves with every
+    /// one of them. The server owes such a backing a [`Self::flush`]
+    /// within five seconds of the first (`crate::lanes::Watched`).
+    fn unsynced(&self) -> Option<u64> {
+        None
     }
 
     /// Групповая фиксация (план #4, 2026-11-15): `begin` — операции
@@ -421,11 +549,18 @@ pub trait FsBackend {
     // empty list). RamFs implements the whole plane; the disk era
     // journals it.
 
+    /// Whether the backing takes writes to this node at all; whose they
+    /// may be is the session's matter. Programs look at the mode before
+    /// they write (rustc does).
+    fn writable(&self, _node: NodeId) -> bool {
+        false
+    }
+
     /// The node's fixed attribute row — mode/uid/gid/nlink/three
     /// times/size/ino, the GETATTR answer. Default: the backing's own
-    /// `stat` onto the read-only era's words (dirs 0555, files 0444,
-    /// symlinks 0777 — a world you cannot write is a world you cannot
-    /// execute either).
+    /// `stat`, and the mode by [`Self::writable`]: 0555, symlinks 0777 —
+    /// and `w` for the owner where one can write. Files too: whether one
+    /// starts is its manifest's word or its `#!`, not a mode's.
     fn attr_row(&self, node: NodeId) -> Option<AttrRow> {
         let st = self.stat(node)?;
         // The kind's `S_IF*` bits (the wire's kind byte does not map
@@ -437,10 +572,9 @@ pub trait FsBackend {
             Kind::File => 0x8000,
         };
         let perms = match st.kind {
-            Kind::Dir => 0o555,
+            Kind::Dir | Kind::File => 0o555,
             Kind::Symlink => 0o777,
-            Kind::File => 0o444,
-        };
+        } | if self.writable(node) { 0o200 } else { 0 };
         let (sec, ms) = (st.mtime_ms / 1000, st.mtime_ms % 1000);
         Some(AttrRow {
             mode: kind_bits | perms,
@@ -480,6 +614,15 @@ pub trait FsBackend {
         false
     }
 
+    /// Whether the backing moves that hidden tree along itself: a rename or
+    /// a removal of an entry takes its `.forks/<file>` with it in the same
+    /// transaction, and a directory that holds nothing else is empty. The
+    /// core then only reads and writes the forks. (HLFS: a trashed file must
+    /// come back with its label.)
+    fn carries_forks(&self) -> bool {
+        false
+    }
+
     /// XGET: the named attribute's value. Default: no such attribute.
     fn xattr_get(&self, _node: NodeId, _name: &str) -> Result<Vec<u8>, FsError> {
         Err(FsError::NoAttr)
@@ -510,6 +653,84 @@ pub trait FsBackend {
     /// attribute (the empty list's own refusal).
     fn xattr_remove(&mut self, _node: NodeId, _name: &str, _now_ms: u64) -> Result<(), FsError> {
         Err(FsError::NoAttr)
+    }
+
+    // -- v14: the history plane (HLFS-spec §4.6) -------------------------
+    // Old states of files and what was removed. Default: `Unsupported`,
+    // the backing keeps no history. Whose right each word takes is the
+    // core's business (server.rs).
+
+    /// A read-only node for the state of `node` that `named` names (the word
+    /// after `;`: a number, `-K`, a label). Its id carries [`VIEW_NODE`] and
+    /// is never given twice; it lives until `release`.
+    fn view(&mut self, _node: NodeId, _named: &str) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The states of a file, the oldest first, the present one last.
+    fn states(&self, _node: NodeId) -> Result<Vec<State>, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Keep the present state for good, under `label` unless it is empty.
+    /// Answers its number.
+    fn keep(&mut self, _node: NodeId, _label: &str, _now_ms: u64) -> Result<u32, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Let a kept state grow old again.
+    fn unkeep(&mut self, _node: NodeId, _no: u32, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Destroy one state, or with 0 all the old ones that are not kept, a
+    /// bounded number per call. Answers how many are left to destroy.
+    fn drop_state(&mut self, _node: NodeId, _no: u32, _now_ms: u64) -> Result<u64, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// What was removed from the directory `dir`, ids ascending.
+    fn trash(&self, _dir: NodeId) -> Result<Vec<Gone>, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Bring a removed entry of `dir` back as `name` in `to`. A taken name
+    /// is `Exists`.
+    fn restore(&mut self, _dir: NodeId, _id: u64, _to: NodeId, _name: &str, _now_ms: u64) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Destroy a removed entry of `dir`.
+    fn purge(&mut self, _dir: NodeId, _id: u64, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The node's own rule, if it has one, and whether history is kept.
+    fn history(&self, _node: NodeId) -> Result<(Option<bool>, bool), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Set the node's own rule or lift it.
+    fn set_history(&mut self, _node: NodeId, _rule: Option<bool>, _now_ms: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Unlink the directory `name` of `dir` with everything in it, at once.
+    fn remove_tree(&mut self, _dir: NodeId, _name: &str, _now_ms: u64) -> Result<NodeId, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// The values of the fork `fork` of everything that would go with the
+    /// directory `top`, itself not included: of what was removed from inside
+    /// it as well. One that cannot be read is an error. Removed directories
+    /// answer too ([`Gone::id`]).
+    fn forks_under(&self, _top: u64, _fork: &str) -> Result<Vec<Vec<u8>>, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Whether `node` is `top` or lies below it.
+    fn is_under(&self, node: NodeId, top: NodeId) -> bool {
+        node == top
     }
 
     // -- v10: the search plane (HLFS 0.4 §13) ---------------------------

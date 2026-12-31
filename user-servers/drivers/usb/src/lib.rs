@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod bot;
+pub mod dma_slab;
 pub mod hid;
 mod scsi;
 

@@ -1,0 +1,105 @@
+# GiraffaDesktop: the graphical session (DISPLAY.md §11). desklogin starts it
+# through srv-exec in the user's session, with the screen and seat0 beside the
+# services named here, which are the ceiling of what its programs may have.
+version = "0.1"
+prefix = "system/giraffa"
+# The history of a home goes on to the shell of the Terminal window
+# (HLFS-spec §9): what lies between it and the login must hold the right.
+grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "accounts", "pkg", "install"]
+# The session's list of apps ([apps] below) lies beside it.
+files = [
+    "giraffa-desktop",
+    "apps/giraffa-console.giraffa-app",
+    "apps/giraffa-demo-editor.giraffa-app",
+    "apps/giraffa-filer.giraffa-app",
+    "apps/giraffa-filer.giraffa-settings",
+    "apps/giraffa-settings.giraffa-app",
+    "apps/giraffa-store.giraffa-app",
+    "apps/giraffa-widget-clock.giraffa-app",
+    "apps/giraffa-widget-clock.giraffa-settings",
+]
+# Its client side, for programs with windows: a part of the full SDK.
+toolkit = "toolkit.tar"
+tools = ["git", "cmake", "ninja", "c++", "tar"]
+sdk = ["libc++.a", "libnomad.a", "libkeymap.a", "libconsole.a"]
+prepare = []
+# The desktop's own code (giraffa/README.md).
+tree = "giraffa"
+
+# The libraries it is built with. They stay in $WORK/extern.
+[[source]]
+dir = "extern/flatbuffers"
+git = "https://github.com/google/flatbuffers.git"
+rev = "0eece1ac88cc05b524632552654a9c007227f90b"
+
+[[source]]
+dir = "extern/harfbuzz"
+git = "https://github.com/harfbuzz/harfbuzz.git"
+rev = "388729d3794c7dd83568f1a297349f5b9d6af48d"
+
+[[source]]
+dir = "extern/libwebp"
+git = "https://github.com/webmproject/libwebp.git"
+rev = "005234db77be4cd52f7728b1c56678dd34491f57"
+
+[[source]]
+dir = "extern/litehtml"
+git = "https://github.com/litehtml/litehtml.git"
+rev = "646872a412feebcf57c247041a5436629b021986"
+
+[[source]]
+dir = "extern/nanovg"
+git = "https://github.com/memononen/nanovg.git"
+rev = "ce3bf745eb2d2dbc14a50bf2446783f691ac4353"
+
+# The programs srv-exec starts for the desktop, with their services.
+[apps]
+# Its services are the ceiling of what the shell in its window starts.
+# and its memory is theirs: every launch leaves the starter half.
+"bin/giraffa_console" = { memory = 32768, grants = ["fs history=purge", "wayland", "devices", "net", "netconf", "pkg", "install"] }
+"bin/describe" = ["fs"]
+"bin/giraffa_demo_editor" = ["fs", "wayland"]
+"bin/giraffa_filer" = ["fs", "wayland"]
+"bin/giraffa_settings" = ["fs", "wayland", "net", "netconf", "accounts"]
+"bin/giraffa_store" = ["fs", "wayland", "net", "pkg"]
+# Opens with the session of an installer's image, and is in no other.
+"bin/giraffa_installer" = { grants = ["fs", "wayland", "install"], door = "install", files = ["apps/giraffa-installer.giraffa-app"] }
+"bin/giraffa_widget_clock" = ["fs", "wayland"]
+
+# On the root volume, under the prefix: what the program looks for there.
+[data]
+"config/session.conf" = "config/session-nomad.conf"
+"themes" = "themes"
+"share" = "share"
+"fonts" = "fonts"
+
+# The code generator of the FlatBuffers schemas runs on this machine.
+[[build]]
+run = '''
+cmake -S "$WORK/extern/flatbuffers" -B flatc -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=c++ \
+    -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_INSTALL=OFF -DFLATBUFFERS_BUILD_FLATLIB=OFF
+cmake --build flatc --target flatc --parallel "$JOBS"
+'''
+
+[[build]]
+run = '''
+cmake -S "$TREE" -B desktop -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$TREE/cmake/nomad.cmake" -DNOMAD_SDK="$NOMAD_SDK" \
+    -DGIRAFFA_EXTERN_DIR="$WORK/extern" -DGIRAFFA_HOST_FLATC="$PWD/flatc/flatc" -DGIRAFFA_BUILD_TESTS=OFF
+cmake --build desktop --parallel "$JOBS" \
+    --target window_manager giraffa_console giraffa_demo_editor giraffa_describe giraffa_filer giraffa_installer giraffa_settings \
+        giraffa_store giraffa_widget_clock
+mkdir -p "$DEST/apps" "$DEST/bin"
+cp desktop/display/window_manager/window_manager "$DEST/giraffa-desktop"
+cp desktop/examples/describe/describe "$DEST/bin/"
+for app in console demo_editor filer installer settings store widgets/clock; do
+    cp desktop/examples/$app/giraffa_* "$DEST/bin/"
+done
+for app in console demo-editor filer installer settings store widget-clock; do
+    cp desktop/apps/giraffa-$app.giraffa-* "$DEST/apps/"
+done
+rm -rf toolkit
+cmake --install desktop --component toolkit --prefix "$PWD/toolkit" >/dev/null
+tar -C toolkit -cf "$DEST/toolkit.tar" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner .
+'''

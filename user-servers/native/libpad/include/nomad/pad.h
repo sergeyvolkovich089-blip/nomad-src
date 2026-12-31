@@ -98,6 +98,9 @@ struct pad_wire_io {
      * set). */
     bool (*wait)(void *ctx, uint64_t stalled_tail);
     void *ctx;
+    /* Around the records of one text or table, when several threads may
+     * write; null when one does. */
+    void (*lock)(void *ctx, bool on);
 };
 
 struct pad {

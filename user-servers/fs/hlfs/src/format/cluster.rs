@@ -21,7 +21,7 @@ pub const GRPE_LEN: usize = 28;
 
 pub const GRPE_OFF_LOGICAL: usize = 0;
 pub const GRPE_OFF_LEN: usize = 8;
-pub const GRPE_OFF_PREV_LBA: usize = 12;
+pub const GRPE_OFF_LBA: usize = 12;
 pub const GRPE_OFF_PREV_VER: usize = 20;
 pub const GRPE_OFF_FLAGS: usize = 24;
 
@@ -36,11 +36,16 @@ pub struct GroupEntry {
     pub logical_off: u64,
     /// Payload кластера (байт).
     pub len: u32,
-    /// Предыдущее воплощение (COW-цепочка; 0 = нет).
-    pub prev_lba: u64,
+    /// В группе [`GRP_APART`] — где лежат страницы записи; в прочих —
+    /// предыдущее воплощение (COW-цепочка; 0 = нет).
+    pub lba: u64,
     pub prev_ver: u32,
     pub flags: u16,
 }
+
+/// Флаг группы: страницы лежат не подряд за заголовком, а там, куда
+/// указывает каждая запись (0.6; биты 0–2 — COPIES, PARITY, DEDUP).
+pub const GRP_APART: u32 = 1 << 3;
 
 pub const GRPE_CACHED: u16 = 1 << 0;
 pub const GRPE_UNWRITTEN: u16 = 1 << 1;
@@ -54,7 +59,7 @@ impl GroupEntry {
     fn pack(&self, buf: &mut [u8]) {
         put_u64(buf, GRPE_OFF_LOGICAL, self.logical_off);
         put_u32(buf, GRPE_OFF_LEN, self.len);
-        put_u64(buf, GRPE_OFF_PREV_LBA, self.prev_lba);
+        put_u64(buf, GRPE_OFF_LBA, self.lba);
         put_u32(buf, GRPE_OFF_PREV_VER, self.prev_ver);
         put_u16(buf, GRPE_OFF_FLAGS, self.flags);
         put_u16(buf, 26, 0);
@@ -67,7 +72,7 @@ impl GroupEntry {
         Ok(GroupEntry {
             logical_off: get_u64(buf, GRPE_OFF_LOGICAL),
             len: get_u32(buf, GRPE_OFF_LEN),
-            prev_lba: get_u64(buf, GRPE_OFF_PREV_LBA),
+            lba: get_u64(buf, GRPE_OFF_LBA),
             prev_ver: get_u32(buf, GRPE_OFF_PREV_VER),
             flags: get_u16(buf, GRPE_OFF_FLAGS),
         })
@@ -103,6 +108,11 @@ impl Group {
         self.entries[..idx].iter().map(|e| e.pages()).sum()
     }
 
+    /// Где лежат страницы записи, перед которой в группе `before` страниц.
+    pub fn entry_lba(&self, entry: &GroupEntry, before: u64) -> u64 {
+        if self.flags & GRP_APART != 0 { entry.lba } else { self.payload_lba + before }
+    }
+
     /// Собрать блок группы + список страниц (для mkfs):
     /// возвращает (блок, число страниц payload).
     pub fn build(
@@ -112,6 +122,7 @@ impl Group {
         payload_lba: u64,
         entries: &[GroupEntry],
         method: u8,
+        flags: u32,
     ) -> HlfsResult<u64> {
         let total_pages: u64 = entries.iter().map(|e| e.pages()).sum();
         let need = GRP_ENTRIES_OFF + entries.len() * GRPE_LEN + (total_pages as usize) * 4;
@@ -130,7 +141,7 @@ impl Group {
         put_u16(buf, 6, KIND_DATA);
         put_u64(buf, GRP_OFF_OID, oid);
         put_u32(buf, GRP_OFF_GEN, gen);
-        put_u32(buf, GRP_OFF_FLAGS, 0);
+        put_u32(buf, GRP_OFF_FLAGS, flags);
         put_u64(buf, GRP_OFF_PAYLOAD_LBA, payload_lba);
         buf[GRP_OFF_METHOD] = method;
         put_u32(buf, GRP_OFF_COUNT, entries.len() as u32);
@@ -150,6 +161,10 @@ impl Group {
     pub fn set_page_crc_in_buf(buf: &mut [u8; BLK], entry_count: usize, page_idx: u64, crc: u32) {
         let off = GRP_ENTRIES_OFF + entry_count * GRPE_LEN + page_idx as usize * 4;
         put_u32(buf, off, crc);
+    }
+
+    /// Запечатать заголовок, когда CRC всех страниц на месте.
+    pub fn seal(buf: &mut [u8; BLK]) {
         seal_crc(buf);
     }
 
@@ -211,7 +226,7 @@ impl Group {
             )));
         }
         let flags = get_u32(buf, GRP_OFF_FLAGS);
-        if flags != 0 {
+        if flags & !GRP_APART != 0 {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "group @{at_lba}: unknown flags {flags:#x}"
             )));

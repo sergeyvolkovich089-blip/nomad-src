@@ -8,6 +8,7 @@
 //! driver's single task serializes the commands.
 
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -58,12 +59,18 @@ pub struct ScsiDisk<T> {
     bot: SharedBot<T>,
     lun: u8,
     info: DeviceInfo,
+    model: String,
     removable: bool,
     lost: bool,
     read_buffer: Vec<u8>,
 }
 
 impl<T: BulkTransport> ScsiDisk<T> {
+    /// Vendor and product as the device says them; may be empty.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     pub fn probe(shared: &SharedBot<T>, lun: u8) -> Result<Probe<T>, Error> {
         let mut bot = shared.borrow_mut();
         let mut inquiry = [0; 36];
@@ -76,6 +83,10 @@ impl<T: BulkTransport> ScsiDisk<T> {
             return Ok(Probe::Absent);
         }
         let removable = inquiry[1] & 0x80 != 0;
+        // Vendor and product, ASCII padded with spaces.
+        let words = |field: &[u8]| String::from_utf8_lossy(field).trim_matches(|c: char| c <= ' ').into();
+        let named: [String; 2] = [&inquiry[8..16], &inquiry[16..32]].map(words);
+        let model = named.join(" ").trim().into();
         match test_ready(&mut bot, lun)? {
             Readiness::Ready => {}
             Readiness::NoMedium => return Ok(Probe::NoMedium),
@@ -124,6 +135,7 @@ impl<T: BulkTransport> ScsiDisk<T> {
                 lba_count,
                 media_ro,
             },
+            model,
             removable,
             lost: false,
             read_buffer: Vec::new(),

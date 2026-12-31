@@ -23,6 +23,7 @@ pub const NAME_LEN: usize = 48;
 pub const MAX_ENTRIES: usize = 256;
 pub const ALIGN: u64 = 4096;
 pub const PATH = "/nomad/boot.pak";
+pub const PLAN = "boot.plan";
 
 pub const Error = error{
     PackShort,
@@ -52,6 +53,16 @@ fn nameOf(raw: []const u8) Error![]const u8 {
     }
     for (raw[end..]) |c| if (c != 0) return Error.PackBadName;
     return raw[0..end];
+}
+
+/// Смещение и длина плана загрузки по заголовку и первой записи: план
+/// всегда лежит первым (build-bundle). null — не пак или первым не план.
+pub fn planSpan(head: []const u8) ?[2]u64 {
+    if (head.len < HEADER_LEN + ENTRY_LEN or !std.mem.eql(u8, head[0..8], MAGIC) or rd32(head, 8) != VERSION) return null;
+    if (rd32(head, 12) == 0 or rd64(head, 24) != HEADER_LEN) return null;
+    const entry = head[HEADER_LEN..][0..ENTRY_LEN];
+    if (!std.mem.eql(u8, nameOf(entry[0..NAME_LEN]) catch return null, PLAN)) return null;
+    return .{ rd64(entry, NAME_LEN), rd64(entry, NAME_LEN + 8) };
 }
 
 /// Проверяет пак; возвращает его собственную длину (total_len ≤ len).
@@ -110,6 +121,10 @@ test "bootpak: целый пак проходит, хвост прошивки �
     var buf: [4 * 4096]u8 = undefined;
     _ = sample(&buf);
     try std.testing.expectEqual(@as(u64, 3 * 4096), try validate(&buf));
+    try std.testing.expectEqual([2]u64{ 4096, 10 }, planSpan(buf[0 .. HEADER_LEN + ENTRY_LEN]).?);
+    try std.testing.expect(planSpan(buf[0..HEADER_LEN]) == null);
+    buf[HEADER_LEN] = 'B';
+    try std.testing.expect(planSpan(&buf) == null);
 }
 
 test "bootpak: враждебные раскладки отказывают" {

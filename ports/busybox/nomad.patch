@@ -1,0 +1,168 @@
+--- a/archival/cpio.c
++++ b/archival/cpio.c
+@@ -584,5 +584,5 @@
+ 		fprintf(stderr, "%"OFF_FMT"u blocks\n", archive_handle->cpio__blocks);
+ 	}
+ 
+-	return EXIT_SUCCESS;
++	return links_refused;
+ }
+--- a/archival/libarchive/unsafe_symlink_target.c
++++ b/archival/libarchive/unsafe_symlink_target.c
+@@ -5,6 +5,8 @@
+ #include "libbb.h"
+ #include "bb_archive.h"
+ 
++smallint links_refused;
++
+ void FAST_FUNC create_or_remember_link(llist_t **link_placeholders,
+ 		const char *target,
+ 		const char *linkname,
+@@ -18,9 +20,11 @@
+ 	}
+ 	if (symlink(target, linkname) != 0) {
+ 		/* shared message */
+-		bb_perror_msg_and_die("can't create %slink '%s' to '%s'",
++		/* HLFS has no links: the rest of the archive is still wanted */
++		bb_perror_msg("can't create %slink '%s' to '%s'",
+ 			"sym", linkname, target
+ 		);
++		links_refused = 1;
+ 	}
+ }
+ 
+@@ -32,10 +36,11 @@
+ 		target = list->data + 1 + strlen(list->data + 1) + 1;
+ 		if ((*list->data ? link : symlink) (target, list->data + 1)) {
+ 			/* shared message */
+-			bb_error_msg_and_die("can't create %slink '%s' to '%s'",
++			bb_error_msg("can't create %slink '%s' to '%s'",
+ 				*list->data ? "hard" : "sym",
+ 				list->data + 1, target
+ 			);
++			links_refused = 1;
+ 			/* Note: GNU tar 1.34 errors out only _after_ all links are (attempted to be) created */
+ 		}
+ 		list = list->link;
+--- a/archival/tar.c
++++ b/archival/tar.c
+@@ -1286,5 +1286,5 @@
+ 		check_errors_in_children(0);
+ 	}
+ 
+-	return bb_got_signal;
++	return bb_got_signal | links_refused;
+ }
+--- a/archival/unzip.c
++++ b/archival/unzip.c
+@@ -1084,5 +1084,5 @@
+ 		}
+ 	}
+ 
+-	return 0;
++	return links_refused;
+ }
+--- a/include/bb_archive.h
++++ b/include/bb_archive.h
+@@ -209,6 +209,8 @@
+ 		const char *linkname,
+ 		int hard_link) FAST_FUNC;
+ void create_links_from_list(llist_t *list) FAST_FUNC;
++/* 1: some links were not made, the exit code of who asked for them */
++extern smallint links_refused;
+ 
+ void data_align(archive_handle_t *archive_handle, unsigned boundary) FAST_FUNC;
+ const llist_t *find_list_entry(const llist_t *list, const char *filename) FAST_FUNC;
+--- a/coreutils/nproc.c
++++ b/coreutils/nproc.c
+@@ -51,15 +51,7 @@
+ 	} else
+ #endif
+ 	{
+-		int i;
+-		unsigned sz = 2 * 1024;
+-		unsigned long *mask = get_malloc_cpu_affinity(0, &sz);
+-		sz /= sizeof(long);
+-		for (i = 0; i < sz; i++) {
+-			if (mask[i] != 0) /* most mask[i] are usually 0 */
+-				count += bb_popcnt_long(mask[i]);
+-		}
+-		IF_FEATURE_CLEAN_UP(free(mask);)
++		count = sysconf(_SC_NPROCESSORS_ONLN);
+ 	}
+ 
+ 	IF_LONG_OPTS(count -= ignore;)
+--- a/include/platform.h
++++ b/include/platform.h
+@@ -448,6 +448,15 @@
+ # endif
+ #endif
+ 
++#if defined(__nomad__)
++# undef HAVE_MNTENT_H
++# undef HAVE_NET_ETHERNET_H
++# undef HAVE_SYS_STATFS_H
++# undef HAVE_PRINTF_PERCENTM
++# undef HAVE_UNLOCKED_STDIO
++# undef HAVE_UNLOCKED_LINE_OPS
++#endif
++
+ #if defined(__WATCOMC__)
+ # undef HAVE_DPRINTF
+ # undef HAVE_GETLINE
+--- a/libbb/Kbuild.src
++++ b/libbb/Kbuild.src
+@@ -10,7 +10,6 @@
+ 
+ INSERT
+ 
+-lib-y += alloc_affinity.o
+ lib-y += appletlib.o
+ lib-y += ask_confirmation.o
+ lib-y += bb_askpass.o
+@@ -44,7 +43,6 @@
+ lib-y += get_line_from_file.o
+ lib-y += getpty.o
+ lib-y += get_volsize.o
+-lib-y += herror_msg.o
+ lib-y += human_readable.o
+ lib-y += inet_common.o
+ lib-y += inode_hash.o
+@@ -111,7 +109,6 @@
+ lib-y += wfopen_input.o
+ lib-y += write.o
+ lib-y += xatonum.o
+-lib-y += xconnect.o
+ lib-y += xfuncs.o
+ lib-y += xfuncs_printf.o
+ lib-y += xfunc_die.o
+--- a/libbb/appletlib.c
++++ b/libbb/appletlib.c
+@@ -33,7 +33,7 @@
+ #include "busybox.h"
+ 
+ #if !(defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) \
+-    || defined(__APPLE__) \
++    || defined(__APPLE__) || defined(__nomad__) \
+     )
+ # include <malloc.h> /* for mallopt */
+ #endif
+--- a/libbb/dump.c
++++ b/libbb/dump.c
+@@ -360,7 +360,15 @@
+ 		if (fname) {
+ 			dumper->argv++;
+ 			if (NOT_LONE_DASH(fname)) {
+-				if (!freopen(fname, "r", stdin)) {
++				/* No freopen here. The stream is at its file's
++				 * end and holds nothing, so the next file may
++				 * take the descriptor over.
++				 */
++				int fd = open(fname, O_RDONLY);
++				if (fd >= 0) {
++					xmove_fd(fd, STDIN_FILENO);
++					clearerr(stdin);
++				} else {
+ 					bb_simple_perror_msg(fname);
+ 					dumper->exitval = 1;
+ 					dumper->next__done = 1;

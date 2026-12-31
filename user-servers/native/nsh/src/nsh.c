@@ -16,7 +16,7 @@ static bool is_end(char c) {
     return c == 0 || c == ';' || c == '\n' || c == '&';
 }
 
-enum nsh_parse_status nsh_parse(const char **line, char *buf, size_t bufsz, struct nsh_pipeline *out) {
+enum nsh_parse_status nsh_parse(const char **line, const char *home, char *buf, size_t bufsz, struct nsh_pipeline *out) {
     const char *p = *line;
     size_t used = 0;
     enum nsh_parse_status st = NSH_PARSE_OK;
@@ -60,6 +60,16 @@ enum nsh_parse_status nsh_parse(const char **line, char *buf, size_t bufsz, stru
         }
         /* One word. */
         char *word = buf + used;
+        if (home && *p == '~' && (p[1] == '/' || p[1] == '|' || is_space(p[1]) || is_end(p[1]))) {
+            size_t n = strlen(home);
+            if (n >= bufsz - used) {
+                st = NSH_PARSE_TOO_LONG;
+                goto skip;
+            }
+            memcpy(buf + used, home, n);
+            used += n;
+            p++;
+        }
         for (;;) {
             char c = *p;
             char lit;
@@ -333,6 +343,7 @@ static int b_sigp(struct nsh *sh, int argc, char *const *argv) {
 /* path: the command search list.
  *   path              show it, one directory per line, in search order
  *   path add DIR...   append (a directory already listed stays put)
+ *   path try DIR...   the same, without a word about one that is not there
  *   path first DIR    put DIR at the front (moved if listed)
  *   path del DIR...   remove
  *   path set DIR...   replace the whole list
@@ -404,11 +415,15 @@ static int b_path(struct nsh *sh, int argc, char *const *argv) {
         return 0;
     }
     if (argc < 3) {
-        pad_text(sh->out, PAD_ERROR, "usage: path [add|first|del|set] dir...");
+        pad_text(sh->out, PAD_ERROR, "usage: path [add|try|first|del|set] dir...");
         return 2;
     }
-    if (strcmp(op, "add") == 0) {
+    bool try = strcmp(op, "try") == 0;
+    if (try || strcmp(op, "add") == 0) {
         for (int i = 2; i < argc; i++) {
+            if (try && (nsh_path_join(sh->wd, argv[i], dir, sizeof dir) != 0 ||
+                        (sh->ops.is_dir && !sh->ops.is_dir(sh->ops.ctx, dir))))
+                continue;
             if (path_dir(sh, argv[i], dir) != 0)
                 return 1;
             if (path_index(sh, dir) < 0 && path_insert(sh, sh->path_n, dir) != 0)
@@ -442,7 +457,7 @@ static int b_path(struct nsh *sh, int argc, char *const *argv) {
         }
         return status;
     }
-    pad_text(sh->out, PAD_ERROR, "path: %s: unknown; use add, first, del or set", op);
+    pad_text(sh->out, PAD_ERROR, "path: %s: unknown; use add, try, first, del or set", op);
     return 2;
 }
 
@@ -758,7 +773,7 @@ int nsh_line(struct nsh *sh, const char *line) {
     struct nsh_pipeline pl;
     const char *p = line;
     while (*p && !sh->exit_requested) {
-        enum nsh_parse_status st = nsh_parse(&p, buf, sizeof buf, &pl);
+        enum nsh_parse_status st = nsh_parse(&p, nsh_env_get(sh, "HOME"), buf, sizeof buf, &pl);
         if (st != NSH_PARSE_OK) {
             pad_text(sh->out, PAD_ERROR, "nsh: %s", nsh_parse_message(st));
             sh->status = 2;

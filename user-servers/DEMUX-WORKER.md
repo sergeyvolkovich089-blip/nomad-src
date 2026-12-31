@@ -53,7 +53,7 @@ GSI-бейдж из транша (`kit.irqs`), у MSI-заявок — **соб�
 | `libnomad/src/loader.rs` | `rights_for_role(ROLE_DOORBELL)` → `READ \| WRITE` — self-send-полоса воркера; TRANSFER по-прежнему нет (дверь нельзя перегрантовать) |
 | `libdrv/src/serve.rs` | `spawn_demux(kit, extra)` — клей: траншевые линии (Ref, слово = GSI) + собственные заявки вызова; отказ → лог + `false` (деградация) |
 | `drivers/net/` | `msix::Armed { rx_cap, tx_cap }`; `NetHandler::irq` аккает MSI-заявки Owned; `dispatch::run(…, msix)` спавнит воркера ДО цикла; main передаёт `msix.as_ref().ok()` |
-| `drivers/ahci/` | `dispatch::run` спавнит воркера на `kit.irqs` |
+| `drivers/ahci/` | с 2026-12-25 драйвер свой и прерываний не использует: завершение опрашивается |
 | `drivers/serial` | без изменений: в v1-буте у него нет conveyed-линий (`ROLE_IRQ` нет в транше) — полл остаётся честной дисциплиной, ветка `Handler::irq` ждёт линию |
 
 ## 3. Дисциплины (все — как заказано и проверено тестами)

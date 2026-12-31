@@ -31,6 +31,20 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// The caller is about to read these `n` blocks one after another: a
+    /// cache may ask the device for them at once.
+    fn expect_blocks(&mut self, _lba: u64, _n: u64) {}
+
+    /// Several consecutive blocks from `data` (a whole multiple of 4096
+    /// bytes), without a barrier. The same single round trip.
+    fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {
+        for (i, chunk) in data.chunks_exact(BLK).enumerate() {
+            let block: &[u8; BLK] = chunk.try_into().expect("exact chunk");
+            self.write_block(lba + i as u64, block, false)?;
+        }
+        Ok(())
+    }
+
     /// The most blocks one [`Self::read_blocks`] moves in one device
     /// round trip (the cache's readahead ceiling).
     fn max_transfer_blocks(&self) -> usize {
@@ -43,6 +57,21 @@ pub trait BlockDevice {
         }
         Ok(())
     }
+}
+
+/// Запись с тремя попытками (§8.6). Барьер не повторяют: после отказа
+/// `flush` неизвестно, что из записанного до него пропало.
+pub(crate) fn write_retry<D: BlockDevice>(dev: &mut D, lba: u64, data: &[u8]) -> HlfsResult<()> {
+    three_times(|| dev.write_blocks(lba, data))
+}
+
+/// То же для блока, который обязан быть на носителе к ответу (FUA).
+pub(crate) fn force_retry<D: BlockDevice>(dev: &mut D, lba: u64, block: &[u8; BLK]) -> HlfsResult<()> {
+    three_times(|| dev.write_block(lba, block, true))
+}
+
+fn three_times(mut write: impl FnMut() -> HlfsResult<()>) -> HlfsResult<()> {
+    write().or_else(|_| write()).or_else(|_| write())
 }
 
 /// Устройство в памяти: для хост-тестов ядра без ОС (НФТ-6, §10.1).
@@ -112,9 +141,21 @@ pub mod file {
         f: File,
         nblocks: u64,
         read_only: bool,
+        barriers: bool,
     }
 
     impl FileDevice {
+        /// Барьеры ничего не ждут: том, который ещё собирают. Готовым его
+        /// делает [`Self::finish`]; до неё обрыв питания оставляет мусор.
+        pub fn without_barriers(self) -> Self {
+            FileDevice { barriers: false, ..self }
+        }
+
+        /// Всё записанное — на носителе.
+        pub fn finish(&mut self) -> std::io::Result<()> {
+            self.f.sync_all()
+        }
+
         /// Открыть (создать/усечь) образ размером `size_bytes`.
         pub fn create(path: &Path, size_bytes: u64) -> std::io::Result<Self> {
             let f = OpenOptions::new()
@@ -129,6 +170,7 @@ pub mod file {
                 f,
                 nblocks: size_bytes / BLK as u64,
                 read_only: false,
+                barriers: true,
             })
         }
 
@@ -139,12 +181,14 @@ pub mod file {
             if !read_only {
                 opts.write(true);
             }
-            let f = opts.open(path)?;
-            let len = f.metadata()?.len();
+            let mut f = opts.open(path)?;
+            // Not the metadata's length: a partition has none.
+            let len = f.seek(SeekFrom::End(0))?;
             Ok(FileDevice {
                 f,
                 nblocks: len / BLK as u64,
                 read_only,
+                barriers: true,
             })
         }
     }
@@ -176,13 +220,16 @@ pub mod file {
             self.f
                 .write_all(data)
                 .map_err(ioerr)?;
-            if fua {
+            if fua && self.barriers {
                 self.f.sync_data().map_err(ioerr)?;
             }
             Ok(())
         }
 
         fn flush(&mut self) -> HlfsResult<()> {
+            if !self.barriers {
+                return Ok(());
+            }
             self.f.sync_all().map_err(ioerr)
         }
     }

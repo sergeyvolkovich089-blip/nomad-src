@@ -43,9 +43,15 @@ extern "C" {
  */
 #define NM_INPUT_SERVICE_BRAND UINT64_C(0x76736e69) /* tag("insv") */
 /*
- * A seat owner's cap badge.
+ * A seat owner's cap badge. More than one owner's door may exist, told
+ * apart by the high half (a login screen's is 0); the seat belongs to one
+ * of them at a time.
  */
 #define NM_INPUT_ROLE_OWNER UINT64_C(0x6e776f69) /* tag("iown") */
+/*
+ * The high half of the desktop's owner badge.
+ */
+#define NM_INPUT_OWNER_DESKTOP UINT64_C(0x1)
 /*
  * An observer's cap badge (the pages mask rides the OPEN_SEAT of the
  * cap it was minted for — `MINT_OBSERVER` registers the pair).
@@ -524,7 +530,7 @@ struct nm_input_device_list {
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
 static inline size_t nm_input_device_list_encoded_len(const struct nm_input_device_list *v) {
-    if (v->count < 0u || v->count > 508u) return 0;
+    if (v->count > 508u) return 0;
     return 8 + (size_t)v->count * 4;
 }
 
@@ -548,7 +554,7 @@ static inline bool nm_input_device_list_decode(struct nm_input_device_list *v, c
     v->count = (uint32_t)nm_get_le(in + 0, 4);
     if (len < 8) return false;
     v->reserved = (uint32_t)nm_get_le(in + 4, 4);
-    if (v->count < 0u || v->count > 508u) return false;
+    if (v->count > 508u) return false;
     for (size_t i = 0; i < (size_t)v->count; i++) {
         size_t at = 8 + i * 4;
         if (len < at + 4) return false;
@@ -742,7 +748,7 @@ struct nm_input_device_state {
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
 static inline size_t nm_input_device_state_encoded_len(const struct nm_input_device_state *v) {
-    if (v->count < 0u || v->count > 128u) return 0;
+    if (v->count > 128u) return 0;
     return 528 + (size_t)v->count * 8;
 }
 
@@ -775,7 +781,7 @@ static inline bool nm_input_device_state_decode(struct nm_input_device_state *v,
     v->count = (uint32_t)nm_get_le(in + 12, 4);
     if (len < 528) return false;
     nm_copy(v->keys, in + 16, 512);
-    if (v->count < 0u || v->count > 128u) return false;
+    if (v->count > 128u) return false;
     for (size_t i = 0; i < (size_t)v->count; i++) {
         size_t at = 528 + i * 8;
         if (len < at + 8) return false;

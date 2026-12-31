@@ -125,18 +125,18 @@ fn mirror_survives_remount_and_never_lies() {
     assert_eq!(search(&mut vol2, "cherry", false), vec!["/b.txt"]);
     assert!(!vol2.index_stat().mirror_dirty, "зеркало чистое после загрузки");
 
-    // Перезапись БЕЗ барьера (транзакция сразу на носителе, ген растёт):
-    // память точна — старого терма больше нет, даже до барьера.
+    // Перезапись без размонтирования: память точна — старого терма больше
+    // нет.
     let a = vol2.lookup(1, b"a.txt").expect("a").oid;
     vol2.write(a, 0, b"XXXXXXXXXXXXX").expect("overwrite");
     assert!(search(&mut vol2, "apple", false).is_empty());
     assert!(search(&mut vol2, "banana", false).is_empty());
-    // Дописывание после перезаписи — в хвост (в памяти; запись не в конец
-    // сбросила бы хвост на носитель).
+    vol2.sync().expect("sync");
+    // Дописывание после барьера — в хвост, и он теряется вместе с томом.
     vol2.write(a, 13, b" dragonfruit\n").expect("append");
     assert_eq!(search(&mut vol2, "dragonfruit", false), vec!["/a.txt"]);
 
-    // Сбой ДО барьера (том брошен без commit): хвост потерян,
+    // Сбой (том брошен): хвост потерян,
     // зеркало честно отстаёт — новое не обязано найтись, старое
     // (действительно живущее в байтах) — находится.
     let dev = vol2.dev;
@@ -168,7 +168,7 @@ fn remove_and_rename_move_the_index() {
     vol.rename_in(1, b"docs", 1, b"notes").expect("rename dir");
     assert_eq!(search(&mut vol, "first", false), vec!["/notes/one.txt"]);
 
-    vol.remove_in(1, b"notes").is_err(); // не пуст — отказ
+    assert!(vol.remove_in(1, b"notes").is_err(), "не пуст");
     vol.remove_in(docs, b"second.txt").expect("remove");
     vol.remove_in(docs, b"one.txt").expect("remove");
     vol.remove_in(1, b"notes").expect("remove dir");
@@ -215,7 +215,7 @@ fn corrupt_mirror_rebuilds_on_mount() {
         .iter()
         .find(|e| e.oid == OID_INDEX)
         .expect("index object")
-        .head_block();
+        .lba;
     let mut dev = vol.into_device();
     let mut buf = [0u8; 4096];
     dev.read_block(head_lba, &mut buf).unwrap();
@@ -384,8 +384,8 @@ fn a_crash_keeps_names_made_after_the_barrier() {
     vol.rename_in(1, b"before.txt", 1, b"renamed.txt").expect("rename");
     vol.remove_in(1, b"gone.txt").expect("remove");
 
-    // Том брошен без барьера.
-    let mut vol = Volume::mount(vol.dev).expect("remount");
+    // Том брошен без размонтирования.
+    let mut vol = Volume::mount(vol.into_device()).expect("remount");
     for _ in 0..2 {
         assert_eq!(search(&mut vol, "after", true), vec!["/dir/after.txt"]);
         assert_eq!(search(&mut vol, "renamed", true), vec!["/renamed.txt"]);
@@ -430,7 +430,7 @@ fn a_failed_mirror_does_not_fail_the_barrier() {
     let mut vol = volume();
     vol.create("/old.txt", b"apple").expect("old");
     vol.commit().expect("commit");
-    let head = vol.obj_table().iter().find(|e| e.oid == OID_INDEX).expect("mirror").head_block();
+    let head = vol.obj_table().iter().find(|e| e.oid == OID_INDEX).expect("mirror").lba;
     let mut good = [0u8; 4096];
     vol.dev.read_block(head, &mut good).unwrap();
     let mut bad = good;
@@ -468,18 +468,18 @@ fn a_ring_checkpoint_is_not_a_clean_unmount() {
     vol.create("/a", b"").expect("a");
     vol.commit().expect("commit");
     vol.rename_in(1, b"first.txt", 1, b"second.txt").expect("rename");
-    // До вытеснения сразу за фиксацией: кольцо пусто, новых транзакций
-    // (и нового DIRTY) за ним нет. Переименования не пишут данных —
-    // запись вытесняла бы кольцо перед транзакцией.
+    // До вытеснения сразу за операцией: кольцо пусто, новых транзакций за
+    // ним нет.
     // Три вытеснения подряд: каждое попадает в свою копию суперблока.
     for round in 0..3 {
         let mut renames = 0;
         loop {
             let (from, to): (&[u8], &[u8]) = if vol.lookup(1, b"a").is_ok() { (b"a", b"b") } else { (b"b", b"a") };
             vol.rename_in(1, from, 1, to).expect("rename");
-            if vol.journal.head == vol.journal.tail {
+            if renames > 0 && vol.df().journal_used == 0 {
                 break;
             }
+            vol.sync().expect("sync");
             renames += 1;
             assert!(renames < 1_000, "кольцо не вытеснилось");
         }
@@ -487,4 +487,13 @@ fn a_ring_checkpoint_is_not_a_clean_unmount() {
         assert_eq!(search(&mut crashed, "second", true), vec!["/second.txt"], "вытеснение {round}");
         assert!(search(&mut crashed, "first", true).is_empty());
     }
+}
+
+/// Слов в документе помещается больше, чем в счётчик слова.
+#[test]
+fn a_word_repeated_beyond_its_counter_is_still_found() {
+    let mut vol = volume();
+    vol.create("/log.txt", "tick ".repeat(3 << 16).as_bytes()).expect("log");
+    vol.create("/other.txt", b"tick").expect("other");
+    assert_eq!(search(&mut vol, "tick", false), vec!["/log.txt", "/other.txt"]);
 }

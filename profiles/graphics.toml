@@ -9,7 +9,7 @@ boot = [
     { name = "input", role = "input", priority = 112, image = "srv-input" },
     { name = "display", role = "display", priority = 101, image = "srv-display" },
     { name = "srv-acpi", role = "acpi", priority = 72, image = "srv-acpi" },
-    # A stand-in until GiraffaDesktop is ported.
+    # A test program in the desktop's place, without a login.
     { name = "compositor", role = "compositor", priority = 100, image = "compositor-smoke" },
 ]
 

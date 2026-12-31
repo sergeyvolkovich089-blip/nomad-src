@@ -311,16 +311,19 @@ pub unsafe trait VirtualMemory {
 /// Глобальный пул физических кадров системы.
 pub trait SystemPageAllocator: Send + Sync {
     /// Выделить непрерывный диапазон `2^order` кадров по 4К,
-    /// выровненный на размер диапазона.
+    /// выровненный на размер диапазона. The frames come zeroed — here and
+    /// nowhere else: what the last owner left in them (CWE-226) goes when
+    /// they are given out, so giving them back costs nothing.
     fn alloc_range(&self, order: usize) -> Result<PhysicalAddress, MapError>;
+
+    /// The same frames with the last owner's data still in them: only for
+    /// a caller that writes every byte before anybody else can read one.
+    fn alloc_to_overwrite(&self, order: usize) -> Result<PhysicalAddress, MapError> {
+        self.alloc_range(order)
+    }
 
     /// Освободить диапазон `2^order` кадров, выровненный на его размер.
     fn free_range(&self, phys: PhysicalAddress, order: usize) -> Result<(), MapError>;
-
-    /// Очистить кадры перед возвратом в пул (CWE-226: данные прошлого
-    /// процесса не должны дожить до переиспользования). Реализация — в
-    /// обвязке (нужен прямой маппинг физики); по умолчанию no-op.
-    fn scrub(&self, _phys: PhysicalAddress, _order: usize) {}
 }
 
 #[cfg(test)]

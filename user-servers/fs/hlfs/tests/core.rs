@@ -10,7 +10,7 @@ use hlfs::format::dir::Hld1Leaf;
 use hlfs::format::head::Head;
 use hlfs::format::superblock::Superblock;
 use hlfs::fsck::fsck_level0;
-use hlfs::mkfs::{mkfs, MkfsOpts};
+use hlfs::mkfs::{mkfs, mkfs_fresh, MkfsOpts};
 use hlfs::volume::Volume;
 
 const VOL_BLOCKS: u64 = 4096; // 16 МиБ
@@ -55,6 +55,79 @@ fn opts(embed: Vec<(&str, Vec<u8>)>, cap: u32) -> MkfsOpts {
 
 fn big() -> Vec<u8> {
     pattern(500_000, 42)
+}
+
+/// Считает обращения к устройству: на вращающемся диске каждое может стоить
+/// оборота.
+struct Trips {
+    inner: MemDevice,
+    trips: u64,
+}
+
+impl BlockDevice for Trips {
+    fn nblocks(&self) -> u64 {
+        self.inner.nblocks()
+    }
+    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.read_block(lba, buf)
+    }
+    fn write_block(&mut self, lba: u64, buf: &[u8; BLK], fua: bool) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.write_block(lba, buf, fua)
+    }
+    fn read_blocks(&mut self, lba: u64, buf: &mut [u8]) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.read_blocks(lba, buf)
+    }
+    fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {
+        self.trips += 1;
+        self.inner.write_blocks(lba, data)
+    }
+    fn flush(&mut self) -> HlfsResult<()> {
+        self.inner.flush()
+    }
+}
+
+/// Том поверх прежнего: журнал прежнего не доигрывается ни с тем же UUID
+/// (кольцо вычищено), ни с новым (кольцо не читали), и форматирование не
+/// ходит к диску за каждым блоком кольца. Сколько бы прежний том ни жил.
+#[test]
+fn mkfs_over_an_old_volume_is_quick_and_forgets_its_journal() {
+    const BLOCKS: u64 = 65536; // 256 МиБ, кольцо 32 МиБ
+    let at = |uuid| MkfsOpts { vol_blocks: BLOCKS, uuid, ..opts(vec![], 0) };
+    for files in [1, 7, 40] {
+        for fresh in [false, true] {
+            let mut dev = MemDevice::new(BLOCKS);
+            // Следы чего-то совсем другого до и после начала кольца.
+            for lba in (0..BLOCKS).step_by(97) {
+                dev.write_block(lba, &[0xa5; BLK], false).unwrap();
+            }
+            mkfs(&mut dev, &at(UUID)).unwrap();
+            let mut old = Volume::mount(dev).unwrap();
+            for i in 0..files {
+                old.create(&format!("/old{i}"), &pattern(9000, i)).unwrap();
+                old.sync().unwrap();
+            }
+            let mut dev = Trips { inner: old.into_device(), trips: 0 };
+            let uuid = if fresh { [0x5a; 16] } else { UUID };
+            let make = if fresh { mkfs_fresh } else { mkfs };
+            make(&mut dev, &at(uuid)).unwrap();
+            assert!(dev.trips < if fresh { 20 } else { 80 }, "{} trips, fresh {fresh}", dev.trips);
+            let mut new = Volume::mount(dev).unwrap();
+            assert_eq!(new.log_damaged, None);
+            for i in 0..files {
+                assert!(new.resolve_path(&format!("/old{i}")).is_err());
+            }
+            // И свой журнал новый том доигрывает.
+            let body = pattern(9000, 99);
+            new.create("/new", &body).unwrap();
+            let mut new = Volume::mount(new.into_device()).unwrap();
+            let oid = new.resolve_path("/new").unwrap().oid;
+            assert_eq!(new.read_to_vec(oid, 0, body.len() as u64).unwrap(), body);
+            assert!(fsck_level0(new.into_device().inner, true).healthy());
+        }
+    }
 }
 
 #[test]
@@ -163,7 +236,7 @@ fn recovery_on_read_page_granularity() {
         vol.dev.read_block(st.head_lba, &mut hbuf).unwrap();
         let head = hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("head");
         assert!(!head.extents.is_empty());
-        let group_lba = head.extents[0].lba;
+        let group_lba = head.extents[0].lba();
         let mut gbuf = [0u8; BLK];
         vol.dev.read_block(group_lba, &mut gbuf).unwrap();
         let group = hlfs::format::cluster::Group::parse(&gbuf, group_lba, oe.oid).expect("group");
@@ -314,7 +387,7 @@ fn superblock_read_error_uses_redundant_copy() {
 }
 
 #[test]
-fn lookup_checks_later_directory_leaves_after_a_match() {
+fn a_damaged_directory_leaf_is_never_taken_for_an_absent_name() {
     let mut dev = MemDevice::new(VOL_BLOCKS);
     mkfs(&mut dev, &opts(vec![], 0)).expect("mkfs");
     let mut vol = Volume::mount(dev).expect("mount");
@@ -323,6 +396,7 @@ fn lookup_checks_later_directory_leaves_after_a_match() {
         let name = format!("file-{index:02}-{}", "x".repeat(220));
         vol.create_in(root, name.as_bytes(), KIND_FILE, b"").expect("create file");
     }
+    vol.commit().expect("commit");
 
     let mut buf = [0u8; BLK];
     let head_lba = vol.stat(root).unwrap().head_lba;
@@ -337,8 +411,19 @@ fn lookup_checks_later_directory_leaves_after_a_match() {
     let last = vol.readdir(root).unwrap().pop().unwrap();
     assert_eq!(vol.lookup(root, &last.name).unwrap().oid, last.oid);
 
+    vol.dev.read_block(first_leaf.next_lba, &mut buf).unwrap();
+    let damaged = Hld1Leaf::parse(&buf, first_leaf.next_lba).unwrap();
     vol.dev.flip_bit(first_leaf.next_lba as usize * BLK, 0);
+    // A directory already checked: a search reads the leaf of its name.
+    assert_eq!(vol.lookup(root, &first.name).unwrap().oid, first.oid);
+    assert!(matches!(vol.lookup(root, &damaged.entries[0].name), Err(HlfsError::Corrupt(_))));
+    // Damage once met refuses the directory: the search goes over it whole again.
     assert!(matches!(vol.lookup(root, &first.name), Err(HlfsError::Corrupt(_))));
+    // So does the first search of a mounted volume, also after a match.
+    let mut vol = Volume::mount(vol.into_device()).expect("mount");
+    for _ in 0..2 {
+        assert!(matches!(vol.lookup(root, &first.name), Err(HlfsError::Corrupt(_))));
+    }
 }
 
 #[test]
@@ -346,14 +431,11 @@ fn head_corruption_detected() {
     let mut dev = MemDevice::new(VOL_BLOCKS);
     let o = opts(vec![("readme.txt", b"data".to_vec())], 0);
     mkfs(&mut dev, &o).expect("mkfs");
-    // Голова readme @707 (после группы big — тут группа не писалась:
-    // файл resident; вычислим из таблицы).
     let mut vol = Volume::mount(dev.clone()).expect("mount");
     let oe = vol.resolve_path("/readme.txt").unwrap();
     let st = vol.stat(oe.oid).unwrap();
     // Портим блок головы (самоссылка/CRC).
-    let head_block = st.head_lba & !0xF;
-    let byte_off = head_block as usize * 4096 + 8; // поле oid
+    let byte_off = st.head_lba as usize * 4096 + 8; // поле oid
     dev.flip_bit(byte_off, 0);
     let mut vol2 = Volume::mount(dev).expect("mount");
     match vol2.stat(oe.oid) {
@@ -373,7 +455,8 @@ fn mini_heads_of_system_objects() {
         let st = vol.stat(oid).expect("stat mini");
         assert_eq!(st.kind, KIND_FILE as u8);
         assert_eq!(st.size, 0);
-        assert_eq!(st.head_lba & 0xF, (oid - OID_DEFECTS) as u64);
+        let entry = vol.obj_table().iter().find(|e| e.oid == oid).expect("entry");
+        assert_eq!((entry.lba, u64::from(entry.slot)), (st.head_lba, oid - OID_DEFECTS));
     }
     // Пустое чтение системного объекта.
     assert!(vol.read_to_vec(OID_TYPES, 0, 0).is_ok());
@@ -407,7 +490,7 @@ fn fsck_level0_healthy_and_deep() {
         let mut hbuf = [0u8; BLK];
         vol.dev.read_block(st.head_lba, &mut hbuf).unwrap();
         let head = hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("head");
-        let group_lba = head.extents[0].lba;
+        let group_lba = head.extents[0].lba();
         let mut gbuf = [0u8; BLK];
         vol.dev.read_block(group_lba, &mut gbuf).unwrap();
         let group = hlfs::format::cluster::Group::parse(&gbuf, group_lba, oe.oid).expect("group");
@@ -433,9 +516,14 @@ fn golden_bytes() {
     assert_eq!(hlfs::format::get_u32(&buf, 4092), hlfs::crc32c::crc32c(&buf[..4092]));
     assert_eq!(hlfs::format::get_u64(&buf, 36), VOL_BLOCKS);
     assert_eq!(hlfs::format::get_u64(&buf, 76), 1); // root_oid
-    // Журнал: HLJ1 на LBA 64.
-    dev.read_block(64, &mut buf).unwrap();
-    assert_eq!(&buf[0..4], b"HLJ1");
+    assert_eq!(hlfs::format::get_u32(&buf, 8), INCOMPAT_LOG | INCOMPAT_PAGED);
+    assert_eq!(hlfs::format::get_u64(&buf, 120), 65); // хвост журнала
+    assert_eq!(hlfs::format::get_u64(&buf, 128), 1); // номер первой транзакции
+    // Кольцо чистое.
+    for lba in [64, 65, 66] {
+        dev.read_block(lba, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+    }
     // Таблица объектов: HLT1, записи отсортированы, слоты мини-голов.
     let sb = {
         let mut b2 = [0u8; BLK];
@@ -451,12 +539,13 @@ fn golden_bytes() {
         let oid = hlfs::format::get_u64(&buf, off);
         let lba = hlfs::format::get_u64(&buf, off + 8);
         if (2..=4).contains(&oid) {
-            assert_eq!(lba & 0xF, oid - 2); // слот мини-головы
+            assert_eq!(u64::from(buf[off + 21]), oid - 2 + 1); // слот мини-головы
         }
         if oid == OID_INDEX {
-            // Сеянное зеркало мало — полная голова (16-выровненная);
-            // пустое жило бы в слоте 3 блока HLP1.
-            assert_eq!(lba & 0xF, 0);
+            // Сеянное зеркало — полная голова: в поле слота 1 + 0; пустое
+            // жило бы в слоте 3 блока HLP1.
+            assert_eq!(buf[off + 21], 1);
+            assert_ne!(lba, hlfs::format::get_u64(&buf, 32 + 24 + 8), "не в блоке мини-голов");
         }
         if i > 0 {
             let prev = hlfs::format::get_u64(&buf, 32 + (i - 1) * 24);
@@ -490,7 +579,7 @@ fn crafted_group_count_is_refused_before_anything() {
     let mut hbuf = [0u8; BLK];
     vol.dev.read_block(st.head_lba, &mut hbuf).unwrap();
     let head = hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("head");
-    let group_lba = head.extents[0].lba;
+    let group_lba = head.extents[0].lba();
     let mut gbuf = [0u8; BLK];
     vol.dev.read_block(group_lba, &mut gbuf).unwrap();
 

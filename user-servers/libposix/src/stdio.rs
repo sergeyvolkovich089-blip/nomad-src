@@ -7,11 +7,10 @@
 //! the non-blocking read discipline), and `LogConsole` stays the
 //! fallback the headless world rides:
 //!
-//! * `write(1, …)`/`write(2, …)` ride the **kernel log** — the
-//!   boot-protocol log ring every process's `nomad::log` speaks
-//!   (a real, readable console for a headless machine — the same
-//!   plane the boot log's own lines ride). The full count is
-//!   reported (the log never refuses).
+//! * `write(1, …)`/`write(2, …)` go into the program's window in the
+//!   shell, which its runtime holds ([`Native`]), and without one ride
+//!   the **kernel log** — the boot-protocol log ring every process's
+//!   `nomad::log` speaks. The full count is reported (neither refuses).
 //! * `read(0, …)` answers **EOF** (`Ok(0)` — the `/dev/null`-like
 //!   word; no console input plane exists to refuse or deliver;
 //!   the tty's own "nothing yet" word is `Err(EAGAIN)`, the
@@ -33,7 +32,7 @@ use crate::stat::Stat;
 use crate::table::OpenFile;
 use crate::tty::{ONLCR, OPOST, TOSTOP};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 /// This process's group, as a shared terminal compares it with its
 /// foreground (0 — ask the manager again: `setpgid`/`setsid` forget it).
@@ -58,6 +57,11 @@ pub trait Console {
     /// non-blocking discipline — the blocking word needs the park
     /// point, the next round's item).
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::Errno>;
+
+    /// Whether [`Console::read`] has an answer (the end counts).
+    fn ready(&mut self) -> bool {
+        true
+    }
 
     /// Whether the plane is a real tty (`isatty`'s own word: the
     /// claimed STREAM session answers true, the log console false).
@@ -103,6 +107,9 @@ impl<C: Console + ?Sized> Console for alloc::boxed::Box<C> {
     }
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::Errno> {
         (**self).read(buf)
+    }
+    fn ready(&mut self) -> bool {
+        (**self).ready()
     }
     fn is_tty(&self) -> bool {
         (**self).is_tty()
@@ -272,12 +279,14 @@ pub(crate) fn line_read(dev: &dyn LineDev, cx: &mut Cx, buf: &mut [u8]) -> Resul
     if buf.is_empty() {
         return Ok(0);
     }
-    if dev.hung_up(cx) && !dev.has_ready(cx) {
-        return Ok(0);
-    }
     if !dev.has_ready(cx) {
-        match pump(dev, cx, buf.len(), true) {
-            Ok(0) => return Ok(0),
+        match if dev.hung_up(cx) { Ok(0) } else { pump(dev, cx, buf.len(), true) } {
+            // A line that hangs up sends its SIGHUP before it ends: the
+            // program sees them in this order too.
+            Ok(0) => {
+                cx.poll_gate();
+                return Ok(0);
+            }
             Err(Errno::Again) => return Err(cx.would_block()),
             r => r?,
         };
@@ -393,9 +402,8 @@ impl FileOps for Tty {
     }
 
     fn poll(&self, _file: &OpenFile, cx: &mut Cx) -> Ready {
-        // A console that is no terminal reads as the end of the file.
         if !cx.console.is_tty() {
-            return Ready { read: true, write: true, ..Ready::default() };
+            return Ready { read: cx.console.ready(), write: true, ..Ready::default() };
         }
         let r = line_poll(&ConsoleLine, cx);
         Ready { hup: false, ..r }
@@ -418,10 +426,54 @@ impl FileOps for Tty {
     }
 }
 
-/// The kernel-log console: the log ring's own 31-byte line budget a
-/// chunk at a time (the ring truncates at its own door; the full
-/// count rides home regardless — the log is a witness, not a
-/// backpressure plane).
+/// What the program's runtime does for a console that is no terminal
+/// (nomad-rt, which every C program has): it holds the shell's window.
+pub struct Native {
+    /// Shows bytes of a stream in the window, or in the log without one.
+    pub print: fn(&[u8]),
+    /// The pipe a child writes to for this program to show it.
+    pub children: fn() -> Option<u64>,
+    /// Waits until what the children wrote is shown.
+    pub drain: fn(),
+    /// Runs the launch of `execve`, which gets for the next image the
+    /// window's door or the pipe this program's words go to, and answers
+    /// whether it succeeded.
+    pub hand_over: fn(&mut dyn FnMut(Option<nomad::cap::CapHandle>, Option<u64>) -> bool),
+    /// Before a fork: leaves the program one thread.
+    pub before_fork: fn(),
+    /// After it, in the parent, or if there was no fork.
+    pub after_fork: fn(),
+    /// First thing in the child: the pipe of the parent's that shows its
+    /// words, whose reading end it does not need.
+    ///
+    /// # Safety
+    /// The child has one thread and its own tranche in the parent's place.
+    pub forked: unsafe fn() -> Option<u64>,
+    /// Reads what the user types in the window; `None` — not yet. Without
+    /// a window that is the end.
+    pub read: fn(&mut [u8]) -> Option<usize>,
+    /// Whether `read` has an answer.
+    pub ready: fn() -> bool,
+    /// What `read` still waits for rings this handle with this badge.
+    pub rings: fn(nomad::cap::CapHandle, usize) -> bool,
+}
+
+static NATIVE: AtomicPtr<Native> = AtomicPtr::new(core::ptr::null_mut());
+
+/// `libposix.a` says so before the program's birth.
+pub fn set_native(native: &'static Native) {
+    NATIVE.store(core::ptr::from_ref(native).cast_mut(), Release);
+}
+
+pub(crate) fn native() -> Option<&'static Native> {
+    // SAFETY: only ever a `&'static`.
+    unsafe { NATIVE.load(Acquire).as_ref() }
+}
+
+/// The console that is no terminal: the runtime's ([`Native`]), else the
+/// kernel's log: the ring's own 31-byte line budget a chunk at a time (it
+/// truncates at its own door; the full count rides home regardless — the
+/// log is a witness, not a backpressure plane).
 pub struct LogConsole;
 
 impl LogConsole {
@@ -431,6 +483,10 @@ impl LogConsole {
 
 impl Console for LogConsole {
     fn write(&mut self, data: &[u8]) -> Result<usize, crate::Errno> {
+        if let Some(native) = native() {
+            (native.print)(data);
+            return Ok(data.len());
+        }
         let mut off = 0;
         while off < data.len() {
             let end = (off + Self::CHUNK).min(data.len());
@@ -440,9 +496,18 @@ impl Console for LogConsole {
         Ok(data.len())
     }
 
-    fn read(&mut self, _buf: &mut [u8]) -> Result<usize, crate::Errno> {
-        // No console input plane: EOF, the `/dev/null`-like word.
-        Ok(0)
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::Errno> {
+        // The kernel's log has no input: EOF, the `/dev/null`-like word.
+        native().map_or(Ok(0), |native| (native.read)(buf).ok_or(crate::Errno::Again))
+    }
+
+    fn ready(&mut self) -> bool {
+        native().is_none_or(|native| (native.ready)())
+    }
+
+    fn rings(&mut self) -> bool {
+        let (Some(native), Some(wake)) = (native(), crate::real::process_wake()) else { return false };
+        (native.rings)(wake, crate::real::WAKE_TERMINAL)
     }
 }
 

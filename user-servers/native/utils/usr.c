@@ -150,7 +150,8 @@ static const struct { const char *name; uint32_t bit; } services[] = {
     {"fs", NM_USERS_RIGHT_FS},           {"net", NM_USERS_RIGHT_NET},
     {"timer", NM_USERS_RIGHT_TIMER},     {"auth", NM_USERS_RIGHT_AUTH},
     {"media", NM_USERS_RIGHT_MEDIA},     {"devices", NM_USERS_RIGHT_DEVICES},
-    {"wayland", NM_USERS_RIGHT_WAYLAND},
+    {"wayland", NM_USERS_RIGHT_WAYLAND}, {"pkg", NM_USERS_RIGHT_PKG},
+    {"install", NM_USERS_RIGHT_INSTALL},
 };
 #define SERVICES (sizeof services / sizeof services[0])
 
@@ -305,7 +306,7 @@ static bool ask_new(struct pad *out, const char *cmd, struct nm_users_user_edit 
 static int usage(struct pad *out) {
     pad_text(out, PAD_ERROR, "usage: usr [list | settings | who | log | logoff SESSION]");
     pad_text(out, PAD_ERROR, "       usr add|passwd|del|lock|unlock|expire|noexpire|admin|noadmin NAME [--as ADMIN]");
-    pad_text(out, PAD_ERROR, "       usr rights NAME [fs net timer auth media devices wayland] [--as ADMIN]");
+    pad_text(out, PAD_ERROR, "       usr rights NAME [fs net timer auth media devices wayland pkg] [--as ADMIN]");
     return 2;
 }
 

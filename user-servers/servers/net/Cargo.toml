@@ -34,4 +34,5 @@ devabi = { package = "mimoza-devabi", path = "../../abi/devabi" }
 # The boot VarTable's reader (the optional static address facts).
 boot_protocol = { package = "boot-protocol", path = "../../abi/bootcfg", optional = true }
 # The userspace funnel (the pool draws, the CALLs, the replies).
+fs = { package = "mimoza-fs", path = "../../abi/fs" }
 nomad = { package = "libnomad", path = "../../libnomad" }

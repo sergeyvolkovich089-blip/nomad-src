@@ -29,6 +29,8 @@ const WRITTEN: u64 = 1_700_000_002_000;
 /// host twin of `RealVfs` (the same ops, the same boundary rules).
 struct FakeVfs {
     server: FsServer,
+    /// It keeps no modes, as HLFS and FAT.
+    modeless: bool,
 }
 
 impl FakeVfs {
@@ -37,7 +39,7 @@ impl FakeVfs {
         backends.push(Box::new(RamFs::new()));
         let mut server = FsServer::new(backends);
         server.register_session(BRAND, "root", R_ALL);
-        FakeVfs { server }
+        FakeVfs { server, modeless: false }
     }
 
     /// The server's record onto the seam's own.
@@ -162,6 +164,9 @@ impl Vfs for FakeVfs {
         uid: Option<u64>,
         gid: Option<u64>,
     ) -> Result<(), VfsError> {
+        if self.modeless {
+            return Err(VfsError::Fs(fs::FS_E_READ_ONLY));
+        }
         let set = AttrSet { mode, uid, gid };
         self.server.setattr(BRAND, handle, &set, WRITTEN).map_err(VfsError::Fs)
     }
@@ -319,18 +324,22 @@ impl Planes for NullPlanes {
 /// The battery's own birth: a POSIX library over a fresh RamFs. The
 /// clock is the write stamp's own word (the NULL-times and UTIME_NOW
 /// rows stamp it — the tests can tell them from the birth stamp).
+fn planes() -> NullPlanes {
+    NullPlanes {
+        dev: NullDev,
+        clock: NullClock(WRITTEN * 1_000_000),
+        sleeper: NullSleeper,
+        task: NullTask,
+        mem: FakeMem::new(0),
+        thread: mimoza_libposix::thread::FakeThread::new(),
+    }
+}
+
 fn posix() -> Posix<FakeVfs, Rec, NullPlanes> {
     Posix::with_planes(
         FakeVfs::new(),
         Rec::default(),
-        NullPlanes {
-            dev: NullDev,
-            clock: NullClock(WRITTEN * 1_000_000),
-            sleeper: NullSleeper,
-            task: NullTask,
-            mem: FakeMem::new(0),
-            thread: mimoza_libposix::thread::FakeThread::new(),
-        },
+        planes(),
     )
 }
 
@@ -402,14 +411,7 @@ fn posix_old() -> Posix<OldVfs, Rec, NullPlanes> {
     Posix::with_planes(
         OldVfs { inner: FakeVfs::new() },
         Rec::default(),
-        NullPlanes {
-            dev: NullDev,
-            clock: NullClock(WRITTEN * 1_000_000),
-            sleeper: NullSleeper,
-            task: NullTask,
-            mem: FakeMem::new(0),
-            thread: mimoza_libposix::thread::FakeThread::new(),
-        },
+        planes(),
     )
 }
 
@@ -446,6 +448,22 @@ fn the_full_stat_row() {
     assert_eq!(dst.st_mode & 0xF000, 0x4000, "S_IFDIR");
     assert_eq!(dst.st_nlink, 3, "the parent's own two plus the subdir's ..");
     p.close(fd).unwrap();
+}
+
+/// `chmod` where no mode is kept: what is so already is done, as `cp` and
+/// `tar` ask of every file they made; a file cannot be taken from writing.
+#[test]
+fn a_file_system_without_modes_takes_the_mode_it_shows() {
+    let mut vfs = FakeVfs::new();
+    vfs.modeless = true;
+    let mut p = Posix::with_planes(vfs, Rec::default(), planes());
+    let fd = p.open("/a.txt", O_WRONLY | O_CREAT).unwrap();
+    for mode in [0o644, 0o755, 0o600, 0o4711] {
+        assert_eq!((p.chmod("/a.txt", mode), p.fchmod(fd, mode)), (Ok(()), Ok(())), "{mode:o}");
+    }
+    for mode in [0o444, 0o200, 0] {
+        assert_eq!((p.chmod("/a.txt", mode), p.fchmod(fd, mode)), (Err(Errno::RoFs), Err(Errno::RoFs)), "{mode:o}");
+    }
 }
 
 #[test]

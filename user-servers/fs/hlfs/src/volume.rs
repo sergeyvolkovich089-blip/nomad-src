@@ -6,52 +6,48 @@
 use crate::allocator::Allocator;
 use crate::block::BlockDevice;
 use crate::consts::*;
+use crate::dirmap::{self, DirMaps, LeafRef};
 use crate::err::{HlfsError, HlfsResult};
-use crate::format::cluster::{page_crc_of, Group as DiskGroup};
 use crate::format::dir::{visit_resident, DirEntryRec, DirEntryRef, Hld1Leaf};
-use crate::format::head::{Extent, Head, Hlp1Block, MiniHead};
-use crate::format::objects::{Hlt1Leaf, ObjEntry};
+use crate::extents::{Groups, Map, MapLimits};
+use crate::format::extent::{pages_of, Extent, Place};
+use crate::format::head::{Head, Hlp1Block, MiniHead};
+use crate::aging::Aging;
+use crate::format::ledger::Ledger;
+use crate::format::log::Record;
+use crate::format::objects::ObjEntry;
 use crate::format::superblock::Superblock;
 use crate::index::TermIndex;
-use crate::journal::Journal;
+use crate::log::{Log, MetaView};
+use crate::pending::{Owed, Pending};
+use crate::sip::siphash13;
+use crate::table::Table;
+use crate::txn::{put_object, Stage};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// Пара «образ блока»: LBA и байты (видна из ops.rs — журналу отката
-/// и накопителю группы тип нужен там же).
-pub(crate) type Images = Vec<(u64, [u8; BLK])>;
-
-/// Накопитель групповой фиксации (план №4): образы операций без
-/// коммита плюс **отложенные освобождения** — в группе старые блоки
-/// не освобождаются до самой фиксации (откат группы не умеет
-/// возвращать освобождённое, потому и не освобождает).
-#[derive(Debug, Default)]
-pub(crate) struct Group {
-    /// Образы операций группы (без образов аллокатора/суперблока —
-    /// их даст фиксация).
-    pub(crate) images: Images,
-    /// Освобождения, отложенные до фиксации: `(lba, n)`.
-    pub(crate) frees: Vec<(u64, u64)>,
+/// Годится ли каталог для карты: записи идут по хешу через всю цепочку, и
+/// каждый хеш — хеш своего имени.
+pub(crate) struct Order {
+    uuid: [u8; 16],
+    last: u64,
+    sound: bool,
 }
 
-/// Один шаг отката незавершённой операции (план №2/№3 от 2026-11-15):
-/// любая ошибка после первого выделения проигрывает журнал с конца —
-/// место и таблица объектов возвращаются к образу на носителе, «утёкшее до
-/// перемонтирования» перестаёт быть контрактом.
-#[derive(Clone, Debug)]
-pub(crate) enum Undo {
-    /// Выделенный прогон аллокатора — вернуть в свободные.
-    Run { lba: u64, n: u64 },
-    /// Запись таблицы объектов возвращается к прежней голове
-    /// (мини-промоушен отвратился: слот на носителе не тронут).
-    ObjHead { oid: u64, lba: u64, gen: u32 },
-    /// Push в таблицу объектов снимается.
-    ObjPush { oid: u64 },
-    /// Retain из таблицы объектов возвращается.
-    ObjRemove { entry: ObjEntry },
-    /// `sb.obj_root` откатывается к прежнему листу.
-    ObjRoot { lba: u64 },
-    /// `sb.oid_next` откатывается.
-    OidNext { prev: u64 },
+impl Order {
+    pub(crate) fn new(uuid: [u8; 16]) -> Order {
+        Order { uuid, last: 0, sound: true }
+    }
+
+    pub(crate) fn see(&mut self, entry: &DirEntryRef<'_>) {
+        self.sound &= entry.hash >= self.last && entry.hash == siphash13(&self.uuid, entry.name);
+        self.last = entry.hash;
+    }
+
+    /// Пустой лист первого хеша не имеет.
+    pub(crate) fn holds(&self, map: &[LeafRef]) -> bool {
+        self.sound && map.iter().all(|l| l.used > 0)
+    }
 }
 
 /// Ссылка на голову после загрузки.
@@ -80,16 +76,59 @@ impl HeadRef {
             HeadRef::Mini(m) => m.kind,
         }
     }
-    fn size(&self) -> u64 {
+    pub(crate) fn size(&self) -> u64 {
         match self {
             HeadRef::Full(h) => h.size,
             HeadRef::Mini(m) => m.size,
         }
     }
-    fn cap(&self) -> u32 {
+    pub(crate) fn ver_cur(&self) -> u32 {
         match self {
-            HeadRef::Full(h) => h.cap,
-            HeadRef::Mini(m) => m.cap,
+            HeadRef::Full(h) => h.ver_cur,
+            HeadRef::Mini(m) => m.ver_cur,
+        }
+    }
+    /// Новейшая из версий, которые есть.
+    pub(crate) fn ver_last(&self) -> u32 {
+        match self {
+            HeadRef::Full(h) => h.ver_last,
+            HeadRef::Mini(_) => 0,
+        }
+    }
+    pub(crate) fn pinned(&self) -> bool {
+        matches!(self, HeadRef::Full(h) if h.pinned())
+    }
+    pub(crate) fn holds(&self) -> bool {
+        matches!(self, HeadRef::Full(h) if h.holds())
+    }
+    pub(crate) fn line(&self) -> u64 {
+        match self {
+            HeadRef::Full(h) => h.line,
+            HeadRef::Mini(_) => 0,
+        }
+    }
+    /// Линия, к которой файл `oid` относится или с него начнётся.
+    pub(crate) fn line_of(&self, oid: u64) -> u64 {
+        match self.line() {
+            0 => oid,
+            line => line,
+        }
+    }
+    pub(crate) fn ver_base(&self) -> u32 {
+        match self {
+            HeadRef::Full(h) => h.ver_base,
+            HeadRef::Mini(_) => 0,
+        }
+    }
+    /// Номер нынешнего состояния в документе.
+    pub(crate) fn number(&self) -> HlfsResult<u32> {
+        self.ver_base().checked_add(self.ver_cur()).and_then(|n| n.checked_add(1)).ok_or(HlfsError::Range)
+    }
+    /// Где лежат страницы файла.
+    pub(crate) fn map(&self) -> Map<'_> {
+        match self {
+            HeadRef::Full(h) => h.map(),
+            HeadRef::Mini(m) => Map { oid: m.oid, pages: pages_of(m.size), extents: &m.extents, root: 0 },
         }
     }
 }
@@ -103,10 +142,11 @@ pub struct StatOut {
     pub size: u64,
     pub mtime: u64,
     pub ctime: u64,
+    /// Сколько прежних состояний было у документа.
     pub ver_cur: u32,
     pub ident: Option<[u8; 32]>, // None = не зафиксировано
     pub head_lba: u64,
-    /// Дописываний в хвосте с его последнего сброса (0 — хвоста нет).
+    /// Записей, которые ждут в памяти: столько раз файл изменился после `gen`.
     pub pending: u32,
 }
 
@@ -121,8 +161,13 @@ pub struct Volume<D: BlockDevice> {
     pub dev: D,
     pub sb: Superblock,
     pub(crate) objs: Vec<ObjEntry>,
-    /// Журнал (M2, §4.9); после replay всегда пуст.
-    pub journal: Journal,
+    /// Журнал-лог и кеш метаданных (0.5, §4.9).
+    pub log: Log,
+    /// Листья таблицы объектов на носителе.
+    pub(crate) table: Table,
+    /// Зафиксированная транзакция журнала испорчена: том смонтирован в
+    /// состоянии до неё. Номер — для отчёта.
+    pub log_damaged: Option<u64>,
     /// Аллокатор (M2, §4.8).
     pub alloc: Allocator,
     /// Очередь копий суперблока на checkpoint: 0=A, 1=C, 2=B (§4.2).
@@ -134,23 +179,71 @@ pub struct Volume<D: BlockDevice> {
     /// После ошибки записи операции запрещены (§8.6): память разошлась
     /// с диском, требуется перемонтирование.
     pub poisoned: bool,
-    /// Журнал отката текущей операции (план №2/№3): шаги
-    /// проигрываются обратно любой ошибкой после первого выделения.
-    pub(crate) txn_undo: Vec<Undo>,
-    /// Накопитель групповой фиксации (план №4): `Some` — операции
-    /// копят образы без коммита и откладывают освобождения,
-    /// `group_commit` фиксирует всё одной транзакцией журнала (один
-    /// набор барьеров, атомарность батча).
-    pub(crate) group: Option<Group>,
-    /// Кеш разобранных голов (план №12): `(oid, gen, ссылка)`, LRU
-    /// по ёмкости [`HEAD_CACHE_MAX`]. Попадание — только при
-    /// совпадении gen из таблицы объектов (застраховано от смены
-    /// поколения). Мутация чистит кеш целиком.
-    pub(crate) heads: Vec<(u64, u32, HeadRef)>,
-    /// Хвосты дописывания (спецификация 0.3, §4.8; `crate::tail`).
-    pub(crate) tails: alloc::collections::BTreeMap<u64, crate::tail::Tail>,
-    /// Байт во всех хвостах.
-    pub(crate) tail_bytes: usize,
+    /// Правки текущей операции или открытой группы ([`crate::txn`]).
+    pub(crate) stage: Stage,
+    pub(crate) grouped: bool,
+    /// Правок с монтирования ([`Volume::unsynced`]).
+    pub(crate) changes: u64,
+    /// Барьеры делает владелец ([`Volume::set_tended`]).
+    pub(crate) tended: bool,
+    /// Последней операции не хватило кольца, а не места на томе: по
+    /// частям она пройдёт.
+    pub(crate) ring_short: bool,
+    /// Последней операции не хватило места потому, что остальное — доля
+    /// истории: ни checkpoint, ни вытеснение тут не помогут.
+    pub(crate) share_short: bool,
+    /// Файлы без имени, чьи блоки ещё не свободны ([`KIND_DYING`]).
+    pub(crate) dying: Vec<u64>,
+    /// Файлы, которые правят, не закрывая: номер прошлой версии и время,
+    /// когда решали, нужна ли новая ([`crate::versions`]).
+    pub(crate) sessions: alloc::collections::BTreeMap<u64, (u32, u64)>,
+    /// Правила истории: объект → сохранять ли ([`crate::history`]).
+    pub(crate) rules: alloc::collections::BTreeMap<u64, bool>,
+    pub(crate) aging: Aging,
+    /// Возраст тома и место истории, вместе с незафиксированным.
+    pub(crate) ledger: Ledger,
+    /// Сколько раз прежнее содержимое не сохранилось: история испорчена.
+    pub unkept: u64,
+    /// Записей в голове и узлах карты файла (меньше предела — для тестов).
+    #[doc(hidden)]
+    pub map_limits: MapLimits,
+    /// Байт в узле дерева истории (меньше — для тестов).
+    #[doc(hidden)]
+    pub kv_room: usize,
+    /// Кеш разобранных голов (план №12), LRU по ёмкости
+    /// [`HEAD_CACHE_MAX`]: запись таблицы, по которой голова загружена, и
+    /// сама голова. Другая запись таблицы — другая голова; новый образ
+    /// блока (`put_block`) уносит головы из него, откат — все.
+    pub(crate) heads: Vec<(ObjEntry, Arc<HeadRef>)>,
+    pub(crate) groups: Groups,
+    /// Карты листьев больших каталогов ([`crate::dirmap`]).
+    pub(crate) dirs: DirMaps,
+    /// Записи, которые ждут в памяти (§4.8; `crate::pending`), сколько в
+    /// них байт и сколько места им обещано.
+    pub(crate) pending: alloc::collections::BTreeMap<u64, Pending>,
+    pub(crate) pending_bytes: usize,
+    pub(crate) owed: Owed,
+    /// Файлы, у которых есть байты только в памяти, и когда появились
+    /// первые из них.
+    pub(crate) fresh: alloc::collections::BTreeSet<u64>,
+    pub(crate) fresh_born: u64,
+    /// Файлы, чьи байты лежат в кольце, а не на своих местах.
+    pub(crate) logged: alloc::collections::BTreeSet<u64>,
+    /// [`crate::pending::LOGGED_MAX`] (другой — для тестов и замеров).
+    #[doc(hidden)]
+    pub logged_max: usize,
+    /// Ждущее уходит на диск: фиксировать ещё рано.
+    pub(crate) settling: bool,
+    /// Файлы, чьё ждущее пропало (карту нельзя прочесть), а спросить о них
+    /// ещё не спросили, и сколько таких случаев было всего.
+    pub(crate) lost: alloc::collections::BTreeMap<u64, HlfsError>,
+    pub losses: u64,
+    /// Сколько раз принятые байты пропали и файл снова читается прежним, кому
+    /// бы ни досталась ошибка: карта испорчена или группа не удалась.
+    pub dropped: u64,
+    /// Сколько раз обещанного места не хватило: фиксация прошла раньше
+    /// ждущего или checkpoint отказал, чтобы не потерять байты в кольце.
+    pub unordered: u64,
     /// Термовый индекс (0.4, §13; `crate::index`): всегда точен в
     /// памяти, зеркало на носителе догоняет на барьерах.
     pub index: TermIndex,
@@ -160,9 +253,6 @@ pub struct Volume<D: BlockDevice> {
     /// Объект-зеркало непригоден (записи нет или голова не читается) —
     /// `index_flush` пересоздаст его перед записью (ремонт, §13).
     pub(crate) index_repair: bool,
-    /// Страховка рекурсии: индекс пишет своё зеркало (его собственная
-    /// запись не должна гнать индекс снова).
-    pub(crate) index_flushing: bool,
 }
 
 /// Выбрать валидную копию с наибольшим поколением и вернуть её LBA.
@@ -195,103 +285,121 @@ fn read_best_sb<D: BlockDevice>(dev: &mut D, volume_hint: u64) -> HlfsResult<(Su
 
 impl<D: BlockDevice> Volume<D> {
     /// Монтирование (§8.3): три копии суперблока, наибольшее поколение,
-    /// проверка incompat (§2.3), воспроизведение журнала (§4.9), перечёт
-    /// суперблока, таблица объектов, загрузка корней аллокатора (§4.8).
+    /// проверка incompat (§2.3), журнал (§4.9), таблица объектов, деревья
+    /// аллокатора (§4.8). Ничего не пишет: доигранное ждёт в памяти
+    /// обычного checkpoint, а том без единой записи не меняется.
     pub fn mount(mut dev: D) -> HlfsResult<Volume<D>> {
         let device_blocks = dev.nblocks();
-        let (sb0, _) = read_best_sb(&mut dev, device_blocks)?;
-        if sb0.incompat != 0 {
+        let (mut sb, best_at) = read_best_sb(&mut dev, device_blocks)?;
+        if sb.incompat & !INCOMPAT_KNOWN != 0 {
             return Err(HlfsError::Unsupported(
                 "incompat-флаги (COMPRESSION/DEDUP/ENC/COPIES/PARITY — не реализованы)",
             ));
         }
-        if sb0.vol_blocks > device_blocks {
+        if sb.vol_blocks > device_blocks {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "том {} блоков > устройства {}",
-                sb0.vol_blocks, device_blocks
+                sb.vol_blocks, device_blocks
             )));
         }
-        // Журнал: воспроизведение транзакций (уровень 1, §8.5).
-        let journal = Journal::replay(&mut dev, &sb0)?;
-        // Перечёт суперблока: replay мог обновить копию A.
-        let (sb, best_at) = read_best_sb(&mut dev, sb0.vol_blocks)?;
-        let sb_rot = {
-            // Продолжаем круговертию с копии, смонтированной.
-            let (_, c_lba, _b_lba) = Superblock::copies(sb.vol_blocks);
-            match best_at {
-                0 => 1,
-                l if l == c_lba => 2,
-                _ => 0,
-            }
+        let (_, c_lba, _) = Superblock::copies(sb.vol_blocks);
+        // Продолжаем круговерть с копии, следующей за смонтированной.
+        let sb_rot = match best_at {
+            0 => 1,
+            l if l == c_lba => 2,
+            _ => 0,
         };
-        let objs = Self::load_obj_table(&mut dev, &sb)?;
-        let alloc = Allocator::load(&mut dev, &sb)?;
+        let replayed = if sb.incompat & INCOMPAT_LOG != 0 {
+            Log::replay(&mut dev, &sb)?
+        } else {
+            crate::legacy::replay(&mut dev, &mut sb)?
+        };
+        sb.oid_next = replayed.oid_next.unwrap_or(sb.oid_next);
+        sb.obj_root = replayed.obj_root.unwrap_or(sb.obj_root);
+        let ledger = replayed.ledger.unwrap_or(sb.ledger);
+        let mut meta = MetaView { dev: &mut dev, cache: &replayed.log.cache };
+        let (mut table, mut objs) = Table::load(&mut meta, &sb)?;
+        let mut alloc = Allocator::load(&mut meta, &sb)?;
+        for r in replayed.records {
+            match r {
+                Record::Object(e) => {
+                    table.touch(e.oid);
+                    put_object(&mut objs, e.oid, Some(e));
+                }
+                Record::Gone(oid) => {
+                    table.touch(oid);
+                    put_object(&mut objs, oid, None);
+                }
+                Record::Taken { lba, n } => alloc.take(lba, n)?,
+                Record::Freed { lba, n } => alloc.hold(lba, n),
+                Record::Group { lba, live } => alloc.set_group(lba, (live > 0).then_some(live.into())),
+                // Образы, байты файлов и книгу журнал отдал отдельно.
+                Record::Image(_) | Record::Bytes { .. } | Record::Settled(_) | Record::Ledger(_) => {}
+            }
+        }
         let mount_count = sb.mount_count.wrapping_add(1);
+        // Правки после последнего checkpoint: зеркало индекса о них не
+        // знает, что бы ни говорил суперблок.
+        let replayed_changes = !replayed.log.cache.is_empty() || replayed.log.used() > 0;
+        let dying = objs.iter().filter(|e| e.kind == KIND_DYING as u8 || e.dropping).map(|e| e.oid).collect();
         let mut vol = Volume {
             dev,
             sb,
             objs,
-            journal,
+            log: replayed.log,
+            table,
+            log_damaged: replayed.damaged,
             alloc,
             sb_rot,
             mount_count,
             wall_ns: 0,
             poisoned: false,
-            txn_undo: Vec::new(),
-            group: None,
+            stage: Stage::default(),
+            grouped: false,
+            changes: 0,
+            tended: false,
+            ring_short: false,
+            share_short: false,
+            dying,
+            sessions: Default::default(),
+            rules: Default::default(),
+            aging: Aging::default(),
+            ledger,
+            unkept: 0,
+            map_limits: MapLimits::default(),
+            kv_room: crate::format::kv::KV_ROOM,
             heads: Vec::new(),
-            tails: alloc::collections::BTreeMap::new(),
-            tail_bytes: 0,
+            groups: Groups::default(),
+            dirs: DirMaps::default(),
+            pending: alloc::collections::BTreeMap::new(),
+            pending_bytes: 0,
+            owed: Owed::default(),
+            fresh: Default::default(),
+            fresh_born: 0,
+            logged: Default::default(),
+            logged_max: crate::pending::LOGGED_MAX,
+            settling: false,
+            lost: alloc::collections::BTreeMap::new(),
+            losses: 0,
+            dropped: 0,
+            unordered: 0,
             index: TermIndex::new(),
             index_undo: Vec::new(),
             index_repair: false,
-            index_flushing: false,
         };
-        // Индекс (0.4, §13): зеркало или перестройка. После загрузки
-        // журнал воспроизведён, таблица и аллокатор живы — чтения ниже
-        // честны.
-        vol.index = vol.index_load();
+        vol.load_rules()?;
+        vol.index = vol.index_load(replayed_changes);
+        for (oid, logged) in replayed.bytes {
+            vol.recall(oid, logged)?;
+        }
         Ok(vol)
     }
 
-    fn load_obj_table(dev: &mut D, sb: &Superblock) -> HlfsResult<Vec<ObjEntry>> {
-        let mut buf = [0u8; BLK];
-        let mut out = Vec::new();
-        let mut lba = sb.obj_root;
-        let mut hops = 0;
-        while lba != 0 {
-            if hops > 4096 {
-                return Err(HlfsError::Corrupt("object table: chain too long".into()));
-            }
-            if lba >= sb.vol_blocks {
-                return Err(HlfsError::Corrupt(alloc::format!(
-                    "object table node {lba} out of range"
-                )));
-            }
-            dev.read_block(lba, &mut buf)?;
-            let node = Hlt1Leaf::parse(&buf, lba)?;
-            lba = node.next_lba;
-            hops += 1;
-            out.extend(node.entries);
-        }
-        if out.len() as u64 > MAX_OBJECTS {
-            return Err(HlfsError::Corrupt("object table: too many objects".into()));
-        }
-        for w in out.windows(2) {
-            if w[0].oid >= w[1].oid {
-                return Err(HlfsError::Corrupt("object table: not sorted".into()));
-            }
-        }
-        Ok(out)
-    }
-
-    /// The device back (unmount without a checkpoint: what is durable
-    /// is what the journal already committed). Индекс догоняет зеркало
-    /// (сколько получится — честность размонтирования без барьера).
+    /// The device back: everything written is in the journal, nothing more
+    /// is done (a mount replays it). [`Volume::commit`] first for a clean
+    /// unmount.
     pub fn into_device(mut self) -> D {
-        // Хвосты дописывания — на диск, сколько получится.
-        let _ = self.settle_all();
-        let _ = self.index_flush();
+        let _ = self.sync();
         self.dev
     }
 
@@ -304,31 +412,18 @@ impl<D: BlockDevice> Volume<D> {
         &self.objs
     }
 
-    /// Голова объекта (fsck/утилиты).
+    /// Голова объекта, какая она на диске: ждущего в ней нет (fsck/утилиты).
     pub fn head_of(&mut self, oid: u64) -> HlfsResult<HeadRef> {
-        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
-        self.load_head(&oe)
+        Ok(HeadRef::clone(&*self.load_head(&oe)?))
     }
 
-    /// Экстенты объекта (fsck/утилиты).
+    /// Экстенты объекта, какие они на диске (fsck/утилиты).
     pub fn extents_of(&mut self, oid: u64) -> HlfsResult<Vec<Extent>> {
-        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
-        Ok(match &hr {
-            HeadRef::Full(h) => h.extents.clone(),
-            HeadRef::Mini(m) => m.extents.clone(),
-        })
-    }
-
-    /// Блоков под экстентом: заголовок группы + страницы (fsck).
-    pub fn extent_blocks_pub(ext: &Extent, cap: u64) -> u64 {
-        let mut pages = 0u64;
-        for i in 0..ext.count as u64 {
-            pages += div_ceil(ext.cluster_len(i, cap), BLK as u64);
-        }
-        1 + pages
+        let map = hr.map();
+        Ok(self.extents_in(&map, 0, map.pages)?.extents.into_iter().map(|(_, e)| e).collect())
     }
 
     /// The object's position in the table. `objs` is sorted by OID at
@@ -342,6 +437,7 @@ impl<D: BlockDevice> Volume<D> {
     pub(crate) fn entry_of(&self, oid: u64) -> HlfsResult<ObjEntry> {
         self.obj_index(oid)
             .map(|i| self.objs[i].clone())
+            .filter(|e| e.kind != KIND_DYING as u8)
             .ok_or(HlfsError::Noent)
     }
 
@@ -349,48 +445,28 @@ impl<D: BlockDevice> Volume<D> {
     /// блока, самоссылки, OID, gen (§4.3). Попадание в кеш — без
     /// обращения к носителю (план №12): READDIR/lookup/stat по уже
     /// читанным объектам не ходят на диск.
-    pub(crate) fn load_head(&mut self, oe: &ObjEntry) -> HlfsResult<HeadRef> {
-        if let Some(hr) = self.head_cache_get(oe) {
-            return Ok(hr);
+    pub(crate) fn load_head(&mut self, oe: &ObjEntry) -> HlfsResult<Arc<HeadRef>> {
+        if let Some(at) = self.heads.iter().position(|(at, _)| at == oe) {
+            // Недавняя — в конце.
+            self.heads[at..].rotate_left(1);
+            return Ok(self.heads[self.heads.len() - 1].1.clone());
         }
-        let hr = self.load_head_uncached(oe)?;
-        self.head_cache_put(oe.oid, oe.gen, &hr);
-        Ok(hr)
-    }
-
-    /// Попадание в кеш голов: запись с тем же OID **и тем же gen**
-    /// (смена поколения — другой объект-состояние), продвигается в
-    /// конец (LRU).
-    fn head_cache_get(&mut self, oe: &ObjEntry) -> Option<HeadRef> {
-        let pos = self
-            .heads
-            .iter()
-            .position(|(oid, gen, _)| *oid == oe.oid && *gen == oe.gen)?;
-        let entry = self.heads.remove(pos);
-        self.heads.push(entry);
-        let (_, _, hr) = self.heads.last().expect("только что вставили");
-        Some(hr.clone())
-    }
-
-    /// Запись в кеш голов с вытеснением самого старого (LRU).
-    fn head_cache_put(&mut self, oid: u64, gen: u32, hr: &HeadRef) {
-        if let Some(pos) = self.heads.iter().position(|(o, g, _)| *o == oid && *g == gen) {
-            self.heads.remove(pos);
-        }
+        let hr = Arc::new(self.load_head_uncached(oe)?);
         if self.heads.len() >= HEAD_CACHE_MAX {
             self.heads.remove(0);
         }
-        self.heads.push((oid, gen, hr.clone()));
+        self.heads.push((oe.clone(), hr.clone()));
+        Ok(hr)
     }
 
     fn load_head_uncached(&mut self, oe: &ObjEntry) -> HlfsResult<HeadRef> {
-        let block_lba = oe.head_block();
+        let block_lba = oe.lba;
         let mut buf = [0u8; BLK];
-        self.read_through_group(block_lba, &mut buf)?;
+        self.read_meta(block_lba, &mut buf)?;
         let magic = crate::format::get_u32(&buf, 0);
         match magic {
             MAGIC_HLH1 => {
-                if oe.slot() != 0 {
+                if oe.slot != 0 {
                     return Err(HlfsError::Corrupt(alloc::format!(
                         "obj {}: full head with slot bits",
                         oe.oid
@@ -403,20 +479,19 @@ impl<D: BlockDevice> Volume<D> {
                         oe.oid, h.gen, oe.gen
                     )));
                 }
-                if h.kind as u8 != oe.kind {
+                if oe.kind != KIND_DYING as u8 && h.kind as u8 != oe.kind {
                     return Err(HlfsError::Corrupt(alloc::format!(
                         "obj {}: head kind != table kind",
                         oe.oid
                     )));
                 }
-                for e in &h.extents {
-                    e.validate(h.cap as u64, self.sb.vol_blocks)?;
-                }
+                let crooked = h.crooked.iter().flat_map(|e| e.in_pages(h.cap));
+                h.extents.iter().copied().chain(crooked).try_for_each(|e| e.validate(self.sb.vol_blocks))?;
                 Ok(HeadRef::Full(h))
             }
             MAGIC_HLP1 => {
                 let blk = Hlp1Block::parse(&buf, block_lba)?;
-                let slot = oe.slot();
+                let slot = oe.slot;
                 if blk.bitmap & (1 << slot) == 0 {
                     return Err(HlfsError::Corrupt(alloc::format!(
                         "obj {}: slot {slot} not marked in HLP1 bitmap",
@@ -439,9 +514,7 @@ impl<D: BlockDevice> Volume<D> {
                         oe.oid
                     )));
                 }
-                for e in &m.extents {
-                    e.validate(m.cap as u64, self.sb.vol_blocks)?;
-                }
+                m.extents.iter().try_for_each(|e| e.validate(self.sb.vol_blocks))?;
                 Ok(HeadRef::Mini(m))
             }
             _ => Err(HlfsError::Corrupt(alloc::format!(
@@ -451,35 +524,12 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
-    /// Чистка кеша голов — любая мутация зовёт (простой инвариант:
-    /// между мутациями кеш честен, во время — пуст).
-
-    /// Чтение блока с учётом открытой группы (план №4): последний образ
-    /// этой LBA в группе — истина (метаданные группируются до фиксации;
-    /// данные пишутся на носитель сразу — I2). Вне группы — носитель.
-    /// Линейный поиск с конца — образов у группы десятки; карта — когда
-    /// группа дорастёт до продакшена.
-    pub(crate) fn read_through_group(&mut self, lba: u64, buf: &mut [u8; BLK]) -> HlfsResult<()> {
-        if let Some(group) = self.group.as_ref() {
-            if let Some((_, image)) = group.images.iter().rev().find(|(l, _)| *l == lba) {
-                *buf = *image;
-                return Ok(());
-            }
-        }
-        self.dev.read_block(lba, buf)
-    }
-
-    pub(crate) fn heads_invalidate(&mut self) {
-        self.heads.clear();
-    }
-
-    /// `stat` (§5) с учётом хвоста дописывания: размер — до его конца,
-    /// `pending` — дописываний в нём (версия меняется с каждым).
+    /// `stat` (§5) вместе с ждущими записями: размер — с ними, `pending` —
+    /// сколько их (версия меняется с каждой).
     pub fn stat(&mut self, oid: u64) -> HlfsResult<StatOut> {
         let mut st = self.stat_stored(oid)?;
-        if let Some(end) = self.tail_end(oid) {
-            st.size = end;
-            st.pending = self.tail_appends(oid);
+        if let Some(p) = self.pending.get(&oid) {
+            (st.size, st.mtime, st.pending) = (p.size, p.time, p.writes);
         }
         Ok(st)
     }
@@ -494,19 +544,16 @@ impl<D: BlockDevice> Volume<D> {
             gen: hr.gen(),
             kind: hr.kind() as u8,
             size: hr.size(),
-            mtime: match &hr {
+            mtime: match &*hr {
                 HeadRef::Full(h) => h.mtime,
                 HeadRef::Mini(m) => m.mtime,
             },
-            ctime: match &hr {
+            ctime: match &*hr {
                 HeadRef::Full(h) => h.ctime,
                 HeadRef::Mini(m) => m.ctime,
             },
-            ver_cur: match &hr {
-                HeadRef::Full(h) => h.ver_cur,
-                HeadRef::Mini(m) => m.ver_cur,
-            },
-            ident: match &hr {
+            ver_cur: hr.ver_base().saturating_add(hr.ver_cur()),
+            ident: match &*hr {
                 HeadRef::Full(h) if h.ident.iter().any(|&b| b != 0) => Some(h.ident),
                 _ => None,
             },
@@ -517,8 +564,13 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Записи каталога (§4.7): resident или цепочка HLD1.
     pub fn readdir(&mut self, oid: u64) -> HlfsResult<Vec<DirEntryRec>> {
+        self.entries_of(&self.entry_of(oid)?)
+    }
+
+    /// Записи каталога, у которого может уже не быть имени.
+    pub(crate) fn entries_of(&mut self, oe: &ObjEntry) -> HlfsResult<Vec<DirEntryRec>> {
         let mut entries = Vec::new();
-        self.visit_dir(oid, |entry| entries.push(entry.into_owned()))?;
+        self.visit_dir(oe, |entry| entries.push(entry.into_owned()))?;
         Ok(entries)
     }
 
@@ -526,65 +578,129 @@ impl<D: BlockDevice> Volume<D> {
     /// reserved names — srv-fs hides its `.forks` homes).
     pub fn dir_entry_count_excluding(&mut self, oid: u64, skip: &[u8]) -> HlfsResult<u64> {
         let mut count = 0;
-        self.visit_dir(oid, |entry| count += u64::from(entry.name != skip))?;
+        self.visit_dir(&self.entry_of(oid)?, |entry| count += u64::from(entry.name != skip))?;
         Ok(count)
     }
 
     /// Число записей проверенного каталога.
     pub fn dir_entry_count(&mut self, oid: u64) -> HlfsResult<u64> {
         let mut count = 0;
-        self.visit_dir(oid, |_| count += 1)?;
+        self.visit_dir(&self.entry_of(oid)?, |_| count += 1)?;
         Ok(count)
     }
 
-    fn visit_dir(
-        &mut self,
-        oid: u64,
-        mut visit: impl FnMut(DirEntryRef<'_>),
-    ) -> HlfsResult<()> {
-        let oe = self.entry_of(oid)?;
-        let hr = self.load_head(&oe)?;
+    pub(crate) fn visit_dir(&mut self, oe: &ObjEntry, mut visit: impl FnMut(DirEntryRef<'_>)) -> HlfsResult<()> {
+        let hr = self.load_head(oe)?;
         if hr.kind() != KIND_DIR {
             return Err(HlfsError::NotDir);
         }
         // Мини-голова каталога всегда пуста (§4.3).
-        let HeadRef::Full(head) = &hr else {
+        let HeadRef::Full(head) = &*hr else {
             return Ok(());
         };
         if head.flags & HEAD_RESIDENT != 0 {
             return visit_resident(&head.resident, visit);
         }
-        let mut lba = head.ext_tree;
-        let mut hops = 0;
-        let mut buf = [0u8; BLK];
-        while lba != 0 {
-            if hops > 4096 {
-                return Err(HlfsError::Corrupt("HLD1 chain too long".into()));
-            }
-            if lba >= self.sb.vol_blocks {
-                return Err(HlfsError::Corrupt(alloc::format!("HLD1 {lba} out of range")));
-            }
-            self.read_through_group(lba, &mut buf)?;
-            lba = Hld1Leaf::visit(&buf, lba, &mut visit)?;
-            hops += 1;
-        }
-        Ok(())
+        self.walk_leaves(head, |_, entry| visit(entry)).map(|_| ())
     }
 
-    /// `lookup(dir, имя)` (§5). Грамматика `имя;версия` — M3 (ЗВ-4).
+    /// Обойти цепочку листьев каталога, проверяя каждый; `visit` получает
+    /// и номер листа.
+    pub(crate) fn walk_leaves(
+        &mut self,
+        head: &Head,
+        mut visit: impl FnMut(usize, DirEntryRef<'_>),
+    ) -> HlfsResult<Vec<LeafRef>> {
+        let mut leaves = Vec::new();
+        let mut buf = [0u8; BLK];
+        let mut lba = head.ext_tree;
+        while lba != 0 {
+            if lba >= self.sb.vol_blocks || leaves.len() > 4096 {
+                return Err(HlfsError::Corrupt(alloc::format!("HLD1 {lba}: цепочка каталога {}", head.oid)));
+            }
+            self.read_meta(lba, &mut buf)?;
+            let (mut first, mut used) = (None, 0);
+            let next = Hld1Leaf::visit(&buf, lba, |entry| {
+                first.get_or_insert(entry.hash);
+                used += entry.packed_len() as u32;
+                visit(leaves.len(), entry);
+            })?;
+            leaves.push(LeafRef { lba, first: first.unwrap_or(0), used });
+            lba = next;
+        }
+        Ok(leaves)
+    }
+
+    /// `lookup(dir, имя)` (§5). Имён с `;` в каталоге не бывает: состояние
+    /// `имя;12` ищет тот, кто спрашивает ([`Volume::which`]).
     pub fn lookup(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<ObjEntry> {
-        if name.iter().any(|&b| b == b';') {
-            return Err(HlfsError::Unsupported("version grammar (M3)"));
+        if name.contains(&b';') {
+            return Err(HlfsError::Noent);
         }
         DirEntryRec::validate_name(name)?;
+        let oe = self.entry_of(dir_oid)?;
+        let hr = self.load_head(&oe)?;
+        if hr.kind() != KIND_DIR {
+            return Err(HlfsError::NotDir);
+        }
+        let found = match &*hr {
+            HeadRef::Full(head) => self.find_entry(head, name)?,
+            HeadRef::Mini(_) => None,
+        };
+        self.entry_of(found.ok_or(HlfsError::Noent)?)
+    }
+
+    /// OID под этим именем. Первый поиск проверяет каталог целиком, включая
+    /// листья после найденного; следующие — лист, который читают.
+    fn find_entry(&mut self, head: &Head, name: &[u8]) -> HlfsResult<Option<u64>> {
         let mut found = None;
-        // Проверяем весь каталог, включая блоки после первого совпадения.
-        self.visit_dir(dir_oid, |entry| {
+        if head.flags & HEAD_RESIDENT != 0 {
+            visit_resident(&head.resident, |entry| {
+                if found.is_none() && entry.name == name {
+                    found = Some(entry.oid);
+                }
+            })?;
+            return Ok(found);
+        }
+        if let Some(map) = self.dirs.take(head.oid) {
+            if let Some(found) = self.find_by_map(&map, name)? {
+                self.dirs.put(head.oid, map);
+                return Ok(found);
+            }
+        }
+        let mut order = Order::new(self.sb.uuid);
+        let map = self.walk_leaves(head, |_, entry| {
+            order.see(&entry);
             if found.is_none() && entry.name == name {
                 found = Some(entry.oid);
             }
         })?;
-        self.entry_of(found.ok_or(HlfsError::Noent)?)
+        if order.holds(&map) {
+            self.dirs.put(head.oid, map);
+        }
+        Ok(found)
+    }
+
+    /// Поиск по карте; `None` — лист не тот, что в ней: верить ей нельзя.
+    fn find_by_map(&mut self, map: &[LeafRef], name: &[u8]) -> HlfsResult<Option<Option<u64>>> {
+        let mut buf = [0u8; BLK];
+        for at in dirmap::span(map, siphash13(&self.sb.uuid, name)) {
+            self.read_meta(map[at].lba, &mut buf)?;
+            let (mut first, mut found) = (None, None);
+            let next = Hld1Leaf::visit(&buf, map[at].lba, |entry| {
+                first.get_or_insert(entry.hash);
+                if found.is_none() && entry.name == name {
+                    found = Some(entry.oid);
+                }
+            })?;
+            if first != Some(map[at].first) || next != map.get(at + 1).map_or(0, |l| l.lba) {
+                return Ok(None);
+            }
+            if found.is_some() {
+                return Ok(Some(found));
+            }
+        }
+        Ok(Some(None))
     }
 
     /// Разбор пути `/a/b/c`.
@@ -614,9 +730,9 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Чтение файла в буфер (§5). Гранулярность ошибки — страница (ФТ-11).
-    /// С учётом хвоста дописывания (`crate::tail`).
+    /// Видит и ждущие записи (`crate::pending`).
     pub fn read(&mut self, oid: u64, off: u64, out: &mut [u8]) -> HlfsResult<()> {
-        if self.read_with_tail(oid, off, out)? {
+        if self.read_pending(oid, off, out)? {
             return Ok(());
         }
         self.read_stored(oid, off, out)
@@ -636,13 +752,22 @@ impl<D: BlockDevice> Volume<D> {
         if out.is_empty() {
             return Ok(());
         }
-        match &hr {
-            HeadRef::Full(h) if h.flags & HEAD_RESIDENT != 0 => {
-                out.copy_from_slice(&h.resident[off as usize..off as usize + out.len()]);
-                Ok(())
-            }
-            _ => self.read_extents(&hr, off, out),
+        match &*hr {
+            HeadRef::Full(h) => self.read_head(h, off, out),
+            HeadRef::Mini(_) => self.read_map(&hr.map(), off, out),
         }
+    }
+
+    /// Байты файла по голове в руках: весь диапазон — внутри файла.
+    pub(crate) fn read_head(&mut self, h: &Head, off: u64, out: &mut [u8]) -> HlfsResult<()> {
+        if h.flags & HEAD_RESIDENT != 0 {
+            out.copy_from_slice(&h.resident[off as usize..off as usize + out.len()]);
+            return Ok(());
+        }
+        if !h.crooked.is_empty() {
+            return self.read_crooked(h, off, out);
+        }
+        self.read_map(&h.map(), off, out)
     }
 
     /// Чтение в свежий Vec (удобнее для утилит).
@@ -652,181 +777,37 @@ impl<D: BlockDevice> Volume<D> {
         Ok(v)
     }
 
-    pub(crate) fn read_extents(&mut self, hr: &HeadRef, off: u64, out: &mut [u8]) -> HlfsResult<()> {
-        let cap = hr.cap() as u64;
-        let extents: &[Extent] = match hr {
-            HeadRef::Full(h) => &h.extents,
-            HeadRef::Mini(m) => &m.extents,
-        };
-        // Материализация logical_off накоплением (§4.3) + сверка с size.
-        let mut starts = Vec::with_capacity(extents.len());
-        let mut acc = 0u64;
-        for e in extents {
-            starts.push((acc, e));
-            acc += e.byte_len(cap);
-        }
-        let total = match hr {
-            HeadRef::Full(h) => h.size,
-            HeadRef::Mini(m) => m.size,
-        };
-        if acc != total {
-            return Err(HlfsError::Corrupt(alloc::format!(
-                "extents cover {acc} bytes, size says {total}"
-            )));
-        }
-
-        let mut pos = off;
-        let mut done = 0usize;
-        while done < out.len() {
-            let (start, ext) = starts
-                .iter()
-                .find(|(s, e)| pos >= *s && pos < *s + e.byte_len(cap))
-                .ok_or(HlfsError::Corrupt(alloc::format!("no extent covers {pos}")))?;
-            let start = *start;
-            if ext.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-                // Нули без обращения к диску (§5).
-                let run = (ext.byte_len(cap) - (pos - start)).min((out.len() - done) as u64);
-                for i in 0..run as usize {
-                    out[done + i] = 0;
-                }
-                done += run as usize;
-                pos += run;
-                continue;
-            }
-            if ext.flags & EXT_REMOTE != 0 {
-                return Err(HlfsError::Unresolved); // M5: hlfs-fetch
-            }
-            if ext.flags & EXT_GROUPED == 0 {
-                return Err(HlfsError::Unsupported("HLC1 data clusters (M4/M5)"));
-            }
-            self.read_grouped(hr.oid(), ext, cap, start, &mut pos, out, &mut done)?;
-        }
-        Ok(())
-    }
-
-    /// Чтение из группы HLG1: постранично, с проверкой per-page CRC.
-    /// `pos` двигается синхронно с `done` (мультиэкстентные файлы, M2).
-    fn read_grouped(
-        &mut self,
-        oid: u64,
-        ext: &Extent,
-        cap: u64,
-        ext_start: u64,
-        pos: &mut u64,
-        out: &mut [u8],
-        done: &mut usize,
-    ) -> HlfsResult<()> {
-        let mut buf = [0u8; BLK];
-        self.read_through_group(ext.lba, &mut buf)?;
-        let group = DiskGroup::parse(&buf, ext.lba, oid)?;
-        if group.entries.len() != ext.count as usize {
-            return Err(HlfsError::Corrupt(alloc::format!(
-                "group @{}: {} entries != extent count {}",
-                ext.lba,
-                group.entries.len(),
-                ext.count
-            )));
-        }
-
-        let mut local = *pos - ext_start;
-        while *done < out.len() && local < ext.byte_len(cap) {
-            let cidx = (local / cap) as usize;
-            let coff = local % cap;
-            let entry = group
-                .entries
-                .get(cidx)
-                .ok_or_else(|| HlfsError::Corrupt(alloc::format!("cluster {cidx} missing")))?;
-            // Самоописуемость: logical_off записи обязан совпадать (§4.4).
-            let expect_off = ext_start + cidx as u64 * cap;
-            if entry.logical_off != expect_off {
-                return Err(HlfsError::Corrupt(alloc::format!(
-                    "group entry {cidx}: logical_off {} != {expect_off}",
-                    entry.logical_off
-                )));
-            }
-            let clen = ext.cluster_len(cidx as u64, cap);
-            if entry.len as u64 != clen {
-                return Err(HlfsError::Corrupt(alloc::format!(
-                    "group entry {cidx}: len {} != {clen}",
-                    entry.len
-                )));
-            }
-            // Страница внутри кластера; глобальный индекс — со сдвигом группы.
-            let page_in_c = coff / BLK as u64;
-            let off_in_page = coff % BLK as u64;
-            let plen = (clen - page_in_c * BLK as u64).min(BLK as u64);
-            let avail = plen - off_in_page;
-            let n = avail.min((out.len() - *done) as u64);
-            let global_page = group.pages_before(cidx) + page_in_c;
-
-            let lba = group.payload_lba + global_page;
-            self.read_through_group(lba, &mut buf)?;
-            let want = group.page_crc(global_page)?;
-            let have = page_crc_of(&buf, plen as usize);
-            if have != want {
-                let byte0 = ext_start + cidx as u64 * cap + page_in_c * BLK as u64 + off_in_page;
-                return Err(HlfsError::Corrupt(alloc::format!(
-                    "page @{lba}: CRC mismatch — байты {byte0}..{} повреждены (остальные страницы кластера читаемы)",
-                    byte0 + n
-                )));
-            }
-            out[*done..*done + n as usize].copy_from_slice(&buf[off_in_page as usize..(off_in_page + n) as usize]);
-            *done += n as usize;
-            local += n;
-            *pos += n;
-        }
-        Ok(())
-    }
-
     /// Полная проверка целостности файла (scrub одной страницы нет, но для
-    /// утилит): все страницы payload по всем экстентам.
+    /// утилит): все страницы payload по всем экстентам. Ничего не пишет;
+    /// страница, поверх которой ждёт новая, никому не видна — и не порча.
     pub fn verify_file(&mut self, oid: u64) -> HlfsResult<VerifyReport> {
-        self.settle(oid)?;
         let oe = self.entry_of(oid)?;
         let hr = self.load_head(&oe)?;
         if hr.kind() != KIND_FILE {
             return Err(HlfsError::IsDir);
         }
-        let mut rep = VerifyReport {
-            pages_ok: 0,
-            pages_bad: Vec::new(),
-        };
-        let cap = hr.cap() as u64;
-        let extents: &[Extent] = match &hr {
-            HeadRef::Full(h) => &h.extents,
-            HeadRef::Mini(m) => &m.extents,
-        };
-        let mut buf = [0u8; BLK];
-        for ext in extents {
-            if ext.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-                continue; // не читается с диска
-            }
-            if ext.flags & EXT_REMOTE != 0 {
-                continue; // восстановимо из сети; не проверяем локально
-            }
-            if ext.flags & EXT_GROUPED == 0 {
-                return Err(HlfsError::Unsupported("HLC1 (M4/M5)"));
-            }
-            self.read_through_group(ext.lba, &mut buf)?;
-            let group = DiskGroup::parse(&buf, ext.lba, 0)?;
-            let mut page = 0u64;
-            for cidx in 0..group.entries.len() {
-                let clen = ext.cluster_len(cidx as u64, cap);
-                let pages = crate::consts::div_ceil(clen, BLK as u64);
-                for p in 0..pages {
-                    let plen = (clen - p * BLK as u64).min(BLK as u64);
-                    let lba = group.payload_lba + page;
-                    self.read_through_group(lba, &mut buf)?;
-                    let have = page_crc_of(&buf, plen as usize);
-                    if have == group.page_crc(page)? {
-                        rep.pages_ok += 1;
-                    } else {
-                        rep.pages_bad.push((lba, plen));
-                    }
-                    page += 1;
+        let mut rep = VerifyReport { pages_ok: 0, pages_bad: Vec::new() };
+        let mut check = |v: &mut Self, at: Option<u64>, e: &Extent| -> HlfsResult<()> {
+            let mut bad = v.check_pages(oid, at, e)?;
+            if let Place::Group { at: place, .. } = e.place {
+                rep.pages_ok += u64::from(e.pages) - bad.len() as u64;
+                if let (Some(page), Some(p)) = (at, v.pending.get(&oid)) {
+                    bad.retain(|(lba, _)| !p.holds(page + lba - place));
                 }
             }
+            rep.pages_bad.extend(bad);
+            Ok(())
+        };
+        if let HeadRef::Full(h) = &*hr {
+            for e in h.crooked.iter().flat_map(|e| e.in_pages(h.cap)) {
+                check(self, None, &e)?;
+            }
+            if !h.crooked.is_empty() {
+                return Ok(rep);
+            }
         }
+        let map = hr.map();
+        self.each_extent(&map, |v, at, e| check(v, Some(at), e))?;
         Ok(rep)
     }
 }

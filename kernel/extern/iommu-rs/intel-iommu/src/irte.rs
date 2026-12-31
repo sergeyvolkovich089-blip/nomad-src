@@ -165,12 +165,12 @@ pub enum SourceQualifier {
     /// `00b` — compare the full 16-bit source id.
     #[default]
     FullId,
-    /// `01b` — compare bus + device, ignore function.
+    /// `01b` — ignore bit 2 of the function number.
+    IgnoreFunctionBit2,
+    /// `10b` — ignore bits 2:1 of the function number.
+    IgnoreFunctionBits21,
+    /// `11b` — ignore the function number.
     IgnoreFunction,
-    /// `10b` — compare bus only.
-    BusOnly,
-    /// `11b` — reserved.
-    Reserved,
 }
 
 impl SourceQualifier {
@@ -179,9 +179,9 @@ impl SourceQualifier {
     pub const fn from_bits(v: u8) -> Self {
         match v & 0x3 {
             0 => SourceQualifier::FullId,
-            1 => SourceQualifier::IgnoreFunction,
-            2 => SourceQualifier::BusOnly,
-            _ => SourceQualifier::Reserved,
+            1 => SourceQualifier::IgnoreFunctionBit2,
+            2 => SourceQualifier::IgnoreFunctionBits21,
+            _ => SourceQualifier::IgnoreFunction,
         }
     }
 
@@ -190,9 +190,9 @@ impl SourceQualifier {
     pub const fn bits(self) -> u8 {
         match self {
             SourceQualifier::FullId => 0,
-            SourceQualifier::IgnoreFunction => 1,
-            SourceQualifier::BusOnly => 2,
-            SourceQualifier::Reserved => 3,
+            SourceQualifier::IgnoreFunctionBit2 => 1,
+            SourceQualifier::IgnoreFunctionBits21 => 2,
+            SourceQualifier::IgnoreFunction => 3,
         }
     }
 }
@@ -465,7 +465,7 @@ mod tests {
         // reserved — the pre-fix crate wrote it for full validation and
         // every such IRTE was rejected by the hardware.)
         assert_eq!(extract_bits(hi, 19, 18), 1);
-        assert_eq!(extract_bits(hi, 17, 16), 1);
+        assert_eq!(extract_bits(hi, 17, 16), 3);
     }
 
     #[test]

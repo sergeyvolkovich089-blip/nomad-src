@@ -12,6 +12,7 @@ use crate::page_manager::ALLOCATOR;
 pub mod front;
 pub mod gallocator;
 pub mod page_manager;
+pub mod reserve;
 pub mod user_frames;
 
 fn slab_hook_alloc(layout: Layout) -> Option<NonNull<u8>> {

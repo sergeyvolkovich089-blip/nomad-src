@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#141922"/>
+      <stop offset="50%" stop-color="#1B2332"/>
+      <stop offset="100%" stop-color="#12161E"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="72%" cy="22%" r="52%">
+      <stop offset="0%" stop-color="#7798BD" stop-opacity="0.32"/>
+      <stop offset="55%" stop-color="#3B5373" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#141922" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="24%" cy="82%" r="48%">
+      <stop offset="0%" stop-color="#EAD39C" stop-opacity="0.18"/>
+      <stop offset="60%" stop-color="#68978E" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#12161E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="beam1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ECEFF4" stop-opacity="0.10"/>
+      <stop offset="45%" stop-color="#7798BD" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#141922" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="beam2" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7DC399" stop-opacity="0.10"/>
+      <stop offset="55%" stop-color="#232A36" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#141922" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#bg)"/>
+  <rect width="1920" height="1080" fill="url(#glow1)"/>
+  <rect width="1920" height="1080" fill="url(#glow2)"/>
+  <polygon points="0,780 1280,0 1620,0 320,1080 0,1080" fill="url(#beam1)"/>
+  <polygon points="620,1080 1920,180 1920,620 1180,1080" fill="url(#beam2)"/>
+  <line x1="0" y1="780" x2="1280" y2="0" stroke="#ECEFF4" stroke-opacity="0.12" stroke-width="1.5"/>
+  <line x1="620" y1="1080" x2="1920" y2="180" stroke="#7798BD" stroke-opacity="0.18" stroke-width="1.5"/>
+</svg>

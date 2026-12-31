@@ -29,10 +29,10 @@
 //!    reap'ом), возвращает slab-слот.
 //! 4. Отложенный возврат kernel-стека (п.10, частично): свободить стек
 //!    НЕЛЬЗЯ пока на нём исполняются (пути TASK_EXIT/фолта сами на нём
-//!    стоят) — физ-базис стека кладётся в per-CPU слот
+//!    стоят) — вершина стека кладётся в per-CPU слот
 //!    `pending_stack`, а idle-континуация этого CPU (уже на idle-стеке,
-//!    стек задачи покинут) возвращает блок пейджеру
-//!    `free_block_at`-ом. Оба kill-пути сходятся в idle_loop → оба
+//!    стек задачи покинут) возвращает его ([`crate::kstack::free`]).
+//!    Оба kill-пути сходятся в idle_loop → оба
 //!    обслужены одним потребителем.
 //! 5. Процесс: счётчик живых задач (п.7 доработка: `Process::tasks_dec`)
 //!    сказал «последняя» → `ProcessTable::destroy` — owned-капы дропнутся;
@@ -49,8 +49,6 @@
 //!    искать мёртвые пространства.
 
 use spin::Once;
-
-use memory_allocator::page_manager::order::Order;
 
 use system_impl::cap::revoke_refs_of_dead_owner;
 use system_types::capability::KernelObjectIndex as _;
@@ -93,11 +91,6 @@ pub struct KillCtx {
     pub proc: ProcessId,
 }
 
-/// Размер kernel-стека задачи в кадрах (байт — см. boot: alloc_frames(4)).
-/// `pub(crate)`: спавн-клей (`crate::spawn`) сверяет свою константу с этой.
-pub(crate) const KSTACK_FRAMES: usize = 4;
-const KSTACK_ORDER: u8 = 2;
-
 /// Убрать задачу: reap + слоты + teardown.
 ///
 /// Вызывается (а) фолт-хуком для CURRENT, (б) SYS_TASK_EXIT.
@@ -118,7 +111,7 @@ pub fn kill_task<A>(
     //    Дубликат-выход (задача уже мертва) — RegistryError::Unknown,
     //    молча выходим: второй фолт того же кадра невозможен (CS
     //    проверяется до хука), но SYS_TASK_EXIT после фолта — да.
-    let boxed = match nt.reap(reg, ctx.cpu, ctx.task) {
+    let boxed = match nt.reap(reg, ctx.cpu, ctx.task, queue) {
         Ok(b) => b,
         Err(_) => return,
     };
@@ -146,7 +139,7 @@ where
     A: Arch,
     A::Context: Send + Sync,
 {
-    let boxed = match nt.reap_any(reg, tid) {
+    let boxed = match nt.reap_any(reg, tid, cpu, queue) {
         Ok(boxed) => boxed,
         Err(task_manager::registry::RegistryError::OnCpu(_)) => return false,
         // Запись ушла (казнена другим/сама) или снова исполняется — её
@@ -295,13 +288,12 @@ fn teardown_dead_impl<A>(
     if current {
         arch_x86::syscall::clear_current();
     }
-    // 3. Отложенный возврат kernel-стека (п.10): физ-базис 16К-блока —
-    //    в per-CPU слот; свободит idle-континуация (шаг 4 доки модуля).
+    // 3. Отложенный возврат kernel-стека (п.10): вершина — в per-CPU слот; свободит idle-континуация (шаг 4 доки модуля).
     //    TASK_EXIT-путь ещё ИСПОЛНЯЕТСЯ на этом стеке — инлайн-освобождение
     //    отдало бы кадры под чужую аллокацию поверх живого стека.
-    let stack = kstack_block_of(boxed.task.kernel_stack.as_usize());
-    if let Some(phys) = stack.filter(|_| current) {
-        arch_x86::percpu::defer_stack_free(phys);
+    let stack = boxed.task.kernel_stack.as_usize();
+    if current {
+        arch_x86::percpu::defer_stack_free(stack);
     }
     // 3.5 И11: XSAVE-кадр юзера — ДАННЫЕ, не исполняемый стек: возврат
     //    инлайн (запись задачи ниже дропается — ссылок на кадр больше
@@ -313,8 +305,9 @@ fn teardown_dead_impl<A>(
     // Чужая жертва со своего стека уже ушла (не current): свободить
     // инлайн. Per-CPU слот ОДИН, а один проход казнит много задач —
     // отложенный возврат терял все стеки кроме последнего (аудит 2026-12-19).
-    if let Some(phys) = stack.filter(|_| !current) {
-        kstack_free(phys, KSTACK_ORDER);
+    // 0 — Entry-заглушка: стека у задачи нет.
+    if !current && stack != 0 {
+        crate::kstack::free(stack);
     }
     free_fpu_frame(fpu_area);
     // 5. Процесс (п.7 доработка): счётчик живых задач решает — последняя?
@@ -342,11 +335,9 @@ fn teardown_dead_impl<A>(
                     // приёмника; сносил бы чужой процесс).
                     match procs.destroy_if_idle(owner) {
                         Ok(Some(gone)) => finish_process_teardown(gone, owner, procs, cpu, reg, nt, queue),
-                        Ok(None) => {}
-                        Err(e) => crate::boot::trace_args(format_args!(
-                            "kill: destroy процесса {:?}: {:?}",
-                            owner, e
-                        )),
+                        // A new task came, or a lent thread left at this
+                        // very moment and took the process apart itself.
+                        Ok(None) | Err(_) => {}
                     }
                 }
             }
@@ -445,7 +436,7 @@ fn finish_process_teardown<A: Arch>(
     // Правка 2026-12-08 (MEM_ANON): анонимные страницы
     // AS — пулу, заряд — группам, ДО разбора таблиц
     // (после него физадресов не прочесть).
-    let anon = release_dead_anon(&mut gone);
+    let anon = release_dead_anon(&mut gone, queue);
     if anon != 0 {
         ktrace!(
             "kill: процесс {:?} — анонимных страниц пулу: {}",
@@ -523,11 +514,17 @@ fn retire_dead_tcbs(
     }
 }
 
+/// Pages a dying process returns between two openings for interrupts.
+const BREATH_PAGES: usize = 256;
+
 /// Анонимная память умершего процесса (`MEM_ANON`) — пулу, заряд
 /// `TG_QUOTA_MEM` — группам. Без барьера: как и PT-кадры teardown'а,
 /// страницы AS, в котором не осталось ни одной задачи, ни одно ядро
 /// больше не трогает по юзерским адресам. Возврат — число страниц.
-fn release_dead_anon<P: Arch>(gone: &mut system_types::task::Process<P>) -> usize {
+fn release_dead_anon<P: Arch>(
+    gone: &mut system_types::task::Process<P>,
+    queue: &mut impl ReadyQueueOps,
+) -> usize {
     use system_types::frames::{Fence, NoDirectMap};
     use system_types::task_group::TG_QUOTA_MEM;
     let (Some(frames), Some(pools), Some(uf)) = (
@@ -543,6 +540,10 @@ fn release_dead_anon<P: Arch>(gone: &mut system_types::task::Process<P>) -> usiz
     gone.drain_anon(|phys, owner| {
         let _ = frames.release_pages_after(pools, uf, &NoDirectMap, &[(phys, owner.pool)], Fence::Done);
         count += 1;
+        // The process is out of every table and nothing is locked.
+        if count % BREATH_PAGES == 0 {
+            queue.breathe();
+        }
         let Some(group) = owner.group else { return };
         match run {
             Some((g, n)) if g == group => run = Some((g, n + 1)),
@@ -565,7 +566,9 @@ fn release_dead_anon<P: Arch>(gone: &mut system_types::task::Process<P>) -> usiz
 /// revoked (no new mappings), every mapping still recorded keeps its
 /// range alive as an orphan ([`system_types::unmap::Keep::All`]).
 /// Releases unpinned ranges one at a time, after the owner's AS teardown.
-/// A range a device still DMAs into stays allocated (the old behaviour).
+/// A range another driver's device still DMAs into is an orphan too: the
+/// mapping is recorded beside the ordinary ones, and `DMA_UNMAP`, or that
+/// driver's death, returns the frames.
 fn retire_dead_frames<P: Arch>(
     gone: &system_types::task::Process<P>,
     procs: &system_types::process_table::ProcessTable<P>,
@@ -575,12 +578,8 @@ fn retire_dead_frames<P: Arch>(
     let (Some(unmap), Some(frames)) = (crate::boot::UNMAP.get(), crate::boot::FRAMES.get()) else {
         return;
     };
-    let dma = crate::boot::DMA.get();
     let group = gone.group();
     for oid in gone.owned_object_ids_iter::<FrameRangeKObj>() {
-        if dma.is_some_and(|d| d.mappings.maps_frame(oid)) {
-            continue;
-        }
         let _ = revoke_refs_of_dead_owner(procs, FrameRangeKObj::OBJID, oid);
         let pages = frames.range_info(oid).map(|(_, p, _)| p as u64);
         let orphan = Orphan { frame: oid, group, pages };
@@ -629,7 +628,8 @@ fn release_orphans(orphans: &[system_types::unmap::Orphan]) {
 /// dropped (also those a REF holder made) — and its own mappings into
 /// other devices are unmapped with their IOTLB flush. Runs before
 /// `retire_dead_frames`: a frame goes back to a pool only once no device can
-/// reach it (what others still map stays pinned by `maps_frame`).
+/// reach it (what others still map keeps it as an orphan). Frames of
+/// clients that died earlier go back here, with their last mapping.
 /// References to the dead mappings are not swept: their records are
 /// gone, and a generation-checked id never resolves to a new one.
 fn retire_dead_dma<A: Arch, P: Arch>(
@@ -639,7 +639,7 @@ fn retire_dead_dma<A: Arch, P: Arch>(
     nt: &NotificationTable<A>,
 ) {
     use system_types::kobject::{DeviceKObj, IRQKObj};
-    let Some(dma) = crate::boot::DMA.get() else {
+    let (Some(dma), Some(unmap)) = (crate::boot::DMA.get(), crate::boot::UNMAP.get()) else {
         return;
     };
     for oid in gone.owned_object_ids_iter::<DeviceKObj>() {
@@ -649,13 +649,22 @@ fn retire_dead_dma<A: Arch, P: Arch>(
     // снимается, чужие ссылки гаснут (аудит 2026-12-19: раньше линии
     // утекали — все 96 домена).
     while let Some(line) = dma.msi.take_owner_line(owner) {
-        let _ = dma.bridge.free_msi(line);
-        nt.unbind_irq(line);
-        dma.msi.free(line);
-        let oid = NotificationTable::<A>::irq_object_id(line);
-        let _ = revoke_refs_of_dead_owner(procs, IRQKObj::OBJID, oid);
+        let cleared = dma.retire_line(line, || {
+            // References first: a holder's `IRQ_BIND` in flight ends
+            // before they are gone, and the unbinding takes it back.
+            let _ = revoke_refs_of_dead_owner(procs, IRQKObj::OBJID, dma.msi.object_id(line));
+            nt.unbind_irq(line);
+        });
+        if cleared.is_err() {
+            crate::boot::trace_args(format_args!(
+                "kill: {owner:?} — IOMMU не погасил линию {}: она изъята из пула",
+                line.as_u32()
+            ));
+        }
     }
-    let dead = dma.retire_dead_owner(owner, gone);
+    let dead = dma.retire_dead_owner(unmap, owner, gone, &mut |orphan| {
+        release_orphans(core::slice::from_ref(&orphan));
+    });
     if dead == system_impl::dma::DeadDma::default() {
         return;
     }
@@ -721,13 +730,6 @@ fn retire_owned_objects<A, P>(
             retired += 1;
         }
     }
-    // Квота каналов — группе умершего (заряд — его IPC_CHANNEL_CREATE).
-    if retired != 0
-        && let Some(g) = gone.group()
-        && let Some(groups) = crate::boot::TASK_GROUPS.get()
-    {
-        groups.refund(g, system_types::task_group::TG_QUOTA_CHANNELS, retired as u64);
-    }
     let mut queues = 0usize;
     for oid in gone.owned_object_ids_iter::<SyncKObj>() {
         let _ = revoke_refs_of_dead_owner(procs, SyncKObj::OBJID, oid);
@@ -737,6 +739,14 @@ fn retire_owned_objects<A, P>(
             queues += 1;
         }
     }
+    // Квота каналов — группе умершего (заряд — его IPC_CHANNEL_CREATE и
+    // SLEEP_HANDLE_CREATE).
+    if retired + queues != 0
+        && let Some(g) = gone.group()
+        && let Some(groups) = crate::boot::TASK_GROUPS.get()
+    {
+        groups.refund(g, system_types::task_group::TG_QUOTA_CHANNELS, (retired + queues) as u64);
+    }
     if retired != 0 || queues != 0 {
         ktrace!(
             "kill: процесс {owner:?} — каналов разобрано {retired}, sync-очередей {queues}"
@@ -744,62 +754,18 @@ fn retire_owned_objects<A, P>(
     }
 }
 
-/// Физ-базис 16К kernel-стека по вершине (п.10). `top` — вершина стека
-/// (HHDM VMA, как в `Task.kernel_stack`); базис = top − 16К;
-/// физ = HHDM-вычитание. `None` — стека нет или блок не опознан.
-fn kstack_block_of(top_vma: usize) -> Option<usize> {
-    if top_vma == 0 {
-        return None; // Entry-заглушка (idle): стека задачи нет
-    }
-    if let Some(phys) = crate::spawn::kstack_phys_of(top_vma) {
-        return Some(phys);
-    }
-    // SAFETY: hhdm-объект статичен (init boot'а); ptr(0) — база HHDM
-    // (чистое вычисление над указателем без разыменования).
-    let hhdm_base = unsafe { arch_x86::state::hhdm().ptr(0) as usize };
-    let base_vma = top_vma.checked_sub(KSTACK_FRAMES << 12)?;
-    let Some(phys) = base_vma.checked_sub(hhdm_base) else {
-        crate::boot::trace("kill: стек вне HHDM — возврат невозможен");
-        return None;
-    };
-    // не выровнен на кадр — не наш блок (страховка)
-    (phys & 0xFFF == 0).then_some(phys)
-}
-
-/// Потребитель отложенного освобождения (idle-континуация CPU):
-/// вернуть блок пейджеру. Вызывается из dispatcher::idle_loop_inner —
-/// мы на idle-стеке, стек задачи покинут, кадры свободить можно.
+/// Возврат отложенного kernel-стека. Вызывается из
+/// dispatcher::idle_loop_inner — мы на idle-стеке, стек задачи покинут.
 pub fn kstack_free_pending() {
-    let Some((phys, order_no)) = arch_x86::percpu::take_deferred_stack() else {
-        return;
-    };
-    kstack_free(phys, order_no);
-}
-
-/// Вернуть kernel-стек, на котором никто не исполняется.
-fn kstack_free(phys: usize, order_no: u8) {
-    let Ok(order) = Order::new(order_no) else {
-        crate::boot::trace("kill: отложенный стек с кривым порядком — пропуск");
-        return;
-    };
-    if let Some(pager) = memory_allocator::page_manager::ALLOCATOR.get() {
-        crate::spawn::kstack_unmap_by_phys(phys);
-        match pager.free_block_at(phys, order) {
-            Ok(()) => ktrace!(
-                "kill: kernel-стек {phys:#x} возвращён пейджеру"
-            ),
-            Err(e) => crate::boot::trace_args(format_args!(
-                "kill: возврат стека {phys:#x}: {e:?}"
-            )),
-        }
+    if let Some(top) = arch_x86::percpu::take_deferred_stack() {
+        crate::kstack::free(top);
     }
 }
 
 /// Возврат XSAVE-кадра юзера в пул (И11/п.10): кадр — данные, а не
 /// исполняемый стек, поэтому возврат ИНЛАЙН (никто на нём не
-/// исполняется). Порядок scrub → free — CWE-226: FPU-данные прошлого
-/// процесса не переживают возврат в пул (кадры и так выдаются
-/// обнулёнными — двойная защита).
+/// исполняется). FPU-данные прошлого процесса никому не достанутся:
+/// кадры выдаются обнулёнными.
 fn free_fpu_frame(area_vma: usize) {
     if area_vma == 0 {
         return; // кадра нет (FPU недоступен / заглушка / мок)
@@ -820,10 +786,9 @@ fn free_fpu_frame(area_vma: usize) {
     }
     let order = arch_x86::fpu::frame_order() as usize;
     let area = PhysicalAddress::new(phys);
-    uf.scrub(area, order);
     match uf.free_range(area, order) {
         Ok(()) => ktrace!(
-            "kill: XSAVE-кадр {phys:#x} очищен и возвращён пулу"
+            "kill: XSAVE-кадр {phys:#x} возвращён пулу"
         ),
         Err(_) => crate::boot::trace_args(format_args!(
             "kill: возврат XSAVE-кадра {phys:#x} не прошёл"

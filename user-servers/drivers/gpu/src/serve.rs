@@ -1,8 +1,10 @@
 //! The `display_backend` protocol over the card.
 
-use crate::card::{Card, Control, Dma, REFRESH_MHZ};
+use crate::card::{Card, Control, Dma, Flip, REFRESH_MHZ};
 use displayabi::backend::*;
-use displayabi::{Layout, Rect, DISPLAY_FORMAT_XBGR8888, DISPLAY_FORMAT_XRGB8888, VOID_CAP};
+use displayabi::{
+    size_of_word, Cursor, Layout, Rect, DISPLAY_FORMAT_XBGR8888, DISPLAY_FORMAT_XRGB8888, VOID_CAP,
+};
 use nomad::server::{Handler, Reply};
 
 /// CARD_INFO's format mask.
@@ -12,8 +14,8 @@ const FORMATS: u64 = 1 << DISPLAY_FORMAT_XRGB8888 | 1 << DISPLAY_FORMAT_XBGR8888
 pub trait Waker {
     /// Takes a new lane; the old one is dropped (`VOID_CAP`: none).
     fn set(&mut self, lane: u64);
-    /// One wake word, without waiting.
-    fn wake(&mut self);
+    /// One wake word (DISPLAY_BACKEND_WAKE_*), without waiting.
+    fn wake(&mut self, word: u64);
     /// The interrupt line is served: it may fire again.
     fn ack(&mut self, line: u64);
 }
@@ -30,7 +32,8 @@ pub fn serve<C: Control, D: Dma>(card: &mut Card<C, D>, data: [u64; 4], caps: [u
     }
     let result = match op {
         DISPLAY_BACKEND_OP_CARD_INFO => card.refresh().map(|revision| {
-            let info = card.outputs() as u64 | DISPLAY_BACKEND_FLAG_SYNC << 8 | FORMATS << 16;
+            let cursor = if card.control.has_cursor() { DISPLAY_BACKEND_FLAG_CURSOR } else { 0 };
+            let info = card.outputs() as u64 | (DISPLAY_BACKEND_FLAG_SYNC | cursor) << 8 | FORMATS << 16;
             (info, revision as u64)
         }),
         DISPLAY_BACKEND_OP_OUTPUT => match card.output(a) {
@@ -68,7 +71,10 @@ pub fn serve<C: Control, D: Dma>(card: &mut Card<C, D>, data: [u64; 4], caps: [u
         DISPLAY_BACKEND_OP_STAGE => card.stage(b >> 32, low, high, b as u32).map(|()| (0, 0)),
         DISPLAY_BACKEND_OP_CHECK => card.check(a).map(|()| (0, 0)),
         DISPLAY_BACKEND_OP_APPLY => card.apply(a).map(|()| (0, 0)),
-        DISPLAY_BACKEND_OP_PRESENT => card.present(high, low, Rect::from_word(b)).map(|()| (0, 0)),
+        DISPLAY_BACKEND_OP_PRESENT => card.present(high, low, Rect::from_word(b)).map(flip_words),
+        DISPLAY_BACKEND_OP_FLIP_STATE => card.flip_state(low, b != 0).map(flip_words),
+        DISPLAY_BACKEND_OP_CURSOR_SET => card.cursor_set(Cursor::from_words(a, b)).map(|()| (0, 0)),
+        DISPLAY_BACKEND_OP_CURSOR_MOVE => card.cursor_move(low, size_of_word(b)).map(|()| (0, 0)),
         _ => Err(DISPLAY_BACKEND_E_BAD_OPCODE),
     };
     match result {
@@ -77,9 +83,18 @@ pub fn serve<C: Control, D: Dma>(card: &mut Card<C, D>, data: [u64; 4], caps: [u
     }
 }
 
+fn flip_words(flip: Flip) -> (u64, u64) {
+    match flip {
+        Flip::Pending => (DISPLAY_BACKEND_FLIP_PENDING, 0),
+        Flip::Done(time) => (DISPLAY_BACKEND_FLIP_DONE, time),
+    }
+}
+
 pub struct CardHandler<'a, C: Control, D: Dma, W: Waker> {
     pub card: &'a mut Card<C, D>,
     pub waker: W,
+    /// The control queue's interrupt line, if it has one.
+    pub queue_line: Option<u64>,
 }
 
 impl<C: Control, D: Dma, W: Waker> Handler for CardHandler<'_, C, D, W> {
@@ -98,12 +113,20 @@ impl<C: Control, D: Dma, W: Waker> Handler for CardHandler<'_, C, D, W> {
         Reply::ok(serve(self.card, data, caps))
     }
 
-    /// The card's configuration vector: its monitors may have changed.
+    /// The control queue's vector: a present may be over. The card's
+    /// configuration vector: its monitors may have changed.
     fn irq(&mut self, line: u64) {
         self.waker.ack(line);
+        if self.queue_line == Some(line) {
+            self.card.land(false);
+            if self.card.take_news() {
+                self.waker.wake(DISPLAY_BACKEND_WAKE_FLIP);
+            }
+            return;
+        }
         let before = self.card.revision();
         if self.card.refresh() != Ok(before) {
-            self.waker.wake();
+            self.waker.wake(DISPLAY_BACKEND_WAKE_LINE);
         }
     }
 

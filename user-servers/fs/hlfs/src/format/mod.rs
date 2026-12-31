@@ -4,11 +4,17 @@
 
 pub mod agtree;
 pub mod cluster;
+pub mod dead;
 pub mod dir;
+pub mod extent;
 pub mod head;
 pub mod journal;
+pub mod kv;
+pub mod ledger;
+pub mod log;
 pub mod objects;
 pub mod superblock;
+pub mod version;
 
 use crate::crc32c::crc32c;
 

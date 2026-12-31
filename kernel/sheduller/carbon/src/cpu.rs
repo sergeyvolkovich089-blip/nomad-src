@@ -198,7 +198,7 @@ pub struct Cpu<'a, const N: usize> {
     pub sheds: u32,
     /// Per-slot конфиги SRT-задач (advisor). Индекс — слот арены;
     /// владелец задачи = владелец строки (контракт арены).
-    task_cfg: [TaskCfg; N],
+    task_cfg: Box<[TaskCfg; N]>,
     /// Смещение имени: task_cfg индексируется слотом.
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -244,7 +244,7 @@ impl<'a, const N: usize> Cpu<'a, N> {
             tick_count: 0,
             jobs_done: 0,
             sheds: 0,
-            task_cfg: [TaskCfg::empty(); N],
+            task_cfg: crate::boxed_array(TaskCfg::empty()),
             _marker: core::marker::PhantomData,
         }
     }

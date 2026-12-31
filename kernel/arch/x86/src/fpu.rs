@@ -16,9 +16,12 @@
 //!
 //! Прямой syscall-путь (Returned) и IRQ-разворот без свитча кадр не
 //! трогают: задача возвращается к своим же регистрам — портить нечего.
-//! Первого входа с «init-состоянием» отдельного нет: кадр выделяется
-//! обнулённым, а XRSTOR из области с XSTATE_BV=0 сам кладёт init-состояние
-//! компонентов (заголовок XSAVE: биты валидности — нули).
+//! Первый вход: кадр выделяется обнулённым, XRSTOR из области с
+//! XSTATE_BV=0 сам кладёт init-состояние компонентов — кроме MXCSR. Его он
+//! берёт из памяти всегда (SDM, т. 1, 13.8.1), поэтому перед первым входом
+//! слово пишет [`first_entry`]: ноль размаскировал бы все исключения SSE,
+//! и первая же неточная операция убила бы задачу (#XM). Эмулятор TCG в этом
+//! месте мягче процессора: там ошибка не видна.
 //!
 //! # Режимы ([`FpuMode`])
 //!
@@ -41,9 +44,8 @@
 //!
 //! # Безопасность данных
 //!
-//! Кадр — живые данные юзера в ядре: возврат в пул ТОЛЬКО через scrub
-//! (CWE-226: FPU-регистры следующего процесса не должны зависеть от
-//! добросовестности прошлого). Выравнивание кадра — страница (требование
+//! Кадр — живые данные юзера в ядре; следующему он достанется
+//! обнулённым: это делает выдача (CWE-226). Выравнивание кадра — страница (требование
 //! XSAVE — 64Б, страница покрывает с запасом).
 
 use spin::Once;
@@ -327,6 +329,18 @@ unsafe fn save_xsave(area: *mut u8, components: u64, opt: bool) {
     }
 }
 
+/// Смещение MXCSR в легаси-области кадра.
+const MXCSR_OFFSET: usize = 24;
+
+/// Готовит обнулённый кадр к первому XRSTOR (см. шапку модуля).
+///
+/// # Safety
+/// Кадр выставлен задаче и ещё не загружался.
+unsafe fn first_entry(area: *mut u8) {
+    // SAFETY: слово лежит внутри кадра, кадр выровнен на 64Б.
+    unsafe { area.add(MXCSR_OFFSET).cast::<u32>().write(MXCSR_INIT_WORD) };
+}
+
 /// XRSTOR из кадра: XSTATE_BV=0 в заголовке — процессор кладёт
 /// init-состояние компонентов (кадр выдан обнулённым).
 ///
@@ -402,7 +416,8 @@ pub unsafe fn switch_out(ctx: &mut Context) {
 /// Загрузить FPU-состояние входящей задачи из её кадра (И11).
 ///
 /// XSAVE-режим: XRSTOR из кадра — обнулённый (XSTATE_BV=0) даёт
-/// init-состояние, сохранённый — живое; отдельного «первого входа» нет.
+/// init-состояние, сохранённый — живое; до первого входа в кадр пишется
+/// MXCSR ([`first_entry`]).
 /// FXSAVE-режим: нулевой кадр невалиден — до первого сохранения вход
 /// идёт через fninit+ldmxcsr.
 ///
@@ -417,6 +432,10 @@ pub unsafe fn switch_in(ctx: &mut Context) {
     match mode() {
         FpuMode::Xsave => {
             let g = FPU.get().expect("init_cpu обязан был заполнить");
+            if ctx.fpu_valid == 0 {
+                // SAFETY: контракт кадра входящей задачи.
+                unsafe { first_entry(area as *mut u8) };
+            }
             // SAFETY: кадр обнулён при выдаче либо заполнен xsave.
             unsafe { restore_xsave(area as *const u8, g.components) };
         }
@@ -553,6 +572,7 @@ mod tests {
         let base = area.0.as_mut_ptr();
         // SAFETY: as in the XSAVE test above.
         unsafe {
+            super::first_entry(base);
             super::restore_xsave(base, mask); // the task's run begins
             core::arch::asm!("movq xmm0, {v}", v = in(reg) 0x1111u64, options(nostack));
             super::save_xsave(base, mask, true);
@@ -565,6 +585,36 @@ mod tests {
             core::arch::asm!("movq {got}, xmm0", got = out(reg) got, options(nostack));
             assert_eq!(got, 0x1111, "xmm0 survives xsaveopt");
         }
+    }
+
+    /// A task's first entry leaves every SSE exception masked. Without
+    /// `first_entry` XRSTOR loads MXCSR = 0 from the zeroed frame, whatever
+    /// XSTATE_BV says, and the first inexact result is a #XM.
+    #[test]
+    fn the_first_entry_masks_sse_exceptions() {
+        if !std::arch::is_x86_feature_detected!("xsave") {
+            return;
+        }
+        let mask = raw_cpuid::native_cpuid::cpuid_count(0x0D, 0).eax as u64 & 0b111;
+        #[repr(align(64))]
+        struct Area([u8; 4096]);
+        let area = Box::leak(Box::new(Area([0u8; 4096])));
+        let mxcsr = || {
+            let mut word = 0u32;
+            // SAFETY: stmxcsr writes four bytes.
+            unsafe { core::arch::asm!("stmxcsr dword ptr [{p}]", p = in(reg) &mut word, options(nostack)) };
+            word
+        };
+        let mut ctx = Context::default();
+        ctx.set_fpu_area(area.0.as_mut_ptr() as usize);
+        assert_eq!(ctx.fpu_valid, 0);
+        // SAFETY: the frame is this test's; xmm registers are caller-saved.
+        unsafe {
+            super::first_entry(ctx.fpu_area as *mut u8);
+            super::restore_xsave(ctx.fpu_area as *const u8, mask);
+        }
+        assert_eq!(mxcsr(), 0x1F80);
+        assert_eq!(core::hint::black_box(1.0f32) / core::hint::black_box(3.0f32), 1.0 / 3.0);
     }
 
     /// Обнулённый кадр (XSTATE_BV=0): XRSTOR кладёт init-состояние.
@@ -592,6 +642,7 @@ mod tests {
         assert_eq!(xstate_bv(base), 0, "новый кадр должен быть чистым");
         // SAFETY: кадр теста выровнен и обнулён.
         unsafe {
+            super::first_entry(base);
             super::restore_xsave(base, mask); // init-состояние в регистры
             super::save_xsave(base, mask, false); // и обратно в кадр
         }

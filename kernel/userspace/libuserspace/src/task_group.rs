@@ -10,9 +10,10 @@
 //! в ядре нет («ядро — нотариус»).
 //!
 //! Виды квот — именованные «символы» [`crate::abi::TG_QUOTA_MEM`]…
-//! [`crate::abi::TG_QUOTA_CAPS`]; заряд идёт в точке создания ресурса,
+//! [`crate::abi::TG_QUOTA_PRIO`]; заряд идёт в точке создания ресурса,
 //! возврат — в точке освобождения (пары — в доке
-//! `system_impl::task_group` ядра).
+//! `system_impl::task_group` ядра). `TG_QUOTA_CAPS` и `TG_QUOTA_PRIO` —
+//! параметры, их не заряжают.
 
 use crate::abi::{self, CapKind};
 use crate::cap::CapHandle;
@@ -49,9 +50,10 @@ pub fn task_group_destroy(group: CapHandle, group_kind: CapKind) -> SysResult {
 /// `TASK_GROUP_LIMIT(group, group_kind, quota_kind, value)`.
 ///
 /// Установить лимит вида ([`crate::abi::TG_QUOTA_MEM`]…
-/// [`crate::abi::TG_QUOTA_CAPS`]); `TG_QUOTA_UNLIMITED` снимает лимит.
+/// [`crate::abi::TG_QUOTA_PRIO`]); `TG_QUOTA_UNLIMITED` снимает лимит.
 /// Лимит ниже текущего потребления допустим: живое не отнимается,
-/// отказ получают новые заряды. Нулевой `TG_QUOTA_CAPS` — `BAD_ARGUMENT`.
+/// отказ получают новые заряды. Нулевой `TG_QUOTA_CAPS` — `BAD_ARGUMENT`,
+/// как и `TG_QUOTA_PRIO` за полосой приоритетов (2^20-1).
 pub fn task_group_limit(
     group: CapHandle,
     group_kind: CapKind,

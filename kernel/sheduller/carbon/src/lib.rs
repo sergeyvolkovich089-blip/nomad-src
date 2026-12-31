@@ -1,7 +1,7 @@
 //! # carbon — двухуровневый планировщик SUTURE
 //!
 //! Идеи прототипа SUTURE (разделение важности и срочности, целочисленное
-//! виртуальное время Q20, lag-клампинг `MAX_LAG`, демоция перерасходовавших
+//! виртуальное время Q20, lag-клампинг `LAG_NS`, демоция перерасходовавших
 //! SRT, буст держателя при распространении срочности) переносятся в
 //! двухуровневую SMP-архитектуру:
 //!
@@ -40,13 +40,26 @@ pub mod local;
 pub mod task;
 pub mod units;
 
+/// `N` copies of `value`, made in the heap: `Box::new([value; N])` would
+/// put them on the stack first.
+pub(crate) fn boxed_array<T: Clone, const N: usize>(value: T) -> alloc::boxed::Box<[T; N]> {
+    let cells = alloc::vec![value; N].into_boxed_slice();
+    cells.try_into().unwrap_or_else(|_| unreachable!("N cells"))
+}
+
 /// Спец-значение Tid: «никто».
 pub const NONE: u16 = u16::MAX;
 /// Масштаб виртуального времени (Q20).
 pub const FP: i64 = 1 << 20;
-/// Предел кредита отстающему (спящему или мигрировавшему) потоку, в
-/// единицах виртуального времени: 50 мс при весе 1.
-pub const MAX_LAG: i64 = 50 * 1_000_000 * FP;
+/// The most service a task may be owed, or owe, when it comes to a CPU:
+/// two slices, ns. A sleeper used to come back with 50 ms of virtual
+/// time — 400 ms of CPU at weight 8 (2026-12-22).
+pub const LAG_NS: i64 = 6_000_000;
+/// Real-time classes get at most `RT_LIMIT_NS` of every `RT_WINDOW_NS`
+/// while a fair task waits: a busy real-time task slows the rest down,
+/// it does not stop them.
+pub const RT_WINDOW_NS: i64 = 10_000_000;
+pub const RT_LIMIT_NS: i64 = 8_000_000;
 /// Максимальный квант при переводе перерасходовавшего потока в честный
 /// класс (изоляция от SRT с фиксированным бюджетом).
 pub const DEMOTE_SLICE_NS: i64 = 3_000_000;

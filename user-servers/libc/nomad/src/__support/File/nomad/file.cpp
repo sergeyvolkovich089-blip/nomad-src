@@ -100,6 +100,9 @@ FileIOResult nomad_file_write(File *f, const void *data, size_t size) {
 
 FileIOResult nomad_file_read(File *f, void *buf, size_t size) {
   NomadFile *nf = as_nomad(f);
+  // ISO C 7.23.3: a prompt is seen before its answer is waited for.
+  if (f == stdin)
+    stdout->flush();
   if ((nf->kind == NomadFile::Kind::EMPTY || nf->kind == NomadFile::Kind::FD) && __nomad_stdio_read) {
     int err = 0;
     long n = __nomad_stdio_read(static_cast<int>(nf->handle), buf, size, &err);
@@ -299,15 +302,21 @@ void __fseterr(FILE *stream) {
   reinterpret_cast<LIBC_NAMESPACE::File *>(stream)->set_error();
 }
 
-void __nomad_stdio_flush_all(void) {
+int __nomad_stdio_flush_all(void) {
   using namespace LIBC_NAMESPACE;
+  int error = 0;
+  auto flush = [&error](File &f) {
+    int result = f.flush();
+    error = error ? error : result;
+  };
   {
     cpp::lock_guard guard(list_lock);
     for (NomadFile *f = open_files; f; f = f->next)
-      f->flush();
+      flush(*f);
   }
-  StdOut.flush();
-  StdErr.flush();
+  flush(StdOut);
+  flush(StdErr);
+  return error;
 }
 
 } // extern "C"

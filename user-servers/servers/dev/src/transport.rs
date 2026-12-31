@@ -397,9 +397,9 @@ pub trait KernelSeam {
     /// `IPC_TRY_SEND` of one subscription doorbell word on a
     /// subscriber's endpoint (the ledger's hot lane —
     /// `DEV_OP_SUBSCRIBE`'s, the `wire::door::IRQ` word whose `aux` is
-    /// `DEV_SUB_LINE`). `Ok(true)` — the word landed; `Ok(false)` —
-    /// the lane refused (its ring is full or the cap is dead): the
-    /// caller reaps the slot ("a dead lane is its own unsubscribe",
+    /// `DEV_SUB_LINE`). `Ok(true)` — the word landed, or the lane is
+    /// full and its owner awake anyway; `Ok(false)` — the lane is dead:
+    /// the caller reaps the slot ("a dead lane is its own unsubscribe",
     /// devabi's own rule). The default refuses — a seam without the
     /// lane.
     fn sub_notify(&mut self, _ep: u64) -> Result<bool, KernelError> {
@@ -478,6 +478,11 @@ pub trait KernelSeam {
     fn resource_claim(&mut self, _kind: u64, _base: u64, _len: u64) -> Result<u64, KernelError> {
         Err(KernelError(0))
     }
+    /// `PANIC_WRITE`: the store the kernel does first when it dies, into
+    /// Dev's own window `frame`; `size` 0 forgets one named there.
+    fn panic_write(&mut self, _frame: u64, _offset: u64, _size: u64, _value: u64) -> Result<(), KernelError> {
+        Err(KernelError(0))
+    }
     /// `DEVICE_REGISTER`: Dev's own cap of PCI function `id`, by the ECAM
     /// window's authority. A function registers once; the default refuses.
     fn device_register(&mut self, _ecam_cap: u64, _id: u64) -> Result<u64, KernelError> {
@@ -524,7 +529,8 @@ pub trait KernelSeam {
     }
     /// Arms one exit notification for the driver context named by `proc_cap`.
     fn watch(&mut self, proc_cap: u64, ep_cap: u64, brand: u64) -> Result<(), KernelError>;
-    /// Release Dev's handles for a context the kernel already reaped.
+    /// The driver's main thread died: ends the threads it left and lets
+    /// go of Dev's handles. Its device can be attached again after this.
     fn task_release(&mut self, _proc_cap: u64) {}
     /// `MEM_ALLOC`: draws `1 << order` contiguous frames. Returns the
     /// frame cap (nomad maps key by VA and the frame names the range
@@ -546,6 +552,11 @@ pub trait KernelSeam {
         flags: u64,
         frame: u64,
     ) -> Result<(), KernelError>;
+    /// `MEM_MAP_RANGE`: maps the one page `page` of the frame's range at
+    /// `virt`. For a store into a device window: [`map`](Self::map) would
+    /// map the whole range, so a page address on top of it names the wrong
+    /// register.
+    fn map_page(&mut self, proc: u64, virt: u64, page: u64, flags: u64, frame: u64) -> Result<(), KernelError>;
     /// `MEM_UNMAP`: removes the mapping keyed by **VA** (nomad's key;
     /// the old kernel keyed by phys).
     fn unmap(&mut self, proc: u64, virt: u64, pages: u64) -> Result<(), KernelError>;
@@ -817,32 +828,79 @@ pub(crate) mod grant_log {
     }
 }
 
-/// The child task table: the AS cap → the scheduling context the lift
-/// created (the kill path's lever — nomad kills contexts, not spaces).
-mod tasks {
+/// The child task table: the AS cap → the child's group and the main
+/// thread the lift created (the kill path's levers).
+pub(crate) mod tasks {
     use alloc::vec::Vec;
+    use nomad::SysResult;
+    use nomad::cap::{CapHandle, CapKind};
     use spin::Mutex;
 
-    /// AS cap → context, for every live child (grows with the children;
-    /// the old fixed 8 rows silently stopped recording the ninth spawn,
-    /// whose kill then could not stop its context). Locked: the worker
-    /// records, the loop's kill path reads and forgets.
-    static TABLE: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    /// One child's own task group and main thread. A driver has more
+    /// threads than the main one (the interrupt pump), and its process
+    /// lives, DMA domain and all, while any of them does: a kill names
+    /// the group.
+    pub(super) struct Child {
+        as_cap: u64,
+        group: u64,
+        ctx: Option<u64>,
+    }
 
-    pub(super) fn record(as_cap: u64, ctx: u64) {
-        let mut t = TABLE.lock();
-        match t.iter_mut().find(|(a, _)| *a == as_cap) {
-            Some(row) => row.1 = ctx,
-            None => t.push((as_cap, ctx)),
+    /// Every child from its address space to its burial. Locked: the
+    /// worker records, the loop's kill path reads and takes.
+    static TABLE: Mutex<Vec<Child>> = Mutex::new(Vec::new());
+
+    pub(crate) fn born(as_cap: u64, group: CapHandle) {
+        TABLE.lock().push(Child { as_cap, group: group.0 as u64, ctx: None });
+    }
+
+    pub(super) fn started(as_cap: u64, ctx: u64) {
+        if let Some(child) = TABLE.lock().iter_mut().find(|c| c.as_cap == as_cap) {
+            child.ctx = Some(ctx);
         }
     }
 
     pub(super) fn ctx_of(as_cap: u64) -> Option<u64> {
-        TABLE.lock().iter().find(|(a, _)| *a == as_cap).map(|(_, c)| *c)
+        TABLE.lock().iter().find(|c| c.as_cap == as_cap).and_then(|c| c.ctx)
     }
 
-    pub(super) fn forget(as_cap: u64) {
-        TABLE.lock().retain(|(a, _)| *a != as_cap);
+    pub(super) fn take(as_cap: u64) -> Option<Child> {
+        let mut t = TABLE.lock();
+        let at = t.iter().position(|c| c.as_cap == as_cap)?;
+        Some(t.swap_remove(at))
+    }
+
+    /// A thread that runs on another CPU dies at its next safe point,
+    /// which takes microseconds, a timer tick at worst.
+    const BURIAL_MS: usize = 200;
+
+    impl Child {
+        pub(super) fn kill(&self) {
+            let _ = nomad::task_group::task_group_kill(CapHandle(self.group as usize), CapKind::Owned);
+        }
+
+        /// Waits until the process is gone. The kernel lets the group go
+        /// once the process's DMA domain and interrupt lines are back,
+        /// and the next driver of the device needs both.
+        pub(super) fn bury(self) {
+            let group = CapHandle(self.group as usize);
+            let deadline = match (nomad::time::time_now(), nomad::time::time_freq()) {
+                (SysResult::Ok(now), SysResult::Ok(freq)) => now.saturating_add(freq / 1000 * BURIAL_MS),
+                _ => 0,
+            };
+            while let SysResult::Err(_) = nomad::task_group::task_group_destroy(group, CapKind::Owned) {
+                if !matches!(nomad::time::time_now(), SysResult::Ok(now) if now < deadline) {
+                    nomad::log::log(b"dev: a killed driver lives on");
+                    break;
+                }
+                // The kernel's queue of kills is finite: say it again.
+                let _ = nomad::task_group::task_group_kill(group, CapKind::Owned);
+                let _ = nomad::task::task_yield();
+            }
+            if let Some(ctx) = self.ctx {
+                let _ = nomad::cap::cap_destroy_owned(CapHandle(ctx as usize));
+            }
+        }
     }
 }
 
@@ -1330,7 +1388,7 @@ impl KernelSeam for RealKernel {
 
     fn resource_claim(&mut self, kind: u64, base: u64, len: u64) -> Result<u64, KernelError> {
         use nomad::boot::{RES_CACHE_UC, RES_IRQ, RES_MMIO, RES_R, RES_W};
-        let group = crate::spawn::loader_env::group();
+        let group = crate::spawn::loader_env::claims();
         let flags = match kind {
             RES_IRQ => 0,
             RES_MMIO => RES_R | RES_W | RES_CACHE_UC,
@@ -1339,6 +1397,16 @@ impl KernelSeam for RealKernel {
         let (handle, group_kind) = (nomad::caps::handle_of(group), nomad::caps::kind_of(group));
         match nomad::resources::claim(handle, group_kind, kind, base, len, flags) {
             SysResult::Ok(h) => Ok(nomad::caps::owned_word(h)),
+            SysResult::Err(c) => Err(KernelError(c as u64)),
+        }
+    }
+
+    fn panic_write(&mut self, frame: u64, offset: u64, size: u64, value: u64) -> Result<(), KernelError> {
+        // Only an owned cap: the kernel refuses the reference of a window
+        // that was granted to Dev, not claimed by it.
+        let frame = nomad::caps::handle_of(frame);
+        match nomad::resources::panic_write(frame, offset as usize, size as usize, value) {
+            SysResult::Ok(_) => Ok(()),
             SysResult::Err(c) => Err(KernelError(c as u64)),
         }
     }
@@ -1438,10 +1506,9 @@ impl KernelSeam for RealKernel {
             nomad::caps::kind_of(ep),
             word as usize,
         ) {
-            SysResult::Ok(_) => Ok(true),
-            // The lane refused — full or dead. Either way the slot
-            // reaps (the subscriber re-subscribes when it comes
-            // back); a hot lane never kills the server.
+            // A full lane belongs to a busy subscriber: it is awake
+            // and looks at the ledger later.
+            SysResult::Ok(_) | SysResult::Err(nomad::abi::code::IPC_WOULD_BLOCK) => Ok(true),
             SysResult::Err(_) => Ok(false),
         }
     }
@@ -1544,7 +1611,7 @@ impl KernelSeam for RealKernel {
             }
             SysResult::Err(c) => return Err(KernelError(c as u64)),
         };
-        tasks::record(proc_cap, ctx.0 as u64);
+        tasks::started(proc_cap, ctx.0 as u64);
         // The FS base (2026-12-07): the main thread's TCB, from the
         // load's ROLE_TLS word (`nomad::tls`).
         let tls = grants
@@ -1591,13 +1658,11 @@ impl KernelSeam for RealKernel {
     }
 
     fn task_destroy(&mut self, proc_cap: u64) -> Result<(), KernelError> {
-        // The kill path: the context dies first (nomad kills contexts,
-        // not spaces), then the space's ownership is revoked — the
-        // kernel's reap+teardown refunds the frames and the grants.
-        if let Some(ctx) = tasks::ctx_of(proc_cap) {
-            if let SysResult::Err(c) = task::task_kill(nomad::caps::handle_of(ctx as u64), CapKind::Owned) {
-                return Err(KernelError(c as u64));
-            }
+        // Every thread first, then the space's ownership: the last of
+        // them takes the process, its frames and its DMA along.
+        let child = tasks::take(proc_cap);
+        if let Some(child) = &child {
+            child.kill();
         }
         let _ = nomad::cap::cap_revoke(nomad::caps::handle_of(proc_cap as u64));
         match nomad::cap::cap_destroy_owned(nomad::caps::handle_of(proc_cap as u64)) {
@@ -1607,8 +1672,10 @@ impl KernelSeam for RealKernel {
             // the refusal is the kernel's own idempotence, not ours.
             SysResult::Err(_) => {}
         }
+        if let Some(child) = child {
+            child.bury();
+        }
         grant_log::clear_for(proc_cap);
-        tasks::forget(proc_cap);
         Ok(())
     }
 
@@ -1635,11 +1702,13 @@ impl KernelSeam for RealKernel {
     }
 
     fn task_release(&mut self, proc_cap: u64) {
-        if let Some(ctx) = tasks::ctx_of(proc_cap) {
-            let _ = nomad::cap::cap_destroy_owned(CapHandle(ctx as usize));
-            tasks::forget(proc_cap);
+        // The death named the main thread; the others go now. A child
+        // `task_destroy` already took has nothing left to release.
+        if let Some(child) = tasks::take(proc_cap) {
+            child.kill();
+            self.cap_drop(proc_cap);
+            child.bury();
         }
-        self.cap_drop(proc_cap);
     }
 
     fn keeper_set(&mut self, _proc_cap: u64, _start_cap: u64) -> Result<(), KernelError> {
@@ -1696,6 +1765,23 @@ impl KernelSeam for RealKernel {
             as_kind,
             virt as usize,
             rights,
+        ) {
+            SysResult::Ok(_) => Ok(()),
+            SysResult::Err(c) => Err(KernelError(c as u64)),
+        }
+    }
+
+    fn map_page(&mut self, proc: u64, virt: u64, page: u64, flags: u64, frame: u64) -> Result<(), KernelError> {
+        let rights = Rights((flags as u32) & (Rights::READ.union(Rights::WRITE).0));
+        match mem::mem_map_range(
+            nomad::caps::handle_of(frame),
+            nomad::caps::kind_of(frame),
+            nomad::caps::handle_of(proc),
+            self.as_kind(proc),
+            virt as usize,
+            rights,
+            page as usize,
+            1,
         ) {
             SysResult::Ok(_) => Ok(()),
             SysResult::Err(c) => Err(KernelError(c as u64)),
@@ -1822,6 +1908,7 @@ pub(crate) mod fake {
         PoolAlloc { pool: u64, order: u64, out_cap: u64 },
         Anon { pool: u64, proc: u64, virt: u64, pages: u64, flags: u64 },
         Map { proc: u64, virt: u64, pages: u64, flags: u64, frame: u64 },
+        MapPage { proc: u64, virt: u64, page: u64, flags: u64, frame: u64 },
         Unmap { proc: u64, virt: u64, pages: u64 },
         FrameInfo { frame: u64 },
         /// One I/O-port window conveyed (only recorded when the test
@@ -1863,6 +1950,8 @@ pub(crate) mod fake {
         /// The resources claimed: `(kind, base, length)`; the cap is
         /// `0xC000_0000 + base`.
         pub claims: Vec<(u64, u64, u64)>,
+        /// The stores named by `panic_write`: `(frame, offset, size, value)`.
+        pub panic_writes: Vec<(u64, u64, u64, u64)>,
         /// The functions `device_register` was called for.
         pub registered: Vec<u64>,
         ep: u64,
@@ -1883,6 +1972,7 @@ pub(crate) mod fake {
                 io_windows: Vec::new(),
                 claims: Vec::new(),
                 registered: Vec::new(),
+                panic_writes: Vec::new(),
                 ep: 0xE000,
                 caps: 0x5000,
                 pools: 0x6000,
@@ -1929,6 +2019,12 @@ pub(crate) mod fake {
             self.ok()?;
             self.claims.push((kind, base, len));
             Ok(0xC000_0000 + base)
+        }
+
+        fn panic_write(&mut self, frame: u64, offset: u64, size: u64, value: u64) -> Result<(), KernelError> {
+            self.ok()?;
+            self.panic_writes.push((frame, offset, size, value));
+            Ok(())
         }
 
         fn device_register(&mut self, _ecam_cap: u64, id: u64) -> Result<u64, KernelError> {
@@ -2097,6 +2193,12 @@ pub(crate) mod fake {
         ) -> Result<(), KernelError> {
             self.ok()?;
             self.calls.push(Call::Map { proc, virt, pages, flags, frame });
+            Ok(())
+        }
+
+        fn map_page(&mut self, proc: u64, virt: u64, page: u64, flags: u64, frame: u64) -> Result<(), KernelError> {
+            self.ok()?;
+            self.calls.push(Call::MapPage { proc, virt, page, flags, frame });
             Ok(())
         }
 

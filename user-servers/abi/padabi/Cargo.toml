@@ -7,3 +7,12 @@ description = "PAD_ABI — the pad plane (proto/pad.nidl): a program's output as
 [lib]
 name = "padabi"
 path = "src/lib.rs"
+
+[features]
+rustc-dep-of-std = ["dep:core"]
+
+[target.'cfg(target_os = "nomad")'.dependencies]
+core = { package = "rustc-std-workspace-core", version = "1.0", optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

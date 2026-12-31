@@ -174,7 +174,11 @@
 /// v13: `SOCK_PASS` — net sockets handed to the child. v14: shared
 /// memory objects (`MEMFD_*`). v15: cancel pending launch context.
 /// v16: pipe grants have a distinct tranche role (24, not library pins).
-pub const PM_VERSION: u64 = 16;
+/// v17: `LAUNCH_DESKTOP`; the `wayland` grant is the door of the desktop
+/// the app runs in. v18 (2026-12-26): the launch attributes `SCOPE_READ`
+/// and `SCOPE_FULL`, a child that sees only the directories named.
+/// v20 (2026-12-29): `FORK` conveys a terminal for the child.
+pub const PM_VERSION: u64 = 20;
 
 /// The void capability id (matches `libmimoza`'s `abi::VOID_CAP`).
 pub const VOID_CAP: u64 = u64::MAX;
@@ -196,9 +200,8 @@ pub const PM_OP_STATUS: u64 = 3;
 /// `ARGV`: append 16 bytes (`word0`, `word1` little-endian) to the
 /// calling brand's pending **birth blob** — the argv/envp/fd-map
 /// conveyor the next `LAUNCH` of the brand bakes into the child (the
-/// process round's W2). The first append claims the pending slot for
-/// the brand; a foreign brand's append while a blob is pending
-/// refuses `PM_E_ARGS` (the launches are sequential — one slot).
+/// process round's W2). Each caller's blob is its own; past the budget
+/// it refuses `PM_E_ARGS`.
 pub const PM_OP_ARGV: u64 = 4;
 /// `RESPAWN`: arm the exec relay — the NEXT `LAUNCH` of this brand
 /// relaunches its image **under the same pid** (the registry row
@@ -289,7 +292,8 @@ pub const PM_OP_NARROW: u64 = 16;
 
 /// `LAUNCH_ATTR` (v10): a word for the NEXT `LAUNCH`/`RESPAWN` of this
 /// brand, like `NARROW`: `arg` = the attribute ([`PM_ATTR_SIGNALS`],
-/// [`PM_ATTR_PGROUP`], [`PM_ATTR_SETSID`]), `arg2` = its value. A launch
+/// [`PM_ATTR_PGROUP`], [`PM_ATTR_SETSID`], [`PM_ATTR_SCOPE_READ`],
+/// [`PM_ATTR_SCOPE_FULL`]), `arg2` = its value. A launch
 /// consumes them, success or refusal.
 pub const PM_OP_LAUNCH_ATTR: u64 = 17;
 /// `RUNTIME` (v10): the CALLING app's runtime reads control events from
@@ -344,6 +348,7 @@ pub const PM_OP_PIPE_PASS: u64 = 26;
 /// Snapshot the calling app. The arguments are child bootstrap IP and saved
 /// frame VA. The pending 16-byte blob carries the caller's TLS base and
 /// a flag word (bit 0 includes the startup linker's library/TLS ranges).
+/// `caps[0]` (v20) is the sender of the terminal the child shares, or void.
 pub const PM_OP_FORK: u64 = 27;
 /// Return the caller's living parent, or 1 after reparenting.
 pub const PM_OP_GETPPID: u64 = 28;
@@ -404,6 +409,21 @@ pub const PM_OP_MEMFD_PASS: u64 = 38;
 /// Discard only this brand's pending launch context, if any. No child
 /// is started; another brand's pending launch is never affected.
 pub const PM_OP_ARGV_RESET: u64 = 39;
+/// `LAUNCH_DESKTOP` (v17): `LAUNCH` of a user's desktop, from a boot
+/// program alone (the login screen). `caps` = the user's FS session, the
+/// purse, SRV.Display's master door, the seat owner's door at SRV.Input;
+/// the last two reach the child as services under their brands (the low
+/// 32 bits of their badges). The child also gets a door of its own, a
+/// `ROLE_DOORBELL` entry badged [`PM_WAYLAND_BRAND`]: the `wayland`
+/// grant of every program that descends from it is a sender of that door.
+/// It takes half of the purse, for itself and for all it starts.
+pub const PM_OP_LAUNCH_DESKTOP: u64 = 40;
+/// `EXIT` (v19): the calling app ends with the code `arg` (its low
+/// byte), all its threads with it. For a thread that is not the main
+/// one: the kernel's `TASK_EXIT` ends that thread alone, and the
+/// manager hears only of the main one. Its caller is gone before the
+/// reply.
+pub const PM_OP_EXIT: u64 = 41;
 /// Objects the manager keeps at most.
 pub const PM_MEMFDS_MAX: usize = 1024;
 /// Objects one app holds at most.
@@ -443,7 +463,7 @@ pub const PM_PIPE_WRITE: u64 = 2;
 /// Pipes one app may hold at once.
 pub const PM_PIPES_PER_APP: usize = 32;
 /// Pipes the manager keeps at once.
-pub const PM_PIPES_MAX: usize = 256;
+pub const PM_PIPES_MAX: usize = 1024;
 
 /// `LAUNCH_ATTR` attributes. `SIGNALS`: the child's ignored signals in
 /// the low 32 bits, its blocked ones in the high 32 (sigset words: bit
@@ -456,6 +476,16 @@ pub const PM_ATTR_SIGNALS: u64 = 1;
 pub const PM_ATTR_PGROUP: u64 = 2;
 /// The child starts its own session (and group).
 pub const PM_ATTR_SETSID: u64 = 3;
+/// The value is a directory's handle in the FS session the launch takes
+/// (`caps[0]`, or the caller's own): the child, and all it starts, see
+/// that directory to read only, and nothing but the directories so named
+/// (srv-fs `SCOPE_READ`, before the child runs). Up to [`PM_SCOPES_MAX`]
+/// words add up. A handle srv-fs refuses refuses the launch.
+pub const PM_ATTR_SCOPE_READ: u64 = 4;
+/// The same with all the rights the caller has there.
+pub const PM_ATTR_SCOPE_FULL: u64 = 5;
+/// Directories one launch scopes its child to at most.
+pub const PM_SCOPES_MAX: usize = 16;
 
 /// `RUNTIME` dialects: what the runtime calls the events. The words on
 /// the door are the same for all (see [`PM_EV_INTERRUPT`]); a dialect
@@ -565,6 +595,11 @@ pub const PM_LIST_MINE: u64 = 1 << 33;
 pub const PM_INFO_CPU: u64 = 0;
 pub const PM_INFO_NAME: u64 = 1;
 
+/// Whether the opcode starts a program.
+pub const fn launch_opcode(opcode: u64) -> bool {
+    opcode == PM_OP_LAUNCH || opcode == PM_OP_LAUNCH_DESKTOP || console_launch(opcode)
+}
+
 /// Whether a launch opcode conveys a console sender in caps[2].
 pub const fn console_launch(opcode: u64) -> bool {
     opcode == PM_OP_LAUNCH_TERMINAL || opcode == PM_OP_LAUNCH_PAD
@@ -602,10 +637,9 @@ pub const PM_E_TABLE_FULL: u64 = 8;
 pub const PM_E_NO_TASK: u64 = 9;
 /// Reserved flag bits in a `LAUNCH`.
 pub const PM_E_BAD_FLAGS: u64 = 10;
-/// The birth blob's refusal: an append past [`PM_ARGV_MAX`], a
-/// foreign brand's append over a pending blob, or a blob a launch
-/// was asked to bake with none pending (the detail word is the
-/// pending length, or the budget).
+/// The birth blob's refusal: an append past [`PM_ARGV_MAX`], or a blob a
+/// launch was asked to bake with none pending (the detail word is the
+/// budget).
 pub const PM_E_ARGS: u64 = 11;
 /// 14 (v10) — `SETPGID` on a child that has exec'd (POSIX's `EACCES`).
 pub const PM_E_EXECD: u64 = 14;
@@ -653,10 +687,9 @@ pub const PM_BRAND_DEATH: u64 = u32::from_le_bytes(*b"pmex") as u64;
 // The process words' constants (the v2 round)
 // ---------------------------------------------------------------------------
 
-/// The birth blob's budget (the argv/envp/fd-map conveyor's page —
-/// one frame bakes whole; argv+envp+fd rows of a real spawn fit with
-/// room to spare, the budget's own word).
-pub const PM_ARGV_MAX: usize = 2048;
+/// The birth blob's budget: argv, the environment and the fd-map
+/// together. cargo hands rustc some KiB of both.
+pub const PM_ARGV_MAX: usize = 64 * 1024;
 
 /// The first pid the manager hands out (v5). Pids are the manager's
 /// own counter — the **identity lives in the manager, not in a
@@ -835,9 +868,22 @@ pub const fn media_app_brand(pid: u64) -> u64 {
 /// reads the `dv` tag (`devabi::DEV_VIEWER_TAG`) and refuses every
 /// acting word.
 pub const SERVICE_DEVICES: &str = "devices";
-/// The session compositor's public Wayland endpoint.
+/// The `wayland` service: the public door of the desktop the app was
+/// started in ([`PM_OP_LAUNCH_DESKTOP`]) — for Wayland clients and the
+/// desktop's own protocol (the CONNECT word says which, proto/stream.nidl).
+/// Outside a desktop there is no such service. The manager mints each app
+/// its own badge ([`wayland_app_brand`]): the desktop knows the process
+/// behind a connection.
 pub const SERVICE_WAYLAND: &str = "wayland";
+/// The badge under which a desktop finds its own door.
 pub const PM_WAYLAND_BRAND: u64 = u32::from_le_bytes(*b"wayl") as u64;
+/// The tag of an app's own badge at the compositor's door.
+pub const WAYLAND_APP_TAG: u16 = u16::from_le_bytes(*b"wl");
+
+/// An app's own badge at the compositor: the pid under the `wl` tag.
+pub const fn wayland_app_brand(pid: u64) -> u64 {
+    (WAYLAND_APP_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
 /// The brand of the SRV.Dev door Init grants the manager for `devices`.
 pub const PM_DEVICES_BRAND: u64 = u32::from_le_bytes(*b"dvpm") as u64;
 
@@ -860,6 +906,77 @@ pub const fn net_app_brand(pid: u64) -> u64 {
     (NET_APP_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The `pkg` service (2026-12-28): SRV.Pkg, the packages in `/apps`. The
+/// manager holds the door from Init ([`PM_PKG_BRAND`]) and mints each app its
+/// own badge ([`pkg_app_brand`]), whose tag says whether the program runs for
+/// an administrator of the accounts. A system without SRV.Pkg just leaves the
+/// service out: a shell has it for the sake of what it starts.
+pub const SERVICE_PKG: &str = "pkg";
+/// The brand of the SRV.Pkg door Init grants the manager for `pkg`.
+pub const PM_PKG_BRAND: u64 = u32::from_le_bytes(*b"pkpm") as u64;
+
+/// An app's own badge at SRV.Pkg: the pid under the `pk` tag, `pa` for one
+/// that may change what is installed (pkgabi's `APP_TAG`, `ADMIN_TAG`).
+pub const fn pkg_app_brand(pid: u64, admin: bool) -> u64 {
+    let tag = if admin { *b"pa" } else { *b"pk" };
+    (u16::from_le_bytes(tag) as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// The `install` service (2026-12-28): the file server's installer plane, a
+/// place for another system on a disk. The manager holds the door from Init
+/// ([`PM_INSTALL_BRAND`]) only on a system whose boot plan says so
+/// (`doors=install`: an installer's image) and mints each app its own badge
+/// ([`install_app_brand`]). Elsewhere the service is left out, as `pkg` is:
+/// a desktop lists it for the sake of what it starts.
+pub const SERVICE_INSTALL: &str = "install";
+/// The brand of the FS door Init grants the manager for `install`.
+pub const PM_INSTALL_BRAND: u64 = u32::from_le_bytes(*b"inpm") as u64;
+
+/// An app's own badge at the installer plane: the pid under the `fi` tag
+/// (`fs::FS_INSTALL_USER_TAG`).
+pub const fn install_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"fi") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// The `netconf` service (2026-12-29): changing the network interface's
+/// configuration at SRV.Net. It rides the manager's `net` door under a badge
+/// of its own ([`net_config_brand`]), and only an administrator's programs get
+/// it: no account holds the bit, `RIGHT_USERS` stands for it. A program that
+/// lists it starts without it for anybody else, or under a parent that lacks
+/// it, and has `net` to look.
+pub const SERVICE_NETCONF: &str = "netconf";
+/// The tag of a configurator's badge at the net door.
+pub const NET_CONFIG_TAG: u16 = u16::from_le_bytes(*b"nc");
+
+/// A configurator's badge at the net door: the pid under the `nc` tag.
+pub const fn net_config_brand(pid: u64) -> u64 {
+    (NET_CONFIG_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// The `accounts` service (2026-12-29): SRV.Auth's list of users, and changes
+/// to it that the user confirms on the login program's screen (proto/users.nidl,
+/// `PROPOSE`). For programs with windows, which get no `auth`: this one takes
+/// no password. It rides the manager's `auth` door under a badge of its own
+/// ([`accounts_app_brand`]); no account holds the bit, `RIGHT_AUTH` stands for
+/// it. Left out like `netconf` for whoever may not have it.
+pub const SERVICE_ACCOUNTS: &str = "accounts";
+
+/// An app's badge at SRV.Auth for `accounts`: the pid under the `ac` tag.
+pub const fn accounts_app_brand(pid: u64) -> u64 {
+    (u16::from_le_bytes(*b"ac") as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// Whether `badge` may only look at the accounts and propose changes.
+pub const fn is_accounts_app_brand(badge: u64) -> bool {
+    badge >> 48 == u16::from_le_bytes(*b"ac") as u64
+}
+
+/// Services a system may do without: a program that lists one starts there
+/// all the same, without it.
+pub fn service_optional(service: &str) -> bool {
+    matches!(service, SERVICE_PKG | SERVICE_INSTALL | SERVICE_NETCONF | SERVICE_ACCOUNTS)
+}
+
 /// The dictionary's bit for `fs` (the same bit `AUTH_OP_RIGHTS`
 /// projects — the session owner's ceiling word and the manager's
 /// dictionary share the alphabet).
@@ -875,7 +992,15 @@ pub const RIGHT_MEDIA: u64 = 16;
 /// The dictionary's bit for `devices`.
 pub const RIGHT_DEVICES: u64 = 32;
 pub const RIGHT_WAYLAND: u64 = 64;
-pub const SERVICE_COUNT: usize = 7;
+/// The dictionary's bit for `pkg`.
+pub const RIGHT_PKG: u64 = 128;
+/// The dictionary's bit for `install`.
+pub const RIGHT_INSTALL: u64 = 256;
+/// The dictionary's bit for `netconf` (never an account's).
+pub const RIGHT_NETCONF: u64 = 512;
+/// The dictionary's bit for `accounts` (never an account's).
+pub const RIGHT_ACCOUNTS: u64 = 1024;
+pub const SERVICE_COUNT: usize = 11;
 
 /// The cap slot of a service's conveyance in the `LAUNCH` request
 /// (`fs` rides caps[0] — the reads' own authority; the two optional
@@ -900,6 +1025,10 @@ pub fn service_right(service: &str) -> Option<u64> {
         SERVICE_MEDIA => Some(RIGHT_MEDIA),
         SERVICE_DEVICES => Some(RIGHT_DEVICES),
         SERVICE_WAYLAND => Some(RIGHT_WAYLAND),
+        SERVICE_PKG => Some(RIGHT_PKG),
+        SERVICE_INSTALL => Some(RIGHT_INSTALL),
+        SERVICE_NETCONF => Some(RIGHT_NETCONF),
+        SERVICE_ACCOUNTS => Some(RIGHT_ACCOUNTS),
         _ => None,
     }
 }
@@ -1069,6 +1198,8 @@ impl Request {
                 | PM_OP_MEMFD_CLOSE
                 | PM_OP_MEMFD_PASS
                 | PM_OP_ARGV_RESET
+                | PM_OP_LAUNCH_DESKTOP
+                | PM_OP_EXIT
         )
     }
 }
@@ -1230,10 +1361,12 @@ mod tests {
         assert_eq!(PM_E_NO_TASK, 9);
         assert_eq!(PM_E_ARGS, 11);
         assert_eq!(PM_E_BAD_FRAME, 12, "the AUTHORIZE frame’s refusal");
-        assert_eq!(PM_ARGV_MAX, 2048);
+        assert_eq!(PM_ARGV_MAX, 64 * 1024);
         assert_eq!(PM_DEATH_SUPPRESS, 1 << 63);
         assert_eq!(PM_DEATH_MASK, (1 << 60) - 1);
-        assert_eq!(PM_VERSION, 16, "distinct pipe grant role");
+        assert_eq!(PM_VERSION, 20, "a fork with a terminal");
+        assert_eq!(PM_OP_LAUNCH_DESKTOP, 40);
+        assert_eq!(PM_OP_EXIT, 41);
         let (a, b) = memfd_map_words(0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000);
         assert_eq!(memfd_map_unpack(a, b), (0x12_3456, 5, 0x1_0000, 0x7FFF_F000_0000, 0x1000_0000));
         assert_eq!(PM_OP_SOCK_PASS, 32, "31 is kept for the plugin gate");
@@ -1261,6 +1394,8 @@ mod tests {
         assert_eq!(service_slot(SERVICE_TIMER), Some(3));
         assert_eq!(service_slot("audio"), None, "not a word of the dictionary");
         assert_eq!(service_right(SERVICE_FS), Some(RIGHT_FS));
+        assert_eq!((service_right(SERVICE_PKG), service_slot(SERVICE_PKG)), (Some(RIGHT_PKG), None));
+        assert_eq!((service_right(SERVICE_INSTALL), service_slot(SERVICE_INSTALL)), (Some(RIGHT_INSTALL), None));
         assert_eq!(mask_of(&[SERVICE_FS, SERVICE_TIMER]), RIGHT_FS | RIGHT_TIMER);
         assert_eq!(mask_of(&[]), 0);
     }

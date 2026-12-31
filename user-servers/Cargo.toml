@@ -19,6 +19,7 @@ members = [
     "abi/gio",
     "abi/inputabi",
     "abi/keysabi",
+    "abi/pkgabi",
     "abi/displayabi",
     "abi/termabi",
     "abi/padabi",
@@ -57,6 +58,12 @@ members = [
     "libshared",
     "libtrust",
     "nomad-rt",
+    "npkg/cli",
+    "npkg/format",
+    "npkg/nomad",
+    "npkg/server",
+    "npkg/store",
+    "npkg/trust",
     "servers/auth",
     "servers/authcore",
     "servers/dev",
@@ -77,8 +84,9 @@ members = [
     "tools/nidl",
 ]
 resolver = "3"
-# Patched third-party copy, used through [patch.crates-io] below.
-exclude = ["vendor/crab-usb"]
+# A patched third-party copy, used through [patch.crates-io] below, and a
+# library whose other users are not in this workspace.
+exclude = ["vendor/crab-usb", "native/libpad/rust"]
 
 # Everything here is no_std capability code: there is nothing to unwind
 # into, ever (the library's panic policy is fail-fast `ud2`). Host test
@@ -95,6 +103,10 @@ panic = "abort"
 [profile.dev.package.sha2]
 opt-level = 1
 
+# Tests check thousands of signatures (npkg/store/tests/crash.rs).
+[profile.dev.package.ed25519-compact]
+opt-level = 1
+
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
@@ -102,6 +114,8 @@ version = "0.1.0"
 # crab-usb with smaller endpoint rings: vendor/crab-usb/NOMAD-PATCHES.md.
 [patch.crates-io]
 crab-usb = { path = "vendor/crab-usb" }
+# sha2 by the processor's SHA instructions: vendor/sha2/NOMAD-PATCHES.md.
+sha2 = { path = "vendor/sha2" }
 
 # Offline workspace resolution; build-std supplies its own sysroot shim.
 rustc-std-workspace-alloc = { path = "vendor/rustc-std-workspace-alloc" }

@@ -31,8 +31,10 @@
  * **Revisions.** GET_INFO answers the device instance generation and
  * the configuration revision. PRESENT names the revision it was drawn
  * for. A mismatch is E_STALE: the client re-reads GET_INFO. A restart
- * of the server or a device reset changes the generation. Every buffer
- * id of the old generation is then dead.
+ * of the server or another screen (the next card after a lost one, the
+ * boot framebuffer, a card that got a monitor) changes the generation.
+ * A restarted server knows no buffer of the old one; otherwise the
+ * buffers stay.
  *
  * **Words.** A size word is `width | height << 32`. A rectangle word
  * is `x | y << 16 | w << 32 | h << 48` in pixels; zero means the whole
@@ -63,8 +65,56 @@
  * one per identity. The server sends a word into it when something a
  * client should know has happened (EVENT_*), and the client asks EVENTS
  * what it was. A word says "look", never how often: a full lane already
- * holds a wake. PRESENT needs no event: under FEATURE_PRESENT_SYNC its
- * reply is the completion.
+ * holds a wake.
+ *
+ * **v5 (2026-12-23): presents that do not wait, and the cursor.**
+ * PRESENT and PRESENT_OUTPUT answer when the image is shown.
+ * PRESENT_QUEUE answers as soon as the card has the request, and
+ * EVENT_PRESENT says that it is over; PRESENT_STATE tells how and when.
+ * An output takes one present at a time: E_BUSY until the previous one
+ * is over. Until then neither the new buffer nor the one it replaces
+ * can be destroyed.
+ *
+ * *Pacing.* Under FEATURE_VBLANK a present is over at the start of the
+ * refresh that shows it, so its completion is the signal for the next
+ * frame. Without that bit the output has no refresh of its own and a
+ * present is over as soon as the copy is: a client that draws on every
+ * completion would spin. It keeps the pace itself, by PRESENT_STATE's
+ * time and the mode's refresh_mhz.
+ *
+ * *When a buffer may be drawn into again.* Under FEATURE_PRESENT_SYNC
+ * it is free once its present is over, even while it is shown. Without
+ * that bit it is free once another buffer has replaced it.
+ *
+ * *Cursor.* Under FEATURE_CURSOR an output has a small image over the
+ * picture that moves without a PRESENT. Without it the client draws the
+ * pointer itself.
+ *
+ * *A lost card.* EVENT_DEVICE_LOST: the card stopped answering, its
+ * outputs show nothing, and requests that need it answer E_DEVICE_LOST.
+ * The server starts the card's driver again, or falls back to the boot
+ * framebuffer, and EVENT_HOTPLUG says that there are outputs again.
+ * Both bits may come together. The client starts over from GET_INFO
+ * (the features, the format and the size may be others) and commits;
+ * its buffers are alive and can be shown at once if format and size
+ * fit. While the server changes cards it answers nobody.
+ *
+ * *A card that comes later.* While no card has a monitor, the server
+ * shows on the boot framebuffer. A monitor plugged into a card moves the
+ * picture there: EVENT_HOTPLUG with a new generation and **without**
+ * EVENT_DEVICE_LOST. For the client it is the same start from GET_INFO.
+ *
+ * **v6 (2026-12-26): one master at a time.** Several clients may hold a
+ * master door, told apart by the high half of the badge, and one of them
+ * holds the screen: only it presents, commits and moves the cursor, the
+ * others get E_NOT_HOLDER. The master whose high half is zero is the
+ * screen's keeper (the login screen; in a system without one, the only
+ * master). The screen is the keeper's at first. SCREEN_GIVE hands it to
+ * another master or takes it back; a master that holds it may only
+ * return it. It comes back by itself when the holder is gone.
+ * EVENT_SCREEN tells both sides, FEATURE_SCREEN says whose it is now.
+ * The old picture stays on the first lit output until the new holder
+ * presents; the old holder's other outputs go dark and its cursor goes.
  */
 #ifndef NOMAD_PROTO_DISPLAY_H
 #define NOMAD_PROTO_DISPLAY_H
@@ -75,14 +125,15 @@
 extern "C" {
 #endif
 
-#define NM_DISPLAY_VERSION UINT64_C(4)
+#define NM_DISPLAY_VERSION UINT64_C(6)
 /*
  * The brand of an ordinary client's service cap.
  */
 #define NM_DISPLAY_SERVICE_BRAND UINT64_C(0x76727364) /* tag("dsrv") */
 /*
- * The brand of the master's service cap. Only srv-init mints it,
- * for the graphical session's compositor.
+ * The brand of the master's service cap. Only srv-init mints it, for
+ * the screen's keeper (the badge's high half is zero) and for the
+ * desktop the keeper starts.
  */
 #define NM_DISPLAY_MASTER_BRAND UINT64_C(0x74736d64) /* tag("dmst") */
 /*
@@ -93,6 +144,11 @@ extern "C" {
  * 32-bit pixels, red in the lowest byte (`R, G, B, X` in memory).
  */
 #define NM_DISPLAY_FORMAT_XBGR8888 UINT64_C(0x2)
+/*
+ * 32-bit pixels with alpha in the highest byte (`B, G, R, A` in
+ * memory), colours premultiplied. Cursor images only.
+ */
+#define NM_DISPLAY_FORMAT_ARGB8888 UINT64_C(0x3)
 /*
  * The largest piece: 512 pages (2 MiB, one large leaf when aligned).
  */
@@ -134,13 +190,44 @@ extern "C" {
  */
 #define NM_DISPLAY_FEATURE_HARDWARE UINT64_C(0x4)
 /*
- * The monitors or their modes changed: walk OUTPUT_INFO again.
+ * Presents are over at the start of a refresh, never in between.
+ */
+#define NM_DISPLAY_FEATURE_VBLANK UINT64_C(0x8)
+/*
+ * The outputs have a cursor (CURSOR_SET, CURSOR_MOVE).
+ */
+#define NM_DISPLAY_FEATURE_CURSOR UINT64_C(0x10)
+/*
+ * The desktop's master: the high half of its badge (the keeper's is 0).
+ */
+#define NM_DISPLAY_MASTER_DESKTOP UINT64_C(0x1)
+/*
+ * The screen is the caller's: its presents are shown (v6).
+ */
+#define NM_DISPLAY_FEATURE_SCREEN UINT64_C(0x20)
+/*
+ * A cursor image is this many pixels wide and tall.
+ */
+#define NM_DISPLAY_CURSOR_SIZE UINT64_C(0x40)
+/*
+ * The monitors or their modes changed, or, under a new generation,
+ * another screen took over and its outputs are dark: start over from
+ * GET_INFO, then walk OUTPUT_INFO.
  */
 #define NM_DISPLAY_EVENT_HOTPLUG UINT64_C(0x1)
 /*
- * The video card stopped answering (E_DEVICE_LOST from now on).
+ * The video card stopped answering. EVENT_HOTPLUG follows.
  */
 #define NM_DISPLAY_EVENT_DEVICE_LOST UINT64_C(0x2)
+/*
+ * A PRESENT_QUEUE of the caller is over: ask PRESENT_STATE.
+ */
+#define NM_DISPLAY_EVENT_PRESENT UINT64_C(0x4)
+/*
+ * The screen became the caller's, or was taken from it: GET_INFO's
+ * FEATURE_SCREEN says which. The new holder draws everything anew.
+ */
+#define NM_DISPLAY_EVENT_SCREEN UINT64_C(0x8)
 /*
  * The identities that may be subscribed at once.
  */
@@ -202,10 +289,14 @@ extern "C" {
  */
 #define NM_DISPLAY_E_NOT_SUPPORTED UINT64_C(9)
 /*
- * The video card stopped answering. Its outputs are unusable until
- * the server restarts.
+ * The video card stopped answering. Its outputs are gone until
+ * EVENT_HOTPLUG.
  */
 #define NM_DISPLAY_E_DEVICE_LOST UINT64_C(10)
+/*
+ * Another master holds the screen (SCREEN_GIVE).
+ */
+#define NM_DISPLAY_E_NOT_HOLDER UINT64_C(11)
 
 /* Opcodes: stable, never renumbered. */
 /*
@@ -270,6 +361,34 @@ extern "C" {
  * Without a subscription there are none.
  */
 #define NM_DISPLAY_OP_EVENTS UINT64_C(13)
+/*
+ * PRESENT_OUTPUT without the wait (master only): the answer comes as
+ * soon as the card has the request. E_BUSY while the output's previous
+ * present is not over.
+ */
+#define NM_DISPLAY_OP_PRESENT_QUEUE UINT64_C(14)
+/*
+ * The latest finished present of an output (master only). A present
+ * that failed leaves the old image on the output.
+ */
+#define NM_DISPLAY_OP_PRESENT_STATE UINT64_C(15)
+/*
+ * The cursor of a lit output (master only). The image is read by this
+ * call: after drawing into it, set it again. The buffer answers E_BUSY
+ * to BUF_DESTROY while it is an output's cursor. An output that goes
+ * dark loses its cursor.
+ */
+#define NM_DISPLAY_OP_CURSOR_SET UINT64_C(16)
+/*
+ * Move an output's cursor (master only).
+ */
+#define NM_DISPLAY_OP_CURSOR_MOVE UINT64_C(17)
+/*
+ * Hand the screen to a master (v6). The keeper gives it to anyone and
+ * takes it back whenever it likes; the master that holds it may return
+ * it. Once it answers, the old holder's requests are refused.
+ */
+#define NM_DISPLAY_OP_SCREEN_GIVE UINT64_C(18)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_display_known_opcode(uint64_t opcode) {
@@ -287,6 +406,11 @@ static inline bool nm_display_known_opcode(uint64_t opcode) {
     case NM_DISPLAY_OP_PRESENT_OUTPUT:
     case NM_DISPLAY_OP_SUBSCRIBE:
     case NM_DISPLAY_OP_EVENTS:
+    case NM_DISPLAY_OP_PRESENT_QUEUE:
+    case NM_DISPLAY_OP_PRESENT_STATE:
+    case NM_DISPLAY_OP_CURSOR_SET:
+    case NM_DISPLAY_OP_CURSOR_MOVE:
+    case NM_DISPLAY_OP_SCREEN_GIVE:
         return true;
     default:
         return false;
@@ -362,7 +486,7 @@ struct nm_display_atomic_frame {
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
 static inline size_t nm_display_atomic_frame_encoded_len(const struct nm_display_atomic_frame *v) {
-    if (v->count < 0u || v->count > 8u) return 0;
+    if (v->count > 8u) return 0;
     return 16 + (size_t)v->count * 16;
 }
 
@@ -383,7 +507,7 @@ static inline bool nm_display_atomic_frame_decode(struct nm_display_atomic_frame
     nm_zero(v, sizeof *v);
     if (len < 4) return false;
     v->count = (uint32_t)nm_get_le(in + 0, 4);
-    if (v->count < 0u || v->count > 8u) return false;
+    if (v->count > 8u) return false;
     for (size_t i = 0; i < (size_t)v->count; i++) {
         size_t at = 16 + i * 16;
         if (len < at + 16) return false;
@@ -1190,6 +1314,302 @@ static inline void nm_display_events_reply_decode(struct nm_display_events_reply
     m->status = data[1];
     m->events = data[2];
     m->revision = data[3];
+    (void)caps;
+}
+
+/*
+ * PRESENT_OUTPUT without the wait (master only): the answer comes as
+ * soon as the card has the request. E_BUSY while the output's previous
+ * present is not over.
+ */
+struct nm_display_present_queue_request {
+    uint64_t tag;
+    /*
+     * `buffer | config_revision << 32`.
+     */
+    uint64_t target;
+    /*
+     * PRESENT_OUTPUT's `place`.
+     */
+    uint64_t place;
+};
+
+static inline void nm_display_present_queue_request_encode(const struct nm_display_present_queue_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_PRESENT_QUEUE;
+    data[1] = m->tag;
+    data[2] = m->target;
+    data[3] = m->place;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_present_queue_request_decode(struct nm_display_present_queue_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_PRESENT_QUEUE) return false;
+    m->tag = data[1];
+    m->target = data[2];
+    m->place = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_present_queue_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * The present's number.
+     */
+    uint64_t sequence;
+};
+
+static inline void nm_display_present_queue_reply_encode(const struct nm_display_present_queue_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->sequence;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_present_queue_reply_decode(struct nm_display_present_queue_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->sequence = data[2];
+    (void)caps;
+}
+
+/*
+ * The latest finished present of an output (master only). A present
+ * that failed leaves the old image on the output.
+ */
+struct nm_display_present_state_request {
+    uint64_t tag;
+    uint64_t output;
+};
+
+static inline void nm_display_present_state_request_encode(const struct nm_display_present_state_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_PRESENT_STATE;
+    data[1] = m->tag;
+    data[2] = m->output;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_present_state_request_decode(struct nm_display_present_state_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_PRESENT_STATE) return false;
+    m->tag = data[1];
+    m->output = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_present_state_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * `sequence | outcome << 56` (outcome: a STATUS word); zero when
+     * nothing was presented yet.
+     */
+    uint64_t finished;
+    /*
+     * When it was over, in TIME_NOW ticks.
+     */
+    uint64_t time;
+};
+
+static inline void nm_display_present_state_reply_encode(const struct nm_display_present_state_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->finished;
+    data[3] = m->time;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_present_state_reply_decode(struct nm_display_present_state_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->finished = data[2];
+    m->time = data[3];
+    (void)caps;
+}
+
+/*
+ * The cursor of a lit output (master only). The image is read by this
+ * call: after drawing into it, set it again. The buffer answers E_BUSY
+ * to BUF_DESTROY while it is an output's cursor. An output that goes
+ * dark loses its cursor.
+ */
+struct nm_display_cursor_set_request {
+    uint64_t tag;
+    /*
+     * `buffer | output << 32 | hot_x << 40 | hot_y << 48`. The
+     * buffer is CURSOR_SIZE square and FORMAT_ARGB8888; buffer zero
+     * takes the cursor off. The hot spot is the image's pixel that
+     * lies on the position.
+     */
+    uint64_t image;
+    /*
+     * The position on the output: `x | y << 32`.
+     */
+    uint64_t position;
+};
+
+static inline void nm_display_cursor_set_request_encode(const struct nm_display_cursor_set_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_CURSOR_SET;
+    data[1] = m->tag;
+    data[2] = m->image;
+    data[3] = m->position;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_cursor_set_request_decode(struct nm_display_cursor_set_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_CURSOR_SET) return false;
+    m->tag = data[1];
+    m->image = data[2];
+    m->position = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_cursor_set_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_cursor_set_reply_encode(const struct nm_display_cursor_set_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_cursor_set_reply_decode(struct nm_display_cursor_set_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Move an output's cursor (master only).
+ */
+struct nm_display_cursor_move_request {
+    uint64_t tag;
+    uint64_t output;
+    /*
+     * `x | y << 32`.
+     */
+    uint64_t position;
+};
+
+static inline void nm_display_cursor_move_request_encode(const struct nm_display_cursor_move_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_CURSOR_MOVE;
+    data[1] = m->tag;
+    data[2] = m->output;
+    data[3] = m->position;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_cursor_move_request_decode(struct nm_display_cursor_move_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_CURSOR_MOVE) return false;
+    m->tag = data[1];
+    m->output = data[2];
+    m->position = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_cursor_move_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_cursor_move_reply_encode(const struct nm_display_cursor_move_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_cursor_move_reply_decode(struct nm_display_cursor_move_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Hand the screen to a master (v6). The keeper gives it to anyone and
+ * takes it back whenever it likes; the master that holds it may return
+ * it. Once it answers, the old holder's requests are refused.
+ */
+struct nm_display_screen_give_request {
+    uint64_t tag;
+    /*
+     * The high half of the master's badge; zero is the keeper.
+     */
+    uint64_t to;
+};
+
+static inline void nm_display_screen_give_request_encode(const struct nm_display_screen_give_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_DISPLAY_OP_SCREEN_GIVE;
+    data[1] = m->tag;
+    data[2] = m->to;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_display_screen_give_request_decode(struct nm_display_screen_give_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_DISPLAY_OP_SCREEN_GIVE) return false;
+    m->tag = data[1];
+    m->to = data[2];
+    (void)caps;
+    return true;
+}
+
+struct nm_display_screen_give_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_display_screen_give_reply_encode(const struct nm_display_screen_give_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_display_screen_give_reply_decode(struct nm_display_screen_give_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
     (void)caps;
 }
 

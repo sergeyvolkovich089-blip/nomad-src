@@ -1,0 +1,20 @@
+[package]
+name = "hello-rust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+nomad-pad = { path = "../../rust/nomad-pad" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+strip = "symbols"
+
+# TLS and other crates over ring need the port of it from the SDK:
+# [patch.crates-io]
+# ring = { path = "../../rust/ring" }

@@ -58,7 +58,7 @@ const TIMER_CCR: u64 = 0x390;
 const TIMER_DCR: u64 = 0x3E0;
 
 /// SIVR: включение APIC + вектор spurious (0xFF — вне диспетчера).
-const SIVR_ENABLE: u32 = 0x100 | 0xFF;
+const SIVR_ENABLE: u32 = 0x100 | crate::irq::SPURIOUS_VECTOR as u32;
 
 /// Маска LVT-записи (бит 16).
 const LVT_MASKED: u32 = 1 << 16;
@@ -371,31 +371,49 @@ impl LocalIntc for Lapic {
                 let bit = m.trailing_zeros();
                 m &= !(1 << bit);
                 let dest = apic_id_of((word as u64 * 64 + bit as u64) as u32);
-                if self.x2 {
-                    // Один 64-битный MSR: адресат в старшей половине,
-                    // статуса доставки нет — запись не ждёт.
-                    IPI_SENT.fetch_add(1, Ordering::Relaxed);
-                    // WRMSR to the ICR is not ordered after earlier stores
-                    // (xAPIC's uncached MMIO write was): the wake word, the
-                    // shootdown request must be visible before the IPI.
-                    // SAFETY: см. r32; a fence has no preconditions.
-                    unsafe { core::arch::x86_64::_mm_mfence() };
-                    // SAFETY: см. r32.
-                    unsafe { crate::regs::wrmsr(Self::msr(ICR_LO), ((dest as u64) << 32) | vector.as_u32() as u64) };
-                    continue;
-                }
-                self.w32(ICR_HI, dest << 24);
-                IPI_SENT.fetch_add(1, Ordering::Relaxed);
-                // DeliveryStatus бит 12: подождать готовности (idle).
-                let mut guard = 0u32;
-                while self.r32(ICR_LO) & (1 << 12) != 0 && guard < 100_000 {
-                    core::hint::spin_loop();
-                    guard += 1;
-                }
-                self.w32(ICR_LO, vector.as_u32());
+                self.command(dest, vector.as_u32());
             }
         }
         Ok(())
+    }
+}
+
+/// Interrupt command: delivery mode NMI, asserted (the vector is ignored).
+const COMMAND_NMI: u32 = 0b100 << 8 | 1 << 14;
+
+impl Lapic {
+    /// An NMI to each CPU of the mask. [`crate::stop`] only: whoever takes
+    /// it does not come back.
+    pub(crate) fn send_nmi(&self, mut cpus: u64) {
+        while cpus != 0 {
+            self.command(apic_id_of(cpus.trailing_zeros()), COMMAND_NMI);
+            cpus &= cpus - 1;
+        }
+    }
+
+    /// Writes the interrupt command register: one destination.
+    fn command(&self, dest: u32, command: u32) {
+        IPI_SENT.fetch_add(1, Ordering::Relaxed);
+        if self.x2 {
+            // Один 64-битный MSR: адресат в старшей половине,
+            // статуса доставки нет — запись не ждёт.
+            // WRMSR to the ICR is not ordered after earlier stores
+            // (xAPIC's uncached MMIO write was): the wake word, the
+            // shootdown request must be visible before the IPI.
+            // SAFETY: см. r32; a fence has no preconditions.
+            unsafe { core::arch::x86_64::_mm_mfence() };
+            // SAFETY: см. r32.
+            unsafe { crate::regs::wrmsr(Self::msr(ICR_LO), ((dest as u64) << 32) | command as u64) };
+            return;
+        }
+        self.w32(ICR_HI, dest << 24);
+        // DeliveryStatus бит 12: подождать готовности (idle).
+        let mut guard = 0u32;
+        while self.r32(ICR_LO) & (1 << 12) != 0 && guard < 100_000 {
+            core::hint::spin_loop();
+            guard += 1;
+        }
+        self.w32(ICR_LO, command);
     }
 }
 
@@ -516,6 +534,7 @@ fn plausible_tsc_hz(hz: u64) -> bool {
 }
 
 /// The PIT's input clock, Hz.
+#[cfg(not(test))]
 const PIT_HZ: u64 = 1_193_182;
 
 /// TSC ticks over `PIT_HZ / 100` PIT periods (10 ms), three runs, the

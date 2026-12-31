@@ -19,6 +19,7 @@
 //! CONFIG          [0..16) bus << 8 | device << 3 | function
 //! IRQ             [0..16) the line (GSI)
 //! RSDP, DTB       no argument; the reply word is the physical address (0: none)
+//! POWER           [0..16) 0 off, 1 sync, 2 synced
 //! ```
 
 pub const WINDOW_TAG: u64 = 1 << 59;
@@ -45,6 +46,13 @@ pub enum Request {
     /// Not a window: the power role's word to the root, which hands it to
     /// srv-acpi (`_PTS`, then S5).
     PowerOff,
+    /// From whoever is about to stop the machine: every volume on its
+    /// medium first. The moved cap is the reply sender: [`WINDOW_OK`] when
+    /// it is done, a refusal when the file server could not be asked (ask
+    /// again). The root has no clock here: the asker keeps the deadline.
+    Sync,
+    /// The file server's answer to the root.
+    Synced,
     /// Not a window either: srv-acpi's command lane. The moved cap is a
     /// sender into a channel srv-acpi waits on; the root keeps it and puts
     /// there what the power role asks for. No reply.
@@ -72,7 +80,12 @@ impl Request {
             3 => Some(Request::Irq { line: low16 as u32 }),
             4 => Some(Request::Rsdp),
             5 => Some(Request::Dtb),
-            6 => Some(Request::PowerOff),
+            6 => match low16 {
+                0 => Some(Request::PowerOff),
+                1 => Some(Request::Sync),
+                2 => Some(Request::Synced),
+                _ => None,
+            },
             7 => Some(Request::CmdLane),
             _ => None,
         })
@@ -87,6 +100,8 @@ impl Request {
             Request::Rsdp => (4, 0),
             Request::Dtb => (5, 0),
             Request::PowerOff => (6, 0),
+            Request::Sync => (6, 1),
+            Request::Synced => (6, 2),
             Request::CmdLane => (7, 0),
         };
         WINDOW_TAG | kind << KIND_SHIFT | arg
@@ -220,7 +235,7 @@ impl Policy<'_> {
                 Verdict::Claim
             }
             Request::Rsdp | Request::Dtb => Verdict::Claim,
-            Request::PowerOff | Request::CmdLane => Verdict::Denied,
+            Request::PowerOff | Request::Sync | Request::Synced | Request::CmdLane => Verdict::Denied,
         }
     }
 }
@@ -268,6 +283,8 @@ mod tests {
             Request::Irq { line: 9 },
             Request::Rsdp,
             Request::PowerOff,
+            Request::Sync,
+            Request::Synced,
             Request::CmdLane,
         ] {
             assert_eq!(Request::decode(r.encode()), Some(Some(r)));

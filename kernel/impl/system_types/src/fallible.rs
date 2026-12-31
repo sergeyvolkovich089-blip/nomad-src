@@ -14,6 +14,11 @@ pub(crate) fn fail_next_growth() {
 }
 
 #[cfg(test)]
+pub(crate) fn reset() {
+    FAIL_AFTER.with(|f| f.set(None));
+}
+
+#[cfg(test)]
 pub(crate) fn fail_growth_after(successes: usize) {
     FAIL_AFTER.with(|f| f.set(Some(successes)));
 }

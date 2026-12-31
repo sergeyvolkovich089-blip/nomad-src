@@ -1,5 +1,6 @@
-//! The per-brand app registry — fixed slots, no allocator (the
-//! authcore discipline: a request cannot move the server's memory).
+//! The app registry: a row per program, made when it starts. How many there
+//! may be follows from the machine's memory ([`apps_for`]), and one user's
+//! programs never take all of them.
 //!
 //! One registry row per launched app: the launching brand (the
 //! identity — knowledge of a pid is not authority; SRV.Auth's session
@@ -13,16 +14,22 @@
 //! death word a reaped-but-unwaited app left (`PM_OP_WAIT`'s own
 //! store: a death sets it, a wait consumes it, the row retires).
 
-/// How many apps the registry tracks (across every brand — the
-/// per-brand ceiling is the honest global one until a quota round
-/// says otherwise; the overflow refusal is a loud `PM_E_TABLE_FULL`).
-/// The process round doubled it: a real session's shell keeps a
-/// handful of children parked as zombies between birth and reap.
-pub const APPS_MAX: usize = 64;
+extern crate alloc;
 
-/// Maximum tracked apps per launching brand (per-brand process quota so
-/// one app/session cannot exhaust the global process table).
-pub const BRAND_APPS_MAX: usize = 16;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+
+/// A machine of any size tracks as many.
+pub const APPS_MIN: usize = 256;
+
+/// How many apps the registry tracks, every brand's, the ended ones too
+/// until somebody waits for them; one more is a loud `PM_E_TABLE_FULL`. One
+/// for each 512 KiB of the `pages` there are, and never more than the kernel
+/// has threads: so it counts its own room too (`system_types::room`).
+/// `None`: nobody could say.
+pub fn apps_for(pages: Option<u64>) -> usize {
+    pages.map_or(APPS_MIN, |pages| (pages / 128).clamp(APPS_MIN as u64, 4096) as usize)
+}
 
 /// One launched app.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +99,13 @@ pub struct App {
     pub job: u64,
     /// The launcher's `WAIT` has reported [`Self::job`].
     pub job_reported: bool,
+    /// v17: the desktop the program runs in: its pid, a desktop's own for
+    /// itself, 0 outside any. Inherited from the launching program.
+    pub desktop: u64,
+    /// v17: a desktop's own door, the channel its programs' `wayland`
+    /// grants send to. The manager owns it for as long as the desktop
+    /// lives; 0 for every other program.
+    pub desk_door: u64,
 }
 
 /// The process view's name: argv[0] of a birth blob (the first
@@ -108,18 +122,14 @@ pub fn app_name(blob: &[u8]) -> [u8; 16] {
 /// Why a registry call refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistryError {
-    /// The fixed table is full.
+    /// There are as many apps as the memory carries.
     Full,
-    /// The launching brand reached its per-brand process quota.
-    BrandQuota,
+    /// The user's session holds its share of them.
+    SessionShare,
     /// The pid is already tracked (a duplicate registration — a
     /// coordinator bug worth a loud word).
     AlreadyTracked(u64),
 }
-
-/// The registry: a fixed-slot table keyed by pid, scanned by brand.
-/// How many exec'd-away images may await their relay exit at once.
-pub const RETIRED_MAX: usize = 16;
 
 /// The levers of an image an `execve` displaced: its row continues
 /// under the replacement, but the old task's process cap and service
@@ -137,17 +147,22 @@ pub struct Retired {
 
 #[derive(Debug)]
 pub struct Apps {
-    slots: [Option<App>; APPS_MAX],
+    /// By pid.
+    rows: BTreeMap<u64, App>,
+    /// How many there may be ([`apps_for`]).
+    most: usize,
     next_pid: u64,
-    retired: [Option<Retired>; RETIRED_MAX],
+    retired: Vec<Retired>,
     /// An orphaned-group sweep is under way (its own deaths must not
     /// start another).
     pub sweeping: bool,
+    /// A program ended since [`Apps::drop_orphans`] looked.
+    ended: bool,
 }
 
 impl Apps {
-    pub const fn new() -> Self {
-        Self { slots: [None; APPS_MAX], next_pid: permabi::PM_PID_FIRST, retired: [None; RETIRED_MAX], sweeping: false }
+    pub const fn new(most: usize) -> Self {
+        Self { rows: BTreeMap::new(), most, next_pid: permabi::PM_PID_FIRST, retired: Vec::new(), sweeping: false, ended: false }
     }
 
     /// Whether group `pgid` is orphaned (POSIX): no living member has a
@@ -167,10 +182,10 @@ impl Apps {
 
     /// A fresh pid: the counter's next word not live in the registry
     /// (a zombie still holds its pid). `None` only when every pid of
-    /// the range is live — unreachable under [`APPS_MAX`].
+    /// the range is live.
     pub fn alloc_pid(&mut self) -> Option<u64> {
-        let span = permabi::PM_PID_MAX - permabi::PM_PID_FIRST + 1;
-        for _ in 0..span.min(APPS_MAX as u64 + 1) {
+        // A row names three words at most, a retired image one.
+        for _ in 0..3 * self.rows.len() + self.retired.len() + 2 {
             let pid = self.next_pid;
             self.next_pid = if pid >= permabi::PM_PID_MAX { permabi::PM_PID_FIRST } else { pid + 1 };
             // A pid is a caller's badge too (an app's PM door is badged
@@ -181,50 +196,46 @@ impl Apps {
             }
             // Nor a group or session still named by a row (v10): a new
             // process must not join a group it never entered.
-            if !self.names(pid) && !self.retired.iter().flatten().any(|r| r.pid == pid) {
+            if !self.names(pid) && !self.retired.iter().any(|r| r.pid == pid) {
                 return Some(pid);
             }
         }
         None
     }
 
-    /// Parks a displaced image's levers until its relay exit. `false`
-    /// when the store is full (the caller releases them at once — a
-    /// leak-free degradation: the suppressed bind is then the only
-    /// word left on the old ctx).
-    pub fn retire(&mut self, r: Retired) -> bool {
-        match self.retired.iter_mut().find(|s| s.is_none()) {
-            Some(slot) => {
-                *slot = Some(r);
-                true
-            }
-            None => false,
-        }
+    /// Parks a displaced image's levers until its relay exit.
+    pub fn retire(&mut self, r: Retired) {
+        self.retired.push(r);
     }
 
     /// One parked lever set of `pid`'s displaced images, taken out
     /// (loop until `None` — one exec chain may park several).
     pub fn pop_retired(&mut self, pid: u64) -> Option<Retired> {
-        self.retired
-            .iter_mut()
-            .find(|s| matches!(s, Some(r) if r.pid == pid))
-            .and_then(|s| s.take())
+        let at = self.retired.iter().position(|r| r.pid == pid)?;
+        Some(self.retired.swap_remove(at))
     }
 
     /// Registers a launched app (the pid is the key — the kernel's
     /// own slot allocation keeps it unique while the cap lives).
     pub fn add(&mut self, app: App) -> Result<(), RegistryError> {
-        if self.by_pid(app.pid).is_some() {
+        if self.rows.contains_key(&app.pid) {
             return Err(RegistryError::AlreadyTracked(app.pid));
         }
-        let brand_count = self.slots.iter().flatten().filter(|a| a.brand == app.brand).count();
-        if brand_count >= BRAND_APPS_MAX {
-            return Err(RegistryError::BrandQuota);
-        }
-        let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) else {
+        self.has_room(app.auth_session)?;
+        self.rows.insert(app.pid, app);
+        Ok(())
+    }
+
+    /// Whether one more app of the user's `session` may start (0: nobody's,
+    /// the system's own): a session holds three quarters of them at most.
+    pub fn has_room(&self, session: u64) -> Result<(), RegistryError> {
+        if self.rows.len() >= self.most {
             return Err(RegistryError::Full);
-        };
-        *slot = Some(app);
+        }
+        let share = self.most - self.most / 4;
+        if session != 0 && self.rows.len() >= share && self.all().filter(|a| a.auth_session == session).count() >= share {
+            return Err(RegistryError::SessionShare);
+        }
         Ok(())
     }
 
@@ -232,38 +243,38 @@ impl Apps {
     /// internal lookup; the protocol's surface filters by brand).
     /// Whether a row names `id` as its pid, group or session.
     pub fn names(&self, id: u64) -> bool {
-        self.slots.iter().flatten().any(|a| a.pid == id || a.pgid == id || a.sid == id)
+        self.rows.values().any(|a| a.pid == id || a.pgid == id || a.sid == id)
     }
 
     /// The rows of group `pgid` (v10), living and zombie.
     pub fn group(&self, pgid: u64) -> impl Iterator<Item = App> + '_ {
-        self.slots.iter().flatten().filter(move |a| a.pgid == pgid).copied()
+        self.rows.values().filter(move |a| a.pgid == pgid).copied()
+    }
+
+    /// The door of the desktop `app` runs in; 0 outside a desktop, or once
+    /// the desktop is gone.
+    pub fn desk_door(&self, app: &App) -> u64 {
+        self.by_pid(app.desktop).filter(|d| d.exit.is_none()).map_or(0, |d| d.desk_door)
     }
 
     /// Every row (the realm scans of `kill(-1)` and `SETPGID`).
     pub fn all(&self) -> impl Iterator<Item = App> + '_ {
-        self.slots.iter().flatten().copied()
+        self.rows.values().copied()
     }
 
     /// Changes the row under `pid` in place.
     pub fn update(&mut self, pid: u64, f: impl FnOnce(&mut App)) -> bool {
-        match self.slots.iter_mut().flatten().find(|a| a.pid == pid) {
-            Some(a) => {
-                f(a);
-                true
-            }
-            None => false,
-        }
+        self.rows.get_mut(&pid).map(f).is_some()
     }
 
     pub fn by_pid(&self, pid: u64) -> Option<App> {
-        self.slots.iter().flatten().find(|a| a.pid == pid).copied()
+        self.rows.get(&pid).copied()
     }
 
     /// The app whose kernel task id is `task_id` (the respawn's
     /// internal coordinate and the fault branch's).
     pub fn by_task(&self, task_id: u64) -> Option<App> {
-        self.slots.iter().flatten().find(|a| a.task_id == task_id).copied()
+        self.rows.values().find(|a| a.task_id == task_id).copied()
     }
 
     /// The **brand-scoped** lookup the protocol serves through: the
@@ -286,34 +297,37 @@ impl Apps {
     /// Forgets the app under `pid` — the wait's second half and the
     /// kill's. Returns whether anything was tracked.
     pub fn remove_by_pid(&mut self, pid: u64) -> bool {
-        self.remove_where(|a| a.pid == pid)
+        self.rows.remove(&pid).is_some()
     }
 
     /// Forgets the app under `task_id` (the internal coordinate's
     /// row — the fault branch's word).
     pub fn remove_by_task(&mut self, task_id: u64) -> bool {
-        self.remove_where(|a| a.task_id == task_id)
-    }
-
-    /// The removal under one predicate (the internal word).
-    fn remove_where(&mut self, pred: impl Fn(&App) -> bool) -> bool {
-        if let Some(slot) = self.slots.iter_mut().find(|s| matches!(s, Some(a) if pred(a))) {
-            *slot = None;
-            true
-        } else {
-            false
-        }
+        self.by_task(task_id).is_some_and(|a| self.remove_by_pid(a.pid))
     }
 
     /// Marks the app under `pid` dead with the raw death word (the
     /// zombie state — the death word's badge is the pid, the manager's
     /// own discipline). Returns whether a live row answered.
     pub fn set_exit(&mut self, pid: u64, word: u64) -> bool {
-        if let Some(a) = self.slots.iter_mut().flatten().find(|a| a.pid == pid) {
-            a.exit = Some(word);
-            true
-        } else {
-            false
+        let known = self.update(pid, |a| a.exit = Some(word));
+        self.ended |= known;
+        known
+    }
+
+    /// Forgets the ended programs nobody can wait for: an app started
+    /// them and is itself gone. (A launcher outside the registry — the
+    /// console, the desktop — may always still ask.)
+    pub fn drop_orphans(&mut self) {
+        if !core::mem::take(&mut self.ended) {
+            return;
+        }
+        let gone: Vec<u64> = self.all().filter(|a| {
+            let app = a.brand != permabi::PM_SERVICE_BRAND && (permabi::PM_PID_FIRST..=permabi::PM_PID_MAX).contains(&a.brand);
+            a.exit.is_some() && app && !self.rows.get(&a.brand).is_some_and(|p| p.exit.is_none())
+        }).map(|a| a.pid).collect();
+        for pid in gone {
+            self.rows.remove(&pid);
         }
     }
 
@@ -330,7 +344,7 @@ impl Apps {
     /// and the levers move to the new ctx, the death word resets —
     /// the replacement has not died yet). Returns the rekeyed row.
     pub fn rekey(&mut self, old_task_id: u64, fresh: App) -> Option<App> {
-        let row = self.slots.iter_mut().flatten().find(|a| a.task_id == old_task_id)?;
+        let row = self.rows.values_mut().find(|a| a.task_id == old_task_id)?;
         row.task_id = fresh.task_id;
         row.service = fresh.service;
         row.proc_cap = fresh.proc_cap;
@@ -353,26 +367,18 @@ impl Apps {
 
     /// The first zombie of the brand (the `WAIT(0)` word — any child).
     pub fn first_zombie(&self, brand: u64) -> Option<App> {
-        self.slots
-            .iter()
-            .flatten()
-            .find(|a| a.brand == brand && a.exit.is_some())
-            .copied()
+        self.all().find(|a| a.brand == brand && a.exit.is_some())
     }
 
-    /// The process view's walk: the first app at slot `cursor` or past
-    /// it, with the cursor of the slot after it.
-    pub fn walk(&self, cursor: usize) -> Option<(App, usize)> {
-        self.slots
-            .iter()
-            .enumerate()
-            .skip(cursor)
-            .find_map(|(i, s)| s.map(|a| (a, i + 1)))
+    /// The process view's walk: the first app whose pid is `cursor` or
+    /// past it, with the cursor after it.
+    pub fn walk(&self, cursor: u64) -> Option<(App, u64)> {
+        self.rows.range(cursor..).next().map(|(pid, app)| (*app, pid + 1))
     }
 
     /// How many apps are tracked.
     pub fn len(&self) -> usize {
-        self.slots.iter().flatten().count()
+        self.rows.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -381,13 +387,13 @@ impl Apps {
 
     /// The live records (the verification surface — read-only).
     pub fn iter_live(&self) -> impl Iterator<Item = &App> {
-        self.slots.iter().filter_map(|s| s.as_ref())
+        self.rows.values()
     }
 }
 
 impl Default for Apps {
     fn default() -> Self {
-        Self::new()
+        Self::new(APPS_MIN)
     }
 }
 
@@ -414,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_pid_is_never_the_boot_launchers_brand() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         apps.next_pid = permabi::PM_SERVICE_BRAND - 1;
         assert_eq!(apps.alloc_pid(), Some(permabi::PM_SERVICE_BRAND - 1));
         assert_eq!(apps.alloc_pid(), Some(permabi::PM_SERVICE_BRAND + 1));
@@ -422,7 +428,7 @@ mod tests {
 
     #[test]
     fn the_registry_scopes_by_brand() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         apps.add(app(0xAA, 7)).unwrap();
         // The launching brand resolves its app; a foreign brand with
         // the same pid does not (the pid is not authority).
@@ -440,7 +446,7 @@ mod tests {
 
     #[test]
     fn execve_replaces_both_owned_resources() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         let old = App { fs_session: 11, app_pool: 12, ..app(20, 7) };
         apps.add(old).unwrap();
         let fresh = App { auth_session: 5, fs_session: 21, app_pool: 22, ..old };
@@ -451,7 +457,7 @@ mod tests {
 
     #[test]
     fn the_zombie_word_and_the_rekey() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         apps.add(app(0xAA, 7)).unwrap();
         // A death sets the word; the row stays (the parent's WAIT).
         assert!(apps.set_exit(7, (1 << 60) | 3));
@@ -485,8 +491,37 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_program_goes_with_its_launcher() {
+        let (first, word) = (permabi::PM_PID_FIRST, 1 << 60);
+        let mut apps = Apps::default();
+        let add = |apps: &mut Apps, brand, pid| apps.add(App { task_id: pid, ..app(brand, pid) }).unwrap();
+        // The desktop starts a window, the window a shell, the shell a program.
+        add(&mut apps, permabi::PM_SERVICE_BRAND, first);
+        add(&mut apps, first, first + 1);
+        add(&mut apps, first + 1, first + 2);
+        apps.set_exit(first + 2, word);
+        apps.drop_orphans();
+        assert_eq!(apps.len(), 3, "the shell may still wait");
+        // The shell ends: its ended child goes, its own row waits for the window.
+        apps.set_exit(first + 1, word);
+        apps.drop_orphans();
+        assert!(apps.by_pid(first + 2).is_none() && apps.by_pid(first + 1).is_some());
+        // The window ends: only its row is left, for the desktop.
+        apps.set_exit(first, word);
+        apps.drop_orphans();
+        assert_eq!((apps.len(), apps.first_zombie(permabi::PM_SERVICE_BRAND).unwrap().pid), (1, first));
+        // A program that outlives its launcher goes at its own end.
+        add(&mut apps, first + 7, first + 8);
+        apps.drop_orphans();
+        assert!(apps.by_pid(first + 8).is_some());
+        apps.set_exit(first + 8, word);
+        apps.drop_orphans();
+        assert_eq!(apps.len(), 1);
+    }
+
+    #[test]
     fn pids_are_the_counters_never_zero_and_skip_the_live() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         let a = apps.alloc_pid().unwrap();
         assert_eq!(a, permabi::PM_PID_FIRST);
         apps.add(app(0xAA, a + 1)).unwrap(); // a live row on the next word
@@ -496,7 +531,7 @@ mod tests {
         assert_eq!(apps.alloc_pid(), Some(permabi::PM_PID_MAX));
         assert_eq!(apps.alloc_pid(), Some(permabi::PM_PID_FIRST));
         // A retired image's pid stays taken until its relay exit.
-        assert!(apps.retire(Retired { pid: permabi::PM_PID_FIRST + 1, proc_cap: 1, service: 2, fs_session: 0, app_pool: 0 }));
+        apps.retire(Retired { pid: permabi::PM_PID_FIRST + 1, proc_cap: 1, service: 2, fs_session: 0, app_pool: 0 });
         apps.remove_by_pid(a + 1);
         assert_eq!(apps.alloc_pid(), Some(a + 2));
         assert_eq!(apps.pop_retired(a + 1), Some(Retired { pid: a + 1, proc_cap: 1, service: 2, fs_session: 0, app_pool: 0 }));
@@ -504,33 +539,60 @@ mod tests {
     }
 
     #[test]
-    fn the_table_refuses_loudly_at_capacity() {
-        let mut apps = Apps::new();
-        for i in 0..APPS_MAX as u64 {
-            apps.add(app(0xAA + (i / BRAND_APPS_MAX as u64), i)).unwrap();
+    fn one_launcher_may_take_all_the_room_there_is() {
+        let mut apps = Apps::new(300);
+        for i in 0..300 {
+            apps.add(app(0xAA, i)).unwrap();
         }
-        assert_eq!(apps.add(app(0xFF, 100)), Err(RegistryError::Full));
+        assert_eq!(apps.add(app(0xFF, 1000)), Err(RegistryError::Full));
         assert_eq!(apps.add(app(0xBB, 0)), Err(RegistryError::AlreadyTracked(0)));
-        // A removal frees exactly one slot.
+        // A removal makes room for exactly one.
         assert!(apps.remove_by_task(0x43), "app()'s task id is 0x40 + pid");
-        apps.add(app(0xFF, 100)).unwrap();
-        assert_eq!(apps.len(), APPS_MAX);
+        apps.add(app(0xFF, 1000)).unwrap();
+        assert_eq!(apps.len(), 300);
     }
 
     #[test]
-    fn per_brand_process_quota_refuses_at_ceiling() {
-        let mut apps = Apps::new();
-        for i in 0..BRAND_APPS_MAX as u64 {
-            apps.add(app(0xAA, i)).unwrap();
+    fn a_users_session_leaves_room_for_the_others() {
+        let mut apps = Apps::new(400);
+        let of = |session, pid| App { auth_session: session, ..app(0xAA, pid) };
+        for i in 0..300 {
+            apps.add(of(5, i)).unwrap();
         }
-        assert_eq!(apps.add(app(0xAA, 100)), Err(RegistryError::BrandQuota));
-        // Another brand still has its own quota.
-        apps.add(app(0xBB, 101)).unwrap();
+        assert_eq!(apps.add(of(5, 1000)), Err(RegistryError::SessionShare));
+        apps.add(of(6, 1001)).unwrap();
+        apps.add(of(0, 1002)).unwrap();
+        // One of its own ends: the next may start.
+        apps.remove_by_pid(7);
+        apps.add(of(5, 1000)).unwrap();
+        assert_eq!(apps.add(of(5, 1003)), Err(RegistryError::SessionShare));
+    }
+
+    #[test]
+    fn the_room_follows_the_memory() {
+        assert_eq!(apps_for(None), APPS_MIN);
+        assert_eq!(apps_for(Some(0)), APPS_MIN);
+        assert_eq!(apps_for(Some(2 << 18)), 4096, "2 GiB");
+        assert_eq!(apps_for(Some(1 << 18)), 2048, "1 GiB");
+        assert_eq!(apps_for(Some(u64::MAX)), 4096);
+    }
+
+    #[test]
+    fn a_walk_goes_on_past_rows_that_went() {
+        let mut apps = Apps::default();
+        for pid in [9, 3, 7] {
+            apps.add(app(0xAA, pid)).unwrap();
+        }
+        let (first, next) = apps.walk(0).unwrap();
+        assert_eq!(first.pid, 3);
+        apps.remove_by_pid(7);
+        let (second, next) = apps.walk(next).unwrap();
+        assert_eq!((second.pid, apps.walk(next)), (9, None));
     }
 
     #[test]
     fn the_freed_slot_is_reusable_and_the_count_is_live() {
-        let mut apps = Apps::new();
+        let mut apps = Apps::default();
         assert!(apps.is_empty());
         for i in 0..4 {
             apps.add(app(0xAA + i, i)).unwrap();

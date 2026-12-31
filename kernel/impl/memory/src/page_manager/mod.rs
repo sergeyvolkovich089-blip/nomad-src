@@ -87,7 +87,11 @@ pub struct SystemPager {
     classing: Classing,
     hhdm: Hhdm,
     phys_base: usize,
+    /// The span the pool numbers, holes included.
     total_frames: usize,
+    /// What the pool can give: the span without its holes, the reserved
+    /// ranges and the pool's own tables.
+    usable_frames: usize,
     /// Вечные резервы: таблицы загрузчика, образ ядра, стек, boot-инфо, framebuffer.
     /// В этой схеме они не освобождаются никогда.
     reserved: &'static [PhysSpan],
@@ -195,12 +199,13 @@ impl SystemPager {
         let allocator = LLFree::new(total_frames, llfree::Init::AllocAll, &classing, metadata)
             .map_err(PagerError::from)?;
 
-        let pager = Self {
+        let mut pager = Self {
             allocator,
             classing,
             hhdm,
             phys_base,
             total_frames,
+            usable_frames: 0,
             reserved,
         };
 
@@ -221,10 +226,10 @@ impl SystemPager {
             }
 
             if i == meta_region {
-                pager.free_with_holes(start, meta_phys)?;
-                pager.free_with_holes(meta_end, end)?;
+                pager.usable_frames += pager.free_with_holes(start, meta_phys)?;
+                pager.usable_frames += pager.free_with_holes(meta_end, end)?;
             } else {
-                pager.free_with_holes(start, end)?;
+                pager.usable_frames += pager.free_with_holes(start, end)?;
             }
         }
 
@@ -239,8 +244,9 @@ impl SystemPager {
     pub const fn hhdm(&self) -> Hhdm {
         self.hhdm
     }
-    pub const fn total_frames(&self) -> usize {
-        self.total_frames
+    /// Frames there were to give at boot.
+    pub const fn usable_frames(&self) -> usize {
+        self.usable_frames
     }
     pub const fn phys_base(&self) -> usize {
         self.phys_base
@@ -384,7 +390,9 @@ impl SystemPager {
         Ok(())
     }
 
-    fn free_with_holes(&self, start: usize, end: usize) -> Result<(), PagerError> {
+    /// Returns the number of frames freed.
+    fn free_with_holes(&self, start: usize, end: usize) -> Result<usize, PagerError> {
+        let mut freed = 0;
         let mut cursor = start;
         for h in self
             .reserved
@@ -393,27 +401,29 @@ impl SystemPager {
         {
             let gap = h.start.max(start);
             if gap > cursor {
-                self.free_phys(cursor, gap)?;
+                freed += self.free_phys(cursor, gap)?;
             }
             cursor = cursor.max(h.end.min(end));
         }
         if cursor < end {
-            self.free_phys(cursor, end)?;
+            freed += self.free_phys(cursor, end)?;
         }
-        Ok(())
+        Ok(freed)
     }
 
-    fn free_phys(&self, start: usize, end: usize) -> Result<(), PagerError> {
+    fn free_phys(&self, start: usize, end: usize) -> Result<usize, PagerError> {
         let s = align_up(start, FRAME_SIZE);
         let e = align_down(end, FRAME_SIZE);
         if s >= e {
-            return Ok(());
+            return Ok(0);
         }
         let limit = self.phys_base + (self.total_frames << PAGE_SHIFT);
         if s < self.phys_base || e > limit {
             return Err(PagerError::span(s, e));
         }
-        self.free_blocks((s - self.phys_base) >> PAGE_SHIFT, (e - s) >> PAGE_SHIFT)
+        let frames = (e - s) >> PAGE_SHIFT;
+        self.free_blocks((s - self.phys_base) >> PAGE_SHIFT, frames)?;
+        Ok(frames)
     }
 
     /// Произвольный диапазон режется на выровненные блоки по 2^k.
@@ -479,4 +489,38 @@ unsafe fn x86_in(port: u16) -> u8 {
 #[inline]
 unsafe fn x86_out(port: u16, val: u8) {
     unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack)) };
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec;
+
+    /// A machine whose memory lies on both sides of the PCI hole: only
+    /// frames that exist count, or the kernel's reserve would be made of
+    /// addresses with no memory behind them.
+    #[test]
+    fn a_hole_is_not_memory() {
+        const MIB: u64 = 1 << 20;
+        let region = |base, len, kind| MemoryRegion { base, pages: len / 4096, kind };
+        let regions = [
+            region(2 * MIB, 4 * MIB, REGION_USABLE),
+            region(6 * MIB, 250 * MIB, system_types::boot::REGION_MMIO),
+            region(256 * MIB, 4 * MIB, REGION_USABLE),
+        ];
+        // The pool's tables go into the first region; nothing else is
+        // touched, so only that region needs memory in this test.
+        let memory = vec![0u8; 8 << 20].leak();
+        let base = memory.as_mut_ptr() as usize + (4 << 20) & !((2 << 20) - 1);
+        let hhdm = Hhdm::new(base - (2 << 20), 6 << 20);
+        let reserved = vec![PhysSpan { start: 257 << 20, end: 258 << 20 }].leak();
+        let pager = SystemPager::init(&regions, 1, hhdm, reserved).unwrap();
+        let mut given = 0;
+        while pager.alloc_frames(1).is_ok() {
+            given += 1;
+        }
+        assert_eq!(pager.usable_frames(), given);
+        assert!((1700..=1792).contains(&given), "7 MiB without the pool's tables, not 258: {given}");
+    }
 }

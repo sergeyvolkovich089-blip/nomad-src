@@ -125,6 +125,13 @@ static int check_upcall_return(void) {
   }
   return (munmap(alt, len) != 0) || failed;
 }
+/* On a thread of its own: the check ends with no upcall registered, and
+ * the main thread needs the runtime's. Without it a signal waits there for
+ * a call that sleeps (a child's SIGCHLD came after the wait that reaped it). */
+static uintptr_t upcall_return_thread(uintptr_t arg) {
+  (void)arg;
+  return (uintptr_t)check_upcall_return();
+}
 
 /* 2 MiB of stack, far past the eager 256 KiB: the rest commits on touch. */
 __attribute__((noinline)) static unsigned long deep(int n) {
@@ -157,6 +164,37 @@ static int64_t runtime_pool_pages(void) {
       return nomad_pool_query(entry[1], NOMAD_CAP_REF);
   }
   return -1;
+}
+
+/* The real-time priorities (below 96) are for the servers init raises: a
+ * program from the disk may not ask for one, at a thread's creation or
+ * later (NOMAD_TG_QUOTA_PRIO). The thread here never starts. */
+static int check_prio_limit(void) {
+  const uint64_t *tranche = (const uint64_t *)__nomad_tranche;
+  int64_t tcb = -1;
+  for (uint64_t i = 0; i < tranche[1] && tcb < 0; ++i) {
+    const uint64_t *entry = &tranche[2 + 4 * i];
+    if (entry[0] == 1) /* ROLE_SELF_AS */
+      tcb = nomad_task_create(entry[1], NOMAD_CAP_REF);
+  }
+  if (tcb < 0)
+    return 0;
+  int ok = 1;
+  const uint64_t refused[] = {0, 95};
+  for (int i = 0; i < 2; i++)
+    ok &= nomad_task_ctx_create(tcb, NOMAD_CAP_OWNED, refused[i]) == -NOMAD_E_TASK_GROUP_QUOTA;
+  int64_t thread = nomad_task_ctx_create(tcb, NOMAD_CAP_OWNED, 96);
+  ok &= thread >= 0;
+  if (thread >= 0) {
+    for (int i = 0; i < 2; i++)
+      ok &= nomad_task_set_prio(thread, NOMAD_CAP_OWNED, refused[i]) == -NOMAD_E_TASK_GROUP_QUOTA;
+    ok &= nomad_task_set_prio(thread, NOMAD_CAP_OWNED, 130) == 0;
+    ok &= nomad_task_set_prio(thread, NOMAD_CAP_OWNED, 96) == 0;
+    nomad_task_kill(thread, NOMAD_CAP_OWNED);
+    nomad_cap_destroy_owned(thread);
+  }
+  nomad_cap_destroy_owned(tcb);
+  return ok;
 }
 
 static unsigned int owned_cap_count(uint64_t type) {
@@ -431,6 +469,37 @@ static int check_file_kinds(void) {
   CHECK((posix_fcntl(0, F_GETFL, 0) & O_NONBLOCK) != 0);
   if (!bad)
     puts("posix-smoke: file kinds ok");
+  return bad;
+}
+
+/* A relative name is one file for descriptors and for the C library's
+ * streams, wherever chdir went; in a forked child as well. */
+static int check_chdir(void) {
+  int bad = 0;
+  char was[256], text[8] = "";
+  FILE *f = NULL;
+  int st = -1;
+  mkdir("/tmp/posix-cd", 0755);
+  CHECK(getcwd(was, sizeof was) && chdir("/tmp/posix-cd") == 0);
+  char *own = getcwd(NULL, 0);
+  CHECK(own && strcmp(own, "/tmp/posix-cd") == 0);
+  free(own);
+  int fd = open("here", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  CHECK(fd >= 0 && write(fd, "yes", 3) == 3 && close(fd) == 0);
+  CHECK((f = fopen("here", "r")) && fgets(text, sizeof text, f) && strcmp(text, "yes") == 0);
+  if (f)
+    fclose(f);
+  pid_t child = fork();
+  if (child == 0)
+    _exit((f = fopen("here", "r")) ? 7 : 8);
+  CHECK(child > 0 && waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 7);
+  int dir = open("..", O_RDONLY | O_DIRECTORY);
+  CHECK(dir >= 0 && fchdir(dir) == 0 && close(dir) == 0);
+  CHECK((f = fopen("posix-cd/here", "r")) && fclose(f) == 0);
+  CHECK(chdir("posix-cd") == 0 && remove("here") == 0 && access("here", F_OK) < 0);
+  CHECK(chdir(was) == 0 && rmdir("/tmp/posix-cd") == 0);
+  if (!bad)
+    puts("posix-smoke: chdir ok");
   return bad;
 }
 
@@ -882,6 +951,8 @@ static int child_mode(const char *mode, int argc, char **argv) {
     raise(SIGSTOP);
     return 67;
   }
+  if (strcmp(mode, "prio") == 0) /* asks for priorities it may not have */
+    return check_prio_limit() ? 72 : 52;
   if (strcmp(mode, "setsid") == 0) /* leaves for a session of its own */
     return setsid() == getpid() && getsid(0) == getpid() && getpgrp() == getpid() ? 65 : 45;
   if (strcmp(mode, "leader") == 0) /* started by POSIX_SPAWN_SETSID */
@@ -908,6 +979,16 @@ static int run_child(const char *mode, const posix_spawnattr_t *attr) {
   if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
     return -1000;
   return WEXITSTATUS(status);
+}
+
+static int check_launched_prio(void) {
+  int bad = 0, r = run_child("prio", 0);
+  CHECK(r == 72);
+  if (bad == 0)
+    puts("posix-smoke: priority limit ok");
+  else
+    printf("posix-smoke: prio=%d\n", r);
+  return bad;
 }
 
 static volatile sig_atomic_t group_usr1;
@@ -1085,6 +1166,14 @@ static int chld_after(int seen) {
   return chld_seen != seen;
 }
 
+/* The same without a call: the signal interrupts plain code, by the
+ * kernel's kick alone. */
+static int chld_kicks(int seen) {
+  for (long i = 0; i < 2000000000L && chld_seen == seen; i++)
+    __asm__ volatile("");
+  return chld_seen != seen;
+}
+
 /* The kernel shares a CPU among equal tasks (2026-12-16): with a
  * spinning thread on every CPU, a thread that sleeps still wakes on
  * time. Before, the timer preempted only for a strictly better
@@ -1132,6 +1221,57 @@ static int check_fair_share(void) {
     printf("posix-smoke: fair share worst sleep %ld ms\n", worst_ms);
   else
     printf("posix-smoke: fair share ok (worst 10 ms sleep: %ld ms)\n", worst_ms);
+  return bad;
+}
+
+/* Twice as many busy threads as CPUs: none waits long, each gets its
+ * share (2026-12-22). Before, the program could stand still here. */
+static struct crowd {
+  _Alignas(64) volatile unsigned long spins;
+  volatile unsigned long long longest; /* wait, in TSC ticks */
+} crowd[16];
+static void *crowd_spinner(void *arg) {
+  struct crowd *me = arg;
+  unsigned long long last = __builtin_ia32_rdtsc();
+  while (share_on) {
+    /* The clock now and then: QEMU's RDTSC takes a lock of all CPUs. */
+    for (int i = 0; i < 1000; i++)
+      me->spins++;
+    unsigned long long now = __builtin_ia32_rdtsc();
+    if (now - last > me->longest)
+      me->longest = now - last;
+    last = now;
+  }
+  return 0;
+}
+static int check_crowd(void) {
+  int bad = 0;
+  int n = 2 * (int)sysconf(_SC_NPROCESSORS_ONLN);
+  if (n > 16)
+    n = 16;
+  pthread_t t[16];
+  share_on = 1;
+  for (int i = 0; i < n; i++)
+    CHECK(pthread_create(&t[i], 0, crowd_spinner, &crowd[i]) == 0);
+  struct timespec a, b, span = {0, 400000000};
+  clock_gettime(CLOCK_MONOTONIC, &a);
+  unsigned long long ticks = __builtin_ia32_rdtsc();
+  nanosleep(&span, 0);
+  clock_gettime(CLOCK_MONOTONIC, &b);
+  ticks = __builtin_ia32_rdtsc() - ticks;
+  share_on = 0;
+  unsigned long long per_ms = ticks / ((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+  unsigned long least = -1ul, most = 1;
+  unsigned long long wait = 0;
+  for (int i = 0; i < n; i++) {
+    CHECK(pthread_join(t[i], 0) == 0);
+    least = crowd[i].spins < least ? crowd[i].spins : least;
+    most = crowd[i].spins > most ? crowd[i].spins : most;
+    wait = crowd[i].longest > wait ? crowd[i].longest : wait;
+  }
+  CHECK(wait / per_ms < 200 && least >= most / 5);
+  printf("posix-smoke: crowd %s (longest wait %llu ms, least/most %lu%%)\n", bad ? "bad" : "ok", wait / per_ms,
+         least * 100 / most);
   return bad;
 }
 
@@ -1588,7 +1728,7 @@ static int check_memfd(void) {
   if (bad)
     return bad;
   char buf[16];
-  CHECK(ftruncate(fd, 8192) == 0);
+  CHECK(ftruncate(fd, 8192) == 0 && fsync(fd) == 0);
   CHECK(write(fd, "hello", 5) == 5);
   CHECK(lseek(fd, 0, SEEK_SET) == 0 && read(fd, buf, 5) == 5 && memcmp(buf, "hello", 5) == 0);
   struct stat sb;
@@ -1944,7 +2084,7 @@ static int check_jobs(void) {
   CHECK(waitid(P_PID, kid, &wi, WSTOPPED) == 0 && wi.si_code == CLD_STOPPED && wi.si_status == SIGTSTP);
   seen = chld_seen;
   CHECK(kill(kid, SIGKILL) == 0);
-  CHECK(chld_after(seen) && chld_code == CLD_KILLED && chld_pid == kid);
+  CHECK(chld_kicks(seen) && chld_code == CLD_KILLED && chld_pid == kid);
   posix_spawnattr_destroy(&job);
   CHECK(waitpid(kid, &st, 0) == kid && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
   /* A child that stops itself and ends once continued. */
@@ -2306,10 +2446,12 @@ int main(int argc, char **argv) {
   puts("posix-smoke: reserve part done");
   failures += check_errno();
   failures += check_file_kinds();
+  failures += check_chdir();
   failures += check_waits();
   failures += check_border();
   failures += check_threads();
   failures += check_child_launch();
+  failures += check_launched_prio();
   failures += check_socketpair();
   failures += check_net_socket();
   failures += check_memfd();
@@ -2320,7 +2462,13 @@ int main(int argc, char **argv) {
     failures += check_launch_pairs(POSIX_SMOKE_PAIRS);
   failures += check_groups();
   failures += check_thread_stack();
-  failures += check_upcall_return();
+  uint64_t trapper;
+  uintptr_t trapped = 1;
+  if (posix_pthread_create(0, upcall_return_thread, 0, &trapper) != 0 ||
+      posix_pthread_join(trapper, &trapped) != 0 || trapped != 0) {
+    puts("posix-smoke: upcall return failed");
+    failures++;
+  }
   failures += check_cross_pipe();
   failures += check_fork_pipe();
   failures += check_pipe_lives();
@@ -2328,6 +2476,7 @@ int main(int argc, char **argv) {
   failures += check_exec_file();
   failures += check_env_threads();
   failures += check_fair_share();
+  failures += check_crowd();
   /* Last: its orphaned grandchild gives memory back to our pool late,
    * which the pool checks above would see. */
   failures += check_jobs();

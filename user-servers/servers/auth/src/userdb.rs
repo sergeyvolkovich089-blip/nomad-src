@@ -39,7 +39,7 @@ use authabi::users::{
     USERS_EVENT_REMOVED, USERS_EVENT_SESSIONS, USERS_EVENT_SETTINGS, USERS_EVENT_STORE, USERS_FIELD_AVATAR,
     USERS_FIELD_DISPLAY, USERS_FIELD_FLAGS, USERS_FIELD_GID, USERS_FIELD_KEYMAP,
     USERS_FIELD_LOCALE, USERS_FIELD_RIGHTS, USERS_FIELD_SESSION, USERS_FLAG_LOCKED,
-    USERS_FLAG_LOCKED_OUT, USERS_FLAG_MUST_CHANGE, USERS_NAME_MAX,
+    USERS_FLAG_LOCKED_OUT, USERS_FLAG_MUST_CHANGE, USERS_FLAG_NO_PASSWORD, USERS_NAME_MAX,
     USERS_LOG_ADDED, USERS_LOG_CHANGED, USERS_LOG_LOCKED_OUT, USERS_LOG_LOGOFF, USERS_LOG_LOGON,
     USERS_LOG_LOGON_FAILED, USERS_LOG_NOBODY, USERS_LOG_PASSWORD, USERS_LOG_PROOF_FAILED, USERS_LOG_REMOVED,
     USERS_LOG_SESSION_ENDED, USERS_LOG_SETTINGS, USERS_RIGHTS_DEFAULT, USERS_RIGHTS_SERVICES, USERS_RIGHT_USERS,
@@ -139,6 +139,28 @@ fn valid_text(field: &[u8]) -> bool {
         && match core::str::from_utf8(t) {
             Ok(s) => !s.chars().any(char::is_control),
             Err(_) => false,
+        }
+}
+
+/// Whether the words of a change are well-formed: those `fields` names, or
+/// all of a new account's (`None`).
+pub fn proper_edit(edit: &UserEdit, fields: Option<u64>) -> bool {
+    let named = |bit: u64| fields.is_none_or(|f| f & bit != 0);
+    let name = text(&edit.name);
+    let texts = [
+        (USERS_FIELD_DISPLAY, &edit.display[..]),
+        (USERS_FIELD_AVATAR, &edit.avatar[..]),
+        (USERS_FIELD_SESSION, &edit.session[..]),
+        (USERS_FIELD_LOCALE, &edit.locale[..]),
+        (USERS_FIELD_KEYMAP, &edit.keymap[..]),
+    ];
+    let flags = USERS_FLAG_LOCKED | USERS_FLAG_MUST_CHANGE | USERS_FLAG_LOCKED_OUT | USERS_FLAG_NO_PASSWORD;
+    texts.iter().all(|&(bit, field)| !named(bit) || valid_text(field))
+        && match fields {
+            None => valid_name(name) && name.len() <= USERS_NAME_MAX,
+            Some(f) => {
+                f & !(OWN_FIELDS | ADMIN_FIELDS) == 0 && (!named(USERS_FIELD_FLAGS) || edit.flags as u64 & !flags == 0)
+            }
         }
 }
 
@@ -297,6 +319,9 @@ impl User {
         let mut flags = self.flags as u64 & (USERS_FLAG_LOCKED | USERS_FLAG_MUST_CHANGE);
         if self.locked_until > now {
             flags |= USERS_FLAG_LOCKED_OUT;
+        }
+        if self.algo == ALGO_NONE {
+            flags |= USERS_FLAG_NO_PASSWORD;
         }
         UserInfo {
             uid: self.uid,
@@ -846,7 +871,7 @@ impl<I: StoreIo> Plane<I> {
         }
         .ok_or(GateError::NoSuchPrincipal)?;
         let ok = match (&seed.credential, credential) {
-            (None, None) => true,
+            (None, None | Some(b"")) => true,
             (Some(stored), Some(p)) => equal(stored, p),
             _ => false,
         };
@@ -870,6 +895,9 @@ impl<I: StoreIo> Plane<I> {
         }
         let uid = u.uid;
         let app = matches!(self.caller, Caller::App(_));
+        // The login program has nothing to leave out where there is no
+        // password; a program must not act for the user without a word.
+        let password = password.filter(|p| app || u.algo != ALGO_NONE || !p.is_empty());
         if u.locked_until > now
             || (app && self.app_failures.iter().any(|f| f.uid == uid && f.until > now))
         {
@@ -1007,6 +1035,9 @@ impl<I: StoreIo> Plane<I> {
         }
         let seed = self.seeds.get(cursor as usize)?;
         let mut u = User::blank(&seed.name, seed.uid, seed.gid, seed.rights);
+        if seed.credential.is_some() {
+            u.algo = ALGO_PBKDF2_SHA384;
+        }
         if !valid_name(&seed.name) {
             put(&mut u.name, b"");
         }
@@ -1014,21 +1045,33 @@ impl<I: StoreIo> Plane<I> {
         Some((u.info(now), next))
     }
 
-    /// USER_ADD (RIGHT_USERS): the new uid.
+    /// Whether the store waits for its first account: the facts name nobody
+    /// (`auth.mode setup`), and there never was one. A damaged slot was
+    /// somebody's.
+    fn ownerless(&mut self) -> bool {
+        self.seeds.is_empty()
+            && !self.read_only
+            && self.ensure()
+            && self.db.as_ref().is_some_and(|db| db.slots.iter().all(|s| *s == Slot::Free))
+    }
+
+    /// USER_ADD: the new uid. By an administrator, or the owner at the
+    /// login program's screen (see [`Self::ownerless`]).
     pub fn add(&mut self, edit: &UserEdit) -> Result<u64, u64> {
-        let actor = self.actor(edit)?;
-        if !self.is_admin(actor) {
-            return Err(USERS_E_DENIED);
-        }
+        let at_the_screen = matches!(self.caller, Caller::System) && text(&edit.actor).is_empty();
+        let (actor, edit) = if at_the_screen && self.ownerless() {
+            let rights = authabi::AUTH_RIGHTS_ALL as u32;
+            (None, UserEdit { name: edit.name, password: edit.password, rights, ..UserEdit::ZERO })
+        } else {
+            let actor = self.actor(edit)?;
+            if !self.is_admin(actor) {
+                return Err(USERS_E_DENIED);
+            }
+            (Some(actor), *edit)
+        };
+        let edit = &edit;
         let name = text(&edit.name);
-        if !valid_name(name)
-            || name.len() > USERS_NAME_MAX
-            || !valid_text(&edit.display)
-            || !valid_text(&edit.avatar)
-            || !valid_text(&edit.session)
-            || !valid_text(&edit.locale)
-            || !valid_text(&edit.keymap)
-        {
+        if !proper_edit(edit, None) {
             return Err(USERS_E_BAD_FIELD);
         }
         let password = text(&edit.password);
@@ -1081,7 +1124,8 @@ impl<I: StoreIo> Plane<I> {
             return Err(e);
         }
         self.commit(slot, Slot::Used(u))?;
-        self.note_slot(USERS_LOG_ADDED, slot, self.uid_at(actor), 0);
+        let by = actor.map_or(uid, |a| self.uid_at(a));
+        self.note_slot(USERS_LOG_ADDED, slot, by, 0);
         self.events.push((USERS_EVENT_ADDED, uid as u64));
         Ok(uid as u64)
     }
@@ -1098,20 +1142,7 @@ impl<I: StoreIo> Plane<I> {
         if !admin && (slot != actor || fields & ADMIN_FIELDS != 0) {
             return Err(USERS_E_DENIED);
         }
-        for (bit, field) in [
-            (USERS_FIELD_DISPLAY, &edit.display[..]),
-            (USERS_FIELD_AVATAR, &edit.avatar[..]),
-            (USERS_FIELD_SESSION, &edit.session[..]),
-            (USERS_FIELD_LOCALE, &edit.locale[..]),
-            (USERS_FIELD_KEYMAP, &edit.keymap[..]),
-        ] {
-            if fields & bit != 0 && !valid_text(field) {
-                return Err(USERS_E_BAD_FIELD);
-            }
-        }
-        if fields & USERS_FIELD_FLAGS != 0
-            && edit.flags as u64 & !(USERS_FLAG_LOCKED | USERS_FLAG_MUST_CHANGE | USERS_FLAG_LOCKED_OUT) != 0
-        {
+        if !proper_edit(edit, Some(fields)) {
             return Err(USERS_E_BAD_FIELD);
         }
         // The last administrator stays one: no rights cut, no lock.
@@ -1371,6 +1402,82 @@ mod tests {
         put(&mut e.actor, actor);
         put(&mut e.actor_password, pass);
         e
+    }
+
+    fn owner(name: &[u8], password: &[u8]) -> UserEdit {
+        let mut e = UserEdit::ZERO;
+        put(&mut e.name, name);
+        put(&mut e.password, password);
+        e
+    }
+
+    #[test]
+    fn the_first_account_is_made_at_the_screen_once() {
+        let file = MemFile::default();
+        let mut p = Plane::new(file.clone(), ENV, Vec::new(), false);
+        p.seed_policy.hash_iterations = 1000;
+        // No store yet: nobody is listed, and nobody is made.
+        assert!(p.list(0).is_none() && !p.has_store());
+        assert_eq!(p.add(&owner(b"olena", b"long enough")), Err(USERS_E_NO_STORE));
+        *file.ready.borrow_mut() = true;
+        assert!(p.list(0).is_none() && p.has_store());
+        assert_eq!(p.logon(None, None), Err(GateError::Refused));
+        // Not for a program, whatever door it has.
+        p.set_caller(Caller::App(7));
+        assert_eq!(p.add(&owner(b"olena", b"long enough")), Err(USERS_E_DENIED));
+        p.set_caller(Caller::System);
+        assert_eq!(p.add(&owner(b"Olena", b"long enough")), Err(USERS_E_BAD_FIELD));
+        assert_eq!(p.add(&owner(b"olena", b"short")), Err(USERS_E_WEAK_PASSWORD));
+        // The rest of the frame does not count: the owner has everything.
+        let mut asked = owner(b"olena", b"long enough");
+        (asked.flags, asked.rights, asked.uid) = (USERS_FLAG_LOCKED as u32, 1, 5);
+        assert_eq!(p.add(&asked), Ok(FIRST_UID as u64));
+        let (info, next) = p.list(0).unwrap();
+        assert_eq!((info.uid, info.rights, info.flags, next), (FIRST_UID, u32::MAX, 0, 0));
+        assert_eq!(p.logon(Some(b"olena"), Some(b"long enough")).unwrap().uid, FIRST_UID);
+        // The second one needs the first.
+        assert_eq!(p.add(&owner(b"taras", b"long enough")), Err(USERS_E_DENIED));
+        // Nor does a restart open the door again.
+        let mut q = Plane::new(file.clone(), ENV, Vec::new(), false);
+        assert_eq!(q.add(&owner(b"taras", b"long enough")), Err(USERS_E_DENIED));
+        // A damaged record was somebody's.
+        file.bytes.borrow_mut().as_mut().unwrap()[BLOCK + 40] ^= 1;
+        let mut r = Plane::new(file.clone(), ENV, Vec::new(), false);
+        assert!(r.list(0).is_none());
+        assert_eq!(r.add(&owner(b"taras", b"long enough")), Err(USERS_E_DENIED));
+    }
+
+    #[test]
+    fn power_lost_while_the_owner_is_made_leaves_the_question() {
+        let file = MemFile { ready: Rc::new(RefCell::new(true)), ..Default::default() };
+        let mut p = Plane::new(file.clone(), ENV, Vec::new(), false);
+        p.seed_policy.hash_iterations = 1000;
+        p.add(&owner(b"olena", b"long enough")).unwrap();
+        // The header has reached the disk, the record has not.
+        file.bytes.borrow_mut().as_mut().unwrap().truncate(BLOCK);
+        let mut q = Plane::new(file.clone(), ENV, Vec::new(), false);
+        assert!(q.list(0).is_none() && q.has_store());
+        assert!(q.add(&owner(b"taras", b"long enough")).is_ok());
+    }
+
+    #[test]
+    fn no_password_is_an_empty_one_at_the_screen_only() {
+        let file = MemFile::default();
+        let live = vec![Seed { name: b"user".to_vec(), uid: 1000, gid: 1000, rights: 7, credential: None }];
+        let mut p = Plane::new(file.clone(), ENV, live, false);
+        for ready in [false, true] {
+            *file.ready.borrow_mut() = ready;
+            assert_ne!(p.list(0).unwrap().0.flags as u64 & USERS_FLAG_NO_PASSWORD, 0);
+            assert!(p.logon(Some(b"user"), Some(b"")).is_ok());
+            assert!(p.logon(Some(b"user"), None).is_ok());
+            assert_eq!(p.logon(Some(b"user"), Some(b"x")), Err(GateError::BadCredential));
+        }
+        assert_eq!(p.proof(&edit(b"user", b"")), Ok(()));
+        p.set_caller(Caller::App(7));
+        assert_eq!(p.proof(&edit(b"user", b"")), Err(USERS_E_DENIED));
+        // One with a password has another answer, store or no store.
+        let mut q = Plane::new(MemFile::default(), ENV, seeds(), false);
+        assert_eq!(q.list(0).unwrap().0.flags, 0);
     }
 
     #[test]

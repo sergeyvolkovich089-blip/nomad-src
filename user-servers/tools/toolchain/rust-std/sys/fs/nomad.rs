@@ -6,7 +6,7 @@ use crate::fs::TryLockError;
 use crate::io::{self, BorrowedCursor, ErrorKind, IoSlice, IoSliceMut, SeekFrom};
 use crate::path::{Path, PathBuf};
 use crate::sync::{Arc, Mutex};
-pub use crate::sys::fs::common::{Dir, copy, exists, remove_dir_all};
+pub use crate::sys::fs::common::{Dir, exists, remove_dir_all};
 use crate::sys::time::{SystemTime, UNIX_EPOCH};
 use crate::time::Duration;
 use nomad_rt::fs::{self as native, Client, PAGE, wire as w};
@@ -333,20 +333,53 @@ impl File {
     pub fn datasync(&self) -> io::Result<()> {
         self.fsync()
     }
+    // The lock is the handle's: the last clone of this file ends it.
+    fn set_lock(&self, kind: u32) -> Result<(), u64> {
+        native::with(|c| {
+            w::LockRec {
+                cmd: w::FS_LOCK_SET,
+                kind,
+                owner_kind: w::FS_LOCK_OWNER_HANDLE,
+                start: 0,
+                end: u64::MAX,
+                pid: 0,
+            }
+            .encode_into(c.page_mut())
+            .ok_or(w::FS_E_IO)?;
+            c.call(w::FS_OP_LOCK, self.id(), 0, true).map(|_| ())
+        })
+    }
+    fn try_set_lock(&self, kind: u32) -> Result<(), TryLockError> {
+        self.set_lock(kind).map_err(|e| match e {
+            w::FS_E_LOCKED => TryLockError::WouldBlock,
+            e => TryLockError::Error(error(e)),
+        })
+    }
+    // The server keeps no queue: ask again, ever less often.
+    fn wait_lock(&self, kind: u32) -> io::Result<()> {
+        let mut pause = Duration::from_millis(1);
+        loop {
+            match self.set_lock(kind) {
+                Err(w::FS_E_LOCKED) => crate::thread::sleep(pause),
+                done => return done.map_err(error),
+            }
+            pause = (pause * 2).min(Duration::from_millis(50));
+        }
+    }
     pub fn lock(&self) -> io::Result<()> {
-        unsupported()
+        self.wait_lock(w::FS_LOCK_EXCLUSIVE)
     }
     pub fn lock_shared(&self) -> io::Result<()> {
-        unsupported()
+        self.wait_lock(w::FS_LOCK_SHARED)
     }
     pub fn try_lock(&self) -> Result<(), TryLockError> {
-        Err(TryLockError::Error(other(ErrorKind::Unsupported)))
+        self.try_set_lock(w::FS_LOCK_EXCLUSIVE)
     }
     pub fn try_lock_shared(&self) -> Result<(), TryLockError> {
-        Err(TryLockError::Error(other(ErrorKind::Unsupported)))
+        self.try_set_lock(w::FS_LOCK_SHARED)
     }
     pub fn unlock(&self) -> io::Result<()> {
-        unsupported()
+        self.set_lock(w::FS_LOCK_UNLOCK).map_err(error)
     }
     pub fn truncate(&self, size: u64) -> io::Result<()> {
         if !self.0.write {
@@ -432,7 +465,16 @@ impl DirBuilder {
         Self
     }
     pub fn mkdir(&self, p: &Path) -> io::Result<()> {
-        create(p, w::FS_KIND_DIR, None).map(drop)
+        create(p, w::FS_KIND_DIR, None).map(drop).map_err(|refused| {
+            // What is there already says so, whatever else forbids it: the
+            // root, a mounted volume, a folder of the system.
+            // `create_dir_all` goes through them all.
+            match refused.kind() {
+                ErrorKind::NotFound | ErrorKind::AlreadyExists => refused,
+                _ if lstat(p).is_ok() => other(ErrorKind::AlreadyExists),
+                _ => refused,
+            }
+        })
     }
 }
 pub struct ReadDir {
@@ -555,6 +597,35 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
         c.strings(&an, Some(&bn))?;
         c.call(w::FS_OP_RENAME, a.0, b.0, true).map(|_| ())
     })
+}
+/// The server moves the bytes, and the forks with them: a copied program
+/// keeps its manifest.
+pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let reader = File::open(from, &opts)?;
+    let attr = reader.file_attr()?;
+    if !attr.file_type().is_file() {
+        return Err(other(ErrorKind::InvalidInput));
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    opts.create(true);
+    opts.truncate(true);
+    let writer = File::open(to, &opts)?;
+    let both = w::copy_arg(reader.id(), writer.id()).ok_or_else(|| other(ErrorKind::InvalidInput))?;
+    let mut done = 0;
+    loop {
+        match call(w::FS_OP_COPY, both, done)?.result0 {
+            0 => break,
+            n => done += n,
+        }
+    }
+    // The mode too, if the volume keeps modes at all.
+    match writer.set_permissions(attr.perm()) {
+        Err(e) if e.kind() != ErrorKind::ReadOnlyFilesystem => Err(e),
+        _ => Ok(done),
+    }
 }
 pub fn link(src: &Path, dst: &Path) -> io::Result<()> {
     let (a, _) = resolve(src, false)?;

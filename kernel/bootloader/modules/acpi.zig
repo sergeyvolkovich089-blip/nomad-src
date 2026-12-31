@@ -25,7 +25,7 @@ pub const ParseError = error{
     BadSignature,
     /// Контрольная сумма (RSDP или корневой SDT) не сходится.
     BadChecksum,
-    /// Массив cpus_buf мал под число enabled-ядер.
+    /// Блоков IOMMU больше, чем места под них.
     NoSpaceLeft,
 };
 
@@ -39,6 +39,8 @@ pub const TableSpan = struct {
 
 /// Буфер спанов таблиц: корень (XSDT/RSDT) + дети. OVMF — ~10; 32 — с запасом.
 pub const MAX_TABLES = 32;
+/// Блоков IOMMU, чьи регистры попадают в окно ядра.
+pub const MAX_IOMMU = 24;
 
 /// Факты FADT, нужные платформенным записям (без AML: только
 /// фиксированные поля + `\_S5` из DSDT поиском по байтам — временная
@@ -86,17 +88,30 @@ pub const Parsed = struct {
     /// ISA IRQ1 (клавиатура i8042) после override MADT; без override — 1.
     kbd_gsi: u32 = 1,
     cpus: []const bootinfo.CpuInfo = &.{},
+    /// Включённых ядер сверх буфера: машина работает без них.
+    cpus_left: usize = 0,
     /// Физадреса MMIO-регистров IOMMU-юнитов (DRHD из DMAR — VT-d;
     /// IVHD из IVRS — AMD-Vi): ядро читает их через HHDM — загрузчик
     /// обязан включить в окно (смоук 2026-11-29: запись CONTROL по
     /// незамапленной базе AMD-Vi = #PF e=0x2 в AmdVi::init).
-    vtd_units: [4]u64 = .{ 0, 0, 0, 0 },
+    /// На плате с Thunderbolt их до шести, на серверной — больше.
+    vtd_units: [MAX_IOMMU]u64 = @splat(0),
     n_vtd: usize = 0,
     /// Спаны валидных таблиц (корень + дети; 2026-12-02): записи
     /// BootResourceTable для юзерспейс-обхода ACPI. Битые дети не
     /// попадают (feature-detect), порядок — порядок XSDT.
     table_spans: [MAX_TABLES]TableSpan = @splat(.{}),
     n_tables: usize = 0,
+
+    /// Запомнить блок IOMMU. IVRS описывает один и тот же блок
+    /// несколькими IVHD (10h, 11h, 40h). Лишний блок — отказ: ядро
+    /// упало бы на его регистрах, которых нет в окне.
+    fn recordUnit(self: *Parsed, base: u64) ParseError!void {
+        if (base == 0 or std.mem.indexOfScalar(u64, self.vtd_units[0..self.n_vtd], base) != null) return;
+        if (self.n_vtd == self.vtd_units.len) return error.NoSpaceLeft;
+        self.vtd_units[self.n_vtd] = base;
+        self.n_vtd += 1;
+    }
 
     /// Запомнить спан таблицы (переполнение — тихий срез: таблицы
     /// сверх буфера не выдаются, discovery не ломается).
@@ -224,11 +239,7 @@ fn walkRoot(root_phys: u64, wide: bool, cpus_buf: []bootinfo.CpuInfo, out: *Pars
                 const slen = rd(dpos, 2, u16);
                 if (slen < 16 or dpos + slen > dend) break;
                 if (stype == 0) {
-                    const base = rd(dpos, 8, u64);
-                    if (base != 0 and out.n_vtd < out.vtd_units.len) {
-                        out.vtd_units[out.n_vtd] = base;
-                        out.n_vtd += 1;
-                    }
+                    try out.recordUnit(rd(dpos, 8, u64));
                 }
                 dpos += slen;
             }
@@ -247,11 +258,7 @@ fn walkRoot(root_phys: u64, wide: bool, cpus_buf: []bootinfo.CpuInfo, out: *Pars
                 const blen = rd(ipos, 2, u16);
                 if (blen < 24 or ipos + blen > iend) break;
                 if (btype == 0x10 or btype == 0x11 or btype == 0x40) {
-                    const base = rd(ipos, 8, u64);
-                    if (base != 0 and out.n_vtd < out.vtd_units.len) {
-                        out.vtd_units[out.n_vtd] = base;
-                        out.n_vtd += 1;
-                    }
+                    try out.recordUnit(rd(ipos, 8, u64));
                 }
                 ipos += blen;
             }
@@ -359,8 +366,8 @@ pub fn findS5(aml: []const u8) ?[2]u8 {
     return null;
 }
 
-/// MADT (сигнатура "APIC"): LAPIC-MMIO из заголовка, enabled-ядра (тип 0),
-/// первый IO-APIC (тип 1) и override линии ISA IRQ0 (тип 2).
+/// MADT (сигнатура "APIC"): LAPIC-MMIO из заголовка, enabled-ядра (типы
+/// 0 и 9), IO-APIC линий ISA (тип 1) и override линии ISA IRQ0 (тип 2).
 fn parseMadt(base: usize, cpus_buf: []bootinfo.CpuInfo, out: *Parsed) ParseError!void {
     // Заголовок MADT: local_apic_address u32 @36, flags u32 @40.
     const lapic = rd(base, 36, u32);
@@ -369,22 +376,31 @@ fn parseMadt(base: usize, cpus_buf: []bootinfo.CpuInfo, out: *Parsed) ParseError
     var pos = base + 44;
     const end = base + rd(base, 4, u32);
     var n: usize = 0;
+    var ioapic_gsi: u32 = 0;
     while (pos + 2 <= end) {
         const etype = rd(pos, 0, u8);
         const elen = rd(pos, 1, u8);
         if (elen < 2 or pos + elen > end) break; // битая запись — стоп
         if (etype == 0 and elen >= 8) {
             // Processor Local APIC: acpi_id @2, apic_id @3, flags @4.
-            const flags = rd(pos, 4, u32);
-            if (flags & 1 != 0) {
-                if (n >= cpus_buf.len) return error.NoSpaceLeft;
-                cpus_buf[n] = .{ .id = n, .apic_id = rd(pos, 3, u8) };
-                n += 1;
-            }
-        } else if (etype == 1 and elen >= 12 and out.ioapic_phys == 0) {
-            // IO APIC: id @2, reserved @3, address @4, gsi_base @8.
+            // Номер 0xFF — «всем сразу», а не ядро; прошивки пишут его в
+            // запасные записи.
+            const id = rd(pos, 3, u8);
+            if (rd(pos, 4, u32) & 1 != 0 and id != 0xFF) addCpu(cpus_buf, &n, id, out);
+        } else if (etype == 9 and elen >= 16) {
+            // Processor Local x2APIC: x2apic_id @4, flags @8. Ядра с
+            // номером от 255 есть только здесь, прочие — где угодно.
+            const id = rd(pos, 4, u32);
+            if (rd(pos, 8, u32) & 1 != 0 and id != 0xFFFF_FFFF) addCpu(cpus_buf, &n, id, out);
+        } else if (etype == 1 and elen >= 12) {
+            // IO APIC: id @2, reserved @3, address @4, gsi_base @8. Ядру
+            // нужен тот, на котором линии ISA и SCI: он не всегда первый.
             const addr = rd(pos, 4, u32);
-            if (addr != 0) out.ioapic_phys = addr;
+            const gsi = rd(pos, 8, u32);
+            if (addr != 0 and (out.ioapic_phys == 0 or gsi < ioapic_gsi)) {
+                out.ioapic_phys = addr;
+                ioapic_gsi = gsi;
+            }
         } else if (etype == 2 and elen >= 10) {
             // Bus 0 = ISA; HPET legacy replacement timer 0 uses IRQ0.
             if (rd(pos, 2, u8) == 0 and rd(pos, 3, u8) == 0)
@@ -395,6 +411,35 @@ fn parseMadt(base: usize, cpus_buf: []bootinfo.CpuInfo, out: *Parsed) ParseError
         pos += elen;
     }
     out.cpus = cpus_buf[0..n];
+}
+
+/// Ядро, о котором таблица сказала дважды (типы 0 и 9), — одно. Ядра
+/// сверх буфера только считаются: 128-поточная машина обязана загрузиться
+/// на стольких, сколько умеет ядро системы.
+fn addCpu(cpus: []bootinfo.CpuInfo, n: *usize, apic_id: u64, out: *Parsed) void {
+    for (cpus[0..n.*]) |c| if (c.apic_id == apic_id) return;
+    if (n.* == cpus.len) {
+        out.cpus_left += 1;
+        return;
+    }
+    cpus[n.*] = .{ .id = n.*, .apic_id = apic_id };
+    n.* += 1;
+}
+
+/// Логический CPU 0 — тот, что исполняется сейчас: порядок MADT этого не
+/// обещает, а при обрезке списка его могло там и не оказаться. Возвращает
+/// число ядер в `cpus`.
+pub fn bspFirst(cpus: []bootinfo.CpuInfo, found: usize, bsp: u64) usize {
+    var n = found;
+    const at = for (cpus[0..n], 0..) |c, i| {
+        if (c.apic_id == bsp) break i;
+    } else blk: {
+        if (n < cpus.len) n += 1;
+        cpus[n - 1] = .{ .id = n - 1, .apic_id = bsp };
+        break :blk n - 1;
+    };
+    std.mem.swap(u64, &cpus[at].apic_id, &cpus[0].apic_id);
+    return n;
 }
 
 /// Fallback-дискавери RSDP (когда config table пуст): EBDA по word 0x40E,
@@ -596,7 +641,7 @@ test "битая checksum RSDP -> BadChecksum" {
     try std.testing.expectError(error.BadChecksum, parseAt(@intFromPtr(rsdp.ptr), &.{}));
 }
 
-test "нет таблиц: поля 0; малый cpus_buf -> NoSpaceLeft" {
+test "нет таблиц: поля 0; малый cpus_buf — лишние ядра только посчитаны" {
     var madt_buf: [128]u8 align(8) = undefined;
     var xsdt_buf: [64]u8 align(8) = undefined;
     var rsdp_buf: [36]u8 align(8) = undefined;
@@ -620,8 +665,96 @@ test "нет таблиц: поля 0; малый cpus_buf -> NoSpaceLeft" {
     try std.testing.expectEqual(@as(u64, 0), parsed.hpet_phys);
     try std.testing.expectEqual(@as(usize, 2), parsed.cpus.len);
 
+    // Места на одно ядро: второе посчитано, но загрузке не мешает.
     var one: [1]bootinfo.CpuInfo = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, parseAt(@intFromPtr(rsdp.ptr), &one));
+    const cut = try parseAt(@intFromPtr(rsdp.ptr), &one);
+    try std.testing.expectEqual(@as(usize, 1), cut.cpus.len);
+    try std.testing.expectEqual(@as(usize, 1), cut.cpus_left);
+}
+
+test "логический CPU 0 — BSP, где бы таблица его ни назвала" {
+    const ids = struct {
+        fn of(cpus: []const bootinfo.CpuInfo, out: []u64) []u64 {
+            for (cpus, 0..) |c, i| {
+                std.debug.assert(c.id == i);
+                out[i] = c.apic_id;
+            }
+            return out[0..cpus.len];
+        }
+    }.of;
+    var out: [4]u64 = undefined;
+    var cpus: [4]bootinfo.CpuInfo = undefined;
+    for ([_]u64{ 0, 1, 4 }, 0..) |id, i| cpus[i] = .{ .id = i, .apic_id = id };
+    try std.testing.expectEqualSlices(u64, &.{ 4, 1, 0 }, ids(cpus[0..bspFirst(&cpus, 3, 4)], &out));
+    // Не назван вовсе: добавлен; при полном списке — вместо последнего.
+    try std.testing.expectEqualSlices(u64, &.{ 9, 1, 0, 4 }, ids(cpus[0..bspFirst(&cpus, 3, 9)], &out));
+    try std.testing.expectEqualSlices(u64, &.{ 7, 1, 0, 9 }, ids(cpus[0..bspFirst(&cpus, 4, 7)], &out));
+    try std.testing.expectEqualSlices(u64, &.{5}, ids(cpus[0..bspFirst(&cpus, 0, 5)], &out));
+}
+
+test "MADT: ядра x2APIC и IO-APIC линий ISA" {
+    var madt_buf: [256]u8 align(8) = undefined;
+    var xsdt_buf: [64]u8 align(8) = undefined;
+    var rsdp_buf: [36]u8 align(8) = undefined;
+    var cpus: [8]bootinfo.CpuInfo = undefined;
+    const u32b = struct {
+        fn f(v: u32) [4]u8 {
+            return std.mem.toBytes(v);
+        }
+    }.f;
+
+    var body: [128]u8 = undefined;
+    var w: usize = 0;
+    w = w32(&body, w, 0xFEE0_0000);
+    w = w32(&body, w, 0);
+    w = put(&body, w, &[_]u8{ 0, 8, 0, 4 } ++ u32b(1));
+    // Второй IO-APIC назван первым.
+    w = put(&body, w, &[_]u8{ 1, 12, 9, 0 } ++ u32b(0xFEC0_1000) ++ u32b(24));
+    w = put(&body, w, &[_]u8{ 1, 12, 2, 0 } ++ u32b(0xFEC0_0000) ++ u32b(0));
+    w = put(&body, w, &[_]u8{ 9, 16, 0, 0 } ++ u32b(4) ++ u32b(1) ++ u32b(0)); // то же ядро
+    w = put(&body, w, &[_]u8{ 9, 16, 0, 0 } ++ u32b(0x102) ++ u32b(1) ++ u32b(1));
+    w = put(&body, w, &[_]u8{ 9, 16, 0, 0 } ++ u32b(0x104) ++ u32b(0) ++ u32b(2)); // выключено
+    w = put(&body, w, &[_]u8{ 0, 8, 7, 0xFF } ++ u32b(1)); // «всем», а не ядро
+    w = put(&body, w, &[_]u8{ 9, 16, 0, 0 } ++ u32b(0xFFFF_FFFF) ++ u32b(1) ++ u32b(3));
+    const madt = buildTable("APIC", body[0..w], &madt_buf);
+    const xsdt = buildXsdt(&.{@intFromPtr(madt.ptr)}, &xsdt_buf);
+    const rsdp = buildRsdpV2(@intFromPtr(xsdt.ptr), &rsdp_buf);
+
+    const p = try parseAt(@intFromPtr(rsdp.ptr), &cpus);
+    try std.testing.expectEqual(@as(u64, 0xFEC0_0000), p.ioapic_phys);
+    try std.testing.expectEqual(@as(usize, 2), p.cpus.len);
+    try std.testing.expectEqual(@as(u64, 4), p.cpus[0].apic_id);
+    try std.testing.expectEqual(@as(u64, 0x102), p.cpus[1].apic_id);
+    try std.testing.expectEqual(@as(u64, 1), p.cpus[1].id);
+}
+
+test "блоки IOMMU: все, каждый один раз, лишний — отказ" {
+    var dmar_buf: [512]u8 align(8) = undefined;
+    var xsdt_buf: [64]u8 align(8) = undefined;
+    var rsdp_buf: [36]u8 align(8) = undefined;
+    var cpus: [1]bootinfo.CpuInfo = undefined;
+    for ([_]struct { n: usize, ok: bool }{ .{ .n = 6, .ok = true }, .{ .n = MAX_IOMMU + 1, .ok = false } }) |c| {
+        // Заголовок DMAR после SDT — 12 байт; DRHD — 16, база @8.
+        var body: [12 + (MAX_IOMMU + 2) * 16]u8 = @splat(0);
+        for (0..c.n + 1) |i| {
+            const d = body[12 + i * 16 ..][0..16];
+            std.mem.writeInt(u16, d[2..4], 16, .little);
+            // Последняя запись повторяет первую.
+            std.mem.writeInt(u64, d[8..16], 0xFED9_0000 + (i % c.n) * 0x1000, .little);
+        }
+        const dmar = buildTable("DMAR", body[0 .. 12 + (c.n + 1) * 16], &dmar_buf);
+        const xsdt = buildXsdt(&.{@intFromPtr(dmar.ptr)}, &xsdt_buf);
+        const rsdp = buildRsdpV2(@intFromPtr(xsdt.ptr), &rsdp_buf);
+        const r = parseAt(@intFromPtr(rsdp.ptr), &cpus);
+        if (!c.ok) {
+            try std.testing.expectError(error.NoSpaceLeft, r);
+            continue;
+        }
+        const p = try r;
+        try std.testing.expectEqual(c.n, p.n_vtd);
+        for (p.vtd_units[0..p.n_vtd], 0..) |base, i|
+            try std.testing.expectEqual(@as(u64, 0xFED9_0000 + i * 0x1000), base);
+    }
 }
 
 test "findS5: формы Package и отказы" {

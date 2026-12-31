@@ -25,6 +25,7 @@ const OFF_DATA_WANTED: usize = 40;
 const OFF_ROOM_WANTED: usize = 44;
 const OFF_READERS: usize = 48;
 const OFF_WRITERS: usize = 52;
+const OFF_SHOWN: usize = 56;
 
 /// Why an access could not go on now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +111,21 @@ impl Ring {
             return Err(Fault::Spoiled);
         }
         Ok(capacity as u64)
+    }
+
+    /// Bytes written since [`Ring::init`], a word of the page as it is.
+    pub fn written(&self) -> u64 {
+        self.u64(OFF_HEAD).load(Ordering::SeqCst)
+    }
+
+    /// The reader shows what comes (the header's `shown`).
+    pub fn set_shown(&self) {
+        self.u32(OFF_SHOWN).store(1, Ordering::SeqCst);
+    }
+
+    /// Whether [`Fault::Broken`] means the log and not an error.
+    pub fn shown(&self) -> bool {
+        self.u32(OFF_SHOWN).load(Ordering::SeqCst) != 0
     }
 
     /// `head - tail`, checked against the capacity.
@@ -303,6 +319,7 @@ mod tests {
             room_wanted: 9,
             readers: 10,
             writers: 11,
+            shown: 12,
         };
         let mut b = [0u8; PipeHeader::LEN];
         h.encode_into(&mut b).unwrap();
@@ -317,6 +334,7 @@ mod tests {
         assert_eq!(b[OFF_ROOM_WANTED], 9);
         assert_eq!(b[OFF_READERS], 10);
         assert_eq!(b[OFF_WRITERS], 11);
+        assert_eq!(b[OFF_SHOWN], 12);
     }
 
     #[test]

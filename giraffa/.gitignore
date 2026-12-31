@@ -1,0 +1,17 @@
+# Build trees
+/build/
+/build-*/
+/cmake-build-*/
+
+# clangd / IDE caches
+/.cache/
+compile_commands.json
+
+# Runtime session state (trash vault, launch memory, saved projects).
+# Paths come from config/session.conf; the VFS creates the directories on demand.
+/.giraffa_state/
+
+# Editor / OS noise
+*.swp
+*~
+.DS_Store

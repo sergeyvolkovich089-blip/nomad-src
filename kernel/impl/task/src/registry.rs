@@ -26,11 +26,12 @@
 //! `TaskId` отклоняются без обращения к директории.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use attachable_slab_allocator::{SlabBox, SlabCache, locks::SpinLock};
+use carbon::local::Carry;
 use intrusive_collections::{LinkedListLink, RBTreeLink};
-use slotmap::{Key, SlotMap};
+use slotmap::{Key, KeyData, SlotMap};
 use ksync::Mutex;
 
 use system_types::task::{ProcessId, Task, TaskId, TaskState, WaitQueueId};
@@ -228,7 +229,35 @@ pub struct TaskRegistry<A: Arch> {
     /// владельца слота. Директорный лок для доставки не нужен.
     badges: Vec<Mutex<usize>>,
     max_tasks: usize,
+    /// What the scheduler keeps of a task that is in no queue.
+    sched: Vec<SchedCell>,
+    cpus: Vec<CpuCell>,
 }
+
+/// The scheduler's state of a sleeping or moving task ([`Carry`]), by
+/// registry slot. Only the task's home CPU writes and reads it, under
+/// its queue lock; the mailbox hands it over with the task. Atomics keep
+/// a late reader harmless: the id tells it the cell is not its task's.
+struct SchedCell {
+    id: AtomicU64,
+    lag_ns: AtomicI64,
+    deadline: AtomicI64,
+    left: AtomicI64,
+    at: AtomicI64,
+    burst_ns: AtomicI64,
+}
+
+/// What the CPUs tell each other about one of them: a cache line each.
+#[repr(align(64))]
+struct CpuCell {
+    /// The weight of its busy tasks, waiting ones included.
+    load: AtomicU32,
+    /// A task in its queue has a new priority.
+    new_prio: AtomicBool,
+}
+
+/// The load of a CPU that has not come up: nobody gives it work.
+const LOAD_OFFLINE: u32 = u32::MAX;
 
 impl<A: Arch> TaskRegistry<A> {
     pub fn new(cpu_count: usize, max_tasks: usize) -> Self {
@@ -238,7 +267,8 @@ impl<A: Arch> TaskRegistry<A> {
         );
         Self {
             inner: Mutex::new(RegistryInner {
-                map: SlotMap::with_key(),
+                // All of it at once: growing would copy the map under the lock.
+                map: SlotMap::with_capacity_and_key(max_tasks),
                 // Master-плитка slab'а аллоцируется сразу; OOM на старте
                 // ядра — честная паника, деградировать некуда.
                 cache: SlabCache::new().expect("task registry: slab master"),
@@ -248,13 +278,28 @@ impl<A: Arch> TaskRegistry<A> {
             shadow: (0..max_tasks + 1).map(|_| AtomicU64::new(0)).collect(),
             badges: (0..max_tasks + 1).map(|_| Mutex::new(0)).collect(),
             max_tasks,
+            sched: (0..max_tasks + 1)
+                .map(|_| SchedCell {
+                    id: AtomicU64::new(0),
+                    lag_ns: AtomicI64::new(0),
+                    deadline: AtomicI64::new(0),
+                    left: AtomicI64::new(0),
+                    at: AtomicI64::new(0),
+                    burst_ns: AtomicI64::new(0),
+                })
+                .collect(),
+            cpus: (0..cpu_count)
+                .map(|_| CpuCell { load: AtomicU32::new(LOAD_OFFLINE), new_prio: AtomicBool::new(false) })
+                .collect(),
         }
     }
 
     /// Публикация теневого слова из записи (Release: читатели слова
     /// видят тело записи, согласованное с этим состоянием).
     fn publish(&self, rec: &TaskRecord<A>) {
-        self.shadow[slot_of(rec.id)].store(
+        let word = &self.shadow[slot_of(rec.id)];
+        let (state, _, prio, version) = unpack_word(word.load(Ordering::Relaxed));
+        word.store(
             pack_word(
                 state_code(&rec.task.state),
                 rec.home,
@@ -263,12 +308,38 @@ impl<A: Arch> TaskRegistry<A> {
             ),
             Ordering::Release,
         );
+        // Its queue holds it by the old one: here, so that no path that
+        // changes a priority can forget to say so.
+        if matches!(state, SH_READY | SH_RUNNING)
+            && version == version_of(rec.id)
+            && prio != rec.prio.min(MAX_SHADOW_PRIO)
+            && let Some(cpu) = self.cpus.get(rec.home.as_u32() as usize)
+        {
+            cpu.new_prio.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a task in the queue of `cpu` has got a new priority since
+    /// the last call: the shadow has it already.
+    pub fn take_new_prio(&self, cpu: CpuId) -> bool {
+        self.cpus.get(cpu.as_u32() as usize).is_some_and(|cell| {
+            cell.new_prio.load(Ordering::Relaxed) && cell.new_prio.swap(false, Ordering::Acquire)
+        })
     }
 
     /// Зарегистрировать задачу на данном CPU. Запись живёт в slab'е:
     /// O(1) аллокация, стабильный адрес (нужен интрузивным очередям),
     /// возврат слота при `exit` с любого ядра.
     pub fn spawn(&self, cpu: CpuId, task: Task<A>, prio: usize) -> Result<TaskId, RegistryError> {
+        let id = self.spawn_hidden(cpu, task, prio)?;
+        self.reveal(id);
+        Ok(id)
+    }
+
+    /// As [`Self::spawn`], but [`Self::next_task`] passes the task by until
+    /// [`Self::reveal`]. A group kill takes any task it finds apart: one
+    /// whose process does not count it yet must not be found.
+    pub fn spawn_hidden(&self, cpu: CpuId, task: Task<A>, prio: usize) -> Result<TaskId, RegistryError> {
         let mut inner = self.inner.lock();
         if inner.map.len() >= self.max_tasks {
             return Err(RegistryError::Exhausted);
@@ -299,14 +370,16 @@ impl<A: Arch> TaskRegistry<A> {
         }
         let id = inner.map.insert(bx);
         inner.map[id].id = id;
-        // Публикация после вставки: до неё lock-free читатели видят слово
-        // старой версии (или ноль) и получают None — «задачи ещё нет».
-        // Бейдж гасим до публикации: слот мог остаться от прошлой жизни.
-        let mut badge = self.badges[slot_of(id)].lock();
-        *badge = 0;
-        self.publish(&inner.map[id]);
-
+        // До публикации lock-free читатели видят ноль и получают None —
+        // «задачи ещё нет». Бейдж гасим до неё: слот мог остаться от
+        // прошлой жизни.
+        *self.badges[slot_of(id)].lock() = 0;
         Ok(id)
+    }
+
+    /// Lets the others find the task ([`Self::spawn_hidden`]).
+    pub fn reveal(&self, id: TaskId) {
+        let _ = self.update_task(id, |_| {});
     }
 
     /// Lock-free: домашний CPU из теневого слова. None — слово пустое или
@@ -510,23 +583,63 @@ impl<A: Arch> TaskRegistry<A> {
         Ok(())
     }
 
-    /// Снимок всех живых задач (шаг 24, TASK_GROUP_KILL): (id, владелец,
-    /// home, состояние) под одним директорным локом. Дальнейшие решения
-    /// (отметить kill_pending, поставить в kill-очередь) вызывающий
-    /// принимает ПОВТОРНО проверяя запись под тем же локом — снимок
-    /// только выбирает кандидатов, не исполняет приговор.
-    pub fn snapshot_tasks(&self) -> Vec<(TaskId, ProcessId, CpuId, u32)> {
-        let inner = self.inner.lock();
-        let mut out = Vec::new();
-        for rec in inner.map.values() {
-            out.push((
-                rec.id,
-                rec.task.owner,
-                rec.home,
-                state_code(&rec.task.state),
-            ));
+    /// Keeps `carry` for the task until [`Self::load_sched`]. Home CPU only.
+    pub fn save_sched(&self, id: TaskId, carry: Carry) {
+        let Some(cell) = self.sched.get(slot_of(id)) else { return };
+        cell.lag_ns.store(carry.lag_ns, Ordering::Relaxed);
+        cell.deadline.store(carry.deadline, Ordering::Relaxed);
+        cell.left.store(carry.left, Ordering::Relaxed);
+        cell.at.store(carry.at, Ordering::Relaxed);
+        cell.burst_ns.store(carry.burst_ns, Ordering::Relaxed);
+        cell.id.store(id.data().as_ffi(), Ordering::Release);
+    }
+
+    /// What was kept for the task; nothing yet for a new one.
+    pub fn load_sched(&self, id: TaskId) -> Carry {
+        match self.sched.get(slot_of(id)) {
+            Some(cell) if cell.id.load(Ordering::Acquire) == id.data().as_ffi() => Carry {
+                lag_ns: cell.lag_ns.load(Ordering::Relaxed),
+                deadline: cell.deadline.load(Ordering::Relaxed),
+                left: cell.left.load(Ordering::Relaxed),
+                at: cell.at.load(Ordering::Relaxed),
+                burst_ns: cell.burst_ns.load(Ordering::Relaxed),
+            },
+            _ => Carry::default(),
         }
-        out
+    }
+
+    /// Publishes the weight of the busy tasks of a CPU.
+    pub fn set_load(&self, cpu: CpuId, load: u32) {
+        if let Some(cell) = self.cpus.get(cpu.as_u32() as usize) {
+            cell.load.store(load.min(LOAD_OFFLINE - 1), Ordering::Relaxed);
+        }
+    }
+
+    /// The CPU with the least to run, `me` left out, and that weight.
+    /// Among equals the next one after `me`: each CPU has its turn.
+    pub fn least_loaded(&self, me: CpuId) -> Option<(CpuId, u32)> {
+        let (me, all) = (me.as_u32() as usize, self.cpus.len());
+        (me + 1..me + all)
+            .map(|cpu| cpu % all)
+            .map(|cpu| (CpuId::new(cpu as u32), self.cpus[cpu].load.load(Ordering::Relaxed)))
+            .filter(|&(_, load)| load != LOAD_OFFLINE)
+            .min_by_key(|&(_, load)| load)
+    }
+
+    /// The live tasks, one after another: the first whose number is above
+    /// `after` (0 — from the start) and the process that owns it. Every
+    /// step takes the lock for itself, so a task may be gone, or a new one
+    /// be there, by the time the caller looks: who acts on an answer
+    /// checks it again.
+    pub fn next_task(&self, after: usize) -> Option<(usize, TaskId, ProcessId)> {
+        (after + 1..self.shadow.len()).find_map(|number| {
+            let (state, _, _, version) = unpack_word(self.shadow[number].load(Ordering::Acquire));
+            if state == SH_FREE {
+                return None;
+            }
+            let id = TaskId::from(KeyData::from_ffi((version as u64) << 32 | number as u64));
+            self.inner.lock().map.get(id).map(|rec| (number, id, rec.task.owner))
+        })
     }
 
     /// Шаг 24 (TASK_KILL): то же без owner-проверки — казнь

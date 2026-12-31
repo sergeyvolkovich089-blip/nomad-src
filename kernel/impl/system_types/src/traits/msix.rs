@@ -1,5 +1,6 @@
 // ---------- MSI / MSI-X ----------
 
+use crate::requesters::Requesters;
 use crate::traits::irq::{CpuId, IrqId};
 
 /// Аппаратное MSI-сообщение: пара (адрес, данные), которую устройство
@@ -22,29 +23,20 @@ pub enum MsiError {
     /// Индекс вне таблицы MSI-X устройства.
     InvalidIndex,
     Unsupported,
+    /// There is no message, but the device may still raise the line: the
+    /// IOMMU did not confirm that the entry is gone. Nobody else may get
+    /// the line.
+    NotConfirmed,
 }
 
 /// Распределитель MSI-сообщений — уровень архитектуры (LAPIC на x86,
 /// ITS на ARM GIC). Выдаёт сообщение для линии; программирование таблицы
 /// устройства и включение MSI-X — уровень PCI (см. `MsixTable`).
 pub trait MsiController: Send + Sync {
-    /// Выделить сообщение для линии `irq`, по возможности направленное
-    /// на `cpu` (`None` — на усмотрение реализации).
-    fn alloc_message(&self, irq: IrqId, cpu: Option<CpuId>) -> Result<MsiMessage, MsiError>;
-
-    /// Выделить сообщение с явным Requester ID источника
-    /// (SVT = ValidateSid: MSI от известного устройства — только его
-    /// сообщения легальны на этой линии). По умолчанию источник не
-    /// валидируется (IO-APIC за remapping; бэкенды без IR игнорируют).
-    fn alloc_message_for(
-        &self,
-        irq: IrqId,
-        cpu: Option<CpuId>,
-        source_id: Option<u16>,
-    ) -> Result<MsiMessage, MsiError> {
-        let _ = source_id;
-        self.alloc_message(irq, cpu)
-    }
+    /// The message with which the device `source`, and nobody it can be
+    /// told from, can raise line `irq` on `cpu` (its physical number: the APIC ID on
+    /// x86).
+    fn alloc_message(&self, irq: IrqId, cpu: CpuId, source: Requesters) -> Result<MsiMessage, MsiError>;
 
     /// Вернуть сообщение линии.
     fn free_message(&self, irq: IrqId) -> Result<(), MsiError>;

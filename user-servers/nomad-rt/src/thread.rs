@@ -8,9 +8,9 @@ use nomad::tranche::{ROLE_SELF_AS, ROLE_TLS};
 use nomad::{SysResult, cap, ipc, mem, sleep as ks, task, time, tls};
 
 const PAGE: usize = 4096;
-const STACK_MAX: usize = 16 * 1024 * 1024;
+const STACK_MAX: usize = 32 * 1024 * 1024;
 // Private range, away from libshared scratch and the filesystem windows.
-// Room for 16 MiB stack, 16 MiB startup DSO TLS surplus, main TLS and TCB.
+// Room for 32 MiB stack (only what is touched takes memory), 16 MiB startup DSO TLS surplus, main TLS and TCB.
 const BASE: usize = 0x0000_4400_0000_0000;
 const STRIDE: usize = 64 * 1024 * 1024;
 static SLOTS: AtomicU64 = AtomicU64::new(0);
@@ -243,6 +243,23 @@ impl NativeThread {
         let _ = cap::cap_destroy_owned(self.death);
         unsafe { ManuallyDrop::drop(&mut self.region) };
     }
+}
+
+/// Where the stack of the calling thread ends, if a [`NativeThread`] runs
+/// on it: the main thread's is the loader's.
+pub fn stack_limit() -> Option<usize> {
+    let mark = 0u8;
+    let slot = (&raw const mark).addr().checked_sub(BASE)? / STRIDE;
+    (slot < u64::BITS as usize).then(|| BASE + slot * STRIDE + PAGE)
+}
+
+/// Whether the calling thread is a [`NativeThread`]. Its TLS tells, not
+/// its stack: deep recursion may go on in a stack on the heap.
+pub fn is_spawned() -> bool {
+    let tp: usize;
+    // Every thread's TLS block, the main one's too, holds its own address.
+    unsafe { core::arch::asm!("mov {}, fs:[0]", out(reg) tp, options(nostack, preserves_flags, readonly)) };
+    tp.checked_sub(BASE).is_some_and(|at| at / STRIDE < u64::BITS as usize)
 }
 
 pub fn sleep(duration: Duration) {

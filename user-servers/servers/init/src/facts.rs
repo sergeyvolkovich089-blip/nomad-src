@@ -201,6 +201,9 @@ pub enum BootRole {
     /// loader's gate consult in perm's place (exec gets this door
     /// under `pgsv`).
     SrvKeys,
+    /// SRV.Pkg: the one that installs programs. The FS door of its own
+    /// (`fspk`), SRV.Keys' door and the mint over its own.
+    SrvPkg,
     /// SRV.Exec: the application loader — the pool, the root task
     /// group and the gate's door (SRV.Keys' or SRV.Perm's) under `pgsv`.
     SrvExec,
@@ -224,9 +227,12 @@ pub enum BootRole {
     /// The display smoke: the master door of srv-display (a stand's
     /// stand-in for the compositor).
     DisplaySmoke,
-    /// The graphical session's compositor (DISPLAY.md §11): the master
-    /// door of srv-display and the owner door of seat0.
+    /// A compositor without a login (a stand's): the master door of
+    /// srv-display and the owner door of seat0.
     Compositor,
+    /// The graphical login (DISPLAY.md §11): the keeper of the screen and
+    /// of seat0, which starts the user's desktop and lends it both.
+    Login,
     /// lwsyslogin, the low-level console login.
     Console,
     /// srv-acpi: the pool alone; the firmware's ports and memory come one
@@ -256,6 +262,7 @@ impl BootRole {
             "usb" => BootRole::Usb,
             "perm" => BootRole::SrvPerm,
             "keys" => BootRole::SrvKeys,
+            "pkg" => BootRole::SrvPkg,
             "exec" => BootRole::SrvExec,
             "authrem" => BootRole::Authrem,
             "kdcref" => BootRole::Kdcref,
@@ -268,6 +275,7 @@ impl BootRole {
             "display" => BootRole::SrvDisplay,
             "display-smoke" => BootRole::DisplaySmoke,
             "compositor" => BootRole::Compositor,
+            "login" => BootRole::Login,
             "console" => BootRole::Console,
             "acpi" => BootRole::Acpi,
             "log" => BootRole::Log,
@@ -290,6 +298,10 @@ pub struct PlanLine<'a> {
     pub facts: Option<&'a str>,
     /// Comma-separated pack files (SRV.FS's boot files); may be empty.
     pub modules: &'a str,
+    /// A disk image in the pack (SRV.FS keeps it in memory).
+    pub disk: Option<&'a str>,
+    /// SRV.Exec also hands out the `install` service (`doors=install`).
+    pub install: bool,
 }
 
 /// Why a plan line refused.
@@ -299,7 +311,8 @@ pub enum PlanError {
     Short,
     UnknownRole,
     BadPriority,
-    /// An option other than `facts=`/`modules=`, or one given twice.
+    /// An option other than `facts=`/`modules=`/`disk=`/`doors=`, one given
+    /// twice, or doors nobody knows.
     BadOption,
 }
 
@@ -307,7 +320,7 @@ pub enum PlanError {
 ///
 /// ```text
 /// # comment
-/// <name> <role> <prio> <image> [facts=<file>] [modules=<file>,<file>…]
+/// <name> <role> <prio> <image> [facts=<file>] [modules=<file>,<file>…] [disk=<file>] [doors=install]
 /// fs     fs     110    srv-fs  facts=facts-fs.bin modules=net.elf,net.drv
 /// rtc    platform:PNP0B00 125 drv-rtc
 /// ```
@@ -328,7 +341,8 @@ pub fn parse_plan_line(line: &str) -> Result<Option<PlanLine<'_>>, PlanError> {
     if prio == 0 || prio >= 1 << 20 {
         return Err(PlanError::BadPriority);
     }
-    let (mut facts, mut modules) = (None, None);
+    let (mut facts, mut modules, mut disk) = (None, None, None);
+    let mut install = false;
     for word in words {
         if let Some(v) = word.strip_prefix("facts=") {
             if facts.replace(v).is_some() || v.is_empty() {
@@ -338,11 +352,17 @@ pub fn parse_plan_line(line: &str) -> Result<Option<PlanLine<'_>>, PlanError> {
             if modules.replace(v).is_some() {
                 return Err(PlanError::BadOption);
             }
+        } else if let Some(v) = word.strip_prefix("disk=") {
+            if disk.replace(v).is_some() || v.is_empty() {
+                return Err(PlanError::BadOption);
+            }
+        } else if word == "doors=install" && role == BootRole::SrvExec && !install {
+            install = true;
         } else {
             return Err(PlanError::BadOption);
         }
     }
-    Ok(Some(PlanLine { name, role, prio, image, facts, modules: modules.unwrap_or("") }))
+    Ok(Some(PlanLine { name, role, prio, image, facts, modules: modules.unwrap_or(""), disk, install }))
 }
 
 /// One boot-set entry, resolved against the mapped pack (the slices
@@ -362,11 +382,15 @@ pub struct BootEntry {
     /// SRV.FS's boot files: pack file names, comma-separated, resolved
     /// at grant time (in order — the facts page names them so).
     pub modules: &'static str,
+    /// SRV.FS's disk in memory: a disk image in the pack.
+    pub disk: Option<&'static [u8]>,
+    /// SRV.Exec's: the door to the installer's plane of SRV.FS.
+    pub install: bool,
 }
 
 impl BootEntry {
     pub const EMPTY: Self =
-        Self { name: "", role: BootRole::Timer, prio: 0, image: &[], facts: None, modules: "" };
+        Self { name: "", role: BootRole::Timer, prio: 0, image: &[], facts: None, modules: "", disk: None, install: false };
 }
 
 #[cfg(test)]
@@ -386,6 +410,15 @@ mod tests {
         assert_eq!(l.image, "srv-fs");
         assert_eq!(l.facts, Some("facts-fs.bin"));
         assert_eq!(l.modules, "net.elf,net.drv");
+        assert_eq!(l.disk, None);
+        let l = parse_plan_line("fs fs 110 srv-fs disk=root.img").unwrap().unwrap();
+        assert_eq!(l.disk, Some("root.img"));
+        assert_eq!(parse_plan_line("fs fs 110 srv-fs disk="), Err(PlanError::BadOption));
+        assert!(!l.install);
+        assert!(parse_plan_line("exec exec 80 srv-exec doors=install").unwrap().unwrap().install);
+        for bad in ["exec exec 80 srv-exec doors=all", "exec exec 80 srv-exec doors=install doors=install", "fs fs 110 srv-fs doors=install"] {
+            assert_eq!(parse_plan_line(bad), Err(PlanError::BadOption), "{bad}");
+        }
         let l = parse_plan_line("rtc platform:PNP0B00 125 drv-rtc").unwrap().unwrap();
         assert_eq!(l.role, BootRole::Platform { hid: nomad::boot::plat::RTC_CMOS });
         assert_eq!(l.facts, None);
@@ -406,7 +439,7 @@ mod tests {
             "timer", "dev", "net", "auth", "fs", "usb", "perm", "exec", "authrem", "kdcref", "smoke-auth",
             "c-smoke", "zig-smoke", "rust-smoke", "rust-std-smoke", "input", "display", "display-smoke", "console",
             "platform:PNP0B00", "platform:NMD0001", "platform:PNP0303", "keys",
-            "compositor",
+            "compositor", "login", "pkg",
         ];
         let roles: std::vec::Vec<BootRole> = words.iter().map(|w| BootRole::from_word(w).unwrap()).collect();
         for (i, a) in roles.iter().enumerate() {
@@ -441,7 +474,12 @@ mod tests {
         // srv-net hears the manager's holder words on permabi's door brand.
         assert_eq!(netsockabi::NET_MANAGER_BRAND, permabi::PM_NET_BRAND);
         assert_eq!(netsockabi::NET_APP_TAG, permabi::NET_APP_TAG);
+        assert_eq!(netsockabi::net_config_badge(0x1234), permabi::net_config_brand(0x1234));
         assert_eq!(netsockabi::net_app_badge(0x1234), permabi::net_app_brand(0x1234));
+        // srv-pkg reads its clients' rights in the tags the manager mints.
+        for admin in [false, true] {
+            assert_eq!(pkgabi::app_badge(0x1234, admin), permabi::pkg_app_brand(0x1234, admin));
+        }
         // srv-auth's: `asrv`; drv-serial's: `gio\0`; the timer's:
         // `tsrv` (the wires' own words — see their crates).
         assert_eq!(authabi::AUTH_SERVICE_BRAND, u32::from_le_bytes(*b"asrv") as u64);

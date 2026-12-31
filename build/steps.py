@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import uuid
 
 sys.dont_write_bytecode = True
@@ -25,7 +26,7 @@ import disk
 import fetch
 import libcxx
 import ports
-from common import BOOTLOADER, USER, BuildError, clean_env, sync_tree, write_if_changed
+from common import BOOTLOADER, ROOT, USER, BuildError, clean_env, sync_tree, write_if_changed
 
 
 def quiet(command, cwd, env, outputs):
@@ -132,6 +133,12 @@ def sdk(args):
     files["include/nomad.h"] = USER.parent / "kernel/userspace/libuserspace/include/nomad.h"
     # The wire headers; session.h is libposix's C transport, not libc's.
     tree(USER / "include/nomad", "include/nomad", skip=("session.h",))
+    # The native client layer (lib/libnomad.a): doors, sessions, seat0.
+    tree(USER / "native/libnomad-c/include", "include")
+    # A console for nsh and what it starts (lib/libconsole.a), with the
+    # drawing and the pad protocol it is made of.
+    for part in ("libconsole", "libgfx", "libkeymap", "libpad"):
+        tree(USER / f"native/{part}/include", "include")
     tree(USER / "libwayland/c/include", "include")
     tree(USER / "libposix/include", "posix/include", skip=("README",))
     toolchain = USER / "tools/toolchain"
@@ -145,16 +152,70 @@ def sdk(args):
     for name in ("nomad.zig", "io.zig"):
         files[f"share/nomad/zig/{name}"] = toolchain / "zig" / name
     files["nomad-posix.cross"] = CROSS.encode()
+    files["share/cmake/nomad.cmake"] = USER / "sdk/nomad.cmake"
+    files["share/cmake/Platform/Nomad.cmake"] = USER / "sdk/Platform/Nomad.cmake"
     files |= wayland_metadata(args.protocols, args.protocols_version)
     files["lib/libc.exports"] = contents.shared_exports().encode()
     # Owned by the graph: kept.
-    for name in ("crt1.o", "crt1-shared.o", "libc.a", "libc.so", "libmalloc.a", "libposix.a", "libposix.so", "libc++.a", "libc++.so"):
+    for name in ("crt1.o", "crt1-shared.o", "libc.a", "libc.so", "libmalloc.a", "libposix.a", "libposix.so", "libc++.a", "libc++.so",
+                 "libnomad.a", "libpad.a", "libkeymap.a", "libconsole.a"):
         if (lib := args.out / "lib" / name).is_file():
             files[f"lib/{name}"] = lib
     changed = sync_tree(args.out, files)
     for path in (args.out / "bin").iterdir():
         path.chmod(0o755)
     stamp(args.stamp, changed)
+
+
+def sdk_rust(args):
+    """std for Nomad, compiled, and the crates that are not on crates.io."""
+    toolchain = USER / "tools/toolchain"
+    files = {f"bin/{name}": toolchain / name for name in ("nomad-cargo", "nomad-rust-cc", "nomad-ar")}
+    std = hashlib.sha256((args.rust / "libraries.txt").read_bytes()).hexdigest()[:16]
+    files["share/rust-version"] = f"{args.rust_version} {std}\n".encode()
+    files["rust/x86_64-unknown-nomad.json"] = toolchain / "x86_64-unknown-nomad.json"
+    files |= {f"rust/{path.relative_to(args.rust)}": path for path in sorted(args.rust.rglob("*.rlib"))}
+    for source, name in ((USER / "native/libpad/rust", "nomad-pad"), (USER / "abi/padabi", "padabi"),
+                         (USER / "vendor/ring", "ring")):
+        files |= {f"share/rust/{name}/{path.relative_to(source)}": path
+                  for path in sorted(source.rglob("*")) if path.is_file() and "target" not in path.parts}
+    # In the tree the crates stand elsewhere, and padabi is one of a workspace.
+    for name, old, new in (("nomad-pad", "../../../abi/padabi", "../padabi"),
+                           ("padabi", "edition.workspace = true", 'edition = "2024"')):
+        manifest = files[f"share/rust/{name}/Cargo.toml"].read_text()
+        if old not in manifest:
+            raise BuildError(f"{name}/Cargo.toml: нет строки «{old}»")
+        files[f"share/rust/{name}/Cargo.toml"] = manifest.replace(old, new).encode()
+    return files
+
+
+# An example that is also a command of the desktop's shell: one source.
+SDK_DESCRIBE = ROOT / "giraffa/examples/describe/main.cxx"
+
+
+def full_sdk(args):
+    """The SDK for another machine: the graph's own one, the tool that
+    writes manifests, Rust, the examples and what the ports add (`toolkit`).
+    Then the examples are built with nothing but it."""
+    source = USER / "sdk"
+    files = {str(path.relative_to(args.base)): path for path in sorted(args.base.rglob("*")) if path.is_file()}
+    files |= {f"share/{path.relative_to(source)}": path
+              for path in sorted((source / "examples").rglob("*")) if path.is_file()}
+    files["share/examples/foundation/main.cxx"] = SDK_DESCRIBE
+    files["README.md"] = source / "README.md"
+    files["bin/nomad-bundle"] = args.bundle
+    files["share/zig-version"] = f"{args.zig_version}\n".encode()
+    files |= sdk_rust(args)
+    for toolkit in args.toolkit:
+        with tarfile.open(toolkit) as tar:
+            files |= {member.name.removeprefix("./"): tar.extractfile(member).read() for member in tar if member.isfile()}
+    sync_tree(args.out, files)
+    with tempfile.TemporaryDirectory(dir=args.stamp.parent, prefix="sdk-examples-") as scratch:
+        done = subprocess.run(["sh", args.out / "share/examples/build.sh", scratch], env=clean_env(ZIG=args.zig),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if done.returncode:
+            raise BuildError(f"{done.stdout}\nпримеры SDK не собрались")
+    args.stamp.write_text("")
 
 
 def archive(args):
@@ -202,6 +263,28 @@ def root_tree(args):
     args.stamp.write_text("")
 
 
+def install_list(args):
+    """What an installer makes on the new root volume, a line each
+    (native/libinstall/include/nomad/install.h). The forks go with their
+    files, so they are not in it."""
+    plan = json.loads(args.plan.read_text())
+    release = f"releases/{args.release}"
+    dirs = {parent.as_posix() for path in (*plan["dirs"], *(str(Path(f).parent) for f in plan["files"]))
+            for parent in (Path(path), *Path(path).parents)} - {"."}
+    lines, total = [f"d {path}" for path in sorted(dirs) if ".forks" not in Path(path).parts], 0
+    for path, source in sorted(plan["files"].items()):
+        if ".forks" in Path(path).parts:
+            continue
+        size = Path(source).stat().st_size
+        total += size
+        lines.append(f"f {size} {path}")
+    for pair in args.boot:
+        total += Path(pair.partition("=")[2]).stat().st_size
+    if long := next((line for line in lines if len(line.encode()) > 400 or "\n" in line), None):
+        raise BuildError(f"путь не для установщика: {long}")
+    args.out.write_text("\n".join([f"nomad-install 1 {total} {release}", *lines]) + "\n")
+
+
 def usb(args):
     guid = uuid.UUID(args.guid.read_text().strip())
     part = args.out.with_name(f".{args.out.name}.part")
@@ -209,14 +292,25 @@ def usb(args):
     part.replace(args.out)
 
 
+def memory_disk(args):
+    """The root volume as a disk of its own, for the boot pack."""
+    guid = uuid.UUID(args.guid.read_text().strip())
+    disk.write_disk(args.out, None, args.root.read_bytes(), str(guid), guid)
+
+
 def iso(args):
-    """The ESP partition as the El Torito EFI boot image."""
+    """The ESP as the partition of a GPT disk and, the same bytes, as the El
+    Torito boot image: for a stick written with dd, a CD and Ventoy."""
     stage = args.out.with_name(".iso")
     shutil.rmtree(stage, ignore_errors=True)
-    stage.mkdir()
-    (stage / "efiboot.img").write_bytes(disk.esp_partition(args.esp.read_bytes()))
-    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "NOMAD", "-e", "efiboot.img", "-no-emul-boot",
-                    "-isohybrid-gpt-basdat", "-o", args.out, stage], check=True)
+    (stage / "tree").mkdir(parents=True)
+    (stage / "esp.img").write_bytes(disk.esp_partition(args.esp.read_bytes()))
+    # No -isohybrid-gpt-basdat: without an MBR's boot code it makes no table,
+    # and neither the firmware nor srv-fs (fs.boot.disk) knows the stick.
+    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-J", "-V", "NOMAD", "-partition_offset", "16",
+                    "-append_partition", "2", str(disk.ESP_TYPE), stage / "esp.img", "-appended_part_as_gpt",
+                    "-e", "--interval:appended_partition_2:all::", "-no-emul-boot",
+                    "--gpt_disk_guid", str(disk.STICK_GUID), "-o", args.out, stage / "tree"], check=True)
     shutil.rmtree(stage)
 
 
@@ -252,11 +346,15 @@ def main():
     step(bootloader, "prefix", zig={"required": True})
     step(libc_headers, "out")
     step(sdk, "out", "stamp", "libc_include", "protocols", "zig_lib", protocols_version={"required": True})
+    step(full_sdk, "out", "stamp", "base", "bundle", "rust", zig={"required": True}, zig_version={"required": True},
+         rust_version={"required": True}, toolkit={"type": Path, "action": "append", "default": []})
     step(archive, "out", "base", zig={"required": True}, objects={**many, "type": Path})
     step(driver_key, "key")
     step(root_guid, "out", profile={"required": True}, inputs={**many, "type": Path})
     step(root_tree, "out", "plan", "stamp")
+    step(install_list, "out", "plan", release={"required": True}, boot=dict(many))
     step(usb, "out", "esp", "root", "guid")
+    step(memory_disk, "out", "root", "guid")
     step(iso, "out", "esp")
     step(fetch_source, source={"positional": True})
     step(port, "dir", "sdk", zig={"required": True}, phase={"choices": ("prepare", "build"), "required": True},

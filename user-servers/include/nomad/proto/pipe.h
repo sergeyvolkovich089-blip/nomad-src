@@ -85,6 +85,7 @@ static inline bool nm_pipe_known_opcode(uint64_t opcode) {
  * [44..48] room_wanted
  * [48..52] readers
  * [52..56] writers
+ * [56..60] shown
  */
 #define NM_PIPE_PIPE_HEADER_LEN 64u
 struct nm_pipe_pipe_header {
@@ -127,6 +128,11 @@ struct nm_pipe_pipe_header {
      * Processes holding the write end (srv-exec's count).
      */
     uint32_t writers;
+    /*
+     * 1: the reader shows the words in its window, for programs it
+     * started. Without that reader they go to the log, not EPIPE.
+     */
+    uint32_t shown;
 };
 
 /* The bytes `v` encodes to; 0 when a count is out of range. */
@@ -151,6 +157,7 @@ static inline size_t nm_pipe_pipe_header_encode(const struct nm_pipe_pipe_header
     nm_put_le(out + 44, (uint64_t)v->room_wanted, 4);
     nm_put_le(out + 48, (uint64_t)v->readers, 4);
     nm_put_le(out + 52, (uint64_t)v->writers, 4);
+    nm_put_le(out + 56, (uint64_t)v->shown, 4);
     return len;
 }
 
@@ -179,6 +186,8 @@ static inline bool nm_pipe_pipe_header_decode(struct nm_pipe_pipe_header *v, con
     v->readers = (uint32_t)nm_get_le(in + 48, 4);
     if (len < 56) return false;
     v->writers = (uint32_t)nm_get_le(in + 52, 4);
+    if (len < 60) return false;
+    v->shown = (uint32_t)nm_get_le(in + 56, 4);
     return true;
 }
 

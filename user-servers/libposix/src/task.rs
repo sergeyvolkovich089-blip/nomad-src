@@ -89,7 +89,7 @@
 //!
 //! The wire between the relaying parent and the child's birth: the
 //! argv/envp/fd rows the spawner bakes into the child's `ROLE_ARGV`
-//! window (one page at the loader's `ARGV_VA`, OPAQUE bytes to the
+//! window (at the loader's `ARGV_VA`, OPAQUE bytes to the
 //! server). Three sections, each NUL-separated rows closed by an empty
 //! row:
 //!
@@ -234,6 +234,9 @@ pub struct SharedPipe {
 /// map IS the child's whole fd table (an empty authoritative map is a
 /// child with nothing open).
 pub const BIRTH_MAP_MARK: &str = "map";
+/// The row after the marker that names the child's working directory. `PWD`
+/// is the environment's and need not be true.
+pub const BIRTH_CWD: &str = "cwd=";
 
 // -- the wait status encoding (musl's own row) ---------------------------
 
@@ -379,6 +382,8 @@ pub struct SpawnRequest {
     /// carries it to the child under the `map` marker); the fake
     /// world ignores it (the actions are its own word).
     pub fd_map: Vec<FdRow>,
+    /// The working directory of the new image; empty: not said.
+    pub cwd: String,
     /// The signal state of the new image ([`BirthSignals`]).
     pub signals: BirthSignals,
     /// `fexecve`: a srv-fs handle of the caller's own session, the
@@ -412,11 +417,24 @@ pub struct FdRow {
     /// console slot, [`PLANE_NULL`]/[`PLANE_ZERO`]/[`PLANE_RANDOM`]
     /// the wells. The old 4-field rows decode as [`PLANE_FS`].
     pub plane: u8,
-    /// The cursor snapshot (v5): the parent's client cursor at the
-    /// row — the child's adopted description resumes from it (the
-    /// server keeps no per-handle offset; the snapshot is the honest
-    /// QNX word, not a live share).
+    /// Where the parent is in the file: the child goes on from there. Or
+    /// [`nomad::birth::SHARED`]: srv-fs holds one position for both.
     pub cursor: u64,
+}
+
+/// A child whose console is not a terminal gets, for writing, a `pipe` of
+/// its parent's (its id; asked once) in the console's place.
+pub fn lend_console(map: &mut [FdRow], pipe: impl FnOnce() -> Option<u64>) {
+    let mute = |row: &&mut FdRow| row.plane == PLANE_CONSOLE && row.fd != 0;
+    if !map.iter_mut().any(|row| mute(&row)) {
+        return;
+    }
+    if let Some(id) = pipe() {
+        for row in map.iter_mut().filter(mute) {
+            let flags = crate::api::O_WRONLY;
+            *row = FdRow { handle: id << 2 | permabi::PM_PIPE_WRITE, flags, kind: 0, plane: PLANE_PIPE, ..*row };
+        }
+    }
 }
 
 /// One reaped child: the pid and the exit word it died with.
@@ -438,19 +456,21 @@ pub struct WaitWord {
 /// parse's own word). The marker rides even with no fd rows: an empty
 /// map is an authoritative word too (a child with nothing open).
 pub fn encode_birth_blob(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec<u8> {
-    encode_birth_blob_signals(argv, envp, fds, &BirthSignals::default())
+    encode_birth_blob_signals(argv, envp, fds, "", &BirthSignals::default())
 }
 
-/// [`encode_birth_blob`] with the signal state: a fourth section
+/// [`encode_birth_blob`] with the working directory, a row `cwd=` before
+/// the descriptors' unless it is empty, and the signal state: a fourth section
 /// (`sig`, then `mask=`, `ign=`, `pend=` in hex) when it is not the
 /// born one.
 pub fn encode_birth_blob_signals(
     argv: &[String],
     envp: &[String],
     fds: &[FdRow],
+    cwd: &str,
     sig: &BirthSignals,
 ) -> Vec<u8> {
-    let mut out = encode_birth_sections(argv, envp, fds);
+    let mut out = encode_birth_sections(argv, envp, fds, cwd);
     if *sig != BirthSignals::default() {
         for row in [
             String::from(BIRTH_SIG_MARK),
@@ -466,7 +486,7 @@ pub fn encode_birth_blob_signals(
     out
 }
 
-fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec<u8> {
+fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow], cwd: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for a in argv {
         out.extend_from_slice(a.as_bytes());
@@ -480,6 +500,11 @@ fn encode_birth_sections(argv: &[String], envp: &[String], fds: &[FdRow]) -> Vec
     out.push(0);
     out.extend_from_slice(BIRTH_MAP_MARK.as_bytes());
     out.push(0);
+    if !cwd.is_empty() {
+        out.extend_from_slice(BIRTH_CWD.as_bytes());
+        out.extend_from_slice(cwd.as_bytes());
+        out.push(0);
+    }
     for r in fds {
         let row = format!(
             "{}:{}:{}:{}:{}:{}",
@@ -499,6 +524,8 @@ pub struct BirthBlob {
     pub argv: Vec<String>,
     /// The envp rows (`NAME=VALUE`).
     pub envp: Vec<String>,
+    /// The working directory, if the launcher said it.
+    pub cwd: Option<String>,
     /// The fd rows to adopt.
     pub fds: Vec<FdRow>,
     /// The authoritative-map word (v5): the fd section led with the
@@ -520,6 +547,11 @@ pub struct BirthBlob {
 /// as [`PLANE_FS`] rows at cursor 0. A malformed row refuses whole
 /// (the birth is fail-closed — never a half-adopted child).
 pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
+    // A native launcher (nomad-rt) names the working directory and the
+    // three streams, and no descriptors.
+    if let Some((cwd, streams)) = nomad::birth::Birth::parse(blob).ok().and_then(|b| Some((b.context()?, b))) {
+        return Ok(native_birth(cwd, &streams));
+    }
     let mut sections: Vec<Vec<String>> = Vec::new();
     let mut rows: Vec<String> = Vec::new();
     // The 2026-12-06 fix: the padded tail's zeros ride behind the
@@ -560,7 +592,16 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
     // The marker word: the section's first row decides the shape and
     // the authority (the loader's old sections carry no marker).
     let map = fd_rows.first().map(|r| r.as_str()) == Some(BIRTH_MAP_MARK);
-    let body: &[String] = if map { &fd_rows[1..] } else { &fd_rows[..] };
+    let mut body: &[String] = if map { &fd_rows[1..] } else { &fd_rows[..] };
+    let mut cwd = None;
+    if map && let [row, rest @ ..] = body && let Some(path) = row.strip_prefix(BIRTH_CWD) {
+        cwd = Some(path.to_string());
+        body = rest;
+    }
+    // nsh and the C programs have only this to say it with.
+    let cwd = cwd.or_else(|| {
+        sections.get(1)?.iter().find_map(|row| row.strip_prefix("PWD=")).map(ToString::to_string)
+    });
     let mut fds = Vec::new();
     for row in body {
         // The 2026-12-06 fix: the adoption battery's own rows carry
@@ -603,10 +644,30 @@ pub fn parse_birth_blob(blob: &[u8]) -> Result<BirthBlob, Errno> {
     Ok(BirthBlob {
         argv: sections.first().cloned().unwrap_or_default(),
         envp: sections.get(1).cloned().unwrap_or_default(),
+        cwd,
         fds,
         map,
         signals,
     })
+}
+
+fn native_birth(cwd: &str, birth: &nomad::birth::Birth) -> BirthBlob {
+    use nomad::birth::Stdio;
+    let text = |row: &[u8]| core::str::from_utf8(row).ok().map(|s| s.to_string());
+    let mut envp: Vec<String> = birth.env().filter_map(text).filter(|row| !row.starts_with("PWD=")).collect();
+    envp.push(alloc::format!("PWD={cwd}"));
+    let row = |(fd, stream)| {
+        let fd = fd as i32;
+        let (handle, flags, kind, plane) = match stream {
+            Stdio::Default => (0, crate::api::O_RDWR, 3, PLANE_CONSOLE),
+            Stdio::Null | Stdio::File(_) => (0, crate::api::O_RDWR, 3, PLANE_NULL),
+            Stdio::Pipe(id) if fd == 0 => (id << 2 | permabi::PM_PIPE_READ, crate::api::O_RDONLY, 0, PLANE_PIPE),
+            Stdio::Pipe(id) => (id << 2 | permabi::PM_PIPE_WRITE, crate::api::O_WRONLY, 0, PLANE_PIPE),
+        };
+        FdRow { fd, handle, flags, kind, plane, cursor: 0 }
+    };
+    let fds = birth.stdio().into_iter().enumerate().map(row).collect();
+    BirthBlob { argv: birth.args().filter_map(text).collect(), envp, cwd: Some(cwd.into()), fds, map: true, signals: None }
 }
 
 /// Compiles the child's fd map (the fdmap round's own pure half): the
@@ -923,6 +984,10 @@ pub trait TaskPlane {
     /// Unmaps the pipe and drops the references (both ends gone here).
     fn pipe_forget(&mut self, _pipe: &SharedPipe) {}
 
+    /// The next launch does not happen: what was handed on for it (pipes,
+    /// files, sockets, words) is not for the one after it.
+    fn launch_dropped(&mut self) {}
+
     /// PM v12: the next launch hands the child a copy of this FS handle
     /// under the same number in its own session. `ENOSYS` — an old
     /// manager: the child shares the session (the DUP alias word).
@@ -1020,6 +1085,8 @@ pub struct FakeTaskPlane {
     pub sock_passes: Vec<u64>,
     /// The `FILE_PASS` ledger.
     pub file_passes: Vec<u64>,
+    /// Every launch is refused.
+    pub refuses: bool,
 }
 
 impl FakeTaskPlane {
@@ -1055,6 +1122,7 @@ impl FakeTaskPlane {
             memfd_passes: Vec::new(),
             sock_passes: Vec::new(),
             file_passes: Vec::new(),
+            refuses: false,
         }
     }
 
@@ -1148,7 +1216,17 @@ impl TaskPlane for FakeTaskPlane {
         Ok(())
     }
 
+    fn launch_dropped(&mut self) {
+        self.passes.clear();
+        self.memfd_passes.clear();
+        self.sock_passes.clear();
+        self.file_passes.clear();
+    }
+
     fn spawn(&mut self, req: &SpawnRequest) -> Result<u64, Errno> {
+        if self.refuses {
+            return Err(Errno::NoEnt);
+        }
         let pid = self.next_slot;
         self.next_slot += 1;
         self.spawned.push((pid, None));
@@ -1246,6 +1324,7 @@ mod tests {
                 SpawnAction::Close { fd: 9 },
             ],
             fd_map: vec![],
+            cwd: String::new(),
             signals: Default::default(),
             image: None,
             group: SpawnGroup::Inherit,
@@ -1320,6 +1399,35 @@ mod tests {
         assert_eq!(death_word_to_status((1 << 60) | 143), 143, "a plain exit stays an exit");
     }
 
+    #[test]
+    fn a_childs_console_is_a_pipe_of_its_parents() {
+        let console = |fd| FdRow { fd, handle: 0, flags: 2, kind: 3, plane: PLANE_CONSOLE, cursor: 0 };
+        let file = FdRow { fd: 3, handle: 17, flags: 0, kind: 0, plane: PLANE_FS, cursor: 120 };
+        let mut map = [console(0), console(1), console(2), file];
+        lend_console(&mut map, || Some(5));
+        let pipe = |fd| FdRow { fd, handle: 5 << 2 | 2, flags: 1, kind: 0, plane: PLANE_PIPE, cursor: 0 };
+        assert_eq!(map, [console(0), pipe(1), pipe(2), file]);
+        // Nothing to give, or nobody to give it to.
+        let mut map = [console(1)];
+        lend_console(&mut map, || None);
+        assert_eq!(map, [console(1)]);
+        lend_console(&mut [console(0), file], || panic!());
+    }
+
+    #[test]
+    fn a_native_launcher_gives_a_directory_and_streams() {
+        use nomad::birth::{Stdio, encode_with_stdio};
+        let mut blob = [0; 256];
+        let streams = [Stdio::Null, Stdio::Pipe(7), Stdio::Default];
+        let env: [&[u8]; 2] = [b"A=42", b"PWD=/"];
+        let n = encode_with_stdio(&[b"hello", b"-t"], &env, "/home", streams, &mut blob).unwrap();
+        let birth = parse_birth_blob(&blob[..n]).unwrap();
+        assert_eq!((birth.argv, birth.envp), (vec!["hello".into(), "-t".into()], vec!["A=42".into(), "PWD=/home".into()]));
+        let row = |fd, handle, flags, kind, plane| FdRow { fd, handle, flags, kind, plane, cursor: 0 };
+        let rows = [row(0, 0, 2, 3, PLANE_NULL), row(1, 7 << 2 | 2, 1, 0, PLANE_PIPE), row(2, 0, 2, 3, PLANE_CONSOLE)];
+        assert_eq!((birth.fds.as_slice(), birth.map), (rows.as_slice(), true));
+    }
+
     /// The birth blob's round trip: argv/envp/fd rows whole (the 6-field
     /// v5 word), the `map` marker rides even with no rows, the sections'
     /// empty-row closes, a malformed fd row refuses, and the loader's
@@ -1339,6 +1447,12 @@ mod tests {
         assert_eq!(parsed.envp, envp);
         assert_eq!(parsed.fds, fds);
         assert!(parsed.map, "the encoder's sections are authoritative");
+        assert_eq!(parsed.cwd, None);
+        // nsh says it in the environment; the row knows better.
+        let pwd = vec!["PWD=/old".to_string()];
+        assert_eq!(parse_birth_blob(&encode_birth_blob(&argv, &pwd, &fds)).unwrap().cwd.as_deref(), Some("/old"));
+        let both = encode_birth_blob_signals(&argv, &pwd, &fds, "/new", &BirthSignals::default());
+        assert_eq!(parse_birth_blob(&both).unwrap().cwd.as_deref(), Some("/new"));
         // The empty-section word: no fds rides as the marker alone (an
         // empty authoritative map — a child with nothing open).
         let bare = encode_birth_blob(&argv, &envp, &[]);
@@ -1357,8 +1471,9 @@ mod tests {
         // Process model B: the signal section rides fourth; the born
         // state writes none, and a zero-padded tail is no section.
         let sig = BirthSignals { mask: 1 << 10, ignored: (1 << 13) | (1 << 2), pending: 1 << 15 };
-        let with = encode_birth_blob_signals(&argv, &envp, &fds, &sig);
+        let with = encode_birth_blob_signals(&argv, &envp, &fds, "/home/a b", &sig);
         let parsed = parse_birth_blob(&with).unwrap();
+        assert_eq!(parsed.cwd.as_deref(), Some("/home/a b"));
         assert_eq!(parsed.signals, Some(sig));
         assert_eq!(parsed.fds, fds);
         let mut padded = encode_birth_blob(&argv, &envp, &fds);

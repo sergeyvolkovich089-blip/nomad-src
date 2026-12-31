@@ -7,95 +7,128 @@
 //! * реестр — истина о СОСТОЯНИИ (Init/Ready/Running/Blocked/Zombie):
 //!   `enqueue_task` легализует Init/Blocked → Ready, `pop_task` —
 //!   Ready → Running, `put_prev` — Running → Ready;
-//! * carbon — ПОРЯДОК выбора: rt-куча (Sys/Srt, EDF) → ready-куча
-//!   (fair, виртуальное время) → wait-куча; кучи точные (O(log n)),
-//!   pop-модель с `put_prev`;
-//! * арена carbon — слоты задач (`Tid`), мигрирующие между CPU через
-//!   L1 (klsm) с ленивым удалением по поколениям.
+//! * carbon — ПОРЯДОК: rt-куча (Sys/Srt, EDF) → ready-куча (fair,
+//!   виртуальное время) → wait-куча.
 //!
-//! ## SMP (шаг 7): общий кластер арены + L1
+//! ## Одна политика (2026-12-22)
 //!
-//! Все `RunQueue` одного кластера конструируются из одного
-//! [`SharedCluster`] (`new_shared` + `new_in_cluster`): арена (слоты,
-//! владение, поколения), L1-очереди klsm и доска advisor'а — общие.
-//! Переезды:
+//! Кому достаётся CPU, решает carbon — и когда выбирают следующую
+//! задачу, и когда спрашивают, пора ли текущей уступить
+//! ([`RunQueue::must_yield`], подсказка [`RunQueue::take_resched`]).
+//! Раньше вытеснение сравнивало числа приоритета: занятая задача 100 не
+//! пускала на свой CPU ни одну с числом больше, а веса и бюджеты carbon
+//! на это не влияли.
 //!
-//! * **shed** — тик carbon при избытке стоящих в L0 выталкивает
-//!   задачу в L1 (`Cpu::tick` → `try_shed`: Idle → Fair с наибольшим
-//!   vd; Sys/Srt/бустованные не выселяются);
-//! * **pull/steal** — `pop_task` при пустых своих кучах: `scan_pop`
-//!   по AMP-фильтру (маска классов, feasibility, горизонт) +
-//!   CAS-заявка `claim_global` (двойной steal невозможен);
-//! * **wake-where-woken** — пробуждение ложится в L0 того CPU, где
-//!   произошёл wake (гонок с реестром нет: легализация под owner-локом
-//!   home-ядра — чужая задача через with_task_mut не пройдёт).
+//! ## Время
 //!
-//! Владение углеродными слотами по-прежнему строгое: запись в L1 —
-//! единственная точка истины о задаче; данные заморожены до забора
-//! (CAS), после забора — эксклюзивны новому владельцу.
+//! Часы ([`RunQueue::set_clock`]) у всех CPU одни, и отработанное
+//! списывается при каждом переключении. Списание по тику платило тем,
+//! кого он застал: задача, засыпавшая перед тиком, не платила ничего.
+//!
+//! ## Сон и переезд
+//!
+//! Слот арены есть только у стоящих задач. Кредит или долг, срок и
+//! остаток бюджета уснувшей лежат в реестре ([`Carry`]) и возвращаются с
+//! ней — на любой CPU.
+//!
+//! ## SMP
+//!
+//! Задача стоит в очереди ровно одного CPU (её home). Ждущую занятый CPU
+//! отдаёт сам ([`RunQueue::spread`]): свободному — не позже следующего
+//! тика, а если свободных нет — наименее загруженному. Передача идёт
+//! через почтовый ящик пробуждений. Общая очередь L1 (klsm) мостом не
+//! используется: из неё брали только CPU без своей работы, и при занятых
+//! CPU задача оставалась в ней навсегда.
 //!
 //! ## Отображение приоритетов ядра → классы carbon
 //!
-//! `Prio` ядра (меньше = важнее, 0..=MAX_SHADOW_PRIO) разрезается на
-//! три класса SUTURE — это единственное место, где появляется политика
-//! (дальше carbon работает со своими классами):
+//! `Prio` ядра: меньше — важнее, 0..=MAX_SHADOW_PRIO ([`params`]):
 //!
 //! | prio ядра | класс carbon | механика |
 //! | --- | --- | --- |
-//! | `0..=SYS_PRIO_MAX` | `Sys` | rt-куча, «дедлайн» = prio (меньше — раньше); системный класс не крадется и не вытесняется fair |
-//! | `SYS_PRIO_MAX+1 ..= SRT_PRIO_MAX` | `Srt` | rt-куча EDF: период `SRT_PERIOD_NS`, бюджет `SLICE_NS` (спорадические задачи без admit) |
-//! | выше `SRT_PRIO_MAX` | `Fair` | вес = `FAIR_W_BASE + (MAX - prio)`: меньший prio — больше вес |
+//! | `0..=SYS_PRIO_MAX` | `Sys` | rt-куча, «дедлайн» = prio (меньше — раньше) |
+//! | `SYS_PRIO_MAX+1 ..= SRT_PRIO_MAX` | `Srt` | rt-куча, EDF: период от 2 до 10 мс (важнее — короче), бюджет 30 % периода; сверх него — как fair с наибольшим весом |
+//! | выше `SRT_PRIO_MAX` | `Fair` | вес 1024, каждые 16 ступеней вдвое меньше, не ниже 8 |
 //!
-//! Точная граница Sys важна: старые тесты ReadyQueue ждут строгий
-//! порядок по prio ВНУТРИ одного класса; на границах классов порядок
-//! задаёт класс (Sys всегда раньше Srt/Fair — это и требуется от
-//! «виртуального приоритета»).
+//! Sys и Srt вместе получают не больше 80 % окна, пока ждёт fair
+//! (`carbon::RT_LIMIT_NS`).
 //!
 //! ## Владение и гонки
 //!
 //! `RunQueue` — владелец одного CPU (как `ReadyQueue`: `&mut`-методы,
-//! стоит за `ksync::Mutex`). Арена/L1 — `&'static` (кластер строится в
-//! куче и живёт вечно): per-CPU объекты ядра живут вечно.
+//! стоит за `ksync::Mutex`). Арена — `&'static`, общая: слоты раздают
+//! все CPU, каждый трогает только свои.
 //!
 //! Гонка «wake против exit» гасится реестром (см. `enqueue_task`):
 //! запись умерла — enqueue отклоняется, carbon-слот освобождается
 //! лениво: `pop_task` проверяет живость записи и возвращает слот.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use slotmap::Key;
 
-use carbon::arena::{Arena, Location, Sub, THandle};
-use carbon::cpu::{Cpu, Config as CarbonCfg, ReleaseSource, SharedCluster};
-use carbon::{Class, Tid, NONE};
+use carbon::arena::{Arena, THandle};
+use carbon::cpu::{Config as CarbonCfg, Cpu, SharedCluster};
+use carbon::local::Carry;
+use carbon::units::ns_to_cyc;
+use carbon::{Class, NONE, Tid};
 use system_types::task::{ProcessId, TaskId, TaskState};
 use system_types::traits::arch::Arch;
 use system_types::traits::irq::CpuId;
 
-use crate::registry::{RegistryError, TaskRegistry};
+use crate::registry::{RegistryError, SH_RUNNING, SH_ZOMBIE, TaskRegistry};
 
-/// Приоритеты `0..=15` — системный класс carbon (rt, не вытесняется).
+/// Приоритеты `0..=15` — системный класс carbon.
 pub const SYS_PRIO_MAX: usize = 15;
-/// `16..=95` — спорадический реальный масштаб (EDF).
+/// `16..=95` — мягкий реальный масштаб (EDF с бюджетом).
 pub const SRT_PRIO_MAX: usize = 95;
-/// Период спорадических задач, нс (10 мс): окно EDF для Srt-задач,
-/// не прошедших admit (SRT-контракт задаётся `set_srt_task` отдельно).
-pub const SRT_PERIOD_NS: i64 = 10_000_000;
-/// Базовый вес fair-задач (вес = база + запас по приоритету).
-pub const FAIR_W_BASE: u32 = 8;
-/// Ёмкость арены carbon (слоты задач на ВСЕ CPU кластера).
+/// The period of the most and of the least important real-time task.
+pub const SRT_PERIOD_MIN_NS: i64 = 2_000_000;
+pub const SRT_PERIOD_MAX_NS: i64 = 10_000_000;
+/// A fair task's request: how long it keeps the CPU among its equals.
+pub const SLICE_NS: i64 = 3_000_000;
+/// The weights of the most and of the least important fair task.
+pub const WEIGHT_MAX: u32 = 1024;
+pub const WEIGHT_MIN: u32 = 8;
+/// So many steps of priority halve the weight.
+const WEIGHT_HALF: u32 = 16;
+/// Ёмкость арены carbon (слоты стоящих задач на ВСЕ CPU кластера).
 pub const ARENA_SLOTS: usize = 512;
-/// Порог shed: сколько стоящих в L0 сверх текущей считается избытком
-/// (тихий CPU держит горстку задач про запас; больше — в L1).
-pub const SHED_THRESHOLD: usize = 4;
+/// A task that has waited this long is worth moving to another CPU. One
+/// just woken by the running task usually gets this CPU in a moment: the
+/// waker is about to wait for its answer.
+pub const MOVE_AFTER_NS: i64 = 500_000;
+/// With no CPU idle, how often a CPU compares its load with the others'.
+const BALANCE_TICKS: u32 = 16;
 
-/// Источник релизов по умолчанию: у задач вне SRT-контракта заданий
-/// нет (бюджет = слайс, выпускается один раз на блок-цикл).
-#[derive(Default)]
-pub struct NoReleases;
-impl ReleaseSource for NoReleases {
-    fn release(&mut self, _: Tid, _: u32) -> Option<(u8, u64)> {
-        None
+/// What a priority means to carbon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Params {
+    class: Class,
+    weight: u32,
+    period_ns: i64,
+    budget_ns: i64,
+}
+
+fn params(prio: usize) -> Params {
+    if prio <= SYS_PRIO_MAX {
+        return Params { class: Class::Sys, weight: WEIGHT_MAX, period_ns: 0, budget_ns: 0 };
     }
+    if prio <= SRT_PRIO_MAX {
+        let step = (SRT_PERIOD_MAX_NS - SRT_PERIOD_MIN_NS) / (SRT_PRIO_MAX - SYS_PRIO_MAX - 1) as i64;
+        let period_ns = SRT_PERIOD_MIN_NS + step * (prio - SYS_PRIO_MAX - 1) as i64;
+        return Params {
+            class: Class::Srt,
+            weight: WEIGHT_MAX,
+            period_ns,
+            budget_ns: period_ns * 3 / 10,
+        };
+    }
+    let steps = (WEIGHT_MAX / WEIGHT_MIN).ilog2() * WEIGHT_HALF;
+    let down = ((prio - SRT_PRIO_MAX - 1) as u64).min(steps as u64) as u32;
+    let top = WEIGHT_MAX >> (down / WEIGHT_HALF);
+    let weight = top - top / 2 * (down % WEIGHT_HALF) / WEIGHT_HALF;
+    Params { class: Class::Fair, weight, period_ns: 0, budget_ns: 0 }
 }
 
 /// Ошибка постановки (совместима с [`crate::ready_queue::EnqueueError`]).
@@ -119,7 +152,7 @@ impl From<RegistryError> for EnqueueError {
 pub struct Popped {
     pub id: TaskId,
     pub proc: ProcessId,
-    /// Эффективный ключ carbon на момент выбора (диагностика).
+    /// Приоритет записи на момент выбора (диагностика).
     pub prio: usize,
     pub badge: usize,
 }
@@ -127,45 +160,38 @@ pub struct Popped {
 /// carbon-планировщик одного CPU: кучи SUTURE + слоты арены.
 ///
 /// Таблица `slot_of` индексируется слотом SlotMap реестра (плотным до
-/// `max_tasks`): TaskId → carbon-слот. Обратная карта `id_of` —
-/// локальная копия отображения слот→TaskId; строки слотов, которые
-/// этот CPU не заводил, подтягиваются лениво: home-CPU публикует
-/// отображение в общий срез [`IdMap`] кластера, steal-сторона читает
-/// его при заборе задачи из L1.
+/// `max_tasks`): TaskId → carbon-слот; `id_of` — обратная карта. Обе
+/// называют только задачи, стоящие на этом CPU.
 pub struct RunQueue {
     cpu: Cpu<'static, ARENA_SLOTS>,
-    /// Общий кластер (арена + L1 + доска advisor'а + карта id).
+    /// Общий кластер (арена).
     cluster: &'static SharedCluster<ARENA_SLOTS>,
-    /// carbon-слот по слоту реестра (None — задача не заведена).
+    /// carbon-слот по слоту реестра (None — задача не стоит здесь).
     slot_of: Box<[Option<THandle>]>,
-    /// реестровый TaskId по carbon-слоту (локальная кэш-копия общей
-    /// карты кластера; заполняется при alloc'е и при steal'е).
+    /// реестровый TaskId по carbon-слоту.
     id_of: Box<[Option<TaskId>]>,
-    /// Приблизительное число стоящих (для совместимости API).
-    approx_len: usize,
-    /// Выданная задача (Running, вне куч). В peek-модели carbon
-    /// текущая стоит в куче; мост работает в pop-модели ядра
-    /// (И9: вытеснений нет, Running-задача в очереди не числится) —
-    /// поэтому выдача запоминается здесь и возвращается put_prev'ом.
+    /// Выданная задача (Running). В peek-модели carbon она остаётся в
+    /// своей куче; мост помнит её здесь, `put_prev` или уход со стоянки
+    /// возвращают.
     outstanding: Option<THandle>,
-    /// Resched hint (2026-12-09): a wake on this queue made ready a
-    /// task strictly better (lower prio) than the outstanding one. The
-    /// syscall exit path reads it ([`Self::take_resched`]) and confirms
-    /// with [`Self::best_priority`] before preempting — the hint only
-    /// spares the common syscall that woke nobody better. Cleared by
-    /// every pick and block (the decision is moot after them).
+    /// Resched hint (2026-12-09): a wake on this queue readied a task
+    /// that takes the CPU at once (`Local::preempts`). The syscall exit
+    /// and the interrupt handlers read it ([`Self::take_resched`]) — it
+    /// spares the common wake a look at the queue. Cleared by every pick.
     resched: bool,
-    /// The last pick left a stolen task in L1 because its CPU was still
-    /// on its stack: an idle CPU must pick again, not sleep.
-    steal_held: bool,
     /// READY tasks the full arena had no slot for (at most `max_tasks`,
     /// allocated once). Every pick retries them first.
-    overflow: alloc::collections::VecDeque<TaskId>,
+    overflow: VecDeque<TaskId>,
+    /// The clock of all CPUs, ns. Without one (tests) time moves only
+    /// with [`Self::tick_ns`].
+    clock: Option<fn() -> i64>,
+    /// Ticks since the load was last compared ([`BALANCE_TICKS`]).
+    ticks: u32,
 }
 
 impl RunQueue {
-    /// Планировщик CPU `cpu_id` с СОБСТВЕННОЙ ареной (single-CPU режим,
-    /// как до SMP-шага: кластер из одного CPU). Частота `khz` кГц.
+    /// Планировщик CPU `cpu_id` с СОБСТВЕННОЙ ареной (single-CPU режим).
+    /// Частота `khz` кГц.
     ///
     /// Для SMP используйте [`Self::new_shared`] + [`Self::new_in_cluster`].
     pub fn new(cpu_id: u8, khz: u32) -> Box<Self> {
@@ -173,74 +199,55 @@ impl RunQueue {
         Self::new_in_cluster(cluster, cpu_id, khz)
     }
 
-    /// Первый CPU нового кластера: создаёт общий кластер (арена + L1 +
-    /// доска advisor'а + карту id) и свой планировщик. Остальные CPU
-    /// кластера — [`Self::new_in_cluster`] от возвращённого кластера.
+    /// Первый CPU нового кластера: создаёт общий кластер и свой
+    /// планировщик. Остальные CPU кластера — [`Self::new_in_cluster`] от
+    /// возвращённого кластера.
     pub fn new_shared(cpu_id: u8, khz: u32) -> (Box<Self>, &'static SharedCluster<ARENA_SLOTS>) {
         let cluster: &'static SharedCluster<ARENA_SLOTS> = Box::leak(SharedCluster::new());
         let rq = Self::new_in_cluster(cluster, cpu_id, khz);
         (rq, cluster)
     }
 
-    /// Планировщик CPU `cpu_id` в существующем кластере (арена и L1
-    /// разделяются со всеми CPU кластера: shed/steal работают).
+    /// Планировщик CPU `cpu_id` в существующем кластере.
     /// Symmetric-конфиг (см. [`Self::new_in_cluster_with`] для AMP).
     pub fn new_in_cluster(
         cluster: &'static SharedCluster<ARENA_SLOTS>,
         cpu_id: u8,
         khz: u32,
     ) -> Box<Self> {
-        Self::new_in_cluster_with(
-            cluster,
-            cpu_id,
-            CarbonCfg {
-                shed_threshold: SHED_THRESHOLD,
-                ..CarbonCfg::symmetric(khz)
-            },
-        )
+        Self::new_in_cluster_with(cluster, cpu_id, CarbonCfg::symmetric(khz))
     }
 
     /// Планировщик CPU `cpu_id` в существующем кластере с ЗАДАННЫМ
     /// конфигом — точка входа AMP-кластеров (шаг 11): `CarbonCfg::big`/
     /// `CarbonCfg::little` с реальными частотами ядер. Cpu::new при этом
-    /// регистрирует (cpu, khz) в топологии кластера — advisor читает
-    /// smax = максимум частот кластера, а не частоту лидера.
+    /// регистрирует (cpu, khz) в топологии кластера.
     ///
     /// Контракт: члены ОДНОГО кластера обязаны строиться от ОДНОГО
-    /// `SharedCluster` (арена + L1 + доска + топология общие); пресеты
-    /// big/little отличаются масками кражи и частотой — минимальная
-    /// частота кластера задаёт масштаб виртуального времени (`min_khz`).
+    /// `SharedCluster` (арена и топология общие).
     pub fn new_in_cluster_with(
         cluster: &'static SharedCluster<ARENA_SLOTS>,
         cpu_id: u8,
         cfg: CarbonCfg,
     ) -> Box<Self> {
-        // Cpu<512> ≈ 74 КБ (кучи + task_cfg): Self строится прямо в
-        // куче, стек не касаемся.
-        // SAFETY: write в неинициализированный Box ровно один раз и
-        // до любого чтения; assume_init фиксирует.
-        unsafe {
-            let mut b: Box<core::mem::MaybeUninit<Self>> = Box::new_uninit();
-            b.as_mut_ptr().write(Self {
-                cpu: Cpu::new(cpu_id, cluster.arena(), cluster.provider(), cfg),
-                cluster,
-                slot_of: alloc::vec![None; 0].into_boxed_slice(),
-                id_of: alloc::vec![None; 0].into_boxed_slice(),
-                approx_len: 0,
-                outstanding: None,
-                resched: false,
-                steal_held: false,
-                overflow: alloc::collections::VecDeque::new(),
-            });
-            let mut b = b.assume_init();
-            // The kernel picks through its dispatcher (pop model): the
-            // tick must not re-pick `current` under it.
-            b.cpu.local.keep_current = true;
-            b
-        }
+        let mut queue = Box::new(Self {
+            cpu: Cpu::new(cpu_id, cluster.arena(), cluster.provider(), cfg),
+            cluster,
+            slot_of: alloc::vec![None; 0].into_boxed_slice(),
+            id_of: alloc::vec![None; 0].into_boxed_slice(),
+            outstanding: None,
+            resched: false,
+            overflow: VecDeque::new(),
+            clock: None,
+            ticks: 0,
+        });
+        // The kernel picks through its dispatcher (pop model): the
+        // tick must not re-pick `current` under it.
+        queue.cpu.local.keep_current = true;
+        queue
     }
 
-    /// Общий кластер (арена + L1 + доска) — для регистрации новых CPU.
+    /// Общий кластер (арена) — для регистрации новых CPU.
     pub fn cluster(&self) -> &'static SharedCluster<ARENA_SLOTS> {
         self.cluster
     }
@@ -255,24 +262,24 @@ impl RunQueue {
     pub fn bind_registry(&mut self, max_tasks: usize) {
         self.slot_of = alloc::vec![None; max_tasks].into_boxed_slice();
         self.id_of = alloc::vec![None; ARENA_SLOTS].into_boxed_slice();
-        self.overflow = alloc::collections::VecDeque::with_capacity(max_tasks);
+        self.overflow = VecDeque::with_capacity(max_tasks);
     }
 
-    /// carbon-класс и параметры по приоритету ядра.
-    fn class_of(prio: usize) -> (Class, i64, u32) {
-        if prio <= SYS_PRIO_MAX {
-            // «дедлайн» = prio: строгое упорядочивание системных
-            (Class::Sys, prio as i64, 1)
-        } else if prio <= SRT_PRIO_MAX {
-            (Class::Srt, SRT_PERIOD_NS, 1)
-        } else {
-            let w = FAIR_W_BASE + (prio.min(1024) - SRT_PRIO_MAX) as u32 / 8;
-            (Class::Fair, 0, w.max(1))
+    /// Gives the queue its clock: nanoseconds, the same on every CPU.
+    pub fn set_clock(&mut self, clock: fn() -> i64) {
+        self.clock = Some(clock);
+        self.cpu.local.now = clock();
+    }
+
+    /// Charges the running task up to this moment; the answer is the
+    /// time by this queue's clock.
+    pub fn sync(&mut self) -> i64 {
+        if let Some(clock) = self.clock {
+            self.cpu.local.advance_to(clock());
         }
+        self.cpu.local.now
     }
 
-    /// Завести carbon-слот для задачи реестра (или вернуть готовый).
-    /// `slice_ns` — квант: Sys/Fair — слайс, Srt — стартовый бюджет.
     /// This bridge's entry of `id`: the one under its registry slot
     /// index, if it is `id`'s and not a dead earlier holder's.
     fn entry(&self, id: TaskId) -> Option<THandle> {
@@ -280,127 +287,126 @@ impl RunQueue {
         (self.id_of[h.slot as usize] == Some(id)).then_some(h)
     }
 
-    fn slot_for(&mut self, id: TaskId, prio: usize, slice_ns: i64) -> Result<THandle, EnqueueError> {
+    fn handle(&self, slot: Tid) -> THandle {
+        THandle { slot, generation: self.cpu.arena().snapshot(slot).generation }
+    }
+
+    /// The state of the task behind an arena slot, `None` — no such task.
+    fn state_of<A: Arch>(&self, reg: &TaskRegistry<A>, slot: Tid) -> Option<u32> {
+        reg.shadow(self.id_of[slot as usize]?).map(|s| s.state)
+    }
+
+    /// Gives a READY task an arena slot and queues it.
+    fn admit<A: Arch>(
+        &mut self,
+        reg: &TaskRegistry<A>,
+        id: TaskId,
+        prio: usize,
+    ) -> Result<THandle, EnqueueError> {
         let idx = slot_index(id);
-        if let Some(h) = self.slot_of[idx] {
-            if self.id_of[h.slot as usize] == Some(id) {
-                self.rekey(h, prio);
-                return Ok(h);
-            }
-            // The index is the registry slot without its version: the
-            // entry belongs to a task that held the slot before (it died
-            // without this bridge forgetting it — reaped on another CPU,
-            // or stolen through L1). Handing it out would queue `id`
-            // under the dead task's name, and the pick would retire it:
-            // a READY task in no heap (2026-12-16). The dead entry is
-            // retired by the pick when it meets it.
-            self.slot_of[idx] = None;
-        }
-        let (class, period, weight) = Self::class_of(prio);
-        let budget = slice_ns.max(1);
-        let arena = self.cpu.arena();
-        // alloc на СВОЁМ CPU: слоты раздаются от id CPU (стартовое
-        // смещение внутри арены)
-        let (h, t) = arena
-            .alloc(self.cpu.cpu_id(), idx)
+        let (h, _) = self
+            .cpu
+            .arena()
+            .alloc(self.cpu.cpu_id(), idx % ARENA_SLOTS)
             .map_err(|_| EnqueueError::ArenaFull)?;
-        // настройка задачи carbon: класс/вес/бюджет
-        t.class = class;
-        t.prio = prio.min(255) as u8;
-        t.weight = weight;
-        t.slice_ns = slice_ns.max(1);
-        t.vtime = 0;
-        t.runnable = true;
-        // ключ rt-кучи — дедлайн: у Sys его нет (не периодическая),
-        // задаём псевдо-дедлайн из prio ядра: меньше prio — раньше.
-        // Это даёт строгий приоритетный порядок внутри Sys-полосы.
-        if class == Class::Sys {
-            t.deadline = prio as i64;
-        }
-        // SRT: период/бюджет через контракт (гистограммы advisor'а
-        // заводятся с шириной budget/4)
-        if class == Class::Srt {
-            self.cpu
-                .set_srt_task(h, period, budget as u64, prio.min(255) as u8, 1, &[0], 0);
-        }
+        // The index is the registry slot without its version: an entry
+        // already there belongs to a task that held the slot before and
+        // died without this bridge forgetting it. The pick retires it.
         self.slot_of[idx] = Some(h);
         self.id_of[h.slot as usize] = Some(id);
-        // опубликовать отображение слот→id для steal-сторон кластера
-        // (u64-упаковка TaskId: IdMap слой-нейтрален)
-        self.cluster.id_map().bind(h.slot, id_pack(id));
+        self.place(h, prio, reg.load_sched(id));
         Ok(h)
+    }
+
+    /// Queues the entry with the class, weight and budget of `prio`.
+    fn place(&mut self, h: THandle, prio: usize, carry: Carry) {
+        let p = params(prio);
+        let budget = ns_to_cyc(p.budget_ns, self.cpu.local.khz);
+        // SAFETY: an entry of this bridge, in no heap.
+        let t = unsafe { self.cpu.arena().task(h.slot) };
+        t.class = p.class;
+        t.prio = prio.min(255) as u8;
+        t.weight = p.weight;
+        t.slice_ns = SLICE_NS;
+        t.period_ns = p.period_ns;
+        t.budget = budget;
+        t.demoted = false;
+        t.job_done = true;
+        if p.class == Class::Sys {
+            t.deadline = prio as i64;
+        }
+        let me = self.cpu.cpu_id();
+        self.cpu.local.join(h, me, carry);
+    }
+
+    /// Moves a queued entry to the class and weight of a new `prio`.
+    fn rekey(&mut self, h: THandle, prio: usize) {
+        let p = params(prio);
+        // SAFETY: an entry of this bridge.
+        let t = unsafe { self.cpu.arena().task(h.slot) };
+        let same = t.class == p.class
+            && t.weight == p.weight
+            && t.period_ns == p.period_ns
+            && (p.class != Class::Sys || t.deadline == prio as i64);
+        if same {
+            return;
+        }
+        let came_at = t.came_at;
+        let carry = self.cpu.local.leave(h);
+        self.place(h, prio, carry);
+        // SAFETY: as above.
+        unsafe { self.cpu.arena().task(h.slot) }.came_at = came_at;
+        if self.outstanding == Some(h) {
+            self.cpu.local.current = h;
+        }
+    }
+
+    /// Queues by their new priority the tasks that got one since the last
+    /// look: `TASK_SET_PRIO` on another CPU and the priority inheritance
+    /// write only the record.
+    fn follow_prio<A: Arch>(&mut self, reg: &TaskRegistry<A>) {
+        if !reg.take_new_prio(CpuId::new(self.cpu.cpu_id() as u32)) {
+            return;
+        }
+        // From the end: a moved entry comes back as the last one.
+        for i in (0..self.cpu.local.owned().len()).rev() {
+            let slot = self.cpu.local.owned()[i];
+            let task = self.id_of[slot as usize].and_then(|id| reg.shadow(id));
+            if let Some(task) = task {
+                self.rekey(self.handle(slot), task.prio);
+            }
+        }
     }
 
     /// Give arena slots to the tasks that found none.
     fn retry_overflow<A: Arch>(&mut self, reg: &TaskRegistry<A>) {
         while let Some(&id) = self.overflow.front() {
-            if let Some(sh) = reg.shadow(id).filter(|s| s.state == crate::registry::SH_READY) {
-                match self.slot_for(id, sh.prio, 3_000_000) {
-                    Ok(h) => {
-                        self.requeue(h);
-                        self.approx_len += 1;
-                    }
-                    Err(_) => {
-                        // Slots come back on any CPU: do not sleep on it.
-                        self.steal_held = true;
-                        return;
-                    }
-                }
+            let ready = reg.shadow(id).filter(|s| s.state == crate::registry::SH_READY);
+            if let Some(sh) = ready
+                && self.entry(id).is_none()
+                && self.admit(reg, id, sh.prio).is_err()
+            {
+                return;
             }
             self.overflow.pop_front();
         }
     }
 
-    /// Give the entry the class, deadline and weight of `prio`. `true` —
-    /// it was in a heap and left it: the caller queues it again.
-    fn rekey(&mut self, h: THandle, prio: usize) -> bool {
-        let snap = self.cpu.arena().snapshot(h.slot);
-        if snap.loc == Location::Global || snap.cpu != self.cpu.cpu_id() {
-            return false; // in L1: another CPU may be claiming it
-        }
-        let (class, period, weight) = Self::class_of(prio);
-        // SAFETY: an entry of this bridge (contract of `slot_for`).
-        let t = unsafe { self.cpu.arena().task(h.slot) };
-        let same = t.class == class
-            && t.weight == weight
-            && (class != Class::Sys || t.deadline == prio as i64);
-        if same {
-            return false;
-        }
-        // Out first: the heap's weight sum counts the old weight.
-        let was_queued = self.cpu.local.take_out(h);
-        // SAFETY: as above.
-        let t = unsafe { self.cpu.arena().task(h.slot) };
-        t.class = class;
-        t.prio = prio.min(255) as u8;
-        t.weight = weight;
-        let budget = t.slice_ns.max(1) as u64;
-        match class {
-            Class::Sys => {
-                t.period_ns = 0;
-                t.deadline = prio as i64;
-            }
-            Class::Srt => {
-                self.cpu.set_srt_task(h, period, budget, prio.min(255) as u8, 1, &[0], 0);
-            }
-            _ => t.period_ns = 0,
-        }
-        was_queued
-    }
-
     /// The task issued last stopped running (blocked, faulted): its entry
-    /// leaves the heaps. It used to stay: it hid READY tasks from the
-    /// timer's check, and the shed pushed it to L1 (2026-12-19).
+    /// leaves the heaps and the arena — a sleeper may be killed on another
+    /// CPU, which does not know this bridge, and the arena is smaller than
+    /// the registry. What the scheduler owes it stays in the registry.
     fn settle_outstanding<A: Arch>(&mut self, reg: &TaskRegistry<A>) {
         let Some(h) = self.outstanding else { return };
-        let running = self.id_of[h.slot as usize]
-            .and_then(|id| reg.shadow(id))
-            .is_some_and(|s| s.state == crate::registry::SH_RUNNING);
-        if !running {
-            // The slot goes back too: a sleeper may be killed on another
-            // CPU, which does not know this bridge, and the arena is
-            // smaller than the registry.
-            self.retire(h);
+        let state = self.state_of(reg, h.slot);
+        if state == Some(SH_RUNNING) {
+            return;
+        }
+        let id = self.id_of[h.slot as usize];
+        let carry = self.cpu.local.sleep(h);
+        self.free(h);
+        if let (Some(id), Some(_)) = (id, state) {
+            reg.save_sched(id, carry);
         }
     }
 
@@ -409,16 +415,14 @@ impl RunQueue {
     /// Running/Zombie — [`EnqueueError::BadState`].
     ///
     /// Это точка, где wake-токен (`try_wake` → Awoke) становится
-    /// настоящей записью планировщика. Пробуждение — на CPU, где
-    /// произошёл wake (wake-where-woken):碳 lag-клампинг выполнит
-    /// `Local::arrive`.
+    /// настоящей записью планировщика.
     pub fn enqueue_task<A: Arch>(
         &mut self,
         reg: &TaskRegistry<A>,
         cpu: CpuId,
         id: TaskId,
     ) -> Result<(), EnqueueError> {
-        let mut setup: Option<(usize, ProcessId)> = None;
+        let mut setup: Option<usize> = None;
         reg.with_task_mut(cpu, id, |rec| {
             match rec.task.state {
                 TaskState::Init => rec.task.transition_init_to_ready(),
@@ -429,466 +433,296 @@ impl RunQueue {
                 TaskState::Ready => {}
                 TaskState::Running | TaskState::Zombie { .. } => return,
             }
-            setup = Some((rec.prio, rec.task.owner));
+            setup = Some(rec.prio);
         })?;
-        let Some((prio, _proc)) = setup else {
+        let Some(prio) = setup else {
             return Err(EnqueueError::BadState);
         };
-        let h = match self.slot_for(id, prio, 3_000_000) {
-            Ok(h) => h,
-            // The record is READY already: refusing here would leave the
-            // task in no queue, and no caller retries.
-            Err(EnqueueError::ArenaFull) => {
-                if !self.overflow.contains(&id) {
-                    self.overflow.push_back(id);
-                }
-                return Ok(());
+        self.sync();
+        let h = match self.entry(id) {
+            // It stopped and was woken before this CPU picked another task.
+            Some(h) if self.outstanding == Some(h) => {
+                self.outstanding = None;
+                let carry = self.cpu.local.sleep(h);
+                self.place(h, prio, carry);
+                h
             }
-            Err(e) => return Err(e),
+            // Queued already (a second wake): only its priority may be new.
+            Some(h) => {
+                self.rekey(h, prio);
+                h
+            }
+            None => match self.admit(reg, id, prio) {
+                Ok(h) => h,
+                // The record is READY already: refusing here would leave
+                // the task in no queue, and no caller retries.
+                Err(_) => {
+                    if !self.overflow.contains(&id) {
+                        self.overflow.push_back(id);
+                    }
+                    return Ok(());
+                }
+            },
         };
-        // wake после блока: прежняя выдача погашена (задача была
-        // Running → Blocked → Ready) — outstanding больше не она
-        if self.outstanding == Some(h) {
-            self.outstanding = None;
-            self.cpu.local.current = THandle { slot: NONE, generation: 0 };
-            // снять с куч: блок/выдача оставили запись со старым
-            // ключом; arrive поставит с новыми (лаг-клампинг)
-            self.cpu.local.take_out(h);
-        }
-        self.requeue(h);
-        self.approx_len += 1;
-        // Resched hint: the woken task beats the running one (strictly —
-        // equal prio never preempts, no ping-pong).
-        if let Some(cur) = self.outstanding {
-            if let Some(cid) = self.id_of[cur.slot as usize] {
-                if reg.shadow(cid).is_some_and(|s| prio < s.prio) {
-                    self.resched = true;
-                }
-            }
-        }
+        self.resched |= self.cpu.local.preempts(h.slot);
         Ok(())
     }
 
-    /// Whether the last pick met a task its CPU had not left yet.
-    pub fn take_steal_held(&mut self) -> bool {
-        core::mem::take(&mut self.steal_held)
-    }
-
-    /// Take the resched hint (see the field): `true` — since the last
-    /// pick a local wake readied a task strictly better than the
-    /// outstanding one. A hint, not a decision: confirm with
-    /// [`Self::best_priority`].
+    /// Take the resched hint (see the field): since the last pick a wake
+    /// on this queue readied a task that should have the CPU now.
     pub fn take_resched(&mut self) -> bool {
         core::mem::take(&mut self.resched)
     }
 
-    /// Поставить задачу в кучи (путь spawn/wake): если задача не
-    /// стоит в кучах (была Blocked в carbon-смысле — вне куч),
-    /// лаг-клампинг + постановка. Уже стоящих (peek-модель) не
-    /// трогаем — Local::enqueue идемпотентен по queued_loc.
-    fn requeue(&mut self, h: THandle) {
-        let was_out = self.cpu.local.arena.snapshot(h.slot).loc;
-        if was_out == Location::Blocked || was_out == Location::Free {
-            // прилетела из блока: локация → наш CPU, arrive
-            self.cpu.local.arena.set_location(
-                h.slot,
-                Location::Blocked,
-                Sub::Rt,
-                self.cpu.cpu_id(),
-            );
-        }
-        // SAFETY: an entry of this bridge.
-        unsafe { self.cpu.arena().task(h.slot) }.runnable = true;
-        self.cpu.local.arrive(h, self.cpu.cpu_id(), |_, _| None);
-    }
-
-    /// Выбрать следующую задачу: свои кучи carbon по порядку (rt EDF →
-    /// fair → wait), при пустых — кража из L1 (scan_pop + CAS-claim).
-    /// Запись переводится Ready → Running (реестр — истина), бейдж
-    /// забирается.
+    /// Выбрать следующую задачу: rt (EDF) → fair → wait. Запись
+    /// переводится Ready → Running (реестр — истина), бейдж забирается.
     ///
     /// **Peek-модель carbon + pop-модель ядра**: выбранная задача
-    /// ОСТАЁТСЯ в своей куче (ключи пережимает тик — иначе демоция/
-    /// блокировка/charge не находили бы запись), но реестр уже видит
-    /// её Running, а диспетчер ядра не выбирает Running повторно
-    /// (И9: вытеснений нет). Мост запоминает выдачу в `outstanding`;
-    /// `put_prev`/блокировка её очищают. Zombie/мёртвые записи
-    /// снимаются с куч на месте (очередь самоочищается).
-    ///
-    /// SMP: украденная из L1 задача легализуется через
-    /// `TaskRegistry::migrate(home → мы)`: реестровая запись переезжает
-    /// к новому владельцу атомарно (под локом реестра), после чего
-    /// Ready → Running легализуется под НАШИМ owner-локом. Гонка с
-    /// home-ядром исключена: carbon-слот уже эксклюзивен (CAS
-    /// `claim_global`), значит home не диспетчеризует задачу
-    /// параллельно. Попытка кражи — ОДНА на вызов pop_task: неудачная
-    /// легализация возвращает задачу в L1, pop_task отвечает None
-    /// (следующая точка диспетчеризации повторит; livelock
-    /// «украл-вернул-украл» невозможен — мы не крутимся в цикле).
-    pub fn pop_task<A: Arch>(
-        &mut self,
-        reg: &TaskRegistry<A>,
-        cpu: CpuId,
-    ) -> Option<Popped> {
+    /// ОСТАЁТСЯ в своей куче (её ключи пережимает тик), но реестр уже
+    /// видит её Running. Мост запоминает выдачу в `outstanding`.
+    /// Zombie/мёртвые записи снимаются с куч на месте.
+    pub fn pop_task<A: Arch>(&mut self, reg: &TaskRegistry<A>, cpu: CpuId) -> Option<Popped> {
+        self.sync();
         // A pick settles any pending resched hint.
         self.resched = false;
-        self.steal_held = false;
         self.settle_outstanding(reg);
+        self.follow_prio(reg);
         self.retry_overflow(reg);
-        let skip = self.outstanding.map(|h| h.slot).unwrap_or(NONE);
-        // ---- Фаза 1: свои кучи (цикл ограничен: retire каждого
-        // устаревшего уменьшает кучи, новых записей не появляется) ----
-        let mut next = loop {
+        let skip = self.outstanding.map_or(NONE, |h| h.slot);
+        // Цикл ограничен: каждый круг либо выдаёт задачу, либо убирает
+        // запись из кучи.
+        loop {
             let cand = self.cpu.local.dispatch_skipping(skip);
             if cand.slot == NONE {
-                break cand; // кучи пусты — фаза 2
+                self.cpu.local.current = cand;
+                return None;
             }
-            let Some(id) = self.id_of[cand.slot as usize] else {
+            let Some((id, prio, proc)) = self.issue(reg, cpu, cand) else {
                 self.retire(cand);
                 continue;
             };
-            match reg.shadow(id) {
-                None => {
-                    self.retire(cand);
-                    continue;
-                }
-                Some(sh) if sh.state == crate::registry::SH_READY => {
-                    // легализация Ready → Running под owner-локом
-                    // (owner = home; для своих задач home == мы)
-                    let mut ok = false;
-                    let mut prio_out = 0usize;
-                    let mut proc_out = ProcessId::default();
-                    let legal = reg
-                        .with_task_mut(cpu, id, |rec| {
-                            // Шаг 24: kill_pending — запись приговорена;
-                            // выбор её обходит (казнь снимет запись
-                            // целиком, устаревший слот retir'ится тут же).
-                            if matches!(rec.task.state, TaskState::Ready)
-                                && !rec.task.kill_pending
-                            {
-                                rec.task.transition_ready_to_running();
-                                ok = true;
-                                prio_out = rec.prio;
-                                proc_out = rec.task.owner;
-                            }
-                        })
-                        .is_ok();
-                    if legal && ok {
-                        self.cpu.local.current = cand;
-                        self.outstanding = Some(cand);
-                        let badge = reg.take_badge(id);
-                        self.approx_len = self.approx_len.saturating_sub(1);
-                        return Some(Popped {
-                            id,
-                            proc: proc_out,
-                            prio: prio_out,
-                            badge,
-                        });
-                    }
-                    // гонка: запись выбыла между shadow и локом —
-                    // устарела (наша), снять и вернуть слот
-                    self.retire(cand);
-                }
-                Some(_) => {
-                    // Running-записи, кроме outstanding, в кучах не
-                    // бывает (выдача одна — И12); Zombie/Blocked —
-                    // устаревшие: снять и вернуть слот
-                    self.retire(cand);
-                }
-            }
-        };
-        // ---- Фаза 2: одна попытка кражи из L1 ----
-        // Мёртвая запись (задача умерла, пока ждала в L1) снимается, и
-        // кража повторяется: возвращённая, она стояла бы перед живыми.
-        // Цикл ограничен — каждый круг убирает запись из L1.
-        if next.slot == NONE {
-            loop {
-                next = self.pull_from_l1(skip);
-                if next.slot == NONE {
-                    break;
-                }
-                let dead = self.id_of[next.slot as usize]
-                    .and_then(|id| reg.shadow(id))
-                    .is_none_or(|sh| sh.state == crate::registry::SH_ZOMBIE);
-                if !dead {
-                    break;
-                }
-                // The entry was not counted here: it came from L1.
-                self.approx_len += 1;
-                self.retire(next);
-            }
+            self.cpu.local.start(cand);
+            self.outstanding = Some(cand);
+            return Some(Popped { id, proc, prio, badge: reg.take_badge(id) });
         }
-        if next.slot == NONE {
-            self.cpu.local.current = THandle { slot: NONE, generation: 0 };
+    }
+
+    /// Ready → Running under the owner's lock. `None` — the entry is
+    /// stale: the task is dead, condemned (`kill_pending`: the kill queue
+    /// takes the record) or not READY.
+    fn issue<A: Arch>(
+        &self,
+        reg: &TaskRegistry<A>,
+        cpu: CpuId,
+        h: THandle,
+    ) -> Option<(TaskId, usize, ProcessId)> {
+        let id = self.id_of[h.slot as usize]?;
+        if reg.shadow(id)?.state != crate::registry::SH_READY {
             return None;
         }
-        // Легализация украденной: migrate home → мы, затем Ready →
-        // Running; любая неудача — задача назад в L1, ответ None.
-        let Some(id) = self.id_of[next.slot as usize] else {
-            self.retire(next);
-            return None;
-        };
-        let sh = reg.shadow(id);
-        let ready = sh.as_ref().map(|s| s.state) == Some(crate::registry::SH_READY);
-        let home = sh.map(|s| s.home);
-        if !ready {
-            // мёртвая или не-Ready (гонка с home): вернуть в L1 —
-            // home легализует или снимет сам
-            self.push_back_to_l1(next);
-            return None;
-        }
-        if home != Some(cpu) {
-            match reg.migrate(home.unwrap_or(cpu), id, cpu) {
-                Ok(()) => {}
-                // запись уже наша (гонка миграций) — продолжаем
-                Err(RegistryError::NotOwner { home: Some(h) }) if h == cpu => {}
-                Err(RegistryError::Unknown(_)) => {
-                    self.retire(next);
-                    return None;
-                }
-                Err(e) => {
-                    // запись ушла к другому владельцу или её CPU ещё на
-                    // её стеке: слот наш, но исполнять её нельзя —
-                    // вернуть в L1
-                    self.steal_held = matches!(e, RegistryError::OnCpu(_));
-                    self.push_back_to_l1(next);
-                    return None;
-                }
+        let mut out = None;
+        reg.with_task_mut(cpu, id, |rec| {
+            if matches!(rec.task.state, TaskState::Ready) && !rec.task.kill_pending {
+                rec.task.transition_ready_to_running();
+                out = Some((id, rec.prio, rec.task.owner));
             }
-        }
-        let mut ok = false;
-        let mut prio_out = 0usize;
-        let mut proc_out = ProcessId::default();
-        let legal = reg
-            .with_task_mut(cpu, id, |rec| {
-                if matches!(rec.task.state, TaskState::Ready) && !rec.task.kill_pending {
-                    rec.task.transition_ready_to_running();
-                    ok = true;
-                    prio_out = rec.prio;
-                    proc_out = rec.task.owner;
-                }
-            })
-            .is_ok();
-        if legal && ok {
-            // усыновление: слот теперь наш — таблицы моста обязаны
-            // знать его (put_prev/on_block/forget зовём мы)
-            self.slot_of[slot_index(id)] = Some(next);
-            self.id_of[next.slot as usize] = Some(id);
-            self.cpu.local.current = next;
-            self.outstanding = Some(next);
-            let badge = reg.take_badge(id);
-            return Some(Popped {
-                id,
-                proc: proc_out,
-                prio: prio_out,
-                badge,
-            });
-        }
-        // не легализовалась (гонка с home после migrate) — в L1
-        self.push_back_to_l1(next);
-        None
+        })
+        .ok()?;
+        out
     }
 
-    /// Одна попытка кражи из L1: scan_pop по AMP-фильтру + CAS-заявка
-    /// `claim_global`. Успех = задача наша (данные разморожены),
-    /// `arrive` ставит её в наши кучи; dispatch с пропуском выдачи
-    /// вернёт вершину. Свои кучи обязаны быть пусты (вызов только из
-    /// `pop_task` после пустого dispatch).
-    fn pull_from_l1(&mut self, skip: Tid) -> THandle {
-        let mut f = self.cpu.steal_filter_pub();
-        // Our heaps are empty: any waiting task of a class we take is
-        // better here than in L1 (2026-12-17). The horizon compared a
-        // fair task's urgency — its vd on the CPU that shed it — with
-        // OUR clock, which stands still while we idle without a tick:
-        // an idle CPU refused such a task, woke for it, refused it
-        // again, and the task never ran. `arrive` re-bases the task's
-        // virtual time on our queue, so taking it is fair; SRT
-        // feasibility still applies.
-        f.max_urgency_ns = i64::MAX;
-        let Some((h, _class, _urg)) = self.cpu.g.scan_pop(self.arena(), &f) else {
-            return THandle { slot: NONE, generation: 0 };
-        };
-        // CAS-заявка: единственная точка владения (двойной steal
-        // невозможен: проигравший CAS не трогает данные)
-        if !self.arena().claim_global(h.slot, Sub::Rt, self.cpu.cpu_id()) {
-            return THandle { slot: NONE, generation: 0 };
-        }
-        // TaskId украденной задачи — всегда из общей карты кластера:
-        // слот завёл другой CPU. Своя запись может называть прежнего
-        // жильца слота (он ушёл через L1 и умер на другом CPU): с ней
-        // живую задачу приняли бы за мёртвую и возвращали бы в L1
-        // вечно (2026-12-19).
-        let id = self.cluster.id_map().task_id(h.slot).and_then(id_unpack);
-        let was = core::mem::replace(&mut self.id_of[h.slot as usize], id);
-        if let Some(old) = was.filter(|old| Some(*old) != id) {
-            let entry = &mut self.slot_of[slot_index(old)];
-            if entry.is_some_and(|e| e.slot == h.slot) {
-                *entry = None;
-            }
-        }
-        self.cpu.local.arrive(h, self.cpu.cpu_id(), |_, _| None);
-        // SAFETY: claim_global прошёл — слот наш эксклюзивно.
-        let t = unsafe { self.arena().arena_task(h.slot) };
-        t.runnable = true;
-        // arrive поставил в кучи; dispatch с пропуском выдачи
-        self.cpu.local.dispatch_skipping(skip)
+    /// Число ждущих на этом CPU (без исполняющейся).
+    pub fn approx_len(&self) -> usize {
+        let out = usize::from(self.outstanding.is_some());
+        self.cpu.local.queued_count().saturating_sub(out) + self.overflow.len()
     }
 
-    /// Вернуть нелегализованную (чужую/устаревшую) задачу в L1.
-    fn push_back_to_l1(&mut self, h: THandle) {
-        self.cpu.local.take_out(h);
-        // SAFETY: слот в нашем владении (claim/alloc), вне куч.
-        let t = unsafe { self.arena().arena_task(h.slot) };
-        let class = t.class;
-        let urgency = if t.class == Class::Srt {
-            t.deadline
-        } else {
-            carbon::key::q20_to_ns(t.vd)
-        };
-        let tie = t.tie();
-        t.runnable = true;
-        let cycles = t.left.max(0) as u32;
-        self.arena()
-            .set_location(h.slot, Location::Global, Sub::Rt, self.cpu.cpu_id());
-        self.cpu.local.disown(h.slot);
-        self.cpu.g.push(class, urgency, tie, h, cycles);
-        self.cpu.g.flush();
-    }
-
-    /// Идентификатор задачи реестра по слоту арены (общая карта
-    /// кластера: слоты, заведённые любым CPU).
-    pub fn task_id_of_slot(&self, slot: Tid) -> Option<TaskId> {
-        self.cluster.id_map().task_id(slot).and_then(id_unpack)
-    }
-
-    /// Число стоящих в своих кучах (для балансировщика/диагностики).
-    pub fn queued_count(&self) -> usize {
-        self.cpu.local.queued_count()
-    }
-
-    /// Есть ли записи в L1 (peek; для idle-решения «крутиться или
-    /// hlt»): очередь непуста для кого-то из CPU кластера.
-    pub fn l1_has_work(&mut self) -> bool {
-        self.cpu.g.peek_urgency(Class::Srt).is_some()
-            || self.cpu.g.peek_urgency(Class::Fair).is_some()
-            || self.cpu.g.peek_urgency(Class::Idle).is_some()
-    }
-
-    /// Вернуть вытесненную: Running → Ready и обратно в кучи.
+    /// Вернуть вытесненную: Running → Ready, место в кучах — по тому,
+    /// что она получила.
     pub fn put_prev<A: Arch>(
         &mut self,
         reg: &TaskRegistry<A>,
         cpu: CpuId,
         id: TaskId,
     ) -> Result<(), EnqueueError> {
-        let mut push: Option<usize> = None;
+        self.step_down(reg, cpu, id, false)
+    }
+
+    /// The same for `TASK_YIELD`: the task gives up the rest of its turn.
+    pub fn yield_prev<A: Arch>(
+        &mut self,
+        reg: &TaskRegistry<A>,
+        cpu: CpuId,
+        id: TaskId,
+    ) -> Result<(), EnqueueError> {
+        self.step_down(reg, cpu, id, true)
+    }
+
+    fn step_down<A: Arch>(
+        &mut self,
+        reg: &TaskRegistry<A>,
+        cpu: CpuId,
+        id: TaskId,
+        yields: bool,
+    ) -> Result<(), EnqueueError> {
+        // The entry first: a task made READY without one is in no queue
+        // and never runs again.
+        if self.outstanding.is_none() || self.entry(id) != self.outstanding {
+            return Err(EnqueueError::BadState);
+        }
+        let mut ready = false;
         reg.with_task_mut(cpu, id, |rec| {
-            if matches!(rec.task.state, TaskState::Running) {
-                if rec.task.kill_pending {
-                    return; // its own safe point kills it: stay Running
-                }
+            // A condemned one stays Running: its own safe point kills it.
+            if matches!(rec.task.state, TaskState::Running) && !rec.task.kill_pending {
                 rec.task.transition_running_to_ready();
-                push = Some(rec.prio);
+                ready = true;
             }
         })?;
-        let Some(_prio) = push else {
+        if !ready {
             return Err(EnqueueError::BadState);
-        };
-        let Some(h) = self.entry(id) else {
-            return Err(EnqueueError::BadState);
-        };
-        // в peek-модели задача и не покидала куч: достаточно
-        // легализации (сделана выше) и сброса выдачи
-        if self.outstanding == Some(h) {
-            self.outstanding = None;
-            self.cpu.local.current = THandle { slot: NONE, generation: 0 };
         }
-        self.approx_len += 1;
+        self.sync();
+        if yields {
+            self.cpu.local.yield_turn();
+        }
+        self.cpu.local.stop();
+        self.outstanding = None;
         Ok(())
     }
 
-    /// Приоритет лучшей ГОТОВОЙ записи без выдачи (решение о
-    /// вытеснении: таймер, выход из сисколла). Записи мёртвых задач
-    /// сверху снимаются, как в фазе 1 [`Self::pop_task`]:
-    /// прежде такая запись отвечала «готовых нет», и лучшая задача за
-    /// ней ждала тика (c-smoke TASK_START, ~1 загрузка из 40,
-    /// 2026-12-18).
-    pub fn best_priority<A: Arch>(&mut self, reg: &TaskRegistry<A>, _cpu: CpuId) -> Option<usize> {
-        let skip = self.outstanding.map(|h| h.slot).unwrap_or(NONE);
-        loop {
-            let next = self.cpu.local.dispatch_skipping(skip);
-            if next.slot == NONE {
-                return None;
+    /// Whether the running task must give the CPU away: the question of
+    /// every tick. Entries of dead tasks at the head answer for nobody
+    /// and leave.
+    pub fn must_yield<A: Arch>(&mut self, reg: &TaskRegistry<A>) -> bool {
+        self.sync();
+        self.follow_prio(reg);
+        let skip = self.outstanding.map_or(NONE, |h| h.slot);
+        while let Some(slot) = self.cpu.local.best(skip) {
+            if self.state_of(reg, slot).is_some_and(|s| s != SH_ZOMBIE) {
+                break;
             }
-            let Some(id) = self.id_of[next.slot as usize] else {
-                self.retire(next);
-                continue;
-            };
-            match reg.shadow(id) {
-                Some(sh) if sh.state == crate::registry::SH_READY => return Some(sh.prio),
-                // Только мёртвые снимаются здесь: запись Running/Blocked
-                // может быть живой задачей не этой выдачи (донат воркера
-                // исполняет другую задачу) — её судьбу решает выбор.
-                None => self.retire(next),
-                Some(sh) if sh.state == crate::registry::SH_ZOMBIE => self.retire(next),
-                Some(_) => return None,
-            }
+            self.retire(self.handle(slot));
         }
+        self.cpu.local.must_yield()
     }
 
-    /// The running task's fair turn is over: carbon, choosing now with
-    /// the running task among the candidates (its key re-pressed every
-    /// tick), would pick another. The timer preempts on it among equal
-    /// priorities (2026-12-16): before, a busy task kept its CPU from
-    /// every equal one woken there — a thread sleeping 100 ms waited
-    /// 104 s beside a spinning sibling.
-    pub fn turn_over(&mut self) -> bool {
-        let Some(cur) = self.outstanding else {
-            return false;
+    /// Такт планировщика: списание текущей и новые периоды SRT.
+    pub fn tick(&mut self) {
+        self.sync();
+        self.ticks = self.ticks.saturating_add(1);
+        let arena = self.cpu.arena();
+        self.cpu.local.tick(0, self.cpu.id, |slot, _| {
+            // SAFETY: the tick releases only this CPU's own tasks.
+            Some((0, unsafe { arena.task(slot) }.budget))
+        });
+    }
+
+    /// A tick of a queue without a clock: `delta_ns` have passed.
+    pub fn tick_ns(&mut self, delta_ns: i64) {
+        self.cpu.local.advance(delta_ns);
+        self.tick();
+    }
+
+    /// Shares out the waiting tasks at the end of an interrupt: one to
+    /// each CPU of the mask `idle`; with none idle, now and then one to a
+    /// CPU that has less to do. `post` hands a task to its new CPU
+    /// ([`crate::notification::NotificationTable::defer_wake`]).
+    ///
+    /// A task leaves if it has waited [`MOVE_AFTER_NS`], or came at
+    /// `since` or later: an interrupt woke it, and the running task has
+    /// nothing to do with it.
+    pub fn spread<A: Arch>(
+        &mut self,
+        reg: &TaskRegistry<A>,
+        cpu: CpuId,
+        idle: u64,
+        since: i64,
+        mut post: impl FnMut(TaskId, CpuId),
+    ) {
+        self.sync();
+        let mut left = idle;
+        while left != 0 {
+            let to = CpuId::new(left.trailing_zeros());
+            left &= left - 1;
+            let Some(id) = self.give(reg, cpu, to, since) else { break };
+            post(id, to);
+        }
+        if self.ticks < BALANCE_TICKS {
+            return;
+        }
+        let load = self.cpu.local.busy_weight();
+        reg.set_load(cpu, load);
+        // The one that has been here the longest goes: the tasks take
+        // turns, and three equal ones on two CPUs get two thirds each. If
+        // it is running, one of the next ticks finds it waiting.
+        let oldest = self.cpu.local.oldest_busy();
+        let runs = oldest == self.outstanding.map(|h| h.slot);
+        if runs && self.ticks < 2 * BALANCE_TICKS {
+            return;
+        }
+        let ticks = core::mem::take(&mut self.ticks);
+        let Some(slot) = oldest.filter(|_| !runs && idle == 0) else { return };
+        // SAFETY: an entry of this bridge.
+        let weight = unsafe { self.cpu.arena().task(slot) }.weight;
+        // A difference of one task's weight turns around with the move.
+        let to = reg.least_loaded(cpu).filter(|(_, least)| load >= least.saturating_add(weight / 2));
+        let Some((to, least)) = to else { return };
+        let Some(id) = self.move_to(reg, cpu, slot, to) else {
+            // It has just lost this CPU, and its stack is still in use:
+            // the next tick asks again.
+            self.ticks = ticks;
+            return;
         };
-        let next = self.cpu.local.dispatch();
-        next.slot != NONE && next.slot != cur.slot
+        // The others see the move at once, not at the next comparison.
+        reg.set_load(cpu, load - weight);
+        reg.set_load(to, least.saturating_add(weight));
+        post(id, to);
     }
 
-    /// Приблизительное число стоящих (совместимость API).
-    pub fn approx_len(&self) -> usize {
-        self.approx_len
-    }
-
-    /// Такт планировщика: списание бюджетов, релизы SRT, деградация
-    /// fair-ключей, shed-проверка (избыток стоящих уходит в L1 —
-    /// другие CPU кластера могут его украсть) и медленный путь
-    /// advisor'а. Вызывается из таймер-IRQ ядра (вне спин-лока
-    /// очереди! — см. интеграцию dispatcher).
-    /// Returns whether the tick pushed work to the shared L1 queue
-    /// (overload): an idle CPU should be woken to take it.
-    pub fn tick_ns(&mut self, delta_ns: i64) -> bool {
-        let mut src = NoReleases;
-        let before = self.cpu.sheds;
-        self.cpu.tick(delta_ns, &mut src);
-        self.cpu.sheds != before
-    }
-
-    /// Задача блокируется (диспетчер ядра: Running → Blocked).
-    /// Гасит выдачу: carbon-кучи не трогает (peek-запись останется —
-    /// wake переставит её с новыми ключами), но current сбрасывает,
-    /// чтобы тик не заряжал спящую.
-    pub fn on_block(&mut self, id: TaskId) {
-        if let Some(h) = self.entry(id) {
-            if self.outstanding == Some(h) {
-                self.outstanding = None;
-                self.resched = false;
-                self.cpu.local.current = THandle { slot: NONE, generation: 0 };
-                // снять с куч: charge больше не идёт, а ключи
-                // переставит wake (enqueue_task)
-                self.cpu.local.take_out(h);
-                self.approx_len = self.approx_len.saturating_sub(1);
+    /// Moves the longest waiting task that may leave to CPU `to`.
+    fn give<A: Arch>(
+        &mut self,
+        reg: &TaskRegistry<A>,
+        cpu: CpuId,
+        to: CpuId,
+        since: i64,
+    ) -> Option<TaskId> {
+        loop {
+            let slot = self.cpu.local.longest_waiting(MOVE_AFTER_NS, since)?;
+            let moved = self.move_to(reg, cpu, slot, to);
+            // A dead one has left the queue: the next one is asked.
+            if moved.is_some() || self.id_of[slot as usize].is_some() {
+                return moved;
             }
         }
     }
 
-    /// Приоритет задачи изменился (boost/unboost из PI): переставить
-    /// запись в кучах с новым ключом.
+    /// Takes a waiting task off this queue for CPU `to`. `None` — it
+    /// cannot go yet (its stack is in use), or was dead and is dropped.
+    fn move_to<A: Arch>(
+        &mut self,
+        reg: &TaskRegistry<A>,
+        cpu: CpuId,
+        slot: Tid,
+        to: CpuId,
+    ) -> Option<TaskId> {
+        let id = self.id_of[slot as usize];
+        match id.map(|id| reg.migrate(cpu, id, to)) {
+            Some(Ok(())) => {
+                let carry = self.retire(self.handle(slot));
+                reg.save_sched(id?, carry);
+                id
+            }
+            None | Some(Err(RegistryError::Unknown(_))) => {
+                self.retire(self.handle(slot));
+                None
+            }
+            Some(Err(_)) => None,
+        }
+    }
+
+    /// Приоритет задачи изменился (boost/unboost из PI, TASK_SET_PRIO):
+    /// переставить запись в кучах с новым ключом.
     pub fn reprio<A: Arch>(
         &mut self,
         reg: &TaskRegistry<A>,
@@ -899,47 +733,37 @@ impl RunQueue {
         reg.with_task_mut(cpu, id, |rec| {
             new_prio = Some(rec.prio);
         })?;
-        let Some(prio) = new_prio else {
+        let (Some(prio), Some(h)) = (new_prio, self.entry(id)) else {
             return Err(EnqueueError::BadState);
         };
-        let Some(h) = self.entry(id) else {
-            return Err(EnqueueError::BadState);
-        };
-        if self.rekey(h, prio) {
-            self.requeue(h);
-        }
+        self.sync();
+        self.rekey(h, prio);
+        self.resched |= self.cpu.local.preempts(h.slot);
         Ok(())
     }
 
     /// Задача покидает CPU навсегда (exit/kill): освободить carbon-слот.
     /// Вызывается home-ядром после `Registry::exit`.
-    ///
-    /// SMP: слот мог уехать в L1 (shed) или к другому CPU (steal) —
-    /// тогда он не в наших кучах, и `take_out` безвреден; арена
-    /// отдаст слот только при совпадении поколения (записи с этим
-    /// слотом в L1 мертвы — steal-сторона их пропустит).
     pub fn forget(&mut self, id: TaskId) -> bool {
-        let idx = slot_index(id);
-        let Some(h) = self.slot_of[idx] else {
+        let Some(h) = self.entry(id) else {
             return false;
         };
-        if self.id_of[h.slot as usize] != Some(id) {
-            return false;
-        }
         self.retire(h);
         true
     }
 
     /// Снять задачу с куч и вернуть слот арены.
-    fn retire(&mut self, h: THandle) {
+    fn retire(&mut self, h: THandle) -> Carry {
+        let carry = self.cpu.local.leave(h);
+        self.free(h);
+        carry
+    }
+
+    /// Вернуть слот арены задачи, которой в кучах уже нет.
+    fn free(&mut self, h: THandle) {
         if self.outstanding == Some(h) {
             self.outstanding = None;
-            self.cpu.local.current = THandle { slot: NONE, generation: 0 };
-        } else {
-            self.approx_len = self.approx_len.saturating_sub(1);
         }
-        self.cpu.local.take_out(h);
-        self.cpu.local.disown(h.slot);
         if let Some(id) = self.id_of[h.slot as usize].take() {
             // Only our own index entry: a newer task with the same
             // registry slot may own the index by now.
@@ -947,7 +771,6 @@ impl RunQueue {
                 self.slot_of[slot_index(id)] = None;
             }
         }
-        self.cluster.id_map().unbind(h.slot);
         self.cpu.arena().free(h);
     }
 }
@@ -956,16 +779,6 @@ impl RunQueue {
 /// `registry::slot_of`, локальная копия: чужой приватный fn).
 fn slot_index(id: TaskId) -> usize {
     id.data().as_ffi() as u32 as usize
-}
-
-/// Упаковка TaskId в u64 для слой-нейтральной IdMap кластера.
-fn id_pack(id: TaskId) -> u64 {
-    id.data().as_ffi()
-}
-
-/// Распаковка TaskId из u64 (None — некорректная упаковка).
-fn id_unpack(v: u64) -> Option<TaskId> {
-    slotmap::KeyData::from_ffi(v).try_into().ok()
 }
 
 #[cfg(test)]
@@ -1075,7 +888,7 @@ mod tests {
         rq.enqueue_task(&reg, me, better).unwrap();
         assert!(rq.take_resched());
         assert!(!rq.take_resched());
-        assert_eq!(rq.best_priority(&reg, me), Some(10));
+        assert!(rq.must_yield(&reg));
         // a pick clears a pending hint
         let better2 = reg.spawn(me, task(), 5).unwrap();
         rq.enqueue_task(&reg, me, better2).unwrap();
@@ -1093,14 +906,15 @@ mod tests {
         let busy = reg.spawn(me, task(), 200).unwrap();
         rq.enqueue_task(&reg, me, busy).unwrap();
         assert_eq!(rq.pop_task(&reg, me).unwrap().id, busy);
-        assert!(!rq.turn_over()); // alone: nothing to give way to
+        rq.tick_ns(50_000_000);
+        assert!(!rq.must_yield(&reg)); // alone: nothing to give way to
         let woken = reg.spawn(me, task(), 200).unwrap();
         rq.enqueue_task(&reg, me, woken).unwrap();
         let mut ticks = 0;
-        while !rq.turn_over() {
+        while !rq.must_yield(&reg) {
             rq.tick_ns(1_000_000);
             ticks += 1;
-            assert!(ticks < 200, "the busy task never gave way");
+            assert!(ticks < 4, "the busy task did not give way");
         }
         rq.put_prev(&reg, me, busy).unwrap();
         assert_eq!(rq.pop_task(&reg, me).unwrap().id, woken);
@@ -1174,7 +988,7 @@ mod tests {
     /// the syscall-exit check: c-smoke's TASK_START found the new task
     /// not yet run, about 1 boot in 40 (2026-12-18).
     #[test]
-    fn best_priority_looks_past_a_dead_entry() {
+    fn a_dead_entry_does_not_hide_a_better_task() {
         let (reg, mut rq) = env(16);
         let me = cpu(0);
         let cur = reg.spawn(me, task(), 60).unwrap();
@@ -1186,9 +1000,17 @@ mod tests {
         let better = reg.spawn(me, task(), 5).unwrap();
         rq.enqueue_task(&reg, me, better).unwrap();
         assert!(rq.take_resched());
-        assert_eq!(rq.best_priority(&reg, me), Some(5));
+        assert!(rq.must_yield(&reg));
         rq.put_prev(&reg, me, cur).unwrap();
         assert_eq!(rq.pop_task(&reg, me).unwrap().id, better);
+
+        // Alone with a dead entry, the running task keeps the CPU.
+        let dead = reg.spawn(me, task(), 1).unwrap();
+        rq.enqueue_task(&reg, me, dead).unwrap();
+        reg.exit(me, dead).unwrap();
+        reg.exit(me, cur).unwrap();
+        assert!(!rq.must_yield(&reg));
+        assert_eq!(rq.approx_len(), 0);
     }
 
     #[test]
@@ -1223,10 +1045,7 @@ mod tests {
         // Тик разбудил Sys-задачу (prio 1): она в очереди — строго лучше.
         let urgent = reg.spawn(me, task(), 1).unwrap();
         rq.enqueue_task(&reg, me, urgent).unwrap();
-        // Порог (ядро): best_priority (peek минус выдача) < prio текущей.
-        let best = rq.best_priority(&reg, me);
-        assert_eq!(best, Some(1));
-        assert!(best.is_some_and(|b| b < 200), "строго лучше — вытесняем");
+        assert!(rq.must_yield(&reg), "строго лучше — вытесняем");
         // Танец: бейдж = юзерский rax кладётся Running-задаче (ячейка
         // пуста по построению — wake-бейджи достаются только будимому)...
         let rax = 0x1234_5678_9abcusize;
@@ -1247,28 +1066,25 @@ mod tests {
         assert_eq!(third.badge, 0);
     }
 
-    /// п.9: порог решения — best_priority peek исключает выданную
-    /// (outstanding) задачу: строго лучший кандидат при Running-текущей
-    /// виден, равный — не вытесняет.
+    /// The question counts the running task in: nobody yields to himself,
+    /// to an equal system task or to a less important one.
     #[test]
-    fn best_priority_excludes_outstanding() {
+    fn must_yield_only_to_a_better_one() {
         let (reg, mut rq) = env(16);
         let me = cpu(0);
-        let cur = reg.spawn(me, task(), 5).unwrap();
-        let better = reg.spawn(me, task(), 2).unwrap();
-        let equal = reg.spawn(me, task(), 5).unwrap();
-        rq.enqueue_task(&reg, me, cur).unwrap();
-        rq.enqueue_task(&reg, me, better).unwrap();
-        rq.enqueue_task(&reg, me, equal).unwrap();
-        let p = rq.pop_task(&reg, me).unwrap();
-        assert_eq!(p.id, better, "выбрана лучшая (2 < 5) — Running");
-        // better (2) — Running/выданная: peek ОБЯЗАН её исключить и
-        // вернуть лучшего из стоящих (5), иначе порог увидел бы «лучшего»
-        // в лице самой Running-задачи (само-вытеснение).
-        let best = rq.best_priority(&reg, me);
-        assert_eq!(best, Some(5), "peek минус выдача = лучший из стоящих");
-        // Порог: 5 не строго лучше 2 — НЕ вытеснять.
-        assert!(best.is_none_or(|b| b >= 2), "равный/худший не вытесняет");
+        let ids: Vec<_> = [5usize, 2, 5]
+            .map(|p| {
+                let id = reg.spawn(me, task(), p).unwrap();
+                rq.enqueue_task(&reg, me, id).unwrap();
+                id
+            })
+            .into();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, ids[1]);
+        for _ in 0..20 {
+            rq.tick_ns(1_000_000);
+            assert!(!rq.must_yield(&reg));
+        }
+        assert_eq!(rq.approx_len(), 2, "asking takes nothing out");
     }
 
     #[test]
@@ -1284,22 +1100,6 @@ mod tests {
             rq.enqueue_task(&reg, other, id),
             Err(EnqueueError::Registry(RegistryError::NotOwner { .. }))
         ));
-    }
-
-    #[test]
-    fn best_priority_peeks_without_removing() {
-        let (reg, mut rq) = env(16);
-        let me = cpu(0);
-        for p in [8usize, 3, 6] {
-            let id = reg.spawn(me, task(), p).unwrap();
-            rq.enqueue_task(&reg, me, id).unwrap();
-        }
-        assert_eq!(rq.best_priority(&reg, me), Some(3));
-        assert_eq!(rq.approx_len(), 3);
-        assert_eq!(rq.pop_task(&reg, me).map(|p| p.prio), Some(3));
-        assert_eq!(rq.pop_task(&reg, me).map(|p| p.prio), Some(6));
-        assert_eq!(rq.pop_task(&reg, me).map(|p| p.prio), Some(8));
-        assert_eq!(rq.best_priority(&reg, me), None);
     }
 
     #[test]
@@ -1342,7 +1142,11 @@ mod tests {
         rq.enqueue_task(&reg, me, a).unwrap();
         rq.enqueue_task(&reg, me, b).unwrap();
         let first = rq.pop_task(&reg, me).unwrap();
-        assert_eq!(first.id, a, "EDF: раньше прибывший раньше");
+        assert_eq!(first.id, b, "у более важной период короче — срок раньше");
+        let c = reg.spawn(me, task(), 50).unwrap();
+        rq.tick_ns(1_000_000);
+        rq.enqueue_task(&reg, me, c).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, a, "EDF: раньше прибывший раньше");
     }
 
     #[test]
@@ -1363,7 +1167,7 @@ mod tests {
         assert_eq!(second.id, other, "fair продолжает после Sys");
     }
 
-    // ---------- SMP: общий кластер, steal/shed между CPU ----------
+    // ---------- SMP: общий кластер, раздача ждущих задач ----------
 
     /// Двух-CPU кластер: общий SharedCluster, реестр на 2 CPU.
     fn smp_env(
@@ -1382,231 +1186,211 @@ mod tests {
         (reg, rq0, rq1)
     }
 
-    #[test]
-    fn smp_shed_over_threshold_pushes_to_l1() {
-        // 6 fair-задач на CPU0 (порог shed=4): тики выталкивают
-        // избыток в L1; у CPU1 пусто — он должен украсть
-        let (reg, mut rq0, mut rq1) = smp_env(64);
-        let c0 = cpu(0);
-        let c1 = cpu(1);
-        let mut ids = Vec::new();
-        for i in 0..6 {
-            let id = reg.spawn(c0, task(), 100 + i).unwrap();
-            rq0.enqueue_task(&reg, c0, id).unwrap();
-            ids.push(id);
-        }
-        // прогнать тики: shed_period_ticks=10 → 10 тиков
-        for _ in 0..10 {
-            rq0.tick_ns(1_000_000);
-            rq1.tick_ns(1_000_000);
-        }
-        // на CPU0 часть выселилась (стоящих <= порога + L1 непуст)
-        assert!(
-            rq0.queued_count() <= SHED_THRESHOLD + 1,
-            "shed не сработал: queued = {}",
-            rq0.queued_count()
-        );
-        assert!(
-            rq1.l1_has_work() || rq0.queued_count() < ids.len(),
-            "в L1 ничего не появилось"
-        );
-        // CPU1 выбирает: свои кучи пусты → кража из L1
-        let p1 = rq1.pop_task(&reg, c1);
-        assert!(p1.is_some(), "CPU1 не украл из L1 после shed");
-        let stolen_id = p1.unwrap().id;
-        assert!(ids.contains(&stolen_id), "украдена чужая задача");
-        assert_eq!(
-            reg.shadow(stolen_id).map(|s| s.state),
-            Some(SH_RUNNING),
-            "украденная задача не легализована"
-        );
-    }
-
-    #[test]
-    fn an_idle_cpu_takes_shed_work_however_far_its_clock_lags() {
-        // CPU0 runs one busy task for 200 s (its fair clock moves on),
-        // then five more arrive and the tick sheds one; CPU1 idled all
-        // along without a tick, its clock at 0. It must take the shed
-        // task (2026-12-17): the steal horizon compared CPU0's vd with
-        // CPU1's standing clock, and the tick's re-pick of `current`
-        // made the shed evict the RUNNING task.
-        let (reg, mut rq0, mut rq1) = smp_env(64);
-        let (c0, c1) = (cpu(0), cpu(1));
-        let busy = reg.spawn(c0, task(), 100).unwrap();
-        rq0.enqueue_task(&reg, c0, busy).unwrap();
-        assert_eq!(rq0.pop_task(&reg, c0).unwrap().id, busy);
-        for _ in 0..200_000 {
-            rq0.tick_ns(1_000_000);
-        }
-        let ids: Vec<_> = (0..5)
+    /// `n` equal fair tasks on CPU 0; the first of them runs.
+    fn crowd(reg: &TaskRegistry<MockArch>, rq0: &mut RunQueue, n: usize) -> Vec<TaskId> {
+        let ids: Vec<_> = (0..n)
             .map(|_| {
-                let id = reg.spawn(c0, task(), 100).unwrap();
-                rq0.enqueue_task(&reg, c0, id).unwrap();
+                let id = reg.spawn(cpu(0), task(), 100).unwrap();
+                rq0.enqueue_task(reg, cpu(0), id).unwrap();
                 id
             })
             .collect();
-        for _ in 0..20 {
-            rq0.tick_ns(1_000_000);
-        }
-        assert!(rq1.l1_has_work(), "CPU0 shed nothing");
-        let p1 = rq1.pop_task(&reg, c1).expect("the idle CPU left the shed task in L1");
-        assert!(ids.contains(&p1.id), "took the running task or a stranger");
+        assert_eq!(rq0.pop_task(reg, cpu(0)).unwrap().id, ids[0]);
+        ids
     }
 
-    #[test]
-    fn smp_steal_waits_for_the_old_cpu_to_leave() {
-        let (reg, mut rq0, mut rq1) = smp_env(64);
-        let (c0, c1) = (cpu(0), cpu(1));
-        let ids: Vec<_> = (0..6)
-            .map(|i| {
-                let id = reg.spawn(c0, task(), 100 + i).unwrap();
-                rq0.enqueue_task(&reg, c0, id).unwrap();
-                reg.with_task_mut(c0, id, |rec| rec.task.ctx.on_cpu = true).unwrap();
-                id
-            })
-            .collect();
-        for _ in 0..10 {
-            rq0.tick_ns(1_000_000);
-            rq1.tick_ns(1_000_000);
-        }
-        assert!(rq1.pop_task(&reg, c1).is_none());
-        assert!(rq1.take_steal_held(), "the idle CPU must try again");
-        for &id in &ids {
-            assert_eq!(reg.home(id), Some(c0));
-            reg.with_task_mut(c0, id, |rec| rec.task.ctx.on_cpu = false).unwrap();
-        }
-        let got = rq1.pop_task(&reg, c1).expect("the task stayed in L1");
-        assert!(ids.contains(&got.id) && !rq1.take_steal_held());
-    }
-
-    /// An arena slot outlives its task: rq0 entered T, T was stolen and
-    /// died on CPU1, and the slot went to U. rq0 must steal U, not take
-    /// it for the dead T and put it back for ever (2026-12-19).
-    #[test]
-    fn smp_steal_names_the_slots_task_of_now() {
-        let (reg, mut rq0, mut rq1) = smp_env(64);
-        let (c0, c1) = (cpu(0), cpu(1));
-        let t = reg.spawn(c0, task(), 100).unwrap();
-        rq0.enqueue_task(&reg, c0, t).unwrap();
-        let slot = rq0.entry(t).unwrap();
-        rq0.push_back_to_l1(slot);
-        assert_eq!(rq1.pop_task(&reg, c1).map(|p| p.id), Some(t));
-        reg.exit(c1, t).unwrap();
-        assert!(rq1.forget(t));
-
-        let u = reg.spawn(c1, task(), 100).unwrap();
-        rq1.enqueue_task(&reg, c1, u).unwrap();
-        let reused = rq1.entry(u).unwrap();
-        assert_eq!(reused.slot, slot.slot, "the test needs the same arena slot");
-        rq1.push_back_to_l1(reused);
-        assert_eq!(rq0.pop_task(&reg, c0).map(|p| p.id), Some(u));
-    }
-
-    /// A task that died while it waited in L1 is dropped by the CPU that
-    /// claims it: put back, it would stand before the live ones.
-    #[test]
-    fn smp_steal_drops_a_dead_task() {
-        let (reg, mut rq0, mut rq1) = smp_env(64);
-        let (c0, c1) = (cpu(0), cpu(1));
-        let dead = reg.spawn(c0, task(), 100).unwrap();
-        rq0.enqueue_task(&reg, c0, dead).unwrap();
-        let slot = rq0.entry(dead).unwrap();
-        rq0.push_back_to_l1(slot);
-        reg.exit(c0, dead).unwrap(); // nobody forgets the L1 entry
-        let live = reg.spawn(c0, task(), 100).unwrap();
-        rq0.enqueue_task(&reg, c0, live).unwrap();
-        let slot = rq0.entry(live).unwrap();
-        rq0.push_back_to_l1(slot);
-        let got: Vec<_> = (0..3).filter_map(|_| rq1.pop_task(&reg, c1)).map(|p| p.id).collect();
-        assert_eq!(got, [live]);
-    }
-
-    #[test]
-    fn smp_steal_returns_foreign_task_to_l1() {
-        // украденная задача, чей home — CPU0 (spawn там): CPU1 зовёт
-        // pop_task с c1; with_task_mut(c1, ...) получит NotOwner —
-        // задача обязана вернуться в L1, а не потеряться
-        let (reg, mut rq0, mut rq1) = smp_env(64);
-        let c0 = cpu(0);
-        let c1 = cpu(1);
-        let id = reg.spawn(c0, task(), 100).unwrap();
-        rq0.enqueue_task(&reg, c0, id).unwrap();
-        // прогнать shed: один тик не выталкивает (порог), форсируем
-        // через 10 тиков с избытком
-        let filler: Vec<_> = (0..5)
-            .map(|i| {
-                let f = reg.spawn(c0, task(), 200 + i).unwrap();
-                rq0.enqueue_task(&reg, c0, f).unwrap();
-                f
-            })
-            .collect();
-        assert_eq!(filler.len(), 5);
-        for _ in 0..10 {
-            rq0.tick_ns(1_000_000);
-        }
-        // CPU0: выбирает ВСЁ, что видит (свои кучи + кража из L1);
-        // домашние записи легализуются (home==c0), так что здесь
-        // либо локальные, либо украденные из L1 назад домой
-        let mut from0 = Vec::new();
-        while let Some(p) = rq0.pop_task(&reg, c0) {
-            from0.push(p.id);
-        }
-        assert!(!from0.is_empty(), "CPU0 ничего не выбрал");
-        // L1 могла опустеть: всё вытянуто CPU0. Тогда CPU1 честно
-        // получает None (работы нет), а часть записей CPU0 оставил
-        // в своих кучах Ready — проверим их доступность повторно
-        let got1 = rq1.pop_task(&reg, c1);
-        if got1.is_none() {
-            // либо L1 пуста (всё у CPU0), либо чужая запись вернулась
-            // в L1; в обоих случаях потери нет: посчитаем Ready-записи
-            let ready: Vec<_> = ids_and_fillers_ready(&reg, c0);
-            assert!(
-                rq0.queued_count() > 0 || rq0.pop_task(&reg, c0).is_some() || !ready.is_empty(),
-                "задачи потерялись: ни в кучах CPU0, ни в L1, ни Ready"
-            );
-        } else {
-            // легализация прошла (запись была Ready и home совпал) —
-            // но home у всех задач cpu0: unreachable-ветка, всё же
-            // проверим консистентность
-            let p = got1.unwrap();
-            assert_eq!(
-                reg.shadow(p.id).map(|s| s.state),
-                Some(SH_RUNNING)
-            );
-        }
-    }
-
-    /// Все TaskId теста: главная + наполнители, состояние Ready.
-    fn ids_and_fillers_ready<A: Arch>(
-        reg: &TaskRegistry<A>,
-        _c: CpuId,
-    ) -> Vec<TaskId> {
+    /// What `spread` gives away to the CPUs of `idle`.
+    fn given(reg: &TaskRegistry<MockArch>, rq: &mut RunQueue, idle: u64, since: i64) -> Vec<(TaskId, u32)> {
         let mut out = Vec::new();
-        for slot in 0..64u32 {
-            let kd = slotmap::KeyData::from_ffi(slot as u64 | (1u64 << 63));
-            let Ok(id) = TaskId::try_from(kd);
-            if let Some(sh) = reg.shadow(id) {
-                if sh.state == SH_READY {
-                    out.push(id);
-                }
-            }
-        }
+        rq.spread(reg, cpu(0), idle, since, |id, to| out.push((id, to.as_u32())));
         out
     }
 
     #[test]
-    fn smp_id_map_roundtrip() {
-        // слот, заведённый CPU0, виден CPU1 через общую карту
-        let (reg, mut rq0, rq1) = smp_env(16);
-        let c0 = cpu(0);
-        let id = reg.spawn(c0, task(), 100).unwrap();
-        rq0.enqueue_task(&reg, c0, id).unwrap();
-        let idx = slot_index(id);
-        let h = rq0.slot_of[idx].unwrap();
-        assert_eq!(rq1.task_id_of_slot(h.slot), Some(id));
-        // forget у home гасит карту
-        rq0.forget(id);
-        assert_eq!(rq1.task_id_of_slot(h.slot), None);
+    fn a_waiting_task_goes_to_an_idle_cpu() {
+        let (reg, mut rq0, mut rq1) = smp_env(64);
+        let ids = crowd(&reg, &mut rq0, 3);
+        // Just woken by the running task: its waker is about to wait.
+        assert_eq!(given(&reg, &mut rq0, 0b10, i64::MAX), []);
+        rq0.tick_ns(1_000_000);
+        // One to each idle CPU: the one that has waited longest.
+        assert_eq!(given(&reg, &mut rq0, 0b10, i64::MAX), [(ids[1], 1)]);
+        assert_eq!(reg.home(ids[1]), Some(cpu(1)));
+        rq1.enqueue_task(&reg, cpu(1), ids[1]).unwrap();
+        assert_eq!(rq1.pop_task(&reg, cpu(1)).unwrap().id, ids[1]);
+        assert_eq!(rq0.approx_len(), 1);
+        // Woken by an interrupt: there is nothing to wait for.
+        assert_eq!(given(&reg, &mut rq0, 0b10, 0), [(ids[2], 1)]);
+        assert_eq!(given(&reg, &mut rq0, 0b10, 0), [], "the running task stays");
+    }
+
+    #[test]
+    fn a_task_whose_stack_is_in_use_stays() {
+        let (reg, mut rq0, _rq1) = smp_env(64);
+        let ids = crowd(&reg, &mut rq0, 2);
+        let on_cpu = |on: bool| reg.with_task_mut(cpu(0), ids[1], |r| r.task.ctx.on_cpu = on).unwrap();
+        on_cpu(true);
+        rq0.tick_ns(1_000_000);
+        assert_eq!(given(&reg, &mut rq0, 0b10, 0), []);
+        assert_eq!(reg.home(ids[1]), Some(cpu(0)));
+        on_cpu(false);
+        assert_eq!(given(&reg, &mut rq0, 0b10, 0), [(ids[1], 1)]);
+    }
+
+    /// An arena slot outlives its task: T left CPU 0 and died on CPU 1,
+    /// and the slot went to U, which came to CPU 0.
+    #[test]
+    fn a_reused_arena_slot_names_its_task_of_now() {
+        let (reg, mut rq0, mut rq1) = smp_env(64);
+        let (c0, c1) = (cpu(0), cpu(1));
+        let t = crowd(&reg, &mut rq0, 2)[1];
+        let slot = rq0.entry(t).unwrap();
+        assert_eq!(given(&reg, &mut rq0, 0b10, 0), [(t, 1)]);
+        assert!(rq0.entry(t).is_none());
+        rq1.enqueue_task(&reg, c1, t).unwrap();
+        assert_eq!(rq1.pop_task(&reg, c1).map(|p| p.id), Some(t));
+        reg.exit(c1, t).unwrap();
+        assert!(rq1.forget(t));
+
+        let u = reg.spawn(c0, task(), 5).unwrap();
+        rq0.enqueue_task(&reg, c0, u).unwrap();
+        assert_eq!(rq0.entry(u).unwrap().slot, slot.slot, "the test needs the same arena slot");
+        assert_eq!(rq0.pop_task(&reg, c0).map(|p| p.id), Some(u));
+        assert!(!rq0.forget(t));
+    }
+
+    #[test]
+    fn a_dead_task_is_dropped_and_the_next_one_goes() {
+        let (reg, mut rq0, _rq1) = smp_env(64);
+        let ids = crowd(&reg, &mut rq0, 3);
+        reg.exit(cpu(0), ids[1]).unwrap(); // nobody forgets the entry
+        assert_eq!(given(&reg, &mut rq0, 0b10, 0), [(ids[2], 1)]);
+        assert_eq!(rq0.approx_len(), 0);
+    }
+
+    /// With nobody idle, a CPU with more to do gives one away; equal
+    /// loads stay as they are.
+    #[test]
+    fn a_crowded_cpu_gives_to_a_lighter_one() {
+        let (reg, mut rq0, mut rq1) = smp_env(64);
+        let ids = crowd(&reg, &mut rq0, 3);
+        let own = reg.spawn(cpu(1), task(), 100).unwrap();
+        rq1.enqueue_task(&reg, cpu(1), own).unwrap();
+        assert_eq!(rq1.pop_task(&reg, cpu(1)).unwrap().id, own);
+        let (mut rqs, mut running) = ([rq0, rq1], [ids[0], own]);
+        let mut moves = Vec::new();
+        for ms in 0..10 * BALANCE_TICKS {
+            for c in 0..2 {
+                let me = cpu(c as u32);
+                rqs[c].tick_ns(1_000_000);
+                let mut gone = None;
+                rqs[c].spread(&reg, me, 0, i64::MAX, |id, to| gone = Some((id, to)));
+                if let Some((id, to)) = gone {
+                    rqs[to.as_u32() as usize].enqueue_task(&reg, to, id).unwrap();
+                    moves.push((ms, id, to));
+                }
+                if rqs[c].must_yield(&reg) {
+                    rqs[c].put_prev(&reg, me, running[c]).unwrap();
+                    running[c] = rqs[c].pop_task(&reg, me).unwrap().id;
+                }
+            }
+        }
+        // Three and one become two and two, once and for all.
+        let [(ms, id, to)] = moves[..] else { panic!("{moves:?}") };
+        assert!(ms <= 2 * BALANCE_TICKS && ids.contains(&id) && to == cpu(1));
+    }
+
+    // ---------- what a priority means ----------
+
+    #[test]
+    fn a_more_important_task_weighs_more() {
+        assert_eq!(params(96).weight, WEIGHT_MAX);
+        assert_eq!(params(112).weight, WEIGHT_MAX / 2);
+        assert_eq!(params(128).weight, WEIGHT_MAX / 4);
+        for prio in 0..2000 {
+            let (a, b) = (params(prio), params(prio + 1));
+            assert!(a.weight >= b.weight && b.weight >= WEIGHT_MIN, "prio {prio}");
+            assert!(b.class != Class::Srt || a.class != Class::Srt || a.period_ns < b.period_ns);
+        }
+        assert_eq!(params(208).weight, WEIGHT_MIN);
+        assert_eq!(params(SYS_PRIO_MAX + 1).period_ns, SRT_PERIOD_MIN_NS);
+        assert!(params(SRT_PRIO_MAX).period_ns <= SRT_PERIOD_MAX_NS);
+        assert!(params(SRT_PRIO_MAX).period_ns > SRT_PERIOD_MAX_NS * 9 / 10);
+    }
+
+    /// A task that yields waits for somebody, of any class.
+    #[test]
+    fn a_yield_lets_everybody_else_run() {
+        for prio in [50usize, 100] {
+            let (reg, mut rq) = env(16);
+            let me = cpu(0);
+            let spinner = reg.spawn(me, task(), prio).unwrap();
+            rq.enqueue_task(&reg, me, spinner).unwrap();
+            assert_eq!(rq.pop_task(&reg, me).unwrap().id, spinner);
+            let holder = reg.spawn(me, task(), 200).unwrap();
+            rq.enqueue_task(&reg, me, holder).unwrap();
+            rq.tick_ns(10_000);
+            rq.yield_prev(&reg, me, spinner).unwrap();
+            assert_eq!(rq.pop_task(&reg, me).unwrap().id, holder, "prio {prio}");
+            assert_eq!(reg.shadow(spinner).map(|s| s.state), Some(SH_READY));
+            // Nobody else is left: the spinner goes on.
+            reg.exit(me, holder).unwrap();
+            rq.forget(holder);
+            for _ in 0..3 {
+                assert_eq!(rq.pop_task(&reg, me).unwrap().id, spinner);
+                rq.yield_prev(&reg, me, spinner).unwrap();
+            }
+        }
+    }
+
+    /// A condemned task is killed at its own safe point, still Running:
+    /// made READY, it would be in no queue.
+    #[test]
+    fn a_condemned_task_does_not_step_down() {
+        let (reg, mut rq) = env(16);
+        let me = cpu(0);
+        let id = reg.spawn(me, task(), 100).unwrap();
+        rq.enqueue_task(&reg, me, id).unwrap();
+        rq.pop_task(&reg, me).unwrap();
+        reg.with_task_mut(me, id, |r| r.task.kill_pending = true).unwrap();
+        assert_eq!(rq.put_prev(&reg, me, id), Err(EnqueueError::BadState));
+        assert_eq!(reg.shadow(id).map(|s| s.state), Some(SH_RUNNING));
+        assert!(rq.entry(id).is_some());
+        // Without an entry the state stays too.
+        rq.forget(id);
+        reg.with_task_mut(me, id, |r| r.task.kill_pending = false).unwrap();
+        assert_eq!(rq.put_prev(&reg, me, id), Err(EnqueueError::BadState));
+        assert_eq!(reg.shadow(id).map(|s| s.state), Some(SH_RUNNING));
+    }
+
+    /// A nap does not give a new budget: 1 ms after a full use of it the
+    /// real-time task is still behind a fair one.
+    #[test]
+    fn a_nap_does_not_renew_the_budget() {
+        let (reg, mut rq) = env(16);
+        let me = cpu(0);
+        let server = reg.spawn(me, task(), 90).unwrap();
+        let app = reg.spawn(me, task(), 100).unwrap();
+        rq.enqueue_task(&reg, me, server).unwrap();
+        rq.enqueue_task(&reg, me, app).unwrap();
+        let nap = |rq: &mut RunQueue, ns: i64| {
+            reg.with_task_mut(me, server, |r| r.task.transition_running_to_blocked(WaitQueueId(1))).unwrap();
+            assert_eq!(rq.pop_task(&reg, me).unwrap().id, app);
+            rq.tick_ns(ns);
+            reg.try_wake(server);
+            rq.enqueue_task(&reg, me, server).unwrap();
+        };
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, server);
+        rq.tick_ns(1_000_000); // a third of its budget
+        nap(&mut rq, 1_000_000);
+        assert!(rq.take_resched(), "it has budget left");
+        rq.put_prev(&reg, me, app).unwrap();
+        assert_eq!(rq.pop_task(&reg, me).unwrap().id, server);
+        rq.tick_ns(2_500_000); // the rest of it
+        nap(&mut rq, 1_000_000);
+        assert!(!rq.take_resched(), "the nap gave it a new budget");
+        rq.tick_ns(10_000_000); // the next period
+        assert!(rq.must_yield(&reg));
     }
 
     #[test]

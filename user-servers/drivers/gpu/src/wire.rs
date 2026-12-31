@@ -1,7 +1,8 @@
-//! The virtio-gpu 2D commands (virtio 1.3 §5.7.6), little-endian bytes.
+//! The virtio-gpu 2D and cursor commands (virtio 1.3 §5.7.6),
+//! little-endian bytes.
 
 use alloc::vec::Vec;
-use displayabi::{Rect, DISPLAY_FORMAT_XBGR8888, DISPLAY_FORMAT_XRGB8888};
+use displayabi::{Cursor, Rect, DISPLAY_FORMAT_ARGB8888, DISPLAY_FORMAT_XBGR8888, DISPLAY_FORMAT_XRGB8888};
 
 pub const GET_DISPLAY_INFO: u32 = 0x100;
 pub const RESOURCE_CREATE_2D: u32 = 0x101;
@@ -11,6 +12,8 @@ pub const RESOURCE_FLUSH: u32 = 0x104;
 pub const TRANSFER_TO_HOST_2D: u32 = 0x105;
 pub const RESOURCE_ATTACH_BACKING: u32 = 0x106;
 pub const RESOURCE_DETACH_BACKING: u32 = 0x107;
+pub const UPDATE_CURSOR: u32 = 0x300;
+pub const MOVE_CURSOR: u32 = 0x301;
 
 pub const RESP_OK_NODATA: u32 = 0x1100;
 pub const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
@@ -27,6 +30,11 @@ pub const DISPLAY_INFO: usize = HEADER + SCANOUTS * PMODE;
 pub const ATTACH_HEAD: usize = HEADER + 8;
 pub const ATTACH_ENTRY: usize = 16;
 
+/// A cursor queue command. The device answers none of them.
+pub const CURSOR: usize = HEADER + 32;
+/// The device's name of FORMAT_ARGB8888 (B8G8R8A8_UNORM).
+pub const CURSOR_FORMAT: u32 = 1;
+
 /// Asks the device to answer only when the command has taken effect.
 const FLAG_FENCE: u32 = 1;
 
@@ -35,6 +43,7 @@ pub fn format_of(format: u64) -> Option<u32> {
     match format {
         DISPLAY_FORMAT_XRGB8888 => Some(2),   // B8G8R8X8_UNORM
         DISPLAY_FORMAT_XBGR8888 => Some(134), // R8G8B8X8_UNORM
+        DISPLAY_FORMAT_ARGB8888 => Some(CURSOR_FORMAT),
         _ => None,
     }
 }
@@ -44,9 +53,13 @@ struct Command(Vec<u8>);
 
 impl Command {
     fn new(kind: u32, room: usize) -> Self {
+        Self::with_flags(kind, FLAG_FENCE, room)
+    }
+
+    fn with_flags(kind: u32, flags: u32, room: usize) -> Self {
         let mut c = Command(Vec::with_capacity(HEADER + room));
         // type, flags, fence_id, ctx_id, ring_idx and padding
-        c.u32(kind).u32(FLAG_FENCE).u64(0).u32(0).u32(0);
+        c.u32(kind).u32(flags).u64(0).u32(0).u32(0);
         c
     }
 
@@ -117,6 +130,17 @@ pub fn flush(resource: u32, rect: Rect) -> Vec<u8> {
     let mut c = Command::new(RESOURCE_FLUSH, 24);
     c.rect(rect).u32(resource).u32(0);
     c.0
+}
+
+/// UPDATE_CURSOR and MOVE_CURSOR. Both name the image: a move without
+/// one hides the cursor. The device is told the image's corner, which
+/// is left of or above the output when the hot spot is near its edge.
+pub fn cursor(kind: u32, c: Cursor) -> Vec<u8> {
+    let mut out = Command::with_flags(kind, 0, 32);
+    let corner = (c.at.0.wrapping_sub(c.hot.0), c.at.1.wrapping_sub(c.hot.1));
+    out.u32(c.output - 1).u32(corner.0).u32(corner.1).u32(0);
+    out.u32(c.buffer).u32(c.hot.0).u32(c.hot.1).u32(0);
+    out.0
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {

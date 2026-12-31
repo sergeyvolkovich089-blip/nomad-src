@@ -65,14 +65,13 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use srv_fs::constfs::{ConstFs, ModuleFile};
 use srv_fs::disk::{DiskError, Sectors};
 use srv_fs::media::{Device, Media};
 use srv_fs::serve::{FsServer, Policy};
 use srv_fs::transport::{KernelSeam, RealKernel};
-use srv_fs::{heap, mounts, server::{R_ALL, R_READ, Vfs}};
+use srv_fs::{heap, mounts, server::{R_ALL, R_READ, R_USER, Vfs}};
 
 // The disk chain's adapters (INTEGRATION.md step 6 — the GIO client is
 // `boot`-gated exactly like this binary): the composition mounts the
@@ -101,8 +100,9 @@ struct PoolHeap {
     end: Option<core::ptr::NonNull<u8>>,
 }
 
-/// The heap's ceiling (VA budget, not memory: frames draw on demand).
-const HEAP_LIMIT: usize = 256 * 1024 * 1024;
+/// The heap's ceiling (VA budget, not memory: frames draw on demand). The
+/// volumes' caches, /tmp and the handles live there.
+const HEAP_LIMIT: usize = 4 << 30;
 
 // SAFETY: `acquire` makes system calls only and never allocates.
 unsafe impl talc::source::Source for PoolHeap {
@@ -147,30 +147,21 @@ unsafe impl talc::source::Source for PoolHeap {
 /// The heap and its lock: the front and the media workers allocate
 /// (2026-12-10; the heap was the single-threaded loop's alone).
 struct HeapAlloc {
-    held: AtomicBool,
+    held: srv_fs::sync::RawLock,
     heap: UnsafeCell<Option<talc::TalcCell<PoolHeap>>>,
 }
 
 impl HeapAlloc {
-    /// Runs `f` on the heap under the lock. A waiter spins briefly,
-    /// then yields (the holder may be growing the heap: system calls).
+    /// Runs `f` on the heap under the lock.
     fn with<R>(&self, f: impl FnOnce(&talc::TalcCell<PoolHeap>) -> R, unarmed: R) -> R {
-        let mut spins = 0u32;
-        while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            spins += 1;
-            if spins < 64 {
-                core::hint::spin_loop();
-            } else {
-                srv_fs::sync::relax();
-            }
-        }
-        // SAFETY: the flag makes this thread the heap's only user; the
+        self.held.lock();
+        // SAFETY: the lock makes this thread the heap's only user; the
         // cell is armed once, before the first allocation.
         let result = match unsafe { (&*self.heap.get()).as_ref() } {
             Some(heap) => f(heap),
             None => unarmed,
         };
-        self.held.store(false, Ordering::Release);
+        self.held.unlock();
         result
     }
 }
@@ -191,7 +182,7 @@ unsafe impl GlobalAlloc for HeapAlloc {
 }
 
 #[global_allocator]
-static HEAP_ALLOC: HeapAlloc = HeapAlloc { held: AtomicBool::new(false), heap: UnsafeCell::new(None) };
+static HEAP_ALLOC: HeapAlloc = HeapAlloc { held: srv_fs::sync::RawLock::new(), heap: UnsafeCell::new(None) };
 
 /// Fail-fast: a capability server has nothing to unwind into. The
 /// panic's voice rides the log ring (the honest nomad v1 — no `SYS_LOG`
@@ -228,6 +219,8 @@ struct Birthrights {
     pool: u64,
     /// The service channel (`ROLE_DOORBELL`).
     doorbell: u64,
+    /// The root's lane (`ROLE_PARENT`).
+    supervisor: Option<u64>,
     session_mint: Option<u64>,
     /// Mint authority over the own doorbell (`ROLE_DOOR_MINT`): the
     /// media workers' completion word to self. `None`: no workers.
@@ -238,6 +231,9 @@ struct Birthrights {
     timer_ep: Option<u64>,
     /// The GIO connects the loader already knows about (media id, handle).
     disks: Vec<(u64, u64)>,
+    /// The root volume's disk inside the boot pack (`ROLE_MEMORY_DISK`:
+    /// handle, bytes, pages).
+    memory_disk: Option<(u64, u64, u64)>,
     /// The config window (`ROLE_CONFIG`: handle, aux = its pages).
     config: Option<(u64, u64)>,
     /// The module windows (`ROLE_MODULE`, in loader order: handle,
@@ -268,6 +264,7 @@ fn parse_tranche(tranche_va: usize) -> Option<Birthrights> {
         .filter(|e| e.badge == gio::GIO_SERVICE_BRAND)
         .map(|e| (e.aux, e.handle))
         .collect();
+    let memory_disk = tranche.first(nomad::tranche::ROLE_MEMORY_DISK).map(|e| (e.handle, e.badge, e.aux));
     let config = tranche
         .first(nomad::tranche::ROLE_CONFIG)
         .map(|e| (e.handle, e.aux.max(1)));
@@ -277,7 +274,8 @@ fn parse_tranche(tranche_va: usize) -> Option<Birthrights> {
         .collect();
     let session_mint = tranche.first(nomad::tranche::ROLE_FS_SESSION_MINT).map(|entry| entry.handle);
     let door_mint = tranche.first(nomad::tranche::ROLE_DOOR_MINT).map(|entry| entry.handle);
-    Some(Birthrights { as_cap, pool, doorbell, session_mint, door_mint, timer_ep, disks, config, modules })
+    let supervisor = tranche.first(nomad::tranche::ROLE_PARENT).map(|entry| entry.handle);
+    Some(Birthrights { supervisor, as_cap, pool, doorbell, session_mint, door_mint, timer_ep, disks, memory_disk, config, modules })
 }
 
 /// The heap's bootstrap: the tranche's self-AS and pool alone, **no
@@ -324,6 +322,13 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     // still served — the read plane is live whatever landed).
     let mut kernel = RealKernel::new(br.as_cap, br.pool);
     kernel.set_session_mint(br.session_mint);
+    match nomad::random::u64() {
+        Ok(random) => srv_fs::contents::seed(random),
+        Err(_) => nomad::log::log(b"fs: no randomness, contents get no names"),
+    }
+    if let Some(pages) = kernel.pool_left() {
+        srv_fs::media::set_cache_room(pages);
+    }
     // Seed the tranche's geometry (PORT.md — no frame-geometry
     // syscall: the module/config windows' page counts ride the
     // tranche's aux words).
@@ -341,16 +346,45 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
         Box::new(srv_fs::ramfs::RamFs::new()),
     ]);
     match load_root_volume(&mut kernel, br.config) {
-        Ok(Some(guid)) => vfs.set_root_volume(guid),
+        Ok(Some((guid, release))) => {
+            vfs.set_root_volume(guid);
+            vfs.set_release(release);
+        }
         Ok(None) => {}
         Err(err) => boot_fail(&err, 4),
     }
     let mut media = Media::default();
+    match load_boot_disk(&mut kernel, br.config) {
+        Ok(Some(disk)) => media.set_started_from(disk),
+        Ok(None) => {}
+        Err(err) => boot_fail(&err, 4),
+    }
     let mut providers = alloc::vec![("root", 0), ("ramfs", 1)];
     let mut vol_mounted = false;
+    // Before any other disk: the root is taken once this one is mounted.
+    if let Some((frame, bytes, pages)) = br.memory_disk {
+        kernel.set_span(frame, pages);
+        let connect = |_| {
+            let view = kernel.map_frame(frame, false).map_err(|_| fs::FS_E_IO)?;
+            // SAFETY: mapped once and never unmapped, like the modules.
+            let image: &'static [u8] = unsafe { core::slice::from_raw_parts(view.bytes().as_ptr(), view.bytes().len()) };
+            let image = image.get(..bytes as usize).ok_or(fs::FS_E_IO)?;
+            Ok(Device { disk: Box::new(srv_fs::disk::Overlay::new(image)), read_only: false })
+        };
+        match media.arrive(&mut vfs, fs::FS_MEMORY_MEDIA_ID, "memory", fs::FS_MEDIA_WHOLE, connect) {
+            Ok(Ok(_)) => {
+                vol_mounted = true;
+                nomad::log::log(b"fs: the root volume is in memory");
+            }
+            Ok(Err(status)) | Err(status) => {
+                nomad::log::log(format!("fs: the disk in memory is unavailable (FS status {status})").as_bytes());
+            }
+        }
+    }
     for &(id, ep) in &br.disks {
         let name = if id == 0 { String::from("disk") } else { format!("disk-{id:x}") };
-        let result = media.arrive(&mut vfs, id, &name, |slot| connect_disk(ep, br.pool, br.as_cap, slot));
+        // What Init hands over is the system's.
+        let result = media.arrive(&mut vfs, id, &name, fs::FS_MEDIA_WHOLE, |slot| connect_disk(ep, br.pool, br.as_cap, slot));
         match result {
             Ok(Ok(backend)) => {
                 vol_mounted = true;
@@ -373,10 +407,13 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     vfs.register_session(u32::from_le_bytes(*b"devf") as u64, "srv-dev", R_READ);
     // SRV.Auth: the whole tree, plus the entries labeled `auth` (the
     // user store) that no other session can see.
-    vfs.register_session(fs::FS_AUTH_BRAND, "srv-auth", R_ALL);
+    // It sets the homes up: their history on, their caches' off.
+    vfs.register_session(fs::FS_AUTH_BRAND, "srv-auth", R_USER);
     // `*`: srv-auth labels the users' homes (`u<uid>`) and keeps its
     // own store under `auth`.
     let _ = vfs.grant_labels(fs::FS_AUTH_BRAND, &[fs::FS_AUTH_LABEL, fs::FS_LABEL_ALL]);
+    vfs.register_session(fs::FS_PKG_BRAND, "srv-pkg", R_ALL);
+    vfs.register_session(fs::FS_NET_BRAND, "srv-net", R_USER);
     if let Err(err) = load_sessions(&mut kernel, br.config, &mut vfs) {
         boot_fail(&format!("fs: session table: {err}"), 4);
     }
@@ -386,6 +423,7 @@ extern "C" fn _start(arg0: usize, _arg1: usize) -> ! {
     let (pool, as_cap) = (br.pool, br.as_cap);
     server.set_media_connector(move |ep, slot| connect_disk(ep, pool, as_cap, slot));
     server.set_timer(br.timer_ep);
+    server.set_supervisor(br.supervisor.map(nomad::caps::handle_of));
     // The media data plane off this thread (srv_fs::lanes). Without
     // the workers every byte still moves here: slower, not broken.
     match workers::start(br.as_cap, br.door_mint) {
@@ -420,95 +458,244 @@ fn connect_disk(ep: u64, pool: u64, as_cap: u64, slot: usize) -> Result<Device, 
     })?;
     let mut disk = GioDevice::new(channel).map_err(|_| fs::FS_E_IO)?;
     disk.channel_mut().retain_doorbell(doorbell);
-    Ok(Device { read_only: disk.media_ro(), disk: Box::new(GioSectors(disk)) })
+    Ok(Device { read_only: disk.media_ro(), disk: Box::new(GioSectors { disk, failed: false }) })
 }
 
 /// A GIO disk addressed in its own sectors (partitions and FAT need them).
-struct GioSectors(GioDevice<RealGio>);
+struct GioSectors {
+    disk: GioDevice<RealGio>,
+    /// The first failure was reported: the ones after it follow from it.
+    failed: bool,
+}
+
+impl GioSectors {
+    fn run<T>(
+        &mut self,
+        what: &str,
+        work: impl FnOnce(&mut GioDevice<RealGio>) -> hlfs::err::HlfsResult<T>,
+    ) -> Result<T, DiskError> {
+        let start = nomad::time::time_now().ok();
+        work(&mut self.disk).map_err(|error| {
+            if !core::mem::replace(&mut self.failed, true) {
+                let ticks = nomad::time::time_now().ok().zip(start).map_or(0, |(now, start)| now.saturating_sub(start));
+                let ms = nomad::time::time_freq().ok().and_then(|freq| ticks.checked_div(freq / 1000)).unwrap_or(0);
+                nomad::log::log(format!("fs: a disk {what} failed after {ms} ms: {error}").as_bytes());
+            }
+            disk_error(error)
+        })
+    }
+}
 
 // SAFETY: the device (its session ring, its frame window) is used by
 // one thread at a time: the medium's `SharedDisk` lock is the only road
-// to it, from the front or from the medium's worker.
+// to it, from the front or from the medium's threads.
 unsafe impl Send for GioSectors {}
 
-/// The media workers (srv_fs::lanes): threads in this space, each on its
-/// own stack, one queue each. A job comes in with a `SLEEP_WAKE`; its
-/// `Done` goes out through `DONE` with an `IRQ` word on the server's own
-/// doorbell, so the loop wakes and sends the deferred reply.
+/// The media threads (srv_fs::lanes): a worker and a flusher for each lane,
+/// each on its own stack, one queue each. A job comes in with a
+/// `SLEEP_WAKE`; its `Done` goes out through `DONE` with an `IRQ` word on the
+/// server's own doorbell, so the loop wakes and sends the deferred reply.
+/// The flusher also keeps the lane's volumes durable (`Watched`); with
+/// nothing owed it sleeps until it is woken.
 mod workers {
     use alloc::boxed::Box;
     use alloc::collections::VecDeque;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use nomad::cap::{CapHandle, CapKind, Rights};
     use nomad::SysResult;
-    use srv_fs::lanes::{Done, Job, Lanes};
-    use srv_fs::sync::Lock;
+    use srv_fs::lanes::{Done, Job, Lane, Lanes, News, Watched, look, round};
+    use srv_fs::shared::BackendCell;
+    use srv_fs::sync::{Lock, now_ms, relax};
 
-    /// Workers: media take lane `slot % LANES` (two sticks in parallel;
-    /// a third shares a lane).
-    const LANES: usize = 2;
+    /// Media take lane `slot % LANES`: up to this many work side by side,
+    /// and a slow one keeps nobody else. A lane starts with its first medium.
+    const LANES: usize = 8;
+    /// Lane `n`'s worker is thread `n`, its flusher thread `LANES + n`.
+    const THREADS: usize = 2 * LANES;
     /// Jobs queued past this run on the front (backpressure).
     const QUEUE_MAX: usize = 64;
-    /// A worker's stack: the HLFS and FAT read/write paths.
+    /// A thread's stack: the HLFS and FAT read/write paths.
     const STACK_BYTES: usize = 256 * 1024;
     /// The IRQ word a completion rides (the loop drains completions
     /// after every word; the line itself means nothing).
     const WORKER_LINE: u64 = 0xF5;
 
-    #[repr(C, align(16))]
-    struct Stack([u8; STACK_BYTES]);
-    static mut STACKS: [Stack; LANES] = [const { Stack([0; STACK_BYTES]) }; LANES];
-
-    static JOBS: [Lock<VecDeque<Job>>; LANES] = [const { Lock::new(VecDeque::new()) }; LANES];
+    static JOBS: [Lock<VecDeque<Job>>; THREADS] = [const { Lock::new(VecDeque::new()) }; THREADS];
+    static WAKE: [AtomicUsize; THREADS] = [const { AtomicUsize::new(0) }; THREADS];
     static DONE: Lock<VecDeque<Done>> = Lock::new(VecDeque::new());
-    static WAKE: [AtomicUsize; LANES] = [const { AtomicUsize::new(0) }; LANES];
     static SENDER: AtomicUsize = AtomicUsize::new(0);
+    static VOLUMES: [Lock<Vec<Watched>>; LANES] = [const { Lock::new(Vec::new()) }; LANES];
+    /// The flusher sleeps with a deadline, or looks at its volumes before it
+    /// sleeps without one: no wake is needed.
+    static LOOKING: [AtomicBool; LANES] = [const { AtomicBool::new(false) }; LANES];
 
-    struct RealLanes;
+    /// Whether each lane's threads run; `None`: nobody needed it yet.
+    struct RealLanes {
+        as_cap: u64,
+        runs: [Option<bool>; LANES],
+    }
+
+    impl RealLanes {
+        /// The lane of a connection slot, started. One that does not start
+        /// leaves its jobs to the first.
+        fn lane(&mut self, slot: usize) -> usize {
+            let lane = slot % LANES;
+            let as_cap = self.as_cap;
+            if *self.runs[lane].get_or_insert_with(|| start_lane(as_cap, lane).is_ok()) { lane } else { 0 }
+        }
+    }
+
+    fn start_lane(as_cap: u64, lane: usize) -> Result<(), u32> {
+        let spawn = |thread: usize, main: extern "C" fn(u64) -> !| {
+            match nomad::sleep::sleep_handle_create() {
+                SysResult::Ok(h) => WAKE[thread].store(h, Ordering::Release),
+                SysResult::Err(c) => return Err(c),
+            }
+            // The thread never ends, and its stack stays with it.
+            let mut stack = Vec::<u8>::new();
+            stack.try_reserve_exact(STACK_BYTES).map_err(|_| 0xD01u32)?;
+            let top = stack.leak().as_mut_ptr() as usize + STACK_BYTES;
+            // It runs on its own; its handle is not needed.
+            nomad::thread::spawn(
+                nomad::caps::handle_of(as_cap),
+                nomad::caps::kind_of(as_cap),
+                nomad::demux::DEFAULT_PRIO,
+                main,
+                lane as u64,
+                top & !15,
+            )
+            .map(drop)
+        };
+        spawn(LANES + lane, flusher_main)?;
+        spawn(lane, worker_main)
+    }
 
     impl Lanes for RealLanes {
         fn submit(&mut self, job: Job) -> Result<(), Job> {
-            let lane = job.lane % LANES;
-            {
-                let mut jobs = JOBS[lane].lock();
-                if jobs.len() >= QUEUE_MAX {
-                    return Err(job);
-                }
-                jobs.push_back(job);
-            }
-            // The wake latches: a worker not yet parked finds it.
-            let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[lane].load(Ordering::Relaxed)), CapKind::Owned, 1);
-            Ok(())
+            let thread = self.lane(job.lane) + if job.flushes() { LANES } else { 0 };
+            queue(thread, job)
         }
 
         fn take(&mut self) -> Option<Done> {
             DONE.lock().pop_front()
         }
+
+        /// A volume its lane already has keeps its deadline.
+        fn watch(&mut self, volumes: &[(usize, BackendCell)]) {
+            let of: Vec<usize> = volumes.iter().map(|(slot, _)| self.lane(*slot)).collect();
+            for (lane, list) in VOLUMES.iter().enumerate() {
+                if self.runs[lane] != Some(true) {
+                    continue;
+                }
+                let mut list = list.lock();
+                let mut old = core::mem::take(&mut *list);
+                for (_, cell) in volumes.iter().zip(&of).filter(|(_, of)| **of == lane).map(|(volume, _)| volume) {
+                    let known = old.iter().position(|w| w.is(cell)).map(|i| old.swap_remove(i));
+                    list.push(known.unwrap_or_else(|| Watched::new(cell.clone())));
+                }
+                drop(list);
+                // A new one may have old history to thin.
+                unsynced(lane, false);
+            }
+        }
+
+        fn unsynced(&mut self, slot: usize, pressed: bool) {
+            unsynced(self.lane(slot), pressed);
+        }
+    }
+
+    fn queue(thread: usize, job: Job) -> Result<(), Job> {
+        {
+            let mut jobs = JOBS[thread].lock();
+            if jobs.len() >= QUEUE_MAX {
+                return Err(job);
+            }
+            jobs.push_back(job);
+        }
+        wake(thread);
+        Ok(())
+    }
+
+    /// The wake latches: a thread not yet parked finds it.
+    fn wake(thread: usize) {
+        let _ = nomad::sleep::sleep_wake(CapHandle(WAKE[thread].load(Ordering::Acquire)), CapKind::Owned, 1);
+    }
+
+    fn unsynced(lane: usize, pressed: bool) {
+        if pressed || !LOOKING[lane].load(Ordering::SeqCst) {
+            wake(LANES + lane);
+        }
+    }
+
+    /// `ms` of [`now_ms`]'s scale in the kernel's ticks.
+    fn ticks(ms: u64) -> Option<usize> {
+        let freq = nomad::time::time_freq().ok()?;
+        usize::try_from((u128::from(ms) * freq as u128).div_ceil(1000)).ok()
+    }
+
+    fn next(thread: usize) -> Option<Job> {
+        JOBS[thread].lock().pop_front()
+    }
+
+    /// A job of `lane` is over: to the front, and to the flusher if it left
+    /// something for it.
+    fn finished(lane: usize, changed: Option<bool>, done: Done) {
+        if let Some(pressed) = changed {
+            unsynced(lane, pressed);
+        }
+        DONE.lock().push_back(done);
+        // A full doorbell is fine: the loop drains every completion after
+        // any word it serves.
+        let _ = nomad::server::irq_notify(CapHandle(SENDER.load(Ordering::Acquire)), WORKER_LINE);
     }
 
     extern "C" fn worker_main(lane: u64) -> ! {
         let lane = lane as usize;
-        let wake = CapHandle(WAKE[lane].load(Ordering::Acquire));
-        let sender = CapHandle(SENDER.load(Ordering::Acquire));
+        let mut jobs = Lane::default();
         loop {
-            let job = JOBS[lane].lock().pop_front();
-            match job {
-                Some(job) => {
-                    let done = job.done();
-                    drop(job);
-                    DONE.lock().push_back(done);
-                    // A full doorbell is fine: the loop drains every
-                    // completion after any word it serves.
-                    let _ = nomad::server::irq_notify(sender, WORKER_LINE);
-                }
-                None => {
-                    let _ = nomad::sleep::sleep_wait(wake, CapKind::Owned);
-                }
+            if jobs.run(&mut || next(lane), &mut |changed, done| finished(lane, changed, done)) {
+                relax();
+            } else {
+                let _ = nomad::sleep::sleep_wait(CapHandle(WAKE[lane].load(Ordering::Acquire)), CapKind::Owned);
             }
         }
     }
 
-    /// Starts the workers. `Err`: the refusal's code (no door mint, a
+    extern "C" fn flusher_main(lane: u64) -> ! {
+        let lane = lane as usize;
+        let wake = CapHandle(WAKE[LANES + lane].load(Ordering::Acquire));
+        let mut fences = Lane::default();
+        loop {
+            // The flag goes down before the look: a change after the look
+            // finds it down and wakes, one before is seen.
+            LOOKING[lane].store(false, Ordering::SeqCst);
+            let (waits, until) = round(
+                &mut fences,
+                &mut || next(LANES + lane),
+                &mut |changed, done| finished(lane, changed, done),
+                &mut || look(&VOLUMES[lane], &now_ms, &mut |news| {
+                    let line = match news {
+                        News::Refused(error) => alloc::format!("fs: a volume does not take its writes ({})", error.status()),
+                        News::Unkept(n) => alloc::format!("fs: the history of a volume is damaged: {n} earlier states of files were not kept"),
+                    };
+                    nomad::log::log(line.as_bytes());
+                }),
+            );
+            if waits {
+                relax();
+                continue;
+            }
+            let until = until.and_then(ticks);
+            LOOKING[lane].store(until.is_some(), Ordering::SeqCst);
+            let _ = match until {
+                Some(until) => nomad::sleep::sleep_wait_until(wake, CapKind::Owned, until),
+                None => nomad::sleep::sleep_wait(wake, CapKind::Owned),
+            };
+        }
+    }
+
+    /// Starts the threads. `Err`: the refusal's code (no door mint, a
     /// kernel refusal); the server then moves every byte itself.
     pub(super) fn start(as_cap: u64, door_mint: Option<u64>) -> Result<Box<dyn Lanes>, u32> {
         let door_mint = door_mint.ok_or(0xD00u32)?;
@@ -522,82 +709,38 @@ mod workers {
             SysResult::Err(c) => return Err(c),
         };
         SENDER.store(sender, Ordering::Release);
-        for wake in &WAKE {
-            match nomad::sleep::sleep_handle_create() {
-                SysResult::Ok(h) => wake.store(h, Ordering::Release),
-                SysResult::Err(c) => return Err(c),
-            }
-        }
         // From here a busy lock is another thread's.
         srv_fs::sync::set_threaded();
-        let mut started = 0;
-        for lane in 0..LANES {
-            // SAFETY: each worker gets its own stack, once.
-            let lo = unsafe { core::ptr::addr_of_mut!(STACKS[lane]) } as usize;
-            let spawned = nomad::thread::spawn(
-                nomad::caps::handle_of(as_cap),
-                nomad::caps::kind_of(as_cap),
-                nomad::demux::DEFAULT_PRIO,
-                worker_main,
-                lane as u64,
-                lo + STACK_BYTES,
-            );
-            match spawned {
-                // The thread runs on its own; its handle is not needed.
-                Ok(_) => started += 1,
-                Err(c) if started == 0 => return Err(c),
-                // Fewer lanes than planned: their jobs would never run.
-                Err(_) => break,
-            }
-        }
-        if started < LANES {
-            return Ok(Box::new(Partial { inner: RealLanes, lanes: started }));
-        }
-        Ok(Box::new(RealLanes))
-    }
-
-    /// Some workers failed to start: jobs of the missing lanes go to
-    /// the started ones.
-    struct Partial {
-        inner: RealLanes,
-        lanes: usize,
-    }
-
-    impl Lanes for Partial {
-        fn submit(&mut self, mut job: Job) -> Result<(), Job> {
-            job.lane %= self.lanes;
-            self.inner.submit(job)
-        }
-
-        fn take(&mut self) -> Option<Done> {
-            self.inner.take()
-        }
+        start_lane(as_cap, 0)?;
+        let mut runs = [None; LANES];
+        runs[0] = Some(true);
+        Ok(Box::new(RealLanes { as_cap, runs }))
     }
 }
 
 impl Sectors for GioSectors {
     fn sector_size(&self) -> u32 {
-        self.0.info().block_size as u32
+        self.disk.info().block_size as u32
     }
 
     fn sectors(&self) -> u64 {
-        self.0.info().lba_count
+        self.disk.info().lba_count
     }
 
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), DiskError> {
-        self.0.read_sectors(lba, buf).map_err(disk_error)
+        self.run("read", |disk| disk.read_sectors(lba, buf))
     }
 
     fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> Result<(), DiskError> {
-        self.0.write_sectors(lba, data, fua).map_err(disk_error)
+        self.run("write", |disk| disk.write_sectors(lba, data, fua))
     }
 
     fn flush(&mut self) -> Result<(), DiskError> {
-        hlfs::block::BlockDevice::flush(&mut self.0).map_err(disk_error)
+        self.run("flush", hlfs::block::BlockDevice::flush)
     }
 
     fn max_transfer(&self) -> usize {
-        hlfs::block::BlockDevice::max_transfer_blocks(&self.0) * 4096
+        hlfs::block::BlockDevice::max_transfer_blocks(&self.disk) * 4096
     }
 }
 
@@ -609,24 +752,44 @@ fn disk_error(error: hlfs::err::HlfsError) -> DiskError {
 }
 
 /// `fs.root.guid`: the unique GUID of the partition that becomes `//`
-/// (absent: the boot ConstFs stays the root).
-fn load_root_volume(kernel: &mut RealKernel, config: Option<(u64, u64)>) -> Result<Option<[u8; 16]>, String> {
+/// (absent: the boot ConstFs stays the root), and `fs.release`: the release
+/// in it that belongs to this boot pack.
+fn load_root_volume(kernel: &mut RealKernel, config: Option<(u64, u64)>) -> Result<Option<([u8; 16], u64)>, String> {
     use boot_protocol::{VarError, var_id, vars::VarWindow};
 
     let Some((cap, _)) = config else { return Ok(None) };
     let view = kernel.map_frame(cap, false).map_err(|_| String::from("cannot map config"))?;
     let result = (|| {
         let window = VarWindow::open(view.bytes()).map_err(|_| String::from("invalid config"))?;
-        match window.str_var(var_id("fs.root.guid")) {
-            Ok(text) => srv_fs::media::parse_guid(text)
-                .map(Some)
-                .ok_or_else(|| String::from("invalid fs.root.guid")),
-            Err(VarError::NotFound) => Ok(None),
-            Err(_) => Err(String::from("invalid fs.root.guid")),
-        }
+        let guid = match window.str_var(var_id("fs.root.guid")) {
+            Ok(text) => srv_fs::media::parse_guid(text),
+            Err(VarError::NotFound) => return Ok(None),
+            Err(_) => None,
+        };
+        let guid = guid.ok_or_else(|| String::from("invalid fs.root.guid"))?;
+        let release = window.u64_var(var_id("fs.release")).map_err(|_| String::from("invalid fs.release"))?;
+        Ok(Some((guid, release)))
     })();
     kernel.unmap(&view).map_err(|_| String::from("cannot unmap config"))?;
     result
+}
+
+/// `fs.boot.disk`: the GUID of the disk this system was started from, when
+/// its root volume is not on it.
+fn load_boot_disk(kernel: &mut RealKernel, config: Option<(u64, u64)>) -> Result<Option<[u8; 16]>, String> {
+    use boot_protocol::{VarError, var_id, vars::VarWindow};
+
+    let Some((cap, _)) = config else { return Ok(None) };
+    let view = kernel.map_frame(cap, false).map_err(|_| String::from("cannot map config"))?;
+    let disk = VarWindow::open(view.bytes()).and_then(|window| {
+        window.str_var(var_id("fs.boot.disk")).map(srv_fs::media::parse_guid)
+    });
+    kernel.unmap(&view).map_err(|_| String::from("cannot unmap config"))?;
+    match disk {
+        Ok(Some(disk)) => Ok(Some(disk)),
+        Err(VarError::NotFound) => Ok(None),
+        _ => Err(String::from("invalid fs.boot.disk")),
+    }
 }
 
 fn load_sessions(

@@ -52,6 +52,14 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
+def accelerator(args):
+    """The host's own processor runs the guest where it may (KVM)."""
+    if args.tcg or args.gdb or not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return "q35,accel=tcg"
+    # Interrupt remapping (the IOMMU's) needs the IOAPIC in QEMU.
+    return "q35,accel=kvm,kernel-irqchip=split"
+
+
 def run_qemu(args, build_dir, machine):
     """`machine`: the profile's [qemu] table."""
     image = require_file(build_dir / "esp.img")
@@ -67,8 +75,8 @@ def run_qemu(args, build_dir, machine):
     shutil.copyfile(variables, vars_copy)
     command = [
         qemu,
-        "-machine", "q35,accel=tcg", "-cpu", "max", "-m", str(args.memory),
-        "-smp", str(args.cpus), "-display", "gtk" if args.window else "none",
+        "-machine", accelerator(args), "-cpu", "max", "-m", str(args.memory),
+        "-smp", args.smp or str(args.cpus), "-display", "gtk" if args.window else "none",
         "-monitor", f"unix:{args.monitor},server,nowait" if args.monitor else "none", "-no-reboot",
         "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
         "-drive", f"if=pflash,format=raw,file={qemu_path(vars_copy)}",
@@ -77,9 +85,14 @@ def run_qemu(args, build_dir, machine):
         "-serial", "chardev:com1",
         "-chardev", f"file,id=pci,path={qemu_path(logs / 'pci-serial.log')}",
         "-device", "pci-serial,chardev=pci",
-        "-device", ("amd-iommu,dma-remap=on,intremap=on" + (",xtsup=on" if args.x2apic else "")) if args.amd_iommu else ("intel-iommu,eim=on" if args.x2apic else "intel-iommu"),
-        "-nic", "none",
     ]
+    if args.amd_iommu:
+        # Its PCI function gets a slot of its own: QEMU would put it in 03.0, the NIC's.
+        command += ["-device", "AMDVI-PCI,id=amdvi,addr=0a.0", "-device",
+                    "amd-iommu,pci-id=amdvi,dma-remap=on,intremap=on" + (",xtsup=on" if args.x2apic else "")]
+    else:
+        command += ["-device", "intel-iommu,eim=on" if args.x2apic else "intel-iommu"]
+    command += ["-nic", "none"]
     # NOMAD_QEMU_TRACE="amdvi_ir*": QEMU trace events (to stderr).
     if os.environ.get("NOMAD_QEMU_TRACE"):
         command += ["-trace", os.environ["NOMAD_QEMU_TRACE"]]
@@ -91,7 +104,7 @@ def run_qemu(args, build_dir, machine):
             "e1000e": "e1000e,netdev=stand,addr=03.0",
         }[args.nic]
         command += ["-netdev", f"user,id=stand{'' if args.net else ',restrict=on'}", "-device", nic]
-    if machine.get("usb") or usb_disk is not None or args.usb_kbd or args.usb_hub:
+    if machine.get("usb") or usb_disk is not None or args.usb_kbd or args.usb_mouse or args.usb_hub:
         if args.usb_bridge:
             # The controller behind a root port (bus 1), as on real boards.
             command += ["-device", "pcie-root-port,id=usbport,chassis=2,addr=08.0",
@@ -108,11 +121,18 @@ def run_qemu(args, build_dir, machine):
         hub_port = lambda port: f",port={chain[-1]}.{port}"
     if args.usb_kbd:
         command += ["-device", f"usb-kbd,bus=xhci.0{hub_port(2)}"]
+    if args.usb_mouse:
+        command += ["-device", f"usb-mouse,bus=xhci.0{hub_port(3)}"]
     if usb_disk is not None:
         command += ["-drive", f"if=none,id=usb,format=raw,snapshot={'off' if args.usb_write else 'on'},file={qemu_path(usb_disk)}",
                     "-device", f"usb-storage,id=stick,drive=usb,bus=xhci.0{hub_port(4)}"]
     if args.rng:
         command += ["-device", "virtio-rng-pci,iommu_platform=on,disable-legacy=on,addr=06.0"]
+    if args.pci_bridge:
+        # A conventional PCI bus: requests of its cards carry (its bus, 00.0).
+        command += ["-device", "pcie-pci-bridge,id=pcibr,addr=0b.0"]
+        for slot in range(1, args.pci_bridge + 1):
+            command += ["-device", f"virtio-rng-pci,bus=pcibr,addr={slot:02x}.0,iommu_platform=on,disable-legacy=on"]
     if args.gpu:
         # virtio-vga keeps a VGA framebuffer for the firmware's GOP and
         # leaves it at the driver's first SET_SCANOUT.
@@ -127,6 +147,7 @@ def run_qemu(args, build_dir, machine):
             "-drive", f"if=none,id=vblk,format=raw,snapshot=on,file={qemu_path(vblk)}",
             "-device", "virtio-blk-pci,drive=vblk,iommu_platform=on,disable-legacy=on,addr=05.0",
         ]
+    command += shlex.split(args.qemu or "")
     print(f"Логи QEMU: {logs}", flush=True)
     env = os.environ.copy()
     env.setdefault("TMPDIR", str(logs))
@@ -173,17 +194,25 @@ def main():
     launch.add_argument("--usb-bridge", action="store_true",
                         help="xHCI за корневым портом PCIe (шина 1), как на настоящих платах")
     launch.add_argument("--cpus", type=positive_int, default=4)
+    launch.add_argument("--tcg", action="store_true", help="не использовать KVM, даже если он есть")
+    launch.add_argument("--smp", metavar="SPEC",
+                        help="значение -smp целиком вместо --cpus: 6,sockets=2,cores=3 — APIC ID с дырами")
     launch.add_argument("--memory", type=positive_int, default=2048, help="память гостя в МиБ")
     launch.add_argument("--ovmf-code", type=Path)
     launch.add_argument("--ovmf-vars", type=Path)
     launch.add_argument("--usb-disk", type=Path, help="подключить RAW-образ как USB-накопитель")
     launch.add_argument("--usb-write", action="store_true", help="писать в --usb-disk по-настоящему (без snapshot)")
     launch.add_argument("--rng", action="store_true", help="подключить virtio-rng-pci (IOMMU)")
+    launch.add_argument("--pci-bridge", type=positive_int, choices=range(1, 5), nargs="?", const=1, metavar="N",
+                        help="N карт virtio-rng-pci (IOMMU) за мостом PCIe-to-PCI: одна группа изоляции")
+    launch.add_argument("--qemu", metavar="ARGS", help="ещё аргументы QEMU, одной строкой")
     launch.add_argument("--gpu", type=positive_int, choices=range(1, 9), nargs="?", const=1, metavar="N",
                         help="virtio-vga вместо обычной VGA, N выходов (драйвер drv-virtio-gpu)")
     launch.add_argument("--usb-hub", type=positive_int, choices=range(1, 6), metavar="N",
                         help="USB-накопитель и клавиатура за цепочкой из N хабов (1–5, хабы USB 1.1)")
     launch.add_argument("--usb-kbd", action="store_true", help="USB-клавиатура на xHCI (sendkey в мониторе)")
+    launch.add_argument("--usb-mouse", action="store_true",
+                        help="USB-мышь на xHCI (mouse_move и mouse_button в мониторе)")
     launch.add_argument("--hotplug", action="store_true",
                         help="свободный слот PCIe (шина hp0) для device_add в мониторе")
     launch.add_argument("--virtio-disk", type=Path, help="подключить RAW-образ как virtio-blk-pci (IOMMU)")

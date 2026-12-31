@@ -133,6 +133,10 @@ impl Vfs for FakeVfs {
         self.server.umount(BRAND, target).map_err(VfsError::Fs)
     }
 
+    fn fsync(&mut self, handle: u64) -> Result<(), VfsError> {
+        self.server.fsync(BRAND, handle).map_err(VfsError::Fs)
+    }
+
     fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError> {
         self.server.truncate(BRAND, handle, len, NOW).map_err(VfsError::Fs)
     }
@@ -441,6 +445,18 @@ fn lseek_moves_the_shared_cursor() {
 }
 
 #[test]
+fn fsync_reaches_the_file_server_and_refuses_what_has_no_medium() {
+    let mut p = posix();
+    seed(&mut p, "/file", b"abcdef");
+    let reader = p.open("/file", O_RDONLY).unwrap();
+    p.fsync(reader).unwrap();
+    let dir = p.open("/", O_RDONLY).unwrap();
+    p.fsync(dir).unwrap();
+    assert_eq!(p.fsync(1), Err(Errno::InVal), "a terminal");
+    assert_eq!(p.fsync(77), Err(Errno::BadF));
+}
+
+#[test]
 fn ftruncate_resizes_the_file_without_moving_the_shared_cursor() {
     let mut p = posix();
     seed(&mut p, "/file", b"abcdef");
@@ -534,6 +550,12 @@ fn mkdir_rmdir_unlink_rename() {
     p.mkdir("/dir").unwrap();
     // EEXIST on the second mkdir.
     assert_eq!(p.mkdir("/dir").unwrap_err(), Errno::Exist);
+    // So do the places nobody makes a directory in: `mkdir -p` asks.
+    for there in ["/", "/dev", "/proc", "/dir/."] {
+        assert_eq!(p.mkdir(there).unwrap_err(), Errno::Exist, "{there}");
+    }
+    assert_eq!(p.mkdir("/dev/new").unwrap_err(), Errno::RoFs);
+    assert_eq!(p.mkdir("/none/new").unwrap_err(), Errno::NoEnt);
     // O_DIRECTORY opens it; a plain open of a dir reads EISDIR.
     let fd = p.open("/dir", O_RDONLY | O_DIRECTORY).unwrap();
     let mut st = mimoza_libposix::stat::Stat::zeroed();
@@ -694,6 +716,18 @@ fn dotdot_after_a_symlink_resolves_physically() {
     let mut st = mimoza_libposix::stat::Stat::zeroed();
     p.stat("/x/up", &mut st).unwrap();
     assert_eq!(st.st_mode & 0xF000, mimoza_libposix::stat::S_IFDIR);
+    // What is made through the pair lands there too; a missing directory
+    // on the way is still missing.
+    p.mkdir("/x/link/../made").unwrap();
+    p.chdir("/a/made").unwrap();
+    let fd = p.open("../new", O_RDWR | O_CREAT).unwrap();
+    p.close(fd).unwrap();
+    p.rename("../new", "../made/moved").unwrap();
+    p.unlink("/a/made/moved").unwrap();
+    assert_eq!(p.open("../none/new", O_RDWR | O_CREAT).unwrap_err(), Errno::NoEnt);
+    assert_eq!(p.open("../none", O_RDONLY).unwrap_err(), Errno::NoEnt);
+    assert_eq!(p.realpath("../none", &mut out).unwrap_err(), Errno::NoEnt);
+    p.chdir("/x").unwrap();
     // unlink through the pair removes the PHYSICAL name only.
     p.unlink("/x/link/../f").unwrap();
     assert_eq!(p.open("/a/f", O_RDONLY).unwrap_err(), Errno::NoEnt);

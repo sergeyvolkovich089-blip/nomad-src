@@ -81,10 +81,10 @@ pub mod layout {
     /// The boot tranche page's VA.
     pub const TRANCHE_VA: u64 = 0x0000_0002_0000_2000;
     /// The **birth blob's** VA — the argv/envp/fd-map conveyor's
-    /// window (the process round's word: one page past the tranche,
-    /// the same fixed-address discipline — a respawn's replacement
-    /// reads the same slot).
-    pub const ARGV_VA: u64 = 0x0000_0002_0000_3000;
+    /// window, as many pages as the blob fills (`birth::MAX_BLOB` at
+    /// most). A program finds it by its tranche entry.
+    pub const ARGV_VA: u64 = 0x0000_0002_0020_0000;
+    const _: () = assert!(ARGV_VA >= crate::tls::MAIN_REGION_VA + crate::tls::MAIN_REGION_SPAN);
     /// Manifest library pins page VA (pure read-only data for libshared).
     pub const LIB_PINS_VA: u64 = 0x0000_0002_0000_4000;
     /// Where the child's own window frontier starts (the composition
@@ -763,7 +763,7 @@ pub fn rights_for_role(role: u64) -> Rights {
         tranche::ROLE_DEVICE => Rights::READ.union(Rights::WRITE).union(Rights::MAP),
         tranche::ROLE_DISPLAY => Rights::READ.union(Rights::WRITE).union(Rights::MAP),
         tranche::ROLE_LOG => Rights::READ.union(Rights::MAP),
-        tranche::ROLE_VBIOS | tranche::ROLE_FIRMWARE => Rights::READ.union(Rights::MAP),
+        tranche::ROLE_VBIOS | tranche::ROLE_FIRMWARE | tranche::ROLE_MEMORY_DISK => Rights::READ.union(Rights::MAP),
         // The door mint: senders of the child's own door (WRITE to send,
         // TRANSFER to convey them); the grant comes delegable (MINT).
         tranche::ROLE_DOOR_MINT => Rights::WRITE.union(Rights::TRANSFER),

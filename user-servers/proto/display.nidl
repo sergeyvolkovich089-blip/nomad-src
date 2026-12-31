@@ -28,8 +28,10 @@
 /// **Revisions.** GET_INFO answers the device instance generation and
 /// the configuration revision. PRESENT names the revision it was drawn
 /// for. A mismatch is E_STALE: the client re-reads GET_INFO. A restart
-/// of the server or a device reset changes the generation. Every buffer
-/// id of the old generation is then dead.
+/// of the server or another screen (the next card after a lost one, the
+/// boot framebuffer, a card that got a monitor) changes the generation.
+/// A restarted server knows no buffer of the old one; otherwise the
+/// buffers stay.
 ///
 /// **Words.** A size word is `width | height << 32`. A rectangle word
 /// is `x | y << 16 | w << 32 | h << 48` in pixels; zero means the whole
@@ -60,23 +62,75 @@
 /// one per identity. The server sends a word into it when something a
 /// client should know has happened (EVENT_*), and the client asks EVENTS
 /// what it was. A word says "look", never how often: a full lane already
-/// holds a wake. PRESENT needs no event: under FEATURE_PRESENT_SYNC its
-/// reply is the completion.
-protocol display version 4;
+/// holds a wake.
+///
+/// **v5 (2026-12-23): presents that do not wait, and the cursor.**
+/// PRESENT and PRESENT_OUTPUT answer when the image is shown.
+/// PRESENT_QUEUE answers as soon as the card has the request, and
+/// EVENT_PRESENT says that it is over; PRESENT_STATE tells how and when.
+/// An output takes one present at a time: E_BUSY until the previous one
+/// is over. Until then neither the new buffer nor the one it replaces
+/// can be destroyed.
+///
+/// *Pacing.* Under FEATURE_VBLANK a present is over at the start of the
+/// refresh that shows it, so its completion is the signal for the next
+/// frame. Without that bit the output has no refresh of its own and a
+/// present is over as soon as the copy is: a client that draws on every
+/// completion would spin. It keeps the pace itself, by PRESENT_STATE's
+/// time and the mode's refresh_mhz.
+///
+/// *When a buffer may be drawn into again.* Under FEATURE_PRESENT_SYNC
+/// it is free once its present is over, even while it is shown. Without
+/// that bit it is free once another buffer has replaced it.
+///
+/// *Cursor.* Under FEATURE_CURSOR an output has a small image over the
+/// picture that moves without a PRESENT. Without it the client draws the
+/// pointer itself.
+///
+/// *A lost card.* EVENT_DEVICE_LOST: the card stopped answering, its
+/// outputs show nothing, and requests that need it answer E_DEVICE_LOST.
+/// The server starts the card's driver again, or falls back to the boot
+/// framebuffer, and EVENT_HOTPLUG says that there are outputs again.
+/// Both bits may come together. The client starts over from GET_INFO
+/// (the features, the format and the size may be others) and commits;
+/// its buffers are alive and can be shown at once if format and size
+/// fit. While the server changes cards it answers nobody.
+///
+/// *A card that comes later.* While no card has a monitor, the server
+/// shows on the boot framebuffer. A monitor plugged into a card moves the
+/// picture there: EVENT_HOTPLUG with a new generation and **without**
+/// EVENT_DEVICE_LOST. For the client it is the same start from GET_INFO.
+///
+/// **v6 (2026-12-26): one master at a time.** Several clients may hold a
+/// master door, told apart by the high half of the badge, and one of them
+/// holds the screen: only it presents, commits and moves the cursor, the
+/// others get E_NOT_HOLDER. The master whose high half is zero is the
+/// screen's keeper (the login screen; in a system without one, the only
+/// master). The screen is the keeper's at first. SCREEN_GIVE hands it to
+/// another master or takes it back; a master that holds it may only
+/// return it. It comes back by itself when the holder is gone.
+/// EVENT_SCREEN tells both sides, FEATURE_SCREEN says whose it is now.
+/// The old picture stays on the first lit output until the new holder
+/// presents; the old holder's other outputs go dark and its cursor goes.
+protocol display version 6;
 prefix DISPLAY;
 out rust "abi/displayabi/src/proto.rs";
 out c "include/nomad/proto/display.h";
 
 /// The brand of an ordinary client's service cap.
 const SERVICE_BRAND: u64 = tag("dsrv");
-/// The brand of the master's service cap. Only srv-init mints it,
-/// for the graphical session's compositor.
+/// The brand of the master's service cap. Only srv-init mints it, for
+/// the screen's keeper (the badge's high half is zero) and for the
+/// desktop the keeper starts.
 const MASTER_BRAND: u64 = tag("dmst");
 
 /// 32-bit pixels, blue in the lowest byte (`B, G, R, X` in memory).
 const FORMAT_XRGB8888: u64 = 1;
 /// 32-bit pixels, red in the lowest byte (`R, G, B, X` in memory).
 const FORMAT_XBGR8888: u64 = 2;
+/// 32-bit pixels with alpha in the highest byte (`B, G, R, A` in
+/// memory), colours premultiplied. Cursor images only.
+const FORMAT_ARGB8888: u64 = 3;
 
 /// The largest piece: 512 pages (2 MiB, one large leaf when aligned).
 const PIECE_ORDER_MAX: u64 = 9;
@@ -101,11 +155,29 @@ const FEATURE_MASTER: u64 = 2;
 /// A video card's driver shows the buffers (modes, several outputs,
 /// page flips), not a copy into the boot framebuffer.
 const FEATURE_HARDWARE: u64 = 4;
+/// Presents are over at the start of a refresh, never in between.
+const FEATURE_VBLANK: u64 = 8;
+/// The outputs have a cursor (CURSOR_SET, CURSOR_MOVE).
+const FEATURE_CURSOR: u64 = 16;
 
-/// The monitors or their modes changed: walk OUTPUT_INFO again.
+/// The desktop's master: the high half of its badge (the keeper's is 0).
+const MASTER_DESKTOP: u64 = 1;
+/// The screen is the caller's: its presents are shown (v6).
+const FEATURE_SCREEN: u64 = 32;
+/// A cursor image is this many pixels wide and tall.
+const CURSOR_SIZE: u64 = 64;
+
+/// The monitors or their modes changed, or, under a new generation,
+/// another screen took over and its outputs are dark: start over from
+/// GET_INFO, then walk OUTPUT_INFO.
 const EVENT_HOTPLUG: u64 = 1;
-/// The video card stopped answering (E_DEVICE_LOST from now on).
+/// The video card stopped answering. EVENT_HOTPLUG follows.
 const EVENT_DEVICE_LOST: u64 = 2;
+/// A PRESENT_QUEUE of the caller is over: ask PRESENT_STATE.
+const EVENT_PRESENT: u64 = 4;
+/// The screen became the caller's, or was taken from it: GET_INFO's
+/// FEATURE_SCREEN says which. The new holder draws everything anew.
+const EVENT_SCREEN: u64 = 8;
 /// The identities that may be subscribed at once.
 const SUBSCRIBERS_MAX: u64 = 32;
 
@@ -132,9 +204,11 @@ status E_NO_MEMORY = 7;
 status E_BUSY = 8;
 /// The backend cannot do this (a format other than the output's).
 status E_NOT_SUPPORTED = 9;
-/// The video card stopped answering. Its outputs are unusable until
-/// the server restarts.
+/// The video card stopped answering. Its outputs are gone until
+/// EVENT_HOTPLUG.
 status E_DEVICE_LOST = 10;
+/// Another master holds the screen (SCREEN_GIVE).
+status E_NOT_HOLDER = 11;
 
 /// ATOMIC_COMMIT's operation states (ATOMIC_STATUS, `r0`).
 const OP_PENDING: u64 = 0;
@@ -329,5 +403,71 @@ op EVENTS = 13 {
         r0 events: u64;
         /// `topology_revision | generation << 32`.
         r1 revision: u64;
+    }
+}
+
+/// PRESENT_OUTPUT without the wait (master only): the answer comes as
+/// soon as the card has the request. E_BUSY while the output's previous
+/// present is not over.
+op PRESENT_QUEUE = 14 {
+    request {
+        /// `buffer | config_revision << 32`.
+        a target: u64;
+        /// PRESENT_OUTPUT's `place`.
+        b place: u64;
+    }
+    reply {
+        /// The present's number.
+        r0 sequence: u64;
+    }
+}
+
+/// The latest finished present of an output (master only). A present
+/// that failed leaves the old image on the output.
+op PRESENT_STATE = 15 {
+    request {
+        a output: u64;
+    }
+    reply {
+        /// `sequence | outcome << 56` (outcome: a STATUS word); zero when
+        /// nothing was presented yet.
+        r0 finished: u64;
+        /// When it was over, in TIME_NOW ticks.
+        r1 time: u64;
+    }
+}
+
+/// The cursor of a lit output (master only). The image is read by this
+/// call: after drawing into it, set it again. The buffer answers E_BUSY
+/// to BUF_DESTROY while it is an output's cursor. An output that goes
+/// dark loses its cursor.
+op CURSOR_SET = 16 {
+    request {
+        /// `buffer | output << 32 | hot_x << 40 | hot_y << 48`. The
+        /// buffer is CURSOR_SIZE square and FORMAT_ARGB8888; buffer zero
+        /// takes the cursor off. The hot spot is the image's pixel that
+        /// lies on the position.
+        a image: u64;
+        /// The position on the output: `x | y << 32`.
+        b position: u64;
+    }
+}
+
+/// Move an output's cursor (master only).
+op CURSOR_MOVE = 17 {
+    request {
+        a output: u64;
+        /// `x | y << 32`.
+        b position: u64;
+    }
+}
+
+/// Hand the screen to a master (v6). The keeper gives it to anyone and
+/// takes it back whenever it likes; the master that holds it may return
+/// it. Once it answers, the old holder's requests are refused.
+op SCREEN_GIVE = 18 {
+    request {
+        /// The high half of the master's badge; zero is the keeper.
+        a to: u64;
     }
 }

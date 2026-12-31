@@ -1,0 +1,8 @@
+# srv-auth's facts for a system that starts from a stick and lives in memory:
+# one account without a password, whose desktop opens by itself.
+str auth.source local
+str auth.mode logon
+str auth.user.0.name user
+u64 auth.user.0.uid 1000
+u64 auth.user.0.gid 100
+u64 auth.user.0.rights 511

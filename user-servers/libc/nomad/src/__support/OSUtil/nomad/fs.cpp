@@ -177,6 +177,7 @@ int resolve(char *abs, bool follow, uint64_t *handle, uint8_t *kind,
 }
 
 int set_mode(uint64_t h, uint64_t mode);
+int mode_of_new(uint64_t h, uint64_t mode);
 
 int open_follow(char *abs, uint64_t *handle, uint8_t *kind, uint64_t *size) {
   return resolve(abs, true, handle, kind, size);
@@ -243,7 +244,7 @@ int fs_open(const char *path, OpenHow how, uint64_t *handle, uint64_t *size) {
         return err;
       *handle = r.result0;
       *size = 0;
-      if (how.mode != UINT64_MAX && (err = set_mode(*handle, how.mode))) {
+      if ((err = mode_of_new(*handle, how.mode))) {
         close_handle(*handle);
         return err;
       }
@@ -427,6 +428,13 @@ int set_mode(uint64_t h, uint64_t mode) {
   uint64_t row[] = {mode & 07777, UINT64_MAX, UINT64_MAX};
   return record(NM_FS_OP_SETATTR, h, row, sizeof(row), true);
 }
+// The mode of what was made just now. A volume that took the file and says
+// "read-only" to its mode keeps no modes (HLFS, FAT): the file is there, and
+// its maker did not fail.
+int mode_of_new(uint64_t h, uint64_t mode) {
+  int err = mode == UINT64_MAX ? 0 : set_mode(h, mode);
+  return err == EROFS ? 0 : err;
+}
 int parent(const char *p, uint64_t *h) {
   int err = absolute_path(p, path_b);
   if (!err)
@@ -494,6 +502,16 @@ extern "C" [[gnu::visibility("default")]] int __nomad_fs_open(const char *p, int
   uint64_t size;
   return fs_open(p, {create != 0, false, false, mode}, h, &size);
 }
+extern "C" [[gnu::visibility("default")]] int __nomad_fs_open_how(const char *p, unsigned how, uint64_t mode, uint64_t *h) {
+  uint64_t size;
+  return fs_open(p, {(how & NM_NATIVE_CREATE) != 0, (how & NM_NATIVE_NEW) != 0, (how & NM_NATIVE_EMPTY) != 0, mode}, h, &size);
+}
+extern "C" [[gnu::visibility("default")]] int __nomad_fs_read(uint64_t h, uint64_t offset, void *buf, size_t n, size_t *done) {
+  return fs_read(h, offset, buf, n, done);
+}
+extern "C" [[gnu::visibility("default")]] int __nomad_fs_write(uint64_t h, uint64_t offset, const void *buf, size_t n, size_t *done) {
+  return fs_write(h, offset, buf, n, done);
+}
 extern "C" [[gnu::visibility("default")]] int __nomad_fs_close(uint64_t h) { return fs_close(h); }
 extern "C" [[gnu::visibility("default")]] int __nomad_fs_attr(uint64_t h, nm_native_attr *a) {
   cpp::lock_guard guard(fs_lock);
@@ -545,7 +563,7 @@ extern "C" [[gnu::visibility("default")]] int __nomad_fs_create(const char *p, u
   close_handle(dir);
   if (!err) {
     if (kind != NM_FS_KIND_SYMLINK)
-      err = set_mode(r.result0, mode);
+      err = mode_of_new(r.result0, mode);
     close_handle(r.result0);
   }
   return err;

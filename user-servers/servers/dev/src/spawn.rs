@@ -229,8 +229,8 @@ pub trait LoadSeam {
 }
 
 /// The real load's environment — the composition root arms it once
-/// (`arm`: the tranche's `ROLE_GROUP` for the child's `AS_CREATE`,
-/// the tranche's `ROLE_SELF_AS` for the image/copy windows) before
+/// (`arm`: the tranche's two `ROLE_GROUP`s, for resource claims and for
+/// the child's `AS_CREATE`, the `ROLE_SELF_AS` for the image/copy windows) before
 /// the loop; single-threaded by construction. The VA frontier hands
 /// out the load's private spans (the session rings, the image pages)
 /// — every span is permanent (pools have no free), so the frontier
@@ -244,20 +244,22 @@ pub mod loader_env {
     const SPAN_BASE: usize = 0x0000_5000_0000_0000;
 
     struct Env {
-        group: UnsafeCell<u64>,
+        claims: UnsafeCell<u64>,
+        drivers: UnsafeCell<u64>,
         as_cap: UnsafeCell<u64>,
         /// One frontier per thread lane (`transport::lanes`): the
         /// loop and the spawn worker load into disjoint spans.
         frontier: [UnsafeCell<usize>; crate::transport::lanes::LANES],
     }
 
-    // SAFETY: `group`/`as_cap` are written once by the composition root
+    // SAFETY: the caps are written once by the composition root
     // before any second thread exists; each frontier belongs to one
     // lane, and a lane is one thread.
     unsafe impl Sync for Env {}
 
     static ENV: Env = Env {
-        group: UnsafeCell::new(0),
+        claims: UnsafeCell::new(0),
+        drivers: UnsafeCell::new(0),
         as_cap: UnsafeCell::new(0),
         frontier: [
             UnsafeCell::new(SPAN_BASE),
@@ -265,19 +267,25 @@ pub mod loader_env {
         ],
     };
 
-    /// Arms the loader (the composition root, once): the task-group
-    /// cap and Dev's own AS cap.
-    pub fn arm(group: u64, as_cap: u64) {
+    /// Arms the loader (the composition root, once): the group that
+    /// claims resources, the group drivers run in and Dev's own AS cap.
+    pub fn arm(claims: u64, drivers: u64, as_cap: u64) {
         // SAFETY: the single writer.
         unsafe {
-            *ENV.group.get() = group;
+            *ENV.claims.get() = claims;
+            *ENV.drivers.get() = drivers;
             *ENV.as_cap.get() = as_cap;
         }
     }
 
-    pub(crate) fn group() -> u64 {
+    pub(crate) fn claims() -> u64 {
         // SAFETY: the single writer's program order.
-        unsafe { *ENV.group.get() }
+        unsafe { *ENV.claims.get() }
+    }
+
+    pub(super) fn drivers() -> u64 {
+        // SAFETY: the single writer's program order.
+        unsafe { *ENV.drivers.get() }
     }
 
     pub(super) fn as_cap() -> u64 {
@@ -335,7 +343,7 @@ impl LoadSeam for RealLoad {
         purse: u64,
         own_proc: u64,
     ) -> Result<LoadOutcome, u64> {
-        let group = loader_env::group();
+        let group = loader_env::drivers();
         let as_cap = loader_env::as_cap();
         if group == 0 || as_cap == 0 || as_cap != own_proc {
             return Err(linkabi::LINK_E_NO_AUTHORITY);
@@ -370,11 +378,21 @@ impl LoadSeam for RealLoad {
         {
             return Err(linkabi::LINK_E_FORMAT);
         }
-        // 3. The child: a fresh address space in the task group.
-        let child = match nomad::mem::as_create(nomad::caps::handle_of(group as u64), nomad::caps::kind_of(group as u64)) {
+        // 3. The child: a fresh address space in a group of its own under
+        //    the drivers', the name all its threads are killed by.
+        let (group, kind) = (nomad::caps::handle_of(group as u64), nomad::caps::kind_of(group as u64));
+        let own = match nomad::task_group::task_group_create(group, kind) {
             SysResult::Ok(h) => CapHandle(h),
-            SysResult::Err(_) => return Err(load_res(1)),
+            SysResult::Err(_) => return Err(load_res(17)),
         };
+        let child = match nomad::mem::as_create(own, CapKind::Owned) {
+            SysResult::Ok(h) => CapHandle(h),
+            SysResult::Err(_) => {
+                let _ = nomad::task_group::task_group_destroy(own, CapKind::Owned);
+                return Err(load_res(1));
+            }
+        };
+        crate::transport::tasks::born(nomad::caps::owned_word(child.0), own);
         let result = (|| {
             // 4. The segments: the loader's placement — PIE images at the
             //    IMAGE_BASE arena (RIP-relative code resolves as

@@ -56,7 +56,9 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv4Cidr};
 use boot_protocol::vars::VarWindow;
 use srv_net::client::{FramePool, NicClient, Pipeline};
 use srv_net::phy::NicPhy;
-use srv_net::sockets::{dns_socket, echo_turn, IfaceInfo, SocketPlane};
+use netsockabi::{NET_DNS_MAX, NET_STATE_CONFIGURED, NET_STATE_KEPT, NetConfig};
+use srv_net::sockets::{dns_socket, echo_turn, SocketPlane};
+use srv_net::store::{ConfigStore, Kept};
 
 /// The longest sleep with a working interrupt lane: the safety net
 /// against a notification lost on the driver's side.
@@ -144,33 +146,24 @@ fn exit(code: u64) -> ! {
     nomad::task::task_exit(code as usize)
 }
 
-/// The static address plan (the module window's VarTable). The words
-/// are big-endian-packed (`10.0.0.1` = `0x0A000001`).
-struct StaticPlan {
-    addr: Ipv4Cidr,
-    gw: Option<Ipv4Address>,
-    dns: Option<Ipv4Address>,
-}
-
-/// Reads the plan: `None` when the window carries no `net.ip` (the
-/// stack asks DHCPv4 instead).
+/// The configuration of the boot facts (the module window's VarTable):
+/// `None` when the window carries no `net.ip` (the stack asks DHCPv4
+/// instead). The words are big-endian-packed (`10.0.0.1` = `0x0A000001`).
 ///
 /// # Safety
 /// The window is the bring-up's own live mapping of `pages` pages.
-unsafe fn read_plan(module_virt: u64, pages: u64) -> Option<StaticPlan> {
+unsafe fn read_facts(module_virt: u64, pages: u64) -> Option<NetConfig> {
     let bytes = unsafe {
         core::slice::from_raw_parts(module_virt as *const u8, pages as usize * 4096)
     };
     let window = VarWindow::open(bytes).unwrap_or_else(|_| exit(3));
     let u64_var = |name: &str| window.u64_var(boot_protocol::var_id(name)).ok();
-    let ip_var = |name: &str| u64_var(name).map(|w| Ipv4Address::from_bits(w as u32));
-    let ip = ip_var("net.ip")?;
+    let ip_var = |name: &str| u64_var(name).map_or(0, |w| (w as u32).swap_bytes());
+    let address = u64_var("net.ip").map(|w| (w as u32).swap_bytes())?;
     let prefix = u64_var("net.prefix").filter(|p| *p <= 32).unwrap_or_else(|| exit(3));
-    Some(StaticPlan {
-        addr: Ipv4Cidr::new(ip, prefix as u8),
-        gw: ip_var("net.gw"),
-        dns: ip_var("net.dns"),
-    })
+    let mut dns = [0; NET_DNS_MAX];
+    dns[0] = ip_var("net.dns");
+    Some(NetConfig { manual: true, address, prefix: prefix as u8, gateway: ip_var("net.gw"), dns })
 }
 
 /// The kernel clock (`TIME_NOW` ticks) as smoltcp's instants and back.
@@ -206,68 +199,118 @@ impl Clock {
     }
 }
 
-/// The NSOCK wire's packing of an address.
-fn wire_ip(a: Ipv4Address) -> u64 {
-    let o = a.octets();
-    netsockabi::ip_pack(o[0], o[1], o[2], o[3])
+/// An address in the wire's packing ([`netsockabi::ip_pack`]) and back.
+fn packed(a: Ipv4Address) -> u32 {
+    u32::from_le_bytes(a.octets())
 }
 
-/// Applies an address configuration (the static plan, a DHCP lease, or
-/// `None` — the lease is gone) to the interface, the resolver and the
-/// plane's IFACE_INFO.
-fn apply_config(
-    iface: &mut Interface,
-    sockets: &mut SocketSet<'_>,
-    plane: &mut SocketPlane,
-    resolver: smoltcp::iface::SocketHandle,
-    config: Option<(Ipv4Cidr, Option<Ipv4Address>, &[IpAddress])>,
-    dhcp: bool,
-) {
-    let (addr, gw, servers) = match config {
-        Some((addr, gw, servers)) => (Some(addr), gw, servers),
-        None => (None, None, &[][..]),
-    };
-    iface.update_ip_addrs(|addrs| {
-        addrs.clear();
-        if let Some(a) = addr {
-            let _ = addrs.push(IpCidr::Ipv4(a));
-        }
-    });
-    match gw {
-        Some(g) => {
-            let _ = iface.routes_mut().add_default_ipv4_route(g);
-        }
-        None => {
-            iface.routes_mut().remove_default_ipv4_route();
-        }
-    }
-    // The resolver: armed only while it has a server to ask (an
-    // unarmed one refuses DNS_START instead of failing every lookup).
-    plane.set_dns(Some(resolver));
-    plane.dns_reset(sockets, servers);
-    if servers.is_empty() {
-        plane.set_dns(None);
-    }
-    plane.iface = match addr {
-        Some(a) => IfaceInfo {
-            ip: wire_ip(a.address()),
-            prefix: a.prefix_len() as u64,
-            gw: gw.map_or(0, wire_ip),
-            dns0: match servers.first() {
-                Some(IpAddress::Ipv4(v4)) => wire_ip(*v4),
-                _ => 0,
-            },
-            configured: true,
-            dhcp,
-        },
-        None => IfaceInfo { dhcp, ..IfaceInfo::default() },
-    };
-    let text = match addr {
-        Some(a) => alloc::format!("net: {} {}", if dhcp { "dhcp" } else { "static" }, a),
-        None => "net: no address".into(),
-    };
-    nomad::log::log(text.as_bytes());
+fn unpacked(word: u32) -> Option<Ipv4Address> {
+    (word != 0).then(|| Ipv4Address::from(word.to_le_bytes()))
 }
+
+/// The interface with what its configuration needs of the stack.
+struct Addressing {
+    resolver: smoltcp::iface::SocketHandle,
+    /// The DHCPv4 client, while the addresses are the network's to give.
+    dhcp: Option<smoltcp::iface::SocketHandle>,
+}
+
+impl Addressing {
+    /// Sets the interface up by `config`. The network is asked anew even if
+    /// it was asked before: "automatic" set once more renews the address.
+    fn configure(
+        &mut self,
+        iface: &mut Interface,
+        sockets: &mut SocketSet<'_>,
+        plane: &mut SocketPlane,
+        config: NetConfig,
+    ) {
+        plane.net.config = config;
+        if let Some(old) = self.dhcp.take() {
+            sockets.remove(old);
+        }
+        if config.manual {
+            let address = unpacked(config.address).map(|a| Ipv4Cidr::new(a, config.prefix));
+            self.apply(iface, sockets, plane, address, unpacked(config.gateway), &[]);
+        } else {
+            self.dhcp = Some(sockets.add(dhcpv4::Socket::new()));
+            self.apply(iface, sockets, plane, None, None, &[]);
+        }
+    }
+
+    /// The lease, when it has changed.
+    fn look(&mut self, iface: &mut Interface, sockets: &mut SocketSet<'_>, plane: &mut SocketPlane) {
+        let Some(client) = self.dhcp else { return };
+        let (address, gateway, dns) = match sockets.get_mut::<dhcpv4::Socket>(client).poll() {
+            None => return,
+            Some(dhcpv4::Event::Deconfigured) => (None, None, vec![]),
+            Some(dhcpv4::Event::Configured(lease)) => {
+                (Some(lease.address), lease.router, lease.dns_servers.iter().copied().collect())
+            }
+        };
+        self.apply(iface, sockets, plane, address, gateway, &dns);
+    }
+
+    /// Gives the interface an address, or none; `dns` are the network's
+    /// servers, for a configuration that names none itself.
+    fn apply(
+        &self,
+        iface: &mut Interface,
+        sockets: &mut SocketSet<'_>,
+        plane: &mut SocketPlane,
+        address: Option<Ipv4Cidr>,
+        gateway: Option<Ipv4Address>,
+        dns: &[Ipv4Address],
+    ) {
+        iface.update_ip_addrs(|addrs| {
+            addrs.clear();
+            if let Some(a) = address {
+                let _ = addrs.push(IpCidr::Ipv4(a));
+            }
+        });
+        match gateway {
+            Some(g) => {
+                let _ = iface.routes_mut().add_default_ipv4_route(g);
+            }
+            None => {
+                iface.routes_mut().remove_default_ipv4_route();
+            }
+        }
+        let net = &mut plane.net;
+        // Without an address nobody can be asked.
+        net.dns = [0; NET_DNS_MAX];
+        if address.is_some() {
+            if net.config.dns[0] != 0 {
+                net.dns = net.config.dns;
+            } else {
+                net.dns.iter_mut().zip(dns).for_each(|(place, server)| *place = packed(*server));
+            }
+        }
+        net.address = address.map_or(0, |a| packed(a.address()));
+        net.prefix = address.map_or(0, |a| a.prefix_len());
+        net.gateway = gateway.map_or(0, packed);
+        net.flags = net.flags & !NET_STATE_CONFIGURED | if address.is_some() { NET_STATE_CONFIGURED } else { 0 };
+        // The resolver: armed only while it has a server to ask (an
+        // unarmed one refuses DNS_START instead of failing every lookup).
+        let servers: vec::Vec<IpAddress> = net.dns.iter().filter_map(|d| unpacked(*d)).map(IpAddress::Ipv4).collect();
+        let manual = net.config.manual;
+        plane.set_dns(Some(self.resolver));
+        plane.dns_reset(sockets, &servers);
+        if servers.is_empty() {
+            plane.set_dns(None);
+        }
+        let text = match address {
+            Some(a) => alloc::format!("net: {} {}", if manual { "static" } else { "dhcp" }, a),
+            None => "net: no address".into(),
+        };
+        nomad::log::log(text.as_bytes());
+    }
+}
+
+/// When to ask srv-fs again for the kept configuration: its volume comes
+/// after srv-net, or never (an image without one).
+const STORE_FIRST_MS: u64 = 500;
+const STORE_LAST_MS: u64 = 60_000;
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
@@ -306,7 +349,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     // на занятое фактовое окно — MAP_ALREADY_MAPPED (0xc8), клейм
     // умирал, стек exit(5).
     const MODULE_VIRT: u64 = 0x0000_0002_1000_0000;
-    let plan = module.and_then(|module| {
+    let facts = module.and_then(|module| {
         let nomad::SysResult::Ok(_) = nomad::mem::mem_map(
             nomad::cap::CapHandle(module.handle as usize),
             nomad::cap::CapKind::Ref,
@@ -318,7 +361,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
             exit(4);
         };
         // SAFETY: mapped just above, for the process's life.
-        unsafe { read_plan(MODULE_VIRT, module.aux.max(1)) }
+        unsafe { read_facts(MODULE_VIRT, module.aux.max(1)) }
     });
 
     // The registry's door: the Dev service endpoint, by brand (the
@@ -441,18 +484,16 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
     let mut plane = SocketPlane::new();
     plane.reserved_tcp = Some(ECHO_PORT);
 
-    // The addressing: the static plan, or a DHCPv4 client.
-    let resolver = sockets.add(dns_socket(&[]));
-    let dhcp = match &plan {
-        Some(p) => {
-            let dns = p.dns.map(IpAddress::Ipv4);
-            let config = Some((p.addr, p.gw, dns.as_slice()));
-            apply_config(&mut iface, &mut sockets, &mut plane, resolver, config, false);
-            None
-        }
-        None => Some(sockets.add(dhcpv4::Socket::new())),
-    };
-    let mut ns_io = srv_net::sockets::RealFrameIo { as_cap };
+    plane.net.mac = mac;
+
+    // The addressing: the boot facts', or the network's own, until the root
+    // volume brings what was set by hand.
+    let mut addressing = Addressing { resolver: sockets.add(dns_socket(&[])), dhcp: None };
+    addressing.configure(&mut iface, &mut sockets, &mut plane, facts.unwrap_or_default());
+    let store = find_ep_by_brand(&tranche, fs::FS_NET_BRAND).map(|door| ConfigStore::new(door, pool_cap, as_cap));
+    // The next look at the file, and how long after it another one.
+    let mut look_for = store.is_some().then(|| (clock.now(), STORE_FIRST_MS));
+    let mut ns_io = srv_net::sockets::RealFrameIo { as_cap, store };
 
     // The wake: one sleep handle, the doorbell and the NIC's notify
     // channel bound to it.
@@ -499,6 +540,8 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
                 cx: iface.context(),
             };
             match net_loop.poll_once(&mut handler) {
+                // A new configuration holds before the next word is read.
+                Ok(true) if plane.wanted.is_some() => break,
                 Ok(true) => {}
                 Ok(false) => {
                     drained = true;
@@ -509,6 +552,30 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
                 Err(nomad::server::LoopError::Window(_)) => {}
                 Err(_) => exit(7),
             }
+        }
+
+        // 1a. The interface's configuration: just set, or kept from before.
+        if let Some(config) = plane.wanted.take() {
+            look_for = None;
+            addressing.configure(&mut iface, &mut sockets, &mut plane, config);
+        } else if let Some((at, pause)) = look_for
+            && clock.now() >= at
+            && let Some(store) = ns_io.store.as_mut()
+        {
+            look_for = match store.load() {
+                Err(()) => {
+                    Some((clock.now() + Duration::from_millis(pause), (pause * 2).min(STORE_LAST_MS)))
+                }
+                Ok(Kept::Nothing) => None,
+                Ok(Kept::Config(config)) => {
+                    plane.net.flags |= NET_STATE_KEPT;
+                    // The network has been asked already.
+                    if config != plane.net.config {
+                        addressing.configure(&mut iface, &mut sockets, &mut plane, config);
+                    }
+                    None
+                }
+            };
         }
 
         // What the clients' requests changed is not news to them.
@@ -534,21 +601,7 @@ extern "C" fn _start(arg0: u64, _arg1: u64) -> ! {
         plane.ring(&sockets, &mut ns_io, moved);
 
         // 4. The lease.
-        if let Some(h) = dhcp {
-            let applied = match sockets.get_mut::<dhcpv4::Socket>(h).poll() {
-                None => None,
-                Some(dhcpv4::Event::Deconfigured) => Some(None),
-                Some(dhcpv4::Event::Configured(c)) => {
-                    let servers: vec::Vec<IpAddress> =
-                        c.dns_servers.iter().map(|a| IpAddress::Ipv4(*a)).collect();
-                    Some(Some((c.address, c.router, servers)))
-                }
-            };
-            if let Some(lease) = applied {
-                let config = lease.as_ref().map(|(a, gw, dns)| (*a, *gw, dns.as_slice()));
-                apply_config(&mut iface, &mut sockets, &mut plane, resolver, config, true);
-            }
-        }
+        addressing.look(&mut iface, &mut sockets, &mut plane);
 
         // 5. The echo.
         echo_turn(sockets.get_mut::<tcp::Socket>(echo), ECHO_PORT);

@@ -3,14 +3,20 @@
 //! card's whole configuration, a bounded queue, the revision rechecks,
 //! rollback, and the buffer release that waits for the switch.
 //!
+//! A present that the card has not finished is a [`Flight`]: until it
+//! lands, both the old and the new buffer belong to the output. Nothing
+//! changes the configuration while one is on its way.
+//!
+//! A card that stopped answering is lost: nothing is lit, nothing is
+//! accepted. [`Modeset::restart`] puts another one in its place.
+//!
 //! The card sits behind [`Backend`]: it says whether a whole
 //! configuration is possible (shared bandwidth, routes), programs it
 //! and shows the buffers. This module never touches a register.
 
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use displayabi::Rect;
+use displayabi::{Cursor, Rect};
 
 /// One mode an output publishes. The id is valid for one topology
 /// revision.
@@ -138,12 +144,26 @@ pub struct Traits {
     /// PRESENT copies into a fixed framebuffer (the GOP): no buffer is
     /// ever on the scanout itself, and one smaller than the mode is fine.
     pub copies: bool,
-    /// The buffer is free for the next frame when PRESENT returns.
+    /// The buffer is free for the next frame when its present is over.
     pub sync: bool,
+    /// A present is over at the start of a refresh.
+    pub vblank: bool,
+    /// The outputs have a cursor.
+    pub cursor: bool,
 }
 
-/// The card: its outputs and the way pixels get there. Every call
-/// returns when the card has done the work.
+/// How far a present has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flip {
+    /// The card is at it.
+    Pending,
+    /// The image is on the output since `time` (`TIME_NOW` ticks; zero:
+    /// since now).
+    Shown { time: u64 },
+}
+
+/// The card: its outputs and the way pixels get there. Every call but
+/// [`Backend::present`] returns when the card has done the work.
 pub trait Backend {
     /// The snapshot of the last [`Backend::refresh`].
     fn topology(&self) -> &Topology;
@@ -169,39 +189,34 @@ pub trait Backend {
     fn detach(&mut self, _id: u32) -> Result<(), ShowError> {
         Ok(())
     }
-    /// Shows `rect` of the image on a lit output. The caller keeps the
-    /// rectangle inside both the image and the mode.
-    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<(), ShowError>;
-}
-
-/// The composition root picks the card at run time.
-impl Backend for Box<dyn Backend> {
-    fn topology(&self) -> &Topology {
-        (**self).topology()
+    /// Shows `rect` of the image on a lit output that has no present
+    /// pending. The caller keeps the rectangle inside both the image and
+    /// the mode.
+    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<Flip, ShowError>;
+    /// The end of a pending present, waited for if `wait`. Any error but
+    /// [`ShowError::Lost`] means the old image is back.
+    fn flip(&mut self, _output: u32, _wait: bool) -> Result<Flip, ShowError> {
+        Err(ShowError::Refused)
     }
-    fn refresh(&mut self) -> Result<(), ShowError> {
-        (**self).refresh()
+    /// Shows, changes or (buffer 0) takes off the cursor of a lit output.
+    fn cursor_set(&mut self, _cursor: Cursor) -> Result<(), ShowError> {
+        Err(ShowError::Refused)
     }
-    fn traits(&self) -> Traits {
-        (**self).traits()
+    /// Moves a shown cursor.
+    fn cursor_move(&mut self, _output: u32, _at: (u32, u32)) -> Result<(), ShowError> {
+        Err(ShowError::Refused)
     }
-    fn formats(&self) -> &[u64] {
-        (**self).formats()
+    /// Replaces a lost card: the same one with a fresh driver, or another.
+    /// `true`: the topology is the new card's, of a new generation, all
+    /// of it is dark, and it knows no buffer.
+    fn restart(&mut self) -> bool {
+        false
     }
-    fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
-        (**self).check(active)
-    }
-    fn apply(&mut self, active: &[Active]) -> Result<(), ApplyError> {
-        (**self).apply(active)
-    }
-    fn attach(&mut self, image: &Image, piece: &mut dyn FnMut(usize) -> Option<u64>) -> Result<(), ShowError> {
-        (**self).attach(image, piece)
-    }
-    fn detach(&mut self, id: u32) -> Result<(), ShowError> {
-        (**self).detach(id)
-    }
-    fn present(&mut self, output: u32, image: &Image, rect: Rect) -> Result<(), ShowError> {
-        (**self).present(output, image, rect)
+    /// A wake word came. `true`: there is a better screen than the one in
+    /// use, and [`restart`](Backend::restart) changes to it. Asked only of
+    /// a sound device.
+    fn better(&mut self) -> bool {
+        false
     }
 }
 
@@ -227,6 +242,18 @@ pub enum Event {
 /// The accepted commits wait here, at most this many.
 pub const QUEUE_MAX: usize = 4;
 
+/// A present on its way to an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flight {
+    pub output: u32,
+    pub buffer: u32,
+    /// The server's number of it.
+    pub sequence: u64,
+}
+
+/// A present that is over: when it was shown, or why not.
+pub type Landing = (Flight, Result<u64, ShowError>);
+
 struct Pending {
     op: u64,
     owner: u64,
@@ -244,12 +271,29 @@ pub struct Modeset<B: Backend> {
     lit: Vec<ModeInfo>,
     queue: VecDeque<Pending>,
     next_op: u64,
+    /// At most one per output.
+    flights: Vec<Flight>,
+    /// What ended since the server last looked.
+    landed: Vec<Landing>,
+    /// Output → the buffer of its cursor.
+    cursors: Vec<(u32, u32)>,
     lost: bool,
 }
 
 impl<B: Backend> Modeset<B> {
     pub fn new(backend: B) -> Self {
-        Modeset { backend, config: 1, live: Vec::new(), lit: Vec::new(), queue: VecDeque::new(), next_op: 1, lost: false }
+        Modeset {
+            backend,
+            config: 1,
+            live: Vec::new(),
+            lit: Vec::new(),
+            queue: VecDeque::new(),
+            next_op: 1,
+            flights: Vec::new(),
+            landed: Vec::new(),
+            cursors: Vec::new(),
+            lost: false,
+        }
     }
 
     /// What the card shows now.
@@ -257,10 +301,117 @@ impl<B: Backend> Modeset<B> {
         &self.live
     }
 
-    /// The buffers on the scanout (they may not be freed).
+    /// The buffers on an output or on their way there (they may not be
+    /// freed).
     pub fn on_scanout(&self, id: u32) -> bool {
         self.live.iter().any(|a| a.buffer == id)
+            || self.flights.iter().any(|f| f.buffer == id)
+            || self.cursors.iter().any(|c| c.1 == id)
     }
+
+    // -----------------------------------------------------------------
+    // Presents
+    // -----------------------------------------------------------------
+
+    /// Whether an output's present is still pending (`None`: any).
+    pub fn pending(&self, output: Option<u32>) -> bool {
+        self.flights.iter().any(|f| output.is_none_or(|o| o == f.output))
+    }
+
+    /// Starts a present on an output that has none pending. Its end, now
+    /// or later, is a [`Landing`].
+    pub fn present(&mut self, flight: Flight, image: &Image, rect: Rect) -> Result<(), ShowError> {
+        match self.backend.present(flight.output, image, rect) {
+            Ok(Flip::Pending) => self.flights.push(flight),
+            Ok(Flip::Shown { time }) => self.land(flight, time),
+            Err(why) => {
+                if why == ShowError::Lost {
+                    self.give_up();
+                }
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the card about the pending presents, or waits for them.
+    pub fn poll_flights(&mut self, wait: bool) {
+        for flight in core::mem::take(&mut self.flights) {
+            // One answer may have cost the card: `give_up` has not seen
+            // the flights taken here.
+            let state = if self.lost { Err(ShowError::Lost) } else { self.backend.flip(flight.output, wait) };
+            match state {
+                Ok(Flip::Pending) => self.flights.push(flight),
+                Ok(Flip::Shown { time }) => self.land(flight, time),
+                Err(why) => {
+                    self.landed.push((flight, Err(why)));
+                    if why == ShowError::Lost && !self.lost {
+                        self.give_up();
+                    }
+                }
+            }
+        }
+    }
+
+    fn land(&mut self, flight: Flight, time: u64) {
+        if let Some(a) = self.live.iter_mut().find(|a| a.output == flight.output) {
+            a.buffer = flight.buffer;
+        }
+        self.landed.push((flight, Ok(time)));
+    }
+
+    /// A present that needed no work of its own: the card already shows
+    /// the image.
+    pub fn landed_at_once(&mut self, flight: Flight) {
+        self.landed.push((flight, Ok(0)));
+    }
+
+    /// The presents that ended since the last call.
+    pub fn take_landed(&mut self) -> Vec<Landing> {
+        core::mem::take(&mut self.landed)
+    }
+
+    // -----------------------------------------------------------------
+    // Cursors
+    // -----------------------------------------------------------------
+
+    /// Shows, changes or takes off the cursor of a lit output.
+    pub fn cursor_set(&mut self, cursor: Cursor) -> Result<(), ShowError> {
+        let had = self.cursors.iter().any(|c| c.0 == cursor.output);
+        if cursor.buffer == 0 && !had {
+            return Ok(());
+        }
+        self.backend.cursor_set(cursor).inspect_err(|&why| {
+            if why == ShowError::Lost {
+                self.give_up();
+            }
+        })?;
+        self.cursors.retain(|c| c.0 != cursor.output);
+        if cursor.buffer != 0 {
+            self.cursors.push((cursor.output, cursor.buffer));
+        }
+        Ok(())
+    }
+
+    /// Moves a shown cursor. `None`: the output has none.
+    pub fn cursor_move(&mut self, output: u32, at: (u32, u32)) -> Option<Result<(), ShowError>> {
+        self.cursors.iter().find(|c| c.0 == output)?;
+        Some(self.backend.cursor_move(output, at).inspect_err(|&why| {
+            if why == ShowError::Lost {
+                self.give_up();
+            }
+        }))
+    }
+
+    /// The driver took the cursors off the outputs that went dark.
+    fn forget_dark_cursors(&mut self) {
+        let live = &self.live;
+        self.cursors.retain(|c| live.iter().any(|a| a.output == c.0));
+    }
+
+    // -----------------------------------------------------------------
+    // Configurations
+    // -----------------------------------------------------------------
 
     fn validate(&self, owner: u64, tx: &Transaction, buffers: &dyn Buffers) -> Result<(), Refusal> {
         if self.lost {
@@ -330,6 +481,8 @@ impl<B: Backend> Modeset<B> {
     /// Checks a configuration against the state as it is now and
     /// programs it.
     fn switch(&mut self, owner: u64, tx: Transaction, buffers: &dyn Buffers) -> Result<(), Refusal> {
+        // A present on its way would land in the middle of the switch.
+        self.poll_flights(true);
         self.validate(owner, &tx, buffers)?;
         self.backend.check(&tx.active)?;
         let topo = self.backend.topology();
@@ -337,6 +490,7 @@ impl<B: Backend> Modeset<B> {
         match self.backend.apply(&tx.active) {
             Ok(()) => {
                 (self.live, self.lit) = (tx.active, lit);
+                self.forget_dark_cursors();
                 Ok(())
             }
             Err(ApplyError::Untouched | ApplyError::RolledBack) => Err(Refusal::Resources),
@@ -358,6 +512,32 @@ impl<B: Backend> Modeset<B> {
         self.live.clear();
         self.lit.clear();
         self.queue.clear();
+        self.cursors.clear();
+        for flight in core::mem::take(&mut self.flights) {
+            self.landed.push((flight, Err(ShowError::Lost)));
+        }
+    }
+
+    /// Puts another card in the place of a lost one. The configuration
+    /// revision grows, as after any other change: whatever a client drew
+    /// for the old card is stale.
+    pub fn restart(&mut self) -> bool {
+        if !self.lost || !self.backend.restart() {
+            return false;
+        }
+        self.lost = false;
+        self.config += 1;
+        true
+    }
+
+    /// Changes to a better screen, if there is one: a [`restart`](Self::restart)
+    /// without a loss.
+    pub fn improve(&mut self) -> bool {
+        if self.lost || !self.backend.better() {
+            return false;
+        }
+        self.give_up();
+        self.restart()
     }
 
     /// Looks at the monitors again.
@@ -397,21 +577,38 @@ impl<B: Backend> Modeset<B> {
         self.switch(owner, tx, buffers)
     }
 
-    /// A buffer replaced another one on a lit output (a page flip).
-    pub fn flipped(&mut self, output: u32, buffer: u32) {
-        if let Some(a) = self.live.iter_mut().find(|a| a.output == output) {
-            a.buffer = buffer;
-        }
-    }
-
     /// Takes every buffer `gone` names off the outputs: its owner left.
     /// The outputs go dark, the others keep their picture.
     pub fn retire(&mut self, gone: &dyn Fn(u32) -> bool) {
-        if self.lost || !self.live.iter().any(|a| gone(a.buffer)) {
+        self.take_off(gone, None);
+    }
+
+    /// The owner of the buffers `gone` names lost the screen: its cursors
+    /// go and its outputs go dark, but the first lit one keeps the picture
+    /// until the next owner's first present, with no switch in between.
+    pub fn hand_over(&mut self, gone: &dyn Fn(u32) -> bool) {
+        let first = self.live.first().map(|a| a.output);
+        self.take_off(gone, first);
+    }
+
+    fn take_off(&mut self, gone: &dyn Fn(u32) -> bool, keep: Option<u32>) {
+        if self.flights.iter().any(|f| gone(f.buffer)) || self.live.iter().any(|a| gone(a.buffer)) {
+            self.poll_flights(true);
+        }
+        let orphans: Vec<u32> = self.cursors.iter().filter(|c| gone(c.1)).map(|c| c.0).collect();
+        for output in orphans {
+            let off = Cursor { output, buffer: 0, hot: (0, 0), at: (0, 0) };
+            if self.cursor_set(off).is_err() {
+                // Nobody can tell when the card stops reading the image.
+                self.give_up();
+            }
+        }
+        let dark = |a: &Active| gone(a.buffer) && Some(a.output) != keep;
+        if self.lost || !self.live.iter().any(dark) {
             return;
         }
         let (mut live, mut lit) = (Vec::new(), Vec::new());
-        for (a, m) in self.live.iter().zip(&self.lit).filter(|(a, _)| !gone(a.buffer)) {
+        for (a, m) in self.live.iter().zip(&self.lit).filter(|(a, _)| !dark(a)) {
             live.push(*a);
             lit.push(*m);
         }
@@ -428,6 +625,7 @@ impl<B: Backend> Modeset<B> {
         match applied {
             Ok(()) => {
                 (self.live, self.lit) = (live, lit);
+                self.forget_dark_cursors();
                 self.config += 1;
             }
             // Without the switch nobody can tell when the card stops
@@ -473,13 +671,13 @@ mod tests {
             &self.topo
         }
         fn traits(&self) -> Traits {
-            Traits { copies: false, sync: true }
+            Traits { copies: false, sync: true, vblank: false, cursor: false }
         }
         fn formats(&self) -> &[u64] {
             &[displayabi::DISPLAY_FORMAT_XRGB8888]
         }
-        fn present(&mut self, _: u32, _: &Image, _: Rect) -> Result<(), ShowError> {
-            Ok(())
+        fn present(&mut self, _: u32, _: &Image, _: Rect) -> Result<Flip, ShowError> {
+            Ok(Flip::Shown { time: 0 })
         }
         fn check(&mut self, active: &[Active]) -> Result<(), Refusal> {
             let px: u64 = active

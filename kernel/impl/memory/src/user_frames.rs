@@ -8,14 +8,15 @@
 //! второго llfree и второго мета-региона под него.
 //!
 //! Кадры выдаются ОБНУЛЁННЫМИ (`alloc_zeroed`): данные прошлого владельца не
-//! должны дожить до переиспользования (CWE-226). `scrub` делает то же при
-//! возврате, чтобы следующий получатель не зависел от добросовестности прошлого.
+//! должны дожить до переиспользования (CWE-226). При возврате их не трогают:
+//! до 2026-12-23 каждый кадр обнулялся дважды, и смерть процесса стоила столько
+//! же, сколько выдача всей его памяти.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use system_types::traits::vm::{MapError, PhysicalAddress, SystemPageAllocator};
 
-use crate::page_manager::{SystemPager, order::Order};
+use crate::page_manager::{Block, SystemPager, error::PagerError, order::Order};
 
 /// Учёт пользовательского бюджета кадров.
 ///
@@ -79,8 +80,8 @@ pub struct UserFrames {
 impl UserFrames {
     /// `watermark_frames` — неснижаемый остаток, зарезервированный за кучей ядра.
     pub fn new(pager: &'static SystemPager, watermark_frames: usize) -> Self {
-        let total = pager.total_frames().saturating_sub(watermark_frames);
-        let budget = FrameBudget::new(pager.total_frames(), watermark_frames);
+        let total = pager.usable_frames().saturating_sub(watermark_frames);
+        let budget = FrameBudget::new(pager.usable_frames(), watermark_frames);
         Self { pager, budget, total }
     }
 
@@ -93,6 +94,27 @@ impl UserFrames {
     pub fn total(&self) -> usize {
         self.total
     }
+
+    fn take(
+        &self,
+        order: usize,
+        alloc: impl FnOnce(&SystemPager, Order) -> Result<Block, PagerError>,
+    ) -> Result<PhysicalAddress, MapError> {
+        let order = parse_order(order)?;
+        let frames = order.frames();
+        if !self.budget.charge(frames) {
+            return Err(MapError::OutOfMemory);
+        }
+        match alloc(self.pager, order) {
+            // leak() отдаёт физадрес и снимает с нас обязанность освободить
+            // блок: владение переходит к FrameTable, а оттуда — к капу.
+            Ok(block) => Ok(PhysicalAddress::new(block.leak())),
+            Err(_) => {
+                self.budget.refund(frames);
+                Err(MapError::OutOfMemory)
+            }
+        }
+    }
 }
 
 /// `order` из аргумента сискола в `Order`: значение больше `u8` и больше
@@ -104,21 +126,11 @@ fn parse_order(order: usize) -> Result<Order, MapError> {
 
 impl SystemPageAllocator for UserFrames {
     fn alloc_range(&self, order: usize) -> Result<PhysicalAddress, MapError> {
-        let order = parse_order(order)?;
-        let frames = order.frames();
-        if !self.budget.charge(frames) {
-            return Err(MapError::OutOfMemory);
-        }
-        // Обнуление обязательно: кадр мог принадлежать убитому процессу.
-        match self.pager.alloc_zeroed(order) {
-            // leak() отдаёт физадрес и снимает с нас обязанность освободить
-            // блок: владение переходит к FrameTable, а оттуда — к капу.
-            Ok(block) => Ok(PhysicalAddress::new(block.leak())),
-            Err(_) => {
-                self.budget.refund(frames);
-                Err(MapError::OutOfMemory)
-            }
-        }
+        self.take(order, SystemPager::alloc_zeroed)
+    }
+
+    fn alloc_to_overwrite(&self, order: usize) -> Result<PhysicalAddress, MapError> {
+        self.take(order, SystemPager::alloc)
     }
 
     fn free_range(&self, phys: PhysicalAddress, order: usize) -> Result<(), MapError> {
@@ -128,16 +140,6 @@ impl SystemPageAllocator for UserFrames {
             .map_err(|_| MapError::NotAligned)?;
         self.budget.refund(order.frames());
         Ok(())
-    }
-
-    fn scrub(&self, phys: PhysicalAddress, order: usize) {
-        let Ok(order) = parse_order(order) else {
-            return;
-        };
-        let len = order.bytes();
-        // SAFETY: кадр выдан этим пулом и покрыт HHDM; диапазон больше никому
-        // не принадлежит, поэтому запись в него не задевает чужих данных.
-        unsafe { core::ptr::write_bytes(self.pager.virt(phys.as_usize()), 0, len) };
     }
 }
 

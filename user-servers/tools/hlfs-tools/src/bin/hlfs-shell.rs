@@ -6,11 +6,15 @@
 //!   hlfs-shell <image>                — интерактивно
 //!   hlfs-shell <image> "ls /" "..."   — разовые команды
 //!
-//! Команды: info, ls [path], stat <path>, cat <path>, hex <path> <off> <len>,
+//! Команды: info, ls [path], stat <path>, cat <path>[;состояние], hex <path> <off> <len>,
 //!           verify <path>, df, journal, index, search <термы...>,
 //!           create <path> <text|@file>, append <path> <text|@file>,
 //!           write <path> <off> <text|@file>, trunc <path> <size>,
-//!           mkdir <path>, rm <path>, commit, quit
+//!           mkdir <path>, rm <path>, rmtree <path>, history <path> on|off|inherit,
+//!           versions <path>, keep <path> [метка], drop <path;состояние>,
+//!           trash [каталог], restore <oid> [path], purge <oid>, tidy, commit, quit
+//!
+//! Состояние — номер из versions, -K (на K раньше нынешнего) или метка.
 
 use std::io::{self, BufRead, Read, Write};
 use std::process::ExitCode;
@@ -43,7 +47,7 @@ fn main() -> ExitCode {
     let one_shot: Vec<String> = args[1..].to_vec();
     if !one_shot.is_empty() {
         for cmd in &one_shot {
-            if !run(&mut vol, cmd) {
+            if !(run(&mut vol, cmd) && synced(&mut vol)) {
                 return ExitCode::FAILURE;
             }
         }
@@ -67,6 +71,7 @@ fn main() -> ExitCode {
                     break;
                 }
                 run(&mut vol, t);
+                synced(&mut vol);
             }
             _ => break,
         }
@@ -91,11 +96,54 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
         }
         "cat" => {
             if parts.len() < 2 {
-                eprintln!("cat <path>");
+                eprintln!("cat <path>[;состояние]");
                 return false;
             }
             cat(vol, parts[1])
         }
+        "history" => match parts[1..] {
+            [path, rule @ ("on" | "off" | "inherit")] => {
+                on_file(vol, path, |vol, oid| vol.set_history(oid, (rule != "inherit").then_some(rule == "on")))
+            }
+            _ => {
+                eprintln!("history <path> on|off|inherit — сохранять ли прежние состояния файла или всего под каталогом");
+                false
+            }
+        },
+        "versions" => match parts[1..] {
+            [path] => on_file(vol, path, |vol, oid| {
+                for v in vol.versions(oid)? {
+                    let how = if v.pinned { ", по просьбе" } else { "" };
+                    let label = String::from_utf8_lossy(&v.label);
+                    println!("  {:>5}  {:>12} Б  изменён {}, сменён {}{how}  {label}", v.no, v.size, v.mtime, v.time);
+                }
+                Ok(())
+            }),
+            _ => {
+                eprintln!("versions <path>");
+                false
+            }
+        },
+        "keep" => match parts[1..] {
+            [path, ref label @ ..] if label.len() < 2 => {
+                let label = label.first().map_or("", |label| label);
+                on_file(vol, path, |vol, oid| vol.keep_as(oid, label.as_bytes()).map(|no| println!("версия {no}")))
+            }
+            _ => {
+                eprintln!("keep <path> [метка] — сохранить нынешнее состояние");
+                false
+            }
+        },
+        "drop" => match parts.get(1).and_then(|name| name.rsplit_once(';')) {
+            Some((path, state)) => on_file(vol, path, |vol, oid| match vol.which(oid, state)? {
+                Some(no) => vol.drop_version(oid, no),
+                None => Err(hlfs::err::HlfsError::Inval("нынешнее состояние удаляет rm".into())),
+            }),
+            None => {
+                eprintln!("drop <path;состояние>");
+                false
+            }
+        },
         "hex" => {
             if parts.len() < 4 {
                 eprintln!("hex <path> <off> <len>");
@@ -171,7 +219,29 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
                 eprintln!("rm <path>");
                 return false;
             }
-            rm(vol, parts[1])
+            rm(vol, parts[1], false)
+        }
+        "rmtree" => {
+            if parts.len() < 2 {
+                eprintln!("rmtree <path> — каталог со всем, что в нём");
+                return false;
+            }
+            rm(vol, parts[1], true)
+        }
+        "trash" => trash(vol, parts.get(1).copied()),
+        "restore" | "purge" => {
+            let Some(oid) = parts.get(1).and_then(|s| s.parse::<u64>().ok()) else {
+                eprintln!("{} <oid из trash>", parts[0]);
+                return false;
+            };
+            from_trash(vol, oid, parts[0] == "purge", parts.get(2).copied())
+        }
+        "tidy" => {
+            vol.set_time(now_ns());
+            match vol.tidy_whole() {
+                Ok(()) => synced(vol),
+                Err(e) => fail(e),
+            }
         }
         "mkdir" => {
             if parts.len() < 2 {
@@ -181,7 +251,7 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
             mkdir(vol, parts[1])
         }
         "commit" => {
-            match vol.commit() {
+            match vol.commit().and_then(|()| vol.told(None)) {
                 Ok(()) => {
                     println!("checkpoint: журнал зафиксирован, суперблок CLEAN");
                     true
@@ -190,11 +260,14 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
             }
         }
         "help" | "?" => {
-            println!("команды: info | ls [path] | stat <path> | cat <path> | hex <path> <off> <len> |");
+            println!("команды: info | ls [path] | stat <path> | cat <path>[;состояние] | hex <path> <off> <len> |");
             println!("          verify <path> | df | journal | index | search <термы...> |");
             println!("          create <path> <text|@file> | append <path> <text|@file> |");
             println!("          write <path> <off> <text|@file> | trunc <path> <size> |");
-            println!("          mkdir <path> | rm <path> | commit | quit");
+            println!("          mkdir <path> | rm <path> | rmtree <path> | history <path> on|off|inherit |");
+            println!("          versions <path> | keep <path> [метка] | drop <path;состояние> |");
+            println!("          trash [каталог] | restore <oid> [path] |");
+            println!("          purge <oid> | tidy | commit | quit");
             true
         }
         other => {
@@ -206,7 +279,13 @@ fn run(vol: &mut Volume<FileDevice>, line: &str) -> bool {
 
 fn info(vol: &mut Volume<FileDevice>) -> bool {
     let sb = &vol.sb;
-    println!("HLFS 0.4, том {} блоков ({:.1} ГиБ)", sb.vol_blocks, sb.vol_blocks as f64 / (1 << 20) as f64);
+    // The first write turns an older volume into one of 0.6.
+    let version = match sb.incompat {
+        bits if bits & hlfs::consts::INCOMPAT_PAGED != 0 => "0.6",
+        bits if bits & hlfs::consts::INCOMPAT_LOG != 0 => "0.5",
+        _ => "0.4",
+    };
+    println!("HLFS {version}, том {} блоков ({} МиБ)", sb.vol_blocks, sb.vol_blocks / 256);
     println!("  UUID: {}", hex16(&sb.uuid));
     println!("  AG: {} x {} блоков; журнал: {} блоков @{}", sb.ag_count, sb.ag_size, sb.journal_len, sb.journal_off);
     println!("  корень: OID {}; объектов: {}", sb.root_oid, vol.obj_table().len());
@@ -253,7 +332,7 @@ fn stat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
     };
     let kind = if st.kind == 1 { "файл" } else { "каталог" };
     println!("{kind} oid={} gen={} head@{:#x}", st.oid, st.gen, st.head_lba);
-    println!("  size: {} Б; версия: {}", st.size, st.ver_cur);
+    println!("  size: {} Б; версий было: {}", st.size, st.ver_cur);
     println!("  ctime: {} (нс от 1601); mtime: {}", st.ctime, st.mtime);
     match st.ident {
         Some(id) => {
@@ -263,14 +342,23 @@ fn stat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
             }
             println!("  ident: {s}... (SHA-256)");
         }
-        None => println!("  ident: — (версий нет)"),
+        None => println!("  ident: — (не посчитан)"),
     }
     true
 }
 
-fn cat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
-    let oe = match vol.resolve_path(path) {
-        Ok(e) => e,
+fn on_file(vol: &mut Volume<FileDevice>, path: &str, what: impl FnOnce(&mut Volume<FileDevice>, u64) -> hlfs::err::HlfsResult<()>) -> bool {
+    match vol.resolve_path(path).and_then(|oe| what(vol, oe.oid)) {
+        Ok(()) => true,
+        Err(e) => fail(e),
+    }
+}
+
+fn cat(vol: &mut Volume<FileDevice>, name: &str) -> bool {
+    let (path, state) = name.rsplit_once(';').unwrap_or((name, "0"));
+    let found = vol.resolve_path(path).and_then(|oe| Ok((vol.which(oe.oid, state)?, oe)));
+    let (version, oe) = match found {
+        Ok(found) => found,
         Err(e) => return fail(e),
     };
     let st = match vol.stat(oe.oid) {
@@ -281,7 +369,14 @@ fn cat(vol: &mut Volume<FileDevice>, path: &str) -> bool {
         eprintln!("это каталог");
         return false;
     }
-    let data = match vol.read_to_vec(oe.oid, 0, st.size) {
+    let data = match version {
+        None => vol.read_to_vec(oe.oid, 0, st.size),
+        Some(no) => vol.stat_version(oe.oid, no).and_then(|v| {
+            let mut data = vec![0; v.size as usize];
+            vol.read_version(oe.oid, no, 0, &mut data).map(|()| data)
+        }),
+    };
+    let data = match data {
         Ok(d) => d,
         Err(e) => return fail(e),
     };
@@ -411,13 +506,56 @@ fn write_at(vol: &mut Volume<FileDevice>, path: &str, off: u64, arg: &str) -> bo
     }
 }
 
-fn rm(vol: &mut Volume<FileDevice>, path: &str) -> bool {
+fn rm(vol: &mut Volume<FileDevice>, path: &str, tree: bool) -> bool {
     vol.set_time(now_ns());
-    match vol.remove(path) {
+    let target = vol.resolve_path(path);
+    let (dir, name) = path.trim_end_matches('/').rsplit_once('/').unwrap_or(("", path));
+    let removed = match tree {
+        true => vol.resolve_path(if dir.is_empty() { "/" } else { dir }).and_then(|dir| vol.remove_tree_in(dir.oid, name.as_bytes()).map(drop)),
+        false => vol.remove(path),
+    };
+    match removed {
         Ok(()) => {
-            println!("удалён {path} (блоки освобождены той же транзакцией)");
+            let oid = target.map_or(0, |oe| oe.oid);
+            match vol.index.is_gone(oid) {
+                true => println!("удалён {path}: в корзине, oid={oid}"),
+                false => println!("удалён {path}, место свободно"),
+            }
             true
         }
+        Err(e) => fail(e),
+    }
+}
+
+fn trash(vol: &mut Volume<FileDevice>, dir: Option<&str>) -> bool {
+    let list = dir.map(|dir| vol.resolve_path(dir).map(|oe| oe.oid)).transpose().and_then(|dir| vol.trash(dir));
+    let list = match list {
+        Ok(list) => list,
+        Err(e) => return fail(e),
+    };
+    println!("в корзине: {}", list.len());
+    for g in &list {
+        let kind = if g.kind == 1 { "file" } else { "dir " };
+        let size = g.blocks.map_or("ещё не посчитан".into(), |blocks| format!("{} КиБ", blocks * 4));
+        println!("  {kind}  {:<24} oid={:<6} из каталога {:<6} {size}, удалён {} (нс от 1601)", String::from_utf8_lossy(&g.name), g.oid, g.dir, g.time);
+    }
+    true
+}
+
+fn from_trash(vol: &mut Volume<FileDevice>, oid: u64, forever: bool, to: Option<&str>) -> bool {
+    vol.set_time(now_ns());
+    let r = vol.trash(None).and_then(|list| {
+        let gone = list.into_iter().find(|g| g.oid == oid).ok_or(hlfs::err::HlfsError::Noent)?;
+        if forever {
+            return vol.purge(gone.dir, oid);
+        }
+        let Some(path) = to else { return vol.restore(gone.dir, oid, None) };
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = vol.resolve_path(if dir.is_empty() { "/" } else { dir })?.oid;
+        vol.restore(gone.dir, oid, Some((dir, name.as_bytes())))
+    });
+    match r {
+        Ok(()) => true,
         Err(e) => fail(e),
     }
 }
@@ -429,6 +567,17 @@ fn mkdir(vol: &mut Volume<FileDevice>, path: &str) -> bool {
             println!("создан каталог {path}: oid={oid} (транзакция в журнале)");
             true
         }
+        Err(e) => fail(e),
+    }
+}
+
+/// После команды — барьер: утилита может кончиться на ней.
+fn synced(vol: &mut Volume<FileDevice>) -> bool {
+    if vol.unsynced().is_none() {
+        return true;
+    }
+    match vol.sync() {
+        Ok(()) => true,
         Err(e) => fail(e),
     }
 }
@@ -445,6 +594,7 @@ fn df(vol: &mut Volume<FileDevice>) -> bool {
         d.free_blocks as f64 / d.vol_blocks as f64 * 100.0,
         d.free_extents
     );
+    println!("можно записать: {} блоков (история уступает место, но не всю свою долю)", d.avail_blocks);
     println!(
         "журнал: занято {} / свободно {} блоков",
         d.journal_used, d.journal_free
@@ -453,13 +603,11 @@ fn df(vol: &mut Volume<FileDevice>) -> bool {
 }
 
 fn journal_info(vol: &mut Volume<FileDevice>) -> bool {
-    let j = vol.journal.info();
-    println!(
-        "HLJ1: поколение {}, состояние {}, txn_next {}",
-        j.generation,
-        if j.state == 0 { "EMPTY" } else { "ACTIVE" },
-        j.txn_next
-    );
+    let j = vol.log.info();
+    println!("следующая транзакция {}, блоков ждут checkpoint: {}", j.txn_next, j.cached_blocks);
+    if let Some(txn) = vol.log_damaged {
+        println!("транзакция {txn} испорчена: том в состоянии до неё");
+    }
     println!(
         "кольцо: tail={}, head={}, занято {} блоков (регион {}..{})",
         j.tail,
@@ -468,6 +616,10 @@ fn journal_info(vol: &mut Volume<FileDevice>) -> bool {
         vol.sb.journal_off,
         vol.sb.journal_off + vol.sb.journal_len
     );
+    let (files, bytes) = vol.waiting_in_ring();
+    if files > 0 {
+        println!("в кольце ждут места {bytes} Б, файлов: {files}");
+    }
     true
 }
 

@@ -30,6 +30,8 @@ required-features = ["mount-tool"]
 talc = { version = "5.1.1", optional = true }
 # The protocol both sides speak (docs/fs-abi-v2.md).
 fs = { package = "mimoza-fs", path = "../../abi/fs" }
+# The root's words (`Request::Synced`: the volumes before a power-off).
+platabi = { package = "mimoza-platabi", path = "../../abi/platabi" }
 # The HLFS core (fs/hlfs, INTEGRATION.md §1.1): the disk backing's
 # engine — the HlfsBackend mounts a Volume over a BlockDevice. no_std
 # on the metal (the host tests run it plain).

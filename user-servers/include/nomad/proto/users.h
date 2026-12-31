@@ -56,15 +56,35 @@ extern "C" {
 #define NM_USERS_RIGHT_DEVICES UINT64_C(0x20)
 #define NM_USERS_RIGHT_WAYLAND UINT64_C(0x40)
 /*
- * Every service bit.
+ * The packages (srv-pkg). Changing them takes RIGHT_USERS as well.
  */
-#define NM_USERS_RIGHTS_SERVICES UINT64_C(0x7f)
+#define NM_USERS_RIGHT_PKG UINT64_C(0x80)
+/*
+ * Making a place for another system on a disk. Only an installer's image
+ * has the service at all.
+ */
+#define NM_USERS_RIGHT_INSTALL UINT64_C(0x100)
+/*
+ * Not an account's: `netconf`, the network's configuration, goes to the
+ * programs of whoever holds RIGHT_USERS. A launch may withhold it.
+ */
+#define NM_USERS_RIGHT_NETCONF UINT64_C(0x200)
+/*
+ * Not an account's either: `accounts`, the door for programs with windows.
+ * It goes to whoever holds RIGHT_AUTH. A program there reads the users, the
+ * policy and the sessions and may PROPOSE a change; it never sees a password.
+ */
+#define NM_USERS_RIGHT_ACCOUNTS UINT64_C(0x400)
+/*
+ * Every service bit an account may hold.
+ */
+#define NM_USERS_RIGHTS_SERVICES UINT64_C(0x1ff)
 /*
  * What an account without a single service bit holds: everything but
- * raw media. USER_ADD with no service bit creates such an account; to
+ * raw media and installing. USER_ADD with no service bit creates such an account; to
  * take everything away, lock the account.
  */
-#define NM_USERS_RIGHTS_DEFAULT UINT64_C(0x6f)
+#define NM_USERS_RIGHTS_DEFAULT UINT64_C(0xef)
 /*
  * The longest login name (LOGON carries it inline).
  */
@@ -84,6 +104,12 @@ extern "C" {
  * server sets and clears it).
  */
 #define NM_USERS_FLAG_LOCKED_OUT UINT64_C(0x4)
+/*
+ * The account has no password (read-only): only the boot facts make one,
+ * for a system that lives in memory. An empty password opens it at the
+ * login program's screen.
+ */
+#define NM_USERS_FLAG_NO_PASSWORD UINT64_C(0x8)
 /*
  * USER_UPDATE's field mask.
  */
@@ -113,6 +139,19 @@ extern "C" {
  * A session of the user was opened or closed.
  */
 #define NM_USERS_EVENT_SESSIONS UINT64_C(0x6)
+/*
+ * What a proposal asks for. PROPOSE_ADD: `edit` is the new account.
+ */
+#define NM_USERS_PROPOSE_ADD UINT64_C(0x1)
+/*
+ * The fields `fields` names of the account `edit.uid`.
+ */
+#define NM_USERS_PROPOSE_UPDATE UINT64_C(0x2)
+#define NM_USERS_PROPOSE_REMOVE UINT64_C(0x3)
+/*
+ * A new password for the account `edit.uid`.
+ */
+#define NM_USERS_PROPOSE_PASSWORD UINT64_C(0x4)
 /*
  * What a LogRecord tells.
  */
@@ -213,15 +252,30 @@ extern "C" {
  * The actor must change its own password first (FLAG_MUST_CHANGE).
  */
 #define NM_USERS_E_MUST_CHANGE UINT64_C(44)
+/*
+ * Another proposal is on the login program's screen just now.
+ */
+#define NM_USERS_E_BUSY UINT64_C(45)
+/*
+ * The proposal was refused by the user, or another took its place.
+ */
+#define NM_USERS_E_CANCELLED UINT64_C(46)
 
 /* Opcodes: stable, never renumbered. */
 /*
  * One user's public record, by cursor (0 first). Fills the frame;
  * the reply's `next` is the cursor of the next user, 0 at the end.
+ * E_NO_USER at 0: there is no account yet (USER_ADD makes the owner);
+ * E_NO_STORE: the store is not open and the facts name nobody.
  */
 #define NM_USERS_OP_USER_LIST UINT64_C(32)
 /*
  * Create an account (RIGHT_USERS).
+ *
+ * The first account of a system whose facts say `auth.mode setup` has no
+ * administrator to prove: while the store is empty, the login program sends
+ * `name` and `password` with no actor, and the server makes the machine's
+ * owner of them.
  */
 #define NM_USERS_OP_USER_ADD UINT64_C(33)
 /*
@@ -274,6 +328,28 @@ extern "C" {
  * Checks the actor's password and changes nothing (a locked screen).
  */
 #define NM_USERS_OP_PROOF UINT64_C(43)
+/*
+ * Asks for a change of the accounts without a proof (the `accounts` door).
+ * Nothing happens until the user presses Ctrl+Alt+Delete: only the login
+ * program sees that key, so no window can pass for its screen. It shows the
+ * proposal, takes the passwords and makes the change itself. The password
+ * fields of `edit` are not read. One proposal waits at a time: a later one
+ * takes the place of an earlier, unless that is on the screen (E_BUSY).
+ */
+#define NM_USERS_OP_PROPOSE UINT64_C(44)
+/*
+ * What became of the client's own proposal.
+ */
+#define NM_USERS_OP_PROPOSAL_STATE UINT64_C(45)
+/*
+ * The login program: the proposal that waits, now on its screen.
+ * E_NO_USER: none.
+ */
+#define NM_USERS_OP_PROPOSAL_NEXT UINT64_C(46)
+/*
+ * The login program: what the proposal ended with.
+ */
+#define NM_USERS_OP_PROPOSAL_CLOSE UINT64_C(47)
 
 /* Whether this schema declares `opcode`. */
 static inline bool nm_users_known_opcode(uint64_t opcode) {
@@ -290,6 +366,10 @@ static inline bool nm_users_known_opcode(uint64_t opcode) {
     case NM_USERS_OP_SESSION_END:
     case NM_USERS_OP_LOG_READ:
     case NM_USERS_OP_PROOF:
+    case NM_USERS_OP_PROPOSE:
+    case NM_USERS_OP_PROPOSAL_STATE:
+    case NM_USERS_OP_PROPOSAL_NEXT:
+    case NM_USERS_OP_PROPOSAL_CLOSE:
         return true;
     default:
         return false;
@@ -724,6 +804,8 @@ static inline bool nm_users_log_record_decode(struct nm_users_log_record *v, con
 /*
  * One user's public record, by cursor (0 first). Fills the frame;
  * the reply's `next` is the cursor of the next user, 0 at the end.
+ * E_NO_USER at 0: there is no account yet (USER_ADD makes the owner);
+ * E_NO_STORE: the store is not open and the facts name nobody.
  */
 struct nm_users_user_list_request {
     uint64_t tag;
@@ -781,6 +863,11 @@ static inline void nm_users_user_list_reply_decode(struct nm_users_user_list_rep
 
 /*
  * Create an account (RIGHT_USERS).
+ *
+ * The first account of a system whose facts say `auth.mode setup` has no
+ * administrator to prove: while the store is empty, the login program sends
+ * `name` and `password` with no actor, and the server makes the machine's
+ * owner of them.
  */
 struct nm_users_user_add_request {
     uint64_t tag;
@@ -1378,6 +1465,248 @@ static inline void nm_users_proof_reply_encode(const struct nm_users_proof_reply
 }
 
 static inline void nm_users_proof_reply_decode(struct nm_users_proof_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    (void)caps;
+}
+
+/*
+ * Asks for a change of the accounts without a proof (the `accounts` door).
+ * Nothing happens until the user presses Ctrl+Alt+Delete: only the login
+ * program sees that key, so no window can pass for its screen. It shows the
+ * proposal, takes the passwords and makes the change itself. The password
+ * fields of `edit` are not read. One proposal waits at a time: a later one
+ * takes the place of an earlier, unless that is on the screen (E_BUSY).
+ */
+struct nm_users_propose_request {
+    uint64_t tag;
+    /*
+     * PROPOSE_*.
+     */
+    uint64_t kind;
+    /*
+     * PROPOSE_UPDATE: FIELD_*.
+     */
+    uint64_t fields;
+    /*
+     * A frame capability carrying UserEdit.
+     */
+    uint64_t edit;
+};
+
+static inline void nm_users_propose_request_encode(const struct nm_users_propose_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_PROPOSE;
+    data[1] = m->tag;
+    data[2] = m->kind;
+    data[3] = m->fields;
+    caps[0] = m->edit;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_propose_request_decode(struct nm_users_propose_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_PROPOSE) return false;
+    m->tag = data[1];
+    m->kind = data[2];
+    m->fields = data[3];
+    m->edit = caps[0];
+    return true;
+}
+
+struct nm_users_propose_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t id;
+};
+
+static inline void nm_users_propose_reply_encode(const struct nm_users_propose_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->id;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_propose_reply_decode(struct nm_users_propose_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->id = data[2];
+    (void)caps;
+}
+
+/*
+ * What became of the client's own proposal.
+ */
+struct nm_users_proposal_state_request {
+    uint64_t tag;
+    uint64_t id;
+    /*
+     * Not 0: the client takes it back.
+     */
+    uint64_t withdraw;
+};
+
+static inline void nm_users_proposal_state_request_encode(const struct nm_users_proposal_state_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_PROPOSAL_STATE;
+    data[1] = m->tag;
+    data[2] = m->id;
+    data[3] = m->withdraw;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_proposal_state_request_decode(struct nm_users_proposal_state_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_PROPOSAL_STATE) return false;
+    m->tag = data[1];
+    m->id = data[2];
+    m->withdraw = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_users_proposal_state_reply {
+    uint64_t tag;
+    uint64_t status;
+    /*
+     * 1 once `outcome` is known.
+     */
+    uint64_t done;
+    /*
+     * The status the change ended with.
+     */
+    uint64_t outcome;
+};
+
+static inline void nm_users_proposal_state_reply_encode(const struct nm_users_proposal_state_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->done;
+    data[3] = m->outcome;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_proposal_state_reply_decode(struct nm_users_proposal_state_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->done = data[2];
+    m->outcome = data[3];
+    (void)caps;
+}
+
+/*
+ * The login program: the proposal that waits, now on its screen.
+ * E_NO_USER: none.
+ */
+struct nm_users_proposal_next_request {
+    uint64_t tag;
+    /*
+     * A frame capability carrying UserEdit.
+     */
+    uint64_t edit;
+};
+
+static inline void nm_users_proposal_next_request_encode(const struct nm_users_proposal_next_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_PROPOSAL_NEXT;
+    data[1] = m->tag;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = m->edit;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_proposal_next_request_decode(struct nm_users_proposal_next_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_PROPOSAL_NEXT) return false;
+    m->tag = data[1];
+    m->edit = caps[0];
+    return true;
+}
+
+struct nm_users_proposal_next_reply {
+    uint64_t tag;
+    uint64_t status;
+    uint64_t id;
+    /*
+     * `kind << 32 | fields`.
+     */
+    uint64_t what;
+};
+
+static inline void nm_users_proposal_next_reply_encode(const struct nm_users_proposal_next_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = m->id;
+    data[3] = m->what;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_proposal_next_reply_decode(struct nm_users_proposal_next_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
+    m->tag = data[0];
+    m->status = data[1];
+    m->id = data[2];
+    m->what = data[3];
+    (void)caps;
+}
+
+/*
+ * The login program: what the proposal ended with.
+ */
+struct nm_users_proposal_close_request {
+    uint64_t tag;
+    uint64_t id;
+    uint64_t outcome;
+};
+
+static inline void nm_users_proposal_close_request_encode(const struct nm_users_proposal_close_request *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = NM_USERS_OP_PROPOSAL_CLOSE;
+    data[1] = m->tag;
+    data[2] = m->id;
+    data[3] = m->outcome;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline bool nm_users_proposal_close_request_decode(struct nm_users_proposal_close_request *m, const uint64_t data[4], const uint64_t caps[4]) {
+    if (data[0] != NM_USERS_OP_PROPOSAL_CLOSE) return false;
+    m->tag = data[1];
+    m->id = data[2];
+    m->outcome = data[3];
+    (void)caps;
+    return true;
+}
+
+struct nm_users_proposal_close_reply {
+    uint64_t tag;
+    uint64_t status;
+};
+
+static inline void nm_users_proposal_close_reply_encode(const struct nm_users_proposal_close_reply *m, uint64_t data[4], uint64_t caps[4]) {
+    data[0] = m->tag;
+    data[1] = m->status;
+    data[2] = 0;
+    data[3] = 0;
+    caps[0] = NM_VOID_CAP;
+    caps[1] = NM_VOID_CAP;
+    caps[2] = NM_VOID_CAP;
+    caps[3] = NM_VOID_CAP;
+}
+
+static inline void nm_users_proposal_close_reply_decode(struct nm_users_proposal_close_reply *m, const uint64_t data[4], const uint64_t caps[4]) {
     m->tag = data[0];
     m->status = data[1];
     (void)caps;

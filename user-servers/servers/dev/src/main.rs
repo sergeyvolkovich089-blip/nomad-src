@@ -19,7 +19,8 @@
 //! | `ROLE_SELF_AS` | own address space (windows, mappings) |
 //! | `ROLE_POOL` | the memory pool (`MEM_ALLOC` — the heap and every page draw) |
 //! | `ROLE_DOORBELL` | the DEV_ABI service channel (the loop parks here) |
-//! | `ROLE_GROUP` | the task group (the driver spawns' `AS_CREATE`) |
+//! | `ROLE_GROUP`, badge 0 | the root task group (`RESOURCE_CLAIM`) |
+//! | `ROLE_GROUP`, badge `GROUP_BADGE_CHILDREN` | the drivers' group (their `AS_CREATE`) |
 //! | `ROLE_CONFIG` | the config VarTable window (the loader's v5 table) |
 //! | `ROLE_SERVICE`, badge `DEV_BRAND_FS` | the FS server's sender cap |
 //! | `ROLE_SERVICE`, brand `TIMER_SERVICE_BRAND` | the timer server's sender cap |
@@ -106,10 +107,12 @@ struct Birthrights {
     as_cap: u64,
     pool_cap: u64,
     doorbell: u64,
-    /// The task group (the driver spawns' `AS_CREATE` authority);
-    /// `0` = not granted — the spawn pipeline's load stage refuses
-    /// by name until the loader conveys one.
+    /// The root task group (the authority of `RESOURCE_CLAIM`); `0` =
+    /// not granted — every claim refuses.
     group: u64,
+    /// The drivers' group (their `AS_CREATE`); `0` = not granted — the
+    /// spawn pipeline's load stage refuses by name.
+    drivers: u64,
     /// The "devf"-branded FS sender — optional until the loader's
     /// wiring grant exists (manifests load lazily; the registry just
     /// starts empty then).
@@ -150,7 +153,13 @@ fn bring_up_tranche(tranche_va: usize) -> Option<Birthrights> {
     let as_cap = tranche.first(nomad::tranche::ROLE_SELF_AS)?.handle;
     let pool_cap = tranche.first(nomad::tranche::ROLE_POOL)?.handle;
     let doorbell = tranche.first(nomad::tranche::ROLE_DOORBELL)?.handle;
-    let group = tranche.first(nomad::tranche::ROLE_GROUP).map_or(0, |e| e.handle);
+    let group_of = |badge| {
+        tranche.all(nomad::tranche::ROLE_GROUP).find(|e| e.badge == badge).map_or(0, |e| e.handle)
+    };
+    let (group, drivers) = (group_of(0), group_of(nomad::tranche::GROUP_BADGE_CHILDREN));
+    if drivers == 0 {
+        nomad::log::log(b"dev: no group (spawns refuse)");
+    }
     let mut fs_cap = None;
     let mut timer_cap = None;
     // The service senders: the loader mints each with the consumer
@@ -213,6 +222,7 @@ fn bring_up_tranche(tranche_va: usize) -> Option<Birthrights> {
         pool_cap,
         doorbell,
         group,
+        drivers,
         fs_cap,
         timer_cap,
         platform,
@@ -545,10 +555,10 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
         boot_fail(b"dev: tranche incomplete.......");
     };
     // The pool global (the window managers' and the tranche bake's
-    // draw source) and the loader's environment (the task group and
+    // draw source) and the loader's environment (the two groups and
     // the self-AS handle — the spawn pipeline's load stage).
     nomad::window::set_pool(nomad::caps::handle_of(br.pool_cap as u64));
-    srv_dev::spawn::loader_env::arm(br.group, br.as_cap);
+    srv_dev::spawn::loader_env::arm(br.group, br.drivers, br.as_cap);
     nomad::log::log(b"dev: birthrights ok");
 
     // The endowment's device frames, in loader order: [0] = the ECAM
@@ -629,6 +639,7 @@ extern "C" fn _start(arg0: usize, arg1: usize) -> ! {
         let mut window = srv_dev::bootstrap::EcamMapping {
             base: ECAM_MAP_WINDOW as usize, bus_lo: br.ecam_bus_lo, bus_hi,
         };
+        registry.find_signers(&window);
         for record in registry.devices.clone() {
             if record.dev_cap == 0 || !record.info.is_endpoint() {
                 continue;

@@ -82,6 +82,7 @@ pub mod caps;
 pub mod demux;
 pub mod loader;
 pub mod log;
+pub mod pad;
 pub mod reloc;
 pub mod ring;
 pub mod server;

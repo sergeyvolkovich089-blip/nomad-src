@@ -68,4 +68,7 @@ struct PipeHeader size 64 {
     @48 readers: u32;
     /// Processes holding the write end (srv-exec's count).
     @52 writers: u32;
+    /// 1: the reader shows the words in its window, for programs it
+    /// started. Without that reader they go to the log, not EPIPE.
+    @56 shown: u32;
 }

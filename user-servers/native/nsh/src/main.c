@@ -17,6 +17,7 @@
 #include <nomad.h>
 #include <nomad/fsc.h>
 #include <nomad/fsfile.h>
+#include <nomad/launch.h>
 #include <nomad/nm.h>
 #include <nomad/pad.h>
 #include <nomad/padconsole.h>
@@ -59,6 +60,7 @@ static struct shell S;
  * own; one is in front (the shell waits for it), the others run or
  * stand in the background, their console sessions out of sight. */
 #define JOBS_MAX 8
+#define SIG_HUP 1
 #define SIG_INT 2
 #define SIG_KILL 9
 #define SIG_CONT 18
@@ -182,7 +184,9 @@ static bool blob_put(char *blob, size_t *at, const char *word) {
 /* argv, then envp, then the fd section (each closed by an empty row).
  * A terminal child's three standard descriptors are its console
  * (libposix's console plane, read-write). In a pipeline stdin and stdout
- * may be pipe ends instead (`in`/`out`: id << 2 | end, 0 = the console). */
+ * may be pipe ends instead (`in`/`out`: id << 2 | end, 0 = the console).
+ * The first stage has no input: the last one's console is the one shown,
+ * and nobody could answer it. */
 static size_t birth_blob(char *blob, char *const argv[], const char *const envp[], bool terminal, uint64_t in,
                          uint64_t out) {
     size_t at = 0;
@@ -201,7 +205,7 @@ static size_t birth_blob(char *blob, char *const argv[], const char *const envp[
         if (in)
             snprintf(r0, sizeof r0, "0:%llu:0:0:%d:0", (unsigned long long)in, NM_PM_PLANE_PIPE);
         else
-            snprintf(r0, sizeof r0, "0:0:2:0:1:0");
+            snprintf(r0, sizeof r0, terminal ? "0:0:2:0:1:0" : "0:0:0:0:2:0");
         if (out)
             snprintf(r1, sizeof r1, "1:%llu:1:0:%d:0", (unsigned long long)out, NM_PM_PLANE_PIPE);
         else
@@ -274,6 +278,8 @@ static int64_t launch(const char *path, const char *blob, size_t blob_len, bool 
         (void)nomad_cap_destroy(proc);
     result = status == PM_OK ? (int64_t)out[0] : status < 0 ? -1 : -status;
 done:
+    if (result < 0) /* what was sent for it is not for the next launch */
+        (void)nm_pm_call(&S.pm, NM_PM_OP_ARGV_RESET, 0, 0, out);
     if (sidecar != image)
         nm_fs_close(&S.fs, sidecar);
     nm_fs_close(&S.fs, image);
@@ -328,16 +334,29 @@ static void end_job(struct job *j, int status) {
     *j = (struct job){0};
 }
 
+/* How long a program that heard SIGHUP may tidy up. */
+#define HANGUP_MS 1000u
+
+/* The console is gone, and the jobs go with it: SIGHUP (and SIGCONT, for
+ * a stopped one), and after HANGUP_MS whoever is left is killed. */
+static void hang_up(struct job *j) {
+    signal_job(j, SIG_HUP);
+    if (j->stopped)
+        signal_job(j, SIG_CONT);
+    j->stopped = false;
+}
+
 /* Waits for the job in front: its end (the status), or its stop (it goes
  * to the background; 128 + the signal). Ctrl+C on the console sends the
  * job SIGINT, a second one SIGKILL; Ctrl+Z sends SIGTSTP (a program that
- * cannot stop — no runtime — goes on). The wait parks on the console's
- * wake handle: srv-exec rings it at the death or stop, the console at a
- * key. */
+ * cannot stop — no runtime — goes on). A console that goes away ends the
+ * job. The wait parks on the console's wake handle: srv-exec rings it at
+ * the death or stop, the console at a key and at its end. */
 static int wait_job(struct job *j) {
     uint64_t wake = pad_console_wake(&S.out);
     uint32_t cancels = pad_console_cancels(&S.out), suspends = pad_console_suspends(&S.out);
     int hits = 0;
+    uint64_t hung = 0; /* when the job, hung up, is killed */
     struct nm_waiter w = {.sync = wake};
     for (int k = j->n - 1; k >= 0;) {
         if (j->done[k]) {
@@ -376,6 +395,15 @@ static int wait_job(struct job *j) {
             (void)nm_waiter_wait(&w, nm_deadline_ms(1000));
         else
             nm_sleep_ms(20);
+        if (pad_console_gone(&S.out)) {
+            if (!hung) {
+                hung = nm_deadline_ms(HANGUP_MS);
+                hang_up(j);
+            } else if ((uint64_t)nomad_time_now() >= hung) {
+                signal_job(j, SIG_KILL);
+            }
+            continue;
+        }
         uint32_t now = pad_console_cancels(&S.out);
         if (now != cancels) {
             cancels = now;
@@ -418,6 +446,26 @@ static void reap_jobs(void) {
         pad_text(&S.out, PAD_DIM, "[%d] done (%d)  %s", j->id, status, j->name);
         end_job(j, status);
     }
+}
+
+/* The shell ends: so do the jobs it leaves in the background. */
+static void end_jobs(void) {
+    bool any = false;
+    for (int i = 0; i < JOBS_MAX; i++)
+        if (jobs[i].used) {
+            hang_up(&jobs[i]);
+            any = true;
+        }
+    for (unsigned ms = 0; any && ms < HANGUP_MS; ms += 20) {
+        nm_sleep_ms(20);
+        reap_jobs();
+        any = false;
+        for (int i = 0; i < JOBS_MAX; i++)
+            any |= jobs[i].used;
+    }
+    for (int i = 0; i < JOBS_MAX; i++)
+        if (jobs[i].used)
+            signal_job(&jobs[i], SIG_KILL);
 }
 
 /* "%n", "n" or nothing (the newest job). */
@@ -469,10 +517,13 @@ static int job_command(void *ctx, int verb, const char *arg) {
 }
 
 /* Why a program did not start: -1 for "not found", else 126. */
-static int not_started(const char *name, int64_t error) {
+static int not_started(const char *name, const char *path, int64_t error) {
     switch (-error) {
     case PM_E_BAD_HANDLE:
-        return -1;
+        if (!is_file(nullptr, path))
+            return -1;
+        pad_text(&S.out, PAD_ERROR, "nsh: %s: not started, it has no manifest (%s.mf, see nomad-bundle)", name, name);
+        break;
     case PM_E_NO_AUTHORITY:
     case PM_E_NO_SERVICE:
         pad_text(&S.out, PAD_ERROR, "nsh: %s: denied, the account does not hold a service it needs", name);
@@ -491,11 +542,14 @@ static int not_started(const char *name, int64_t error) {
 
 /* The ported fullscreen programs use a terminal; "!name" asks for one.
  * (Until manifests say which console a program wants.) */
-static bool wants_terminal(const char *path) {
+static bool wants_terminal(const char *path, int argc) {
     static const char *const terminal[] = {
         "/games/nethack/nethack", "/apps/jove/jove", "/apps/lynx/lynx", "/system/binaries/visuedit",
-        "/system/binaries/policyedit", "/system/binaries/vistaskmgr",
+        "/system/binaries/policyedit", "/system/binaries/vistaskmgr", "/system/posix/bin/vi", "/system/posix/bin/less",
     };
+    /* A shell with nothing to run asks for commands. */
+    if (argc == 1 && (!strcmp(path, "/system/posix/bin/sh") || !strcmp(path, "/system/posix/bin/ash")))
+        return true;
     for (size_t i = 0; i < sizeof terminal / sizeof *terminal; i++)
         if (!strcmp(path, terminal[i]))
             return true;
@@ -506,13 +560,15 @@ static bool wants_terminal(const char *path) {
  * '!') and whether it wants a terminal. -1: not found. */
 struct stage {
     char path[NSH_PATH_MAX];
-    char *argv[NSH_MAX_ARGS + 1];
+    char script[NSH_PATH_MAX]; /* what `interpreter` reads, if anything */
+    struct nm_script interpreter;
+    char *argv[NSH_MAX_ARGS + NM_SCRIPT_WORDS];
     char *typed;
     bool terminal;
 };
 
 static int resolve_stage(struct nsh *sh, const struct nsh_cmd *cmd, struct stage *st) {
-    memcpy(st->argv, cmd->argv, sizeof st->argv);
+    memcpy(st->argv, cmd->argv, sizeof cmd->argv);
     const char *name = st->argv[0];
     st->terminal = name[0] == '!';
     if (st->terminal)
@@ -524,8 +580,15 @@ static int resolve_stage(struct nsh *sh, const struct nsh_cmd *cmd, struct stage
         return -1;
     if (nsh_resolve(sh, name, st->path, sizeof st->path) != 0 || !is_file(nullptr, st->path))
         return -1;
-    st->terminal = st->terminal || wants_terminal(st->path);
+    st->terminal = st->terminal || wants_terminal(st->path, cmd->argc);
     st->argv[0] = st->typed;
+    strcpy(st->script, st->path);
+    const struct nm_script *script = &st->interpreter;
+    if (nm_script(&S.fs, st->script, &st->interpreter)) {
+        memmove(st->argv + script->count, st->argv + 1, (size_t)cmd->argc * sizeof *st->argv);
+        memcpy(st->argv, script->words, script->count * sizeof *st->argv);
+        strcpy(st->path, script->program);
+    }
     return 0;
 }
 
@@ -557,7 +620,7 @@ static int64_t start_stage(struct stage *st, uint64_t in, uint64_t out, int64_t 
     int64_t pid = launch(st->path, blob, blob_len, st->terminal, (uint64_t)sender, group, passes);
     if (pid < 0) {
         pad_console_child_end(&S.out, *session, 0);
-        *why = not_started(st->typed, pid);
+        *why = not_started(st->typed, st->path, pid);
         return -1;
     }
     return pid;
@@ -743,7 +806,7 @@ int main(int argc, char **argv, char **envp) {
         pad_text(&S.out, PAD_ERROR, "nsh: no file session");
     if (argc > 1 && !strcmp(argv[1], "-l")) {
         login_scripts();
-        pad_text(&S.out, PAD_STRONG, "welcome, %s. Try help, ld, path, env, tasks, load or nethack.", S.user);
+        pad_text(&S.out, PAD_STRONG, "welcome, %s. Try help, ld, path, env, tasks or load.", S.user);
     }
 
     static char line[NM_PAD_ANSWER_MAX + 1];
@@ -761,6 +824,7 @@ int main(int argc, char **argv, char **envp) {
             break;
     }
     int status = S.sh.status;
+    end_jobs();
     (void)pad_close(&S.out);
     pad_console_close(&S.out);
     if (S.pm_up)

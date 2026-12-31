@@ -2,8 +2,10 @@
  *
  * A launcher that shows records (the console's nsh) grants the program
  * a pad session (ROLE_PAD, proto/pad.nidl). pad_console_open finds it,
- * opens it and puts the pad on the shared ring; without one it returns
- * -1 and the program prints plain text (pad_open_text) as before.
+ * opens it and puts the pad on the shared ring; what the program prints
+ * with stdio goes there too. Without a session, or when the program has
+ * printed before, it returns -1 and the program prints plain text
+ * (pad_open_text), which has its place in the window by itself.
  *
  *     struct pad out;
  *     if (pad_console_open(&out, RING_VA) != 0)
@@ -19,6 +21,10 @@
 #include <nomad/pad.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /* Maps the ring (64 KiB) at ring_va. 0, or -1: no session, or OPEN
  * refused. */
@@ -41,6 +47,11 @@ int64_t pad_console_child(struct pad *p, uint64_t kind, const char *name, uint64
  * drops its session. */
 void pad_console_child_end(struct pad *p, uint64_t session, int status);
 
+/* The console is gone, or there was none: nobody reads the output or
+ * answers. A shell looks while it waits for a child (the sleep handle
+ * below rings), and hangs its jobs up. */
+bool pad_console_gone(const struct pad *p);
+
 /* v2: the console's Ctrl+C count (pad children in front). A shell
  * compares it with the count it saw last. */
 uint32_t pad_console_cancels(const struct pad *p);
@@ -57,7 +68,12 @@ void pad_console_child_show(struct pad *p, uint64_t session, bool front);
  * waits on it too); 0 without a console. */
 uint64_t pad_console_wake(const struct pad *p);
 
-/* After pad_close: tells the console the output is complete. */
+/* After pad_close: tells the console the output is complete. What the
+ * program prints later goes to the log. */
 void pad_console_close(struct pad *p);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* NOMAD_PADCONSOLE_H */

@@ -9,9 +9,10 @@ use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
 use crate::format::cluster::{page_crc_of, Group, GroupEntry};
 use crate::format::dir::{pack_resident, DirEntryRec};
-use crate::format::head::{Extent, Head, Hlp1Block, MiniHead};
+use crate::format::extent::{Extent, Place as At};
+use crate::format::head::{Head, Hlp1Block, MiniHead};
 use crate::format::objects::{Hlt1Leaf, ObjEntry};
-use crate::format::superblock::{journal_sb::JournalSb, Superblock};
+use crate::format::superblock::Superblock;
 use crate::allocator::{Allocator, Place};
 use crate::index::TermIndex;
 use alloc::string::String;
@@ -20,7 +21,8 @@ use alloc::vec::Vec;
 /// Параметры создания тома.
 pub struct MkfsOpts {
     pub vol_blocks: u64,
-    /// 0 = по умолчанию (min(64 МиБ, том/8)).
+    /// 0 = по умолчанию (min(64 МиБ, том/8), но не меньше
+    /// [`JOURNAL_MIN_BLOCKS`]); меньше просят только тесты.
     pub journal_len_blocks: u64,
     /// 0 = по умолчанию (1 ГиБ, но не больше половины данных).
     pub ag_size_blocks: u64,
@@ -43,15 +45,53 @@ pub struct MkfsInfo {
 }
 
 pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo> {
+    make(dev, opts, false)
+}
+
+/// То же для UUID, которого ещё не носил ни один том (только что взят у
+/// генератора случайных чисел): прежний журнал ему чужой, и кольцо не
+/// перечитывается. Десятки мегабайт чтения — секунды на медленном носителе.
+pub fn mkfs_fresh<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo> {
+    make(dev, opts, true)
+}
+
+/// Самый длинный прогон кольца за раз: 1 МиБ.
+const RING_RUN: u64 = 256;
+
+/// В кольце `ring` не остаётся транзакции, которая могла бы стать первой у
+/// нового тома (§4.9). У нового UUID чужие они все, хватает начала кольца.
+/// Иначе — нули до конца, если там не они: после первого ненулевого прогона
+/// уже не читаем, чередование чтения и записи стоит диску оборота на каждый
+/// прогон.
+fn clear_ring<D: BlockDevice>(dev: &mut D, ring: core::ops::Range<u64>, fresh: bool) -> HlfsResult<()> {
+    let zero = alloc::vec![0u8; RING_RUN as usize * BLK];
+    let ring = if fresh { ring.start..ring.end.min(ring.start + 2) } else { ring };
+    let (mut at, mut dirty) = (ring.start, fresh);
+    let mut old = if fresh { Vec::new() } else { zero.clone() };
+    while at < ring.end {
+        let n = (ring.end - at).min(RING_RUN);
+        let bytes = n as usize * BLK;
+        if !dirty {
+            dev.read_blocks(at, &mut old[..bytes])?;
+            dirty = old[..bytes] != zero[..bytes];
+        }
+        if dirty {
+            dev.write_blocks(at, &zero[..bytes])?;
+        }
+        at += n;
+    }
+    dev.flush()
+}
+
+fn make<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts, fresh: bool) -> HlfsResult<MkfsInfo> {
     // ---- геометрия ---------------------------------------------------------
     let vol = opts.vol_blocks;
     let jl = if opts.journal_len_blocks != 0 {
-        opts.journal_len_blocks.max(JOURNAL_MIN_BLOCKS)
+        opts.journal_len_blocks.max(JOURNAL_FLOOR_BLOCKS)
     } else {
         (vol / 8).min(JOURNAL_DEFAULT_BLOCKS).max(JOURNAL_MIN_BLOCKS)
     };
-    // Журнал кратен 16 (агрегирует выравнивание AG-базы: полные головы
-    // 16-выровнены, младшие 4 бита LBA в таблице объектов — слот HLP1).
+    // Журнал кратен 16: AG начинается с ровной границы.
     let journal_len = (jl + 15) / 16 * 16;
     if vol <= JOURNAL_OFF + journal_len + 1024 {
         return Err(HlfsError::Inval(alloc::format!(
@@ -112,10 +152,10 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     let root_hint = ag0; // всё метаданные тома — в AG корня (AG0)
 
     // ---- размещение метаданных ----------------------------------------------
-    let hlt1_lba = alloc.alloc(&Place::Head(root_hint), 1)?;
-    let root_head_lba = alloc.alloc_head(root_hint)?;
-    // HLP1 обязан быть 16-выровнен: младшие 4 бита LBA в таблице объектов — слот.
-    let hlp1_lba = alloc.alloc_head(root_hint)?;
+    let place = Place::Near(root_hint);
+    let hlt1_lba = alloc.alloc_run(&place, 1, 0)?;
+    let root_head_lba = alloc.alloc_run(&place, 1, 0)?;
+    let hlp1_lba = alloc.alloc_run(&place, 1, 0)?;
 
     // ---- план встраиваемых файлов -------------------------------------------
     struct Planned {
@@ -149,7 +189,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
         next_oid += 1;
         let len = data.len() as u64;
         if len <= RESIDENT_MAX as u64 {
-            let head_lba = alloc.alloc_head(root_hint)?;
+            let head_lba = alloc.alloc_run(&place, 1, 0)?;
             planned.push(Planned {
                 name: name.clone(),
                 oid,
@@ -183,7 +223,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
                     pages += div_ceil(clen, BLK as u64);
                 }
                 let need = 1 + pages; // заголовок + payload подряд
-                let run = alloc.alloc(&Place::Near(root_hint), need)?;
+                let run = alloc.alloc_run(&place, need, 0)?;
                 let group_lba = run;
                 let payload_lba = run + 1;
                 let dlen = (k as u64 * cap as u64).min(len - doff as u64) as usize;
@@ -199,7 +239,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
                 doff += dlen;
                 coff += k as u64;
             }
-            let head_lba = alloc.alloc_head(root_hint)?;
+            let head_lba = alloc.alloc_run(&place, 1, 0)?;
             planned.push(Planned {
                 name: name.clone(),
                 oid,
@@ -235,7 +275,7 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     let seed = seed_index.serialize(&[]).unwrap_or_default();
     let index_resident = seed.len() <= RESIDENT_MAX;
     let index_head_lba = if index_resident {
-        Some(alloc.alloc_head(root_hint)?)
+        Some(alloc.alloc_run(&place, 1, 0)?)
     } else {
         None
     };
@@ -269,31 +309,39 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     entries.push(ObjEntry {
         oid: OID_ROOT,
         lba: root_head_lba,
+        slot: 0,
         gen: 1,
         kind: KIND_DIR as u8,
+        dropping: false,
     });
     for (i, oid) in sys_oids.iter().enumerate() {
         entries.push(ObjEntry {
             oid: *oid,
-            lba: hlp1_lba | i as u64,
+            lba: hlp1_lba,
+            slot: i as u8,
             gen: 1,
             kind: KIND_FILE as u8,
+            dropping: false,
         });
     }
     // Зеркало индекса (OID 5): полная голова с сеяной сериализацией
     // или мини-голова (слот 3) с пустым зеркалом.
     entries.push(ObjEntry {
         oid: OID_INDEX,
-        lba: index_head_lba.unwrap_or(hlp1_lba | 3),
+        lba: index_head_lba.unwrap_or(hlp1_lba),
+        slot: if index_resident { 0 } else { 3 },
         gen: 1,
         kind: KIND_FILE as u8,
+        dropping: false,
     });
     for p in &planned {
         entries.push(ObjEntry {
             oid: p.oid,
             lba: p.head_lba,
+            slot: 0,
             gen: 1,
             kind: KIND_FILE as u8,
+            dropping: false,
         });
     }
     entries.sort_by_key(|e| e.oid);
@@ -323,12 +371,12 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
                 gents.push(GroupEntry {
                     logical_off: (g.data_off as u64) + i * cap as u64,
                     len: clen as u32,
-                    prev_lba: 0,
+                    lba: 0,
                     prev_ver: 0,
                     flags: 0,
                 });
             }
-            Group::build(&mut gbuf, p.oid, 1, g.payload_lba, &gents, 0)?;
+            Group::build(&mut gbuf, p.oid, 1, g.payload_lba, &gents, 0, 0)?;
             let mut page = 0u64;
             let mut off = g.data_off;
             let end = g.data_off + g.data_len;
@@ -349,7 +397,8 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
             if page != g.pages {
                 return Err(HlfsError::Corrupt("mkfs: подсчёт страниц".into()));
             }
-            dev.write_block(g.group_lba, &gbuf, true)?; // заголовок группы — FUA
+            Group::seal(&mut gbuf);
+            dev.write_block(g.group_lba, &gbuf, false)?;
         }
     }
     dev.flush()?;
@@ -370,12 +419,11 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
             head.resident = area;
         } else {
             for g in &p.groups {
-                head.extents.push(Extent {
-                    lba: g.group_lba,
-                    count: g.clusters,
-                    last_len: g.last_len,
-                    flags: EXT_GROUPED,
-                });
+                let place = At::Group { lba: g.group_lba, at: g.payload_lba, first: 0, total: g.pages as u16 };
+                head.extents.push(Extent { pages: g.pages as u32, born: 1, place });
+            }
+            if head.extents.len() > FULL_EXTS {
+                return Err(HlfsError::Inval(alloc::format!("embed: {} больше, чем кладёт mkfs", p.name)));
             }
         }
         let mut hbuf = [0u8; BLK];
@@ -434,25 +482,12 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
     }
     dev.flush()?;
 
-    // 5. Суперблок журнала (пустой, §4.9).
-    // Форматирование может идти поверх старого HLFS. Replay сканирует
-    // кольцо даже при пустом HLJ1, поэтому убираем старые транзакции.
-    let zero = [0u8; BLK];
-    let mut old_block = [0u8; BLK];
-    for lba in JOURNAL_OFF + 1..ag0 {
-        dev.read_block(lba, &mut old_block)?;
-        if old_block != zero {
-            dev.write_block(lba, &zero, false)?;
-        }
-    }
-    let jsb = JournalSb::empty(1);
-    let mut jbuf = [0u8; BLK];
-    jsb.pack_into(&mut jbuf);
-    dev.write_block(JOURNAL_OFF, &jbuf, false)?;
+    // 5. Кольцо журнала.
+    clear_ring(dev, JOURNAL_OFF..ag0, fresh)?;
 
     // 6. Суперблоки A → C → B.
     let sb = Superblock {
-        incompat: 0,
+        incompat: INCOMPAT_LOG | INCOMPAT_PAGED,
         ro_compat: 0,
         compat: 0,
         uuid: opts.uuid,
@@ -469,6 +504,10 @@ pub fn mkfs<D: BlockDevice>(dev: &mut D, opts: &MkfsOpts) -> HlfsResult<MkfsInfo
         cluster_cap: cap,
         ag_count,
         sb_c_lba: c_lba,
+        log_tail: JOURNAL_OFF + 1,
+        log_txn: 1,
+        log_prev: 0,
+        ledger: Default::default(),
     };
     let mut sbuf = [0u8; BLK];
     sb.pack_into(&mut sbuf);

@@ -9,6 +9,7 @@
 //! * [`modeset`] — one card's configuration and its transactions.
 //! * [`gop`] — the boot framebuffer as a card.
 //! * [`remote`] — a video card behind its driver's private protocol.
+//! * [`screen`] — the card in use, and what replaces a lost one.
 //! * [`serve`] — the [`nomad::server::Handler`] over the core.
 
 #![cfg_attr(not(test), no_std)]
@@ -19,6 +20,7 @@ pub mod core;
 pub mod gop;
 pub mod modeset;
 pub mod remote;
+pub mod screen;
 pub mod serve;
 
 #[cfg(test)]

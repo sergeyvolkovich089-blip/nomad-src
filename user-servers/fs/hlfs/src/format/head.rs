@@ -1,138 +1,22 @@
 //! Головы объектов (§4.3): полная `HLH1` (блок 4096) и мини `HLS1`
-//! (слот 256 в блоке `HLP1`, 15 слотов). Экстент — 24 байта, `logical_off`
-//! выводится накоплением (§4.3): прогон однороден по ёмкости, все кластеры
-//! полные, кроме последнего; внутренний частичный кластер разрывает прогон.
+//! (слот 256 в блоке `HLP1`, 15 слотов). Экстенты файла — в голове, а когда
+//! их слишком много — в дереве `HLX1` ([`crate::format::extent`]). Голова
+//! 0.5 с экстентами в кластерах разбирается сюда же, уже в страницах
+//! ([`crate::legacy`]).
 
 use crate::consts::*;
 use crate::err::{HlfsError, HlfsResult};
+use crate::format::dead::{Dead, DEAD_INLINE};
+use crate::format::extent::{Extent, EXT_LEN};
 use crate::format::{check_crc, check_zero, get_u16, get_u32, get_u64, put_u16, put_u32, put_u64, seal_crc};
+use crate::legacy::{self, OldExtent};
 use alloc::vec::Vec;
 
-// ---- Экстент (24 Б) ---------------------------------------------------------
-
-pub const EXT_OFF_LBA: usize = 0;
-pub const EXT_OFF_COUNT: usize = 8;
-pub const EXT_OFF_LAST_LEN: usize = 12;
-pub const EXT_OFF_FLAGS: usize = 16;
-pub const EXT_OFF_RSV: usize = 20;
-pub const EXT_LEN: usize = 24;
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Extent {
-    pub lba: u64,
-    /// Число кластеров прогона (все полные, кроме последнего).
-    pub count: u32,
-    /// Payload последнего кластера (байт); 0 = полный.
-    pub last_len: u32,
-    pub flags: u32,
-}
-
-/// Раскладка экстентов файла (§4.3): неполным бывает только последний,
-/// сумма длин — размер файла. Пустой список — resident, проверять нечего.
-pub fn check_extent_layout(extents: &[Extent], size: u64, cap: u64) -> Result<(), alloc::string::String> {
-    let Some((_, body)) = extents.split_last() else { return Ok(()) };
-    if let Some(i) = body.iter().position(|e| e.last_len != 0) {
-        return Err(alloc::format!("экстент {i} из {}: неполный кластер в середине файла", extents.len()));
-    }
-    let sum: u64 = extents.iter().map(|e| e.byte_len(cap)).sum();
-    if sum != size {
-        return Err(alloc::format!("экстенты покрывают {sum} байт, размер файла {size}"));
-    }
-    Ok(())
-}
-
-impl Extent {
-    pub fn pack(&self, buf: &mut [u8]) {
-        put_u64(buf, EXT_OFF_LBA, self.lba);
-        put_u32(buf, EXT_OFF_COUNT, self.count);
-        put_u32(buf, EXT_OFF_LAST_LEN, self.last_len);
-        put_u32(buf, EXT_OFF_FLAGS, self.flags);
-        put_u32(buf, EXT_OFF_RSV, 0);
-    }
-
-    pub fn parse(buf: &[u8]) -> HlfsResult<Extent> {
-        if get_u32(buf, EXT_OFF_RSV) != 0 {
-            return Err(HlfsError::Corrupt("extent: reserved bytes".into()));
-        }
-        Ok(Extent {
-            lba: get_u64(buf, EXT_OFF_LBA),
-            count: get_u32(buf, EXT_OFF_COUNT),
-            last_len: get_u32(buf, EXT_OFF_LAST_LEN),
-            flags: get_u32(buf, EXT_OFF_FLAGS),
-        })
-    }
-
-    /// Длина прогона в байтах при ёмкости кластера `cap`.
-    pub fn byte_len(&self, cap: u64) -> u64 {
-        if self.count == 0 {
-            return 0;
-        }
-        if self.last_len == 0 {
-            self.count as u64 * cap
-        } else {
-            (self.count as u64 - 1) * cap + self.last_len as u64
-        }
-    }
-
-    /// Длина кластера `i` прогона (байт).
-    pub fn cluster_len(&self, i: u64, cap: u64) -> u64 {
-        if self.last_len != 0 && i + 1 == self.count as u64 {
-            self.last_len as u64
-        } else {
-            cap
-        }
-    }
-
-    /// fail-closed проверка экстента (границы, флаги, last_len).
-    pub fn validate(&self, cap: u64, vol_blocks: u64) -> HlfsResult<()> {
-        if self.count == 0 {
-            return Err(HlfsError::Corrupt("extent: count=0".into()));
-        }
-        if self.count > u32::MAX - 1 && self.last_len == 0 {
-            return Err(HlfsError::Corrupt("extent: count overflows".into()));
-        }
-        let cap_max = (u32::MAX as u64) * cap; // защита от переполнения u32*cap
-        if self.byte_len(cap) > cap_max || self.byte_len(cap) > MAX_FILE_BYTES {
-            return Err(HlfsError::Corrupt("extent: length overflow".into()));
-        }
-        if self.last_len != 0 && (self.last_len as u64) > cap {
-            return Err(HlfsError::Corrupt("extent: last_len > cap".into()));
-        }
-        if self.lba == 0 && self.flags & EXT_HOLE == 0 {
-            return Err(HlfsError::Corrupt("extent: lba=0".into()));
-        }
-        if self.lba >= vol_blocks {
-            return Err(HlfsError::Corrupt(alloc::format!(
-                "extent: lba {} >= vol",
-                self.lba
-            )));
-        }
-        // Прогон целиком внутри тома: пре-фикс проверял только первый
-        // блок — прогон, свисающий за vol_blocks, уводил блочный слой
-        // за диск (аудит 2026-11-14, LOW). Дыры (lba=0) не обязаны
-        // именовать физический прогон.
-        if self.lba != 0
-            && self
-                .lba
-                .checked_add(self.count as u64)
-                .is_none_or(|end| end > vol_blocks)
-        {
-            return Err(HlfsError::Corrupt(alloc::format!(
-                "extent: run {} + {} past vol",
-                self.lba, self.count
-            )));
-        }
-        let unknown = self.flags & !(EXT_UNWRITTEN | EXT_SHARED | EXT_REMOTE | EXT_CACHED | EXT_HOLE | EXT_GROUPED);
-        if unknown != 0 {
-            return Err(HlfsError::Corrupt(alloc::format!(
-                "extent: unknown flags {unknown:#x}"
-            )));
-        }
-        Ok(())
-    }
-}
-
 // ---- Полная голова HLH1 -----------------------------------------------------
+
+/// Список `dead` в голове.
+const HEAD_DEAD: core::ops::Range<usize> = 176..176 + DEAD_INLINE * EXT_LEN;
+const HEAD_VER_BLOCKS: usize = 248;
 
 #[derive(Debug, Clone)]
 pub struct Head {
@@ -143,14 +27,36 @@ pub struct Head {
     pub self_lba: u64,
     pub size: u64,
     pub cap: u32,
+    /// Сколько версий у объекта было за всё время; это состояние —
+    /// следующее по счёту (§4.6).
     pub ver_cur: u32,
     pub mtime: u64,
     pub ctime: u64,
     pub type_id: u32,
     pub ext_tree: u64,
+    /// У корневого каталога — корень дерева истории тома (0.6, §4.6).
     pub vlog_root: u64,
+    /// Линия документа — OID первого из его файлов; 0 — этот и есть первый
+    /// (0.6). Её записи — прежние файлы документа.
+    pub line: u64,
+    /// Сколько состояний было у документа до этого файла.
+    pub ver_base: u32,
+    /// Новейшая из версий, которые есть; 0 — ни одной (0.6).
+    pub ver_last: u32,
+    /// `gen`, при котором её создали: с тех пор не менялся — новой не надо.
+    pub ver_gen: u32,
+    /// Прогоны, которых у этого состояния нет, а версия перед ним держит:
+    /// последние — здесь, остальные — в цепочке ([`crate::format::dead`]).
+    pub dead: Vec<Dead>,
+    pub dead_root: u64,
+    /// Блоков держат версии: их головы и всё, что в списках (0.6). Верно у
+    /// нынешнего состояния, а в головах самих версий — прежнее.
+    pub ver_blocks: u64,
     pub ident: [u8; 32],
     pub extents: Vec<Extent>,
+    /// Экстенты кода до 14.12.2026 с коротким кластером в середине файла:
+    /// страницами их не выразить. Файл читается и удаляется, правка — отказ.
+    pub crooked: Vec<OldExtent>,
     /// Resident-область 256..4092: данные (FILE+RESIDENT) или записи каталога.
     pub resident: [u8; RESIDENT_MAX],
 }
@@ -171,8 +77,16 @@ impl Head {
             type_id: 0,
             ext_tree: 0,
             vlog_root: 0,
+            line: 0,
+            ver_base: 0,
+            ver_last: 0,
+            ver_gen: 0,
+            dead: Vec::new(),
+            dead_root: 0,
+            ver_blocks: 0,
             ident: [0u8; 32],
             extents: Vec::new(),
+            crooked: Vec::new(),
             resident: [0u8; RESIDENT_MAX],
         }
     }
@@ -192,15 +106,26 @@ impl Head {
         h
     }
 
+    /// У файла есть закреплённая версия.
+    pub fn pinned(&self) -> bool {
+        self.flags & HEAD_PINNED != 0
+    }
+
+    /// Документ хранит закреплённое: в этом файле или в одном из прежних.
+    pub fn holds(&self) -> bool {
+        self.flags & (HEAD_PINNED | HEAD_LINE_PINNED) != 0
+    }
+
     pub fn is_dir(&self) -> bool {
         self.kind == KIND_DIR
     }
 
     /// Упаковать в блок. Resident-область уже подготовлена в `self.resident`.
+    /// Экстентов — не больше [`FULL_EXTS`].
     pub fn pack_into(&self, buf: &mut [u8; BLK]) {
         buf.fill(0);
         put_u32(buf, 0, MAGIC_HLH1);
-        put_u16(buf, 4, FMT);
+        put_u16(buf, 4, if self.crooked.is_empty() { FMT_PAGED } else { FMT });
         put_u16(buf, 6, self.kind);
         put_u64(buf, 8, self.oid);
         put_u32(buf, 16, self.gen);
@@ -212,18 +137,23 @@ impl Head {
         put_u64(buf, 48, self.mtime);
         put_u64(buf, 56, self.ctime);
         put_u32(buf, 64, self.type_id);
-        put_u32(buf, 68, self.extents.len() as u32);
+        put_u32(buf, 68, (self.extents.len() + self.crooked.len()) as u32);
         put_u64(buf, 72, self.ext_tree);
         put_u64(buf, 80, self.vlog_root);
+        put_u64(buf, 88, self.line);
+        put_u32(buf, 96, self.ver_base);
+        put_u32(buf, 100, self.ver_last);
         buf[104..136].copy_from_slice(&self.ident);
+        put_u64(buf, 136, self.dead_root);
+        put_u32(buf, 148, self.ver_gen);
+        put_u16(buf, 152, self.dead.len() as u16);
+        self.dead.iter().zip(buf[HEAD_DEAD].chunks_exact_mut(EXT_LEN)).for_each(|(d, rec)| d.pack(rec));
+        put_u64(buf, HEAD_VER_BLOCKS, self.ver_blocks);
         buf[256..256 + RESIDENT_MAX].copy_from_slice(&self.resident);
         if self.flags & HEAD_RESIDENT == 0 {
-            for (i, e) in self.extents.iter().enumerate() {
-                let off = 256 + i * EXT_LEN;
-                let mut ebuf = [0u8; EXT_LEN];
-                e.pack(&mut ebuf);
-                buf[off..off + EXT_LEN].copy_from_slice(&ebuf);
-            }
+            let area = &mut buf[HEAD_AREA..];
+            self.extents.iter().zip(area.chunks_exact_mut(EXT_LEN)).for_each(|(e, rec)| e.pack(rec));
+            self.crooked.iter().zip(area.chunks_exact_mut(EXT_LEN)).for_each(|(e, rec)| e.pack(rec));
         }
         seal_crc(buf);
     }
@@ -237,9 +167,11 @@ impl Head {
                 "head @{at_lba}: bad magic"
             )));
         }
-        if get_u16(buf, 4) != FMT {
-            return Err(HlfsError::Corrupt("head: fmt".into()));
-        }
+        let paged = match get_u16(buf, 4) {
+            FMT_PAGED => true,
+            FMT => false,
+            _ => return Err(HlfsError::Corrupt("head: fmt".into())),
+        };
         let kind = get_u16(buf, 6);
         if kind != KIND_FILE && kind != KIND_DIR {
             return Err(HlfsError::Corrupt("head: kind".into()));
@@ -261,13 +193,23 @@ impl Head {
                 "head @{at_lba}: oid {oid} != expected {expect_oid}"
             )));
         }
-        check_zero(&buf[88..104], "head rsv (ex key_ref)")?;
-        check_zero(&buf[136..256], "head reserve")?;
+        check_zero(&buf[144..148], "head rsv")?;
+        // 160..176 — автор состояния (§4.6). Здесь он ещё не пишется, но том,
+        // где его запишет следующая версия, этой читать и править можно:
+        // после правки он нули, то есть «неизвестен».
+        check_zero(&buf[154..160], "head rsv")?;
+        let (ver_cur, ver_last, dead_root) = (get_u32(buf, 44), get_u32(buf, 100), get_u64(buf, 136));
+        let dead_n = usize::from(get_u16(buf, 152));
+        if dead_n > DEAD_INLINE || ver_last > ver_cur || (ver_last == 0 && (dead_n > 0 || dead_root != 0)) {
+            return Err(HlfsError::Corrupt(alloc::format!("head @{at_lba}: versions")));
+        }
+        let dead = buf[HEAD_DEAD].chunks_exact(EXT_LEN).take(dead_n).map(Dead::parse).collect::<HlfsResult<Vec<_>>>()?;
+        check_zero(&buf[HEAD_DEAD.start + dead_n * EXT_LEN..HEAD_VER_BLOCKS], "head reserve")?;
 
         let flags = get_u32(buf, 20);
         let unknown = flags
-            & !(HEAD_RESIDENT | HEAD_FRAGMENTED | HEAD_VERSIONED | HEAD_AUTOCOMMIT_CLOSE
-                | HEAD_HOT | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN);
+            & !(HEAD_RESIDENT | HEAD_FRAGMENTED | HEAD_AUTOCOMMIT_CLOSE | HEAD_HOT
+                | HEAD_REMOTE_CHUNKS | HEAD_IDENT_DOMAIN | HEAD_PINNED | HEAD_LINE_PINNED);
         if unknown != 0 {
             return Err(HlfsError::Corrupt(alloc::format!(
                 "head: unknown flags {unknown:#x}"
@@ -283,10 +225,13 @@ impl Head {
             return Err(HlfsError::Corrupt("head: size over limit".into()));
         }
 
+        // Без RESIDENT там экстенты: данными они стать не должны.
         let mut resident = [0u8; RESIDENT_MAX];
-        resident.copy_from_slice(&buf[256..256 + RESIDENT_MAX]);
+        if flags & HEAD_RESIDENT != 0 {
+            resident.copy_from_slice(&buf[256..256 + RESIDENT_MAX]);
+        }
 
-        let mut extents = Vec::new();
+        let (mut extents, mut crooked) = (Vec::new(), Vec::new());
         let ext_count = get_u32(buf, 68) as usize;
         let ext_tree = get_u64(buf, 72);
         if flags & HEAD_RESIDENT == 0 {
@@ -304,19 +249,19 @@ impl Head {
                     )));
                 }
             } else {
-                if ext_count == 0 || ext_count > FULL_EXTS {
+                // Экстенты — либо здесь, либо в дереве HLX1 (0.6).
+                let tree = paged && ext_tree != 0;
+                if ext_count > FULL_EXTS || (ext_count == 0) != tree || (ext_tree != 0) != tree {
                     return Err(HlfsError::Corrupt(alloc::format!(
-                        "head @{at_lba}: ext_count {ext_count}"
+                        "head @{at_lba}: ext_count {ext_count}, ext_tree {ext_tree}"
                     )));
                 }
-                if ext_tree != 0 {
-                    // ext_tree (HLX1) — M3; читатель обязан отказаться.
-                    return Err(HlfsError::Unsupported("HLX1 extent tree (M3)"));
-                }
-                for i in 0..ext_count {
-                    let off = 256 + i * EXT_LEN;
-                    let e = Extent::parse(&buf[off..off + EXT_LEN])?;
-                    extents.push(e);
+                let records = buf[HEAD_AREA..].chunks_exact(EXT_LEN).take(ext_count);
+                if paged {
+                    extents = records.map(Extent::parse).collect::<HlfsResult<_>>()?;
+                } else {
+                    let old = records.map(|r| OldExtent::parse(r, cap)).collect::<HlfsResult<_>>()?;
+                    (extents, crooked) = legacy::in_pages(old, cap);
                 }
             }
         } else {
@@ -339,14 +284,22 @@ impl Head {
             self_lba,
             size,
             cap,
-            ver_cur: get_u32(buf, 44),
+            ver_cur,
             mtime: get_u64(buf, 48),
             ctime: get_u64(buf, 56),
             type_id: get_u32(buf, 64),
             ext_tree,
             vlog_root: get_u64(buf, 80),
+            line: get_u64(buf, 88),
+            ver_base: get_u32(buf, 96),
+            ver_last,
+            ver_gen: get_u32(buf, 148),
+            dead,
+            dead_root,
+            ver_blocks: get_u64(buf, HEAD_VER_BLOCKS),
             ident,
             extents,
+            crooked,
             resident,
         })
     }
@@ -407,7 +360,7 @@ impl MiniHead {
     pub fn pack_slot(&self, buf: &mut [u8; MINI_SLOT]) {
         buf.fill(0);
         put_u32(buf, 0, MAGIC_HLS1);
-        put_u16(buf, 4, FMT);
+        put_u16(buf, 4, FMT_PAGED);
         put_u16(buf, 6, self.kind);
         put_u64(buf, 8, self.oid);
         put_u32(buf, 16, self.gen);
@@ -421,12 +374,7 @@ impl MiniHead {
         put_u32(buf, 60, self.extents.len() as u32);
         put_u64(buf, 64, self.vlog_root);
         put_u64(buf, 72, self.self_block_lba);
-        for (i, e) in self.extents.iter().enumerate() {
-            let off = 80 + i * EXT_LEN;
-            let mut ebuf = [0u8; EXT_LEN];
-            e.pack(&mut ebuf);
-            buf[off..off + EXT_LEN].copy_from_slice(&ebuf);
-        }
+        self.extents.iter().zip(buf[80..224].chunks_exact_mut(EXT_LEN)).for_each(|(e, rec)| e.pack(rec));
         seal_crc(buf);
     }
 
@@ -442,9 +390,11 @@ impl MiniHead {
                 "mini slot {slot} @block {block_lba}: bad magic"
             )));
         }
-        if get_u16(buf, 4) != FMT {
-            return Err(HlfsError::Corrupt("mini: fmt".into()));
-        }
+        let paged = match get_u16(buf, 4) {
+            FMT_PAGED => true,
+            FMT => false,
+            _ => return Err(HlfsError::Corrupt("mini: fmt".into())),
+        };
         let kind = get_u16(buf, 6);
         if kind != KIND_FILE && kind != KIND_DIR {
             return Err(HlfsError::Corrupt("mini: kind".into()));
@@ -488,11 +438,15 @@ impl MiniHead {
         if size > 0 && ext_count == 0 && kind == KIND_FILE {
             return Err(HlfsError::Corrupt("mini: size without extents".into()));
         }
-        let mut extents = Vec::new();
-        for i in 0..ext_count {
-            let off = 80 + i * EXT_LEN;
-            extents.push(Extent::parse(&buf[off..off + EXT_LEN])?);
-        }
+        let records = buf[80..224].chunks_exact(EXT_LEN).take(ext_count);
+        let extents = if paged {
+            records.map(Extent::parse).collect::<HlfsResult<_>>()?
+        } else {
+            match legacy::in_pages(records.map(|r| OldExtent::parse(r, cap)).collect::<HlfsResult<_>>()?, cap) {
+                (extents, crooked) if crooked.is_empty() && extents.len() <= MINI_EXTS => extents,
+                _ => return Err(HlfsError::Corrupt("mini: extents".into())),
+            }
+        };
         Ok(MiniHead {
             kind,
             oid,
@@ -597,5 +551,32 @@ impl Hlp1Block {
             bitmap,
             slots,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_versions_author_is_not_corruption() {
+        let packed = |head: &Head| {
+            let mut block = [0; BLK];
+            head.pack_into(&mut block);
+            block
+        };
+        let mut head = Head::new_dir(40, 1);
+        head.self_lba = 7;
+        let mut block = packed(&head);
+        let with = |at: usize, block: &mut [u8; BLK]| {
+            block[at] = 1;
+            crate::format::seal_crc(&mut block[..]);
+        };
+        with(160, &mut block);
+        with(175, &mut block);
+        let head = Head::parse(&block, 7, 40).unwrap();
+        assert!(packed(&head)[160..176].iter().all(|&b| b == 0), "unknown after a change");
+        with(159, &mut block);
+        assert!(Head::parse(&block, 7, 40).is_err());
     }
 }

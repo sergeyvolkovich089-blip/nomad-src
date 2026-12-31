@@ -98,7 +98,8 @@
 /// DNS_POLL, IFACE_INFO; the stack's DHCPv4 lease or static facts
 /// answer them). v5: [`NS_OP_SET_WAKE`]. v6: sockets with several
 /// holders — the process manager's GIVE/CLONE/KEEP/DROP (ops 18..21).
-pub const VERSION: u64 = 6;
+/// v7: the interface's configuration, CONFIG_GET and CONFIG_SET.
+pub const VERSION: u64 = 7;
 
 // ---------------------------------------------------------------------------
 // Opcodes
@@ -192,6 +193,16 @@ pub const NS_OP_KEEP: u64 = 20;
 /// by its own CLOSE, KEEP or DROP: its session ending (an `execve`, a
 /// child that never connected) does not touch them.
 pub const NS_OP_DROP: u64 = 21;
+/// `CONFIG_GET` (v7): the conveyed frame (`a0` = its capacity, at least
+/// [`NET_STATE_BYTES`]) gets a [`NetState`]: what was asked for and what the
+/// interface has now.
+pub const NS_OP_CONFIG_GET: u64 = 22;
+/// `CONFIG_SET` (v7, a configurator's badge only — [`net_config_badge`]):
+/// the conveyed frame's first `a0` = [`NET_CONFIG_BYTES`] bytes are the new
+/// [`NetConfig`]. It holds from the reply on; `r0` = 1 when the next start
+/// will have it too, 0 when it could not be kept (no root volume, an image
+/// in memory of another system).
+pub const NS_OP_CONFIG_SET: u64 = 23;
 
 // ---------------------------------------------------------------------------
 // Status codes
@@ -230,6 +241,9 @@ pub const E_NOT_FOUND: u64 = 10;
 /// STREAM_LISTEN), or the same TCP connection already exists
 /// (STREAM_DIAL) — pick another port.
 pub const E_IN_USE: u64 = 11;
+
+/// The badge may not do this (v7: CONFIG_SET off an ordinary `net` door).
+pub const E_DENIED: u64 = 12;
 
 /// The resolver's name ceiling (the DNS wire's own 255 octets).
 pub const MAX_DNS_NAME: u64 = 255;
@@ -299,6 +313,173 @@ pub const fn ip_unpack(word: u64) -> (u8, u8, u8, u8) {
         ((word >> 16) & 0xFF) as u8,
         ((word >> 24) & 0xFF) as u8,
     )
+}
+
+// ---------------------------------------------------------------------------
+// The interface's configuration (v7)
+// ---------------------------------------------------------------------------
+
+/// DNS servers a configuration names at most.
+pub const NET_DNS_MAX: usize = 3;
+/// The size of an encoded [`NetConfig`].
+pub const NET_CONFIG_BYTES: usize = 32;
+/// The size of an encoded [`NetState`].
+pub const NET_STATE_BYTES: usize = 72;
+const NET_CONFIG_MAGIC: [u8; 3] = *b"NC1";
+const MODE_AUTO: u8 = 1;
+const MODE_MANUAL: u8 = 2;
+
+/// What the interface is asked to be. Addresses are packed ([`ip_pack`]),
+/// 0 is none. srv-net keeps the same bytes in its file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetConfig {
+    /// The address, prefix and gateway are the user's; otherwise the
+    /// network's own (DHCPv4), and those three are 0.
+    pub manual: bool,
+    pub address: u32,
+    pub prefix: u8,
+    pub gateway: u32,
+    /// The servers to ask for names. In the automatic mode they replace the
+    /// network's; without any the network's own are asked.
+    pub dns: [u32; NET_DNS_MAX],
+}
+
+/// What is wrong with a configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadConfig {
+    Address,
+    Prefix,
+    Gateway,
+    Dns,
+}
+
+/// An address a host can have or be reached by: not this network (0), the
+/// machine itself (127), multicast or reserved (224 and up).
+const fn is_host(packed: u32) -> bool {
+    let first = packed & 0xFF;
+    first != 0 && first != 127 && first < 224
+}
+
+impl NetConfig {
+    /// Whether the interface can be set up so.
+    pub fn check(&self) -> Result<(), BadConfig> {
+        if self.manual {
+            if !is_host(self.address) {
+                return Err(BadConfig::Address);
+            }
+            if self.prefix == 0 || self.prefix > 32 {
+                return Err(BadConfig::Prefix);
+            }
+            // In the order of the wire, so that a prefix is a mask of the top.
+            let (own, gate) = (self.address.swap_bytes(), self.gateway.swap_bytes());
+            let hosts = if self.prefix == 32 { 0 } else { u32::MAX >> self.prefix };
+            // The network's own number and its broadcast are nobody's; a /31
+            // is a link of two and has neither.
+            if self.prefix < 31 && (own & hosts == 0 || own & hosts == hosts) {
+                return Err(BadConfig::Address);
+            }
+            if self.gateway != 0 && (!is_host(self.gateway) || gate == own || gate & !hosts != own & !hosts) {
+                return Err(BadConfig::Gateway);
+            }
+        } else if self.address != 0 || self.prefix != 0 {
+            return Err(BadConfig::Address);
+        } else if self.gateway != 0 {
+            return Err(BadConfig::Gateway);
+        }
+        // No gaps: the first is asked first.
+        let given = self.dns.iter().take_while(|d| **d != 0).count();
+        if self.dns[given..].iter().any(|d| *d != 0) || self.dns[..given].iter().any(|d| !is_host(*d)) {
+            return Err(BadConfig::Dns);
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> [u8; NET_CONFIG_BYTES] {
+        let mut out = [0; NET_CONFIG_BYTES];
+        out[..3].copy_from_slice(&NET_CONFIG_MAGIC);
+        out[3] = if self.manual { MODE_MANUAL } else { MODE_AUTO };
+        let words = [self.address, self.prefix as u32, self.gateway, self.dns[0], self.dns[1], self.dns[2]];
+        put_words(&mut out[4..], &words);
+        out
+    }
+
+    /// A configuration that is one and passes [`Self::check`].
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..NET_CONFIG_BYTES)?;
+        if bytes[..3] != NET_CONFIG_MAGIC || !matches!(bytes[3], MODE_AUTO | MODE_MANUAL) {
+            return None;
+        }
+        let word = |i: usize| word_at(bytes, 4 + i * 4);
+        if word(6) != 0 {
+            return None;
+        }
+        let config = NetConfig {
+            manual: bytes[3] == MODE_MANUAL,
+            address: word(0),
+            prefix: u8::try_from(word(1)).ok()?,
+            gateway: word(2),
+            dns: [word(3), word(4), word(5)],
+        };
+        config.check().ok().map(|()| config)
+    }
+}
+
+fn word_at(bytes: &[u8], at: usize) -> u32 {
+    let mut word = [0; 4];
+    word.copy_from_slice(&bytes[at..at + 4]);
+    u32::from_le_bytes(word)
+}
+
+fn put_words(out: &mut [u8], words: &[u32]) {
+    for (place, word) in out.chunks_exact_mut(4).zip(words) {
+        place.copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// [`NetState`]'s flag: the interface has an address.
+pub const NET_STATE_CONFIGURED: u32 = 1;
+/// [`NetState`]'s flag: the configuration is kept for the next start.
+pub const NET_STATE_KEPT: u32 = 2;
+
+/// `CONFIG_GET`'s answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetState {
+    pub config: NetConfig,
+    pub flags: u32,
+    pub mac: [u8; 6],
+    /// What the interface has now (0: nothing yet).
+    pub address: u32,
+    pub prefix: u8,
+    pub gateway: u32,
+    pub dns: [u32; NET_DNS_MAX],
+}
+
+impl NetState {
+    pub fn encode(&self) -> [u8; NET_STATE_BYTES] {
+        let mut out = [0; NET_STATE_BYTES];
+        out[..NET_CONFIG_BYTES].copy_from_slice(&self.config.encode());
+        put_words(&mut out[32..36], &[self.flags]);
+        out[36..42].copy_from_slice(&self.mac);
+        let now = [self.address, self.prefix as u32, self.gateway, self.dns[0], self.dns[1], self.dns[2]];
+        put_words(&mut out[44..], &now);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.get(..NET_STATE_BYTES)?;
+        let mut mac = [0; 6];
+        mac.copy_from_slice(&bytes[36..42]);
+        let word = |i: usize| word_at(bytes, 44 + i * 4);
+        Some(NetState {
+            config: NetConfig::decode(bytes)?,
+            flags: word_at(bytes, 32),
+            mac,
+            address: word(0),
+            prefix: u8::try_from(word(1)).ok()?,
+            gateway: word(2),
+            dns: [word(3), word(4), word(5)],
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +708,21 @@ pub const fn net_app_badge(pid: u64) -> u64 {
     (NET_APP_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
 }
 
+/// The tag of a configurator's badge (permabi's `NET_CONFIG_TAG`).
+pub const NET_CONFIG_TAG: u16 = u16::from_le_bytes(*b"nc");
+
+/// The badge of the door an app of the service `netconf` gets beside its
+/// `net` one: its pid under [`NET_CONFIG_TAG`] (permabi's
+/// `net_config_brand`). The manager gives it to administrators' programs.
+pub const fn net_config_badge(pid: u64) -> u64 {
+    (NET_CONFIG_TAG as u64) << 48 | (pid & 0xFFFF_FFFF_FFFF)
+}
+
+/// Whether `badge` may change the interface's configuration.
+pub const fn is_config_badge(badge: u64) -> bool {
+    badge >> 48 == NET_CONFIG_TAG as u64
+}
+
 /// Whether `badge` is an app's (the manager decides its holdings).
 pub const fn is_app_badge(badge: u64) -> bool {
     badge >> 48 == NET_APP_TAG as u64
@@ -627,7 +823,8 @@ mod tests {
 
     #[test]
     fn the_v5_wake_word_appends_to_the_frozen_table() {
-        assert_eq!((NS_OP_SET_WAKE, VERSION), (17, 6));
+        assert_eq!(NS_OP_SET_WAKE, 17);
+        assert!(VERSION >= 6);
         assert_eq!((NS_OP_GIVE, NS_OP_CLONE, NS_OP_KEEP, NS_OP_DROP), (18, 19, 20, 21));
         let req = Request::set_wake(9);
         assert_eq!(Request::decode(&req.data()), req);
@@ -661,7 +858,7 @@ mod tests {
     fn the_statuses_are_distinct_and_ordered() {
         let codes = [
             NS_OK, E_BAD_OPCODE, E_BAD_HANDLE, E_TOO_SMALL, E_EMPTY, E_REFUSED, E_TOO_LARGE,
-            E_BAD_ARGS,
+            E_BAD_ARGS, E_CLOSED, E_NOT_STREAM, E_NOT_FOUND, E_IN_USE, E_DENIED,
         ];
         for (i, c) in codes.iter().enumerate() {
             for d in codes.iter().skip(i + 1) {
@@ -682,5 +879,91 @@ mod tests {
         // the connect grant's badge, four bytes little-endian.
         assert_eq!(NET_SERVICE_BRAND, u32::from_le_bytes(*b"nsrv") as u64);
         assert_eq!(NET_SERVICE_BRAND & 0xFFFF_FFFF_0000_0000, 0);
+    }
+
+    fn ip(o0: u8, o1: u8, o2: u8, o3: u8) -> u32 {
+        ip_pack(o0, o1, o2, o3) as u32
+    }
+
+    fn manual(address: u32, prefix: u8, gateway: u32) -> NetConfig {
+        NetConfig { manual: true, address, prefix, gateway, dns: [0; NET_DNS_MAX] }
+    }
+
+    #[test]
+    fn a_configuration_must_make_a_working_interface() {
+        let home = manual(ip(192, 168, 1, 20), 24, ip(192, 168, 1, 1));
+        for good in [
+            home,
+            NetConfig::default(),
+            NetConfig { dns: [ip(9, 9, 9, 9), ip(1, 1, 1, 1), 0], ..NetConfig::default() },
+            NetConfig { dns: [ip(9, 9, 9, 9); 3], ..home },
+            manual(ip(10, 0, 0, 1), 8, 0),
+            // A link of two has no broadcast, a lone host no neighbours.
+            manual(ip(10, 0, 0, 0), 31, ip(10, 0, 0, 1)),
+            manual(ip(10, 0, 0, 0), 32, 0),
+            // The third octet is part of the host's number here.
+            manual(ip(10, 0, 1, 0), 22, ip(10, 0, 3, 254)),
+        ] {
+            assert_eq!(good.check(), Ok(()), "{good:?}");
+            assert_eq!(NetConfig::decode(&good.encode()), Some(good));
+        }
+        use BadConfig::*;
+        for (bad, why) in [
+            (manual(0, 24, 0), Address),
+            (manual(ip(127, 0, 0, 1), 8, 0), Address),
+            (manual(ip(239, 1, 1, 1), 24, 0), Address),
+            (manual(ip(192, 168, 1, 0), 24, 0), Address),
+            (manual(ip(192, 168, 1, 255), 24, 0), Address),
+            (manual(ip(10, 0, 3, 255), 22, 0), Address),
+            (manual(home.address, 0, 0), Prefix),
+            (manual(home.address, 33, 0), Prefix),
+            (manual(home.address, 24, home.address), Gateway),
+            (manual(home.address, 24, ip(192, 168, 2, 1)), Gateway),
+            (manual(ip(10, 0, 0, 5), 32, ip(10, 0, 0, 1)), Gateway),
+            (NetConfig { address: home.address, ..NetConfig::default() }, Address),
+            (NetConfig { gateway: home.gateway, ..NetConfig::default() }, Gateway),
+            (NetConfig { dns: [0, ip(1, 1, 1, 1), 0], ..home }, Dns),
+            (NetConfig { dns: [ip(0, 1, 1, 1), 0, 0], ..home }, Dns),
+        ] {
+            assert_eq!(bad.check(), Err(why), "{bad:?}");
+            assert_eq!(NetConfig::decode(&bad.encode()), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_configuration_is_none() {
+        let bytes = manual(ip(10, 0, 0, 7), 24, 0).encode();
+        assert_eq!(NetConfig::decode(&bytes[..31]), None);
+        assert_eq!(NetConfig::decode(&[0; 32]), None);
+        for (at, value) in [(0, b'X'), (3, 0), (3, 3), (9, 1), (28, 1)] {
+            let mut torn = bytes;
+            torn[at] = value;
+            assert_eq!(NetConfig::decode(&torn), None, "byte {at}");
+        }
+    }
+
+    #[test]
+    fn the_state_travels_with_its_configuration() {
+        let state = NetState {
+            config: manual(ip(10, 0, 0, 7), 24, ip(10, 0, 0, 1)),
+            flags: NET_STATE_CONFIGURED | NET_STATE_KEPT,
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            address: ip(10, 0, 0, 7),
+            prefix: 24,
+            gateway: ip(10, 0, 0, 1),
+            dns: [ip(9, 9, 9, 9), 0, 0],
+        };
+        let bytes = state.encode();
+        assert_eq!(NetState::decode(&bytes), Some(state));
+        // The places C reads (libnomad-c's net.c).
+        assert_eq!((bytes[3], bytes[4], bytes[7], bytes[8], bytes[32]), (2, 10, 7, 24, 3));
+        assert_eq!((&bytes[36..42], bytes[44], bytes[48], bytes[56]), (&state.mac[..], 10, 24, 9));
+    }
+
+    #[test]
+    fn a_configurators_badge_is_no_apps() {
+        let badge = net_config_badge(0x1234);
+        assert!(is_config_badge(badge) && !is_app_badge(badge));
+        assert!(!is_config_badge(net_app_badge(0x1234)) && !is_config_badge(NET_MANAGER_BRAND));
     }
 }

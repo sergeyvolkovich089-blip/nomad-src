@@ -420,12 +420,12 @@ unsafe fn write_raw(v: u64) {
 }
 
 #[cfg(not(test))]
-fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(f)
 }
 
 #[cfg(test)]
-fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 

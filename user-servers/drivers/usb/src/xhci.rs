@@ -47,11 +47,8 @@ impl Clock {
 impl Clock {
     /// Waits a little inside a loop that began at `since`. The first
     /// [`SPIN`] only yield (a transfer usually completes in
-    /// microseconds); after that the driver sleeps [`NAP`] at a time.
-    /// `TASK_YIELD` hands the CPU only to tasks of the same or higher
-    /// priority — a driver spinning on it through a long bus walk
-    /// starved every lower task (the login screen froze on real
-    /// hardware, 2026-12-11).
+    /// microseconds); after that the driver sleeps [`NAP`] at a time: a
+    /// long bus walk is no reason to keep a CPU busy.
     pub fn pause(&self, since: u64) {
         if !self.elapsed(since, SPIN) {
             let _ = task::task_yield();

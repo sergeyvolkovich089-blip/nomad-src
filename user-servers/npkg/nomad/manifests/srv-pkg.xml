@@ -1,0 +1,4 @@
+<?xml version="1.0"?>
+<app name="srv-pkg">
+  <grant service="fs" handles="2048"/>
+</app>

@@ -239,6 +239,17 @@ impl<C: GioChannel> BlockDevice for GioDevice<C> {
         self.read_sectors(sector, buf)
     }
 
+    /// Consecutive blocks, one GIO WRITE per frame-full.
+    fn write_blocks(&mut self, lba: u64, data: &[u8]) -> HlfsResult<()> {
+        if data.len() % BLK != 0 {
+            return Err(HlfsError::Range);
+        }
+        let sector = lba
+            .checked_mul(self.spb)
+            .ok_or_else(|| HlfsError::Io("GIO: переполнение секторного lba".into()))?;
+        self.write_sectors(sector, data, false)
+    }
+
     fn max_transfer_blocks(&self) -> usize {
         self.frame_len / BLK
     }

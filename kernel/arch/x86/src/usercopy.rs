@@ -21,9 +21,11 @@
 //! и закрывается CLAC после обычного или fixup-возврата.
 
 use core::arch::asm;
+use core::sync::atomic::Ordering;
 
 use system_types::traits::usercopy::UserCopy;
-use x86_64::registers::control::{Cr4, Cr4Flags};
+
+use crate::harden::NOMAD_SMAP_ENABLED;
 
 /// Сырая копия: возвращает число скопированных байт (фолт останавливает).
 ///
@@ -31,7 +33,8 @@ use x86_64::registers::control::{Cr4, Cr4Flags};
 /// Диапазон `src..src+len` валидирован трансляцией; `dst` — кернельный
 /// буфер достаточной длины.
 unsafe fn raw_copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
-    if Cr4::read().contains(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION) {
+    // Not CR4 itself: under a hypervisor each read of it leaves the machine.
+    if NOMAD_SMAP_ENABLED.load(Ordering::Relaxed) != 0 {
         // SAFETY: CR4.SMAP включён; ограничиваем доступ вызовом копии.
         unsafe { asm!("stac", options(nostack)) };
         // SAFETY: контракт raw_copy.
@@ -45,26 +48,39 @@ unsafe fn raw_copy(dst: *mut u8, src: *const u8, len: usize) -> usize {
     }
 }
 
-/// Копирование байтами: rdi=dst, rsi=src, rdx=len -> rax=скопировано.
-/// Naked: только caller-saved регистры; фолт рвёт цикл на середине.
+/// Копирование словами, хвост — байтами: rdi=dst, rsi=src, rdx=len ->
+/// rax=скопировано. Naked: только caller-saved регистры; фолт рвёт цикл на
+/// середине, недописанное слово не считается.
 #[unsafe(naked)]
 unsafe extern "sysv64" fn copy_bytes(dst: *mut u8, src: *const u8, len: usize) -> usize {
     core::arch::naked_asm!(
         "xor eax, eax",
+        "cmp rdx, 8",
+        "jb 3f",
+        "1:",
+        ".globl nomad_usercopy_load_word",
+        "nomad_usercopy_load_word:",
+        "mov r9, qword ptr [rsi + rax]",
+        ".globl nomad_usercopy_store_word",
+        "nomad_usercopy_store_word:",
+        "mov qword ptr [rdi + rax], r9",
+        "add rax, 8",
+        "sub rdx, 8",
+        "cmp rdx, 8",
+        "jae 1b",
+        "3:",
         "test rdx, rdx",
         "je 2f",
-        "1:",
+        "4:",
         ".globl nomad_usercopy_load",
         "nomad_usercopy_load:",
-        "mov r9b, byte ptr [rsi]",
+        "mov r9b, byte ptr [rsi + rax]",
         ".globl nomad_usercopy_store",
         "nomad_usercopy_store:",
-        "mov byte ptr [rdi], r9b",
+        "mov byte ptr [rdi + rax], r9b",
         "inc rax",
-        "inc rsi",
-        "inc rdi",
         "dec rdx",
-        "jnz 1b",
+        "jnz 4b",
         "2:",
         "ret",
     );
@@ -79,15 +95,21 @@ unsafe extern "sysv64" fn copy_fixup() -> usize {
 }
 
 unsafe extern "C" {
+    static nomad_usercopy_load_word: u8;
+    static nomad_usercopy_store_word: u8;
     static nomad_usercopy_load: u8;
     static nomad_usercopy_store: u8;
 }
 
-/// Адрес фиксапа для #PF на одной из двух инструкций доступа копии.
+/// Адрес фиксапа для #PF на одной из инструкций доступа копии.
 pub(crate) fn copy_fixup_for(rip: u64) -> Option<u64> {
-    let load = &raw const nomad_usercopy_load as u64;
-    let store = &raw const nomad_usercopy_store as u64;
-    (rip == load || rip == store).then_some(copy_fixup as *const () as u64)
+    let access = [
+        &raw const nomad_usercopy_load_word,
+        &raw const nomad_usercopy_store_word,
+        &raw const nomad_usercopy_load,
+        &raw const nomad_usercopy_store,
+    ];
+    access.iter().any(|at| *at as u64 == rip).then_some(copy_fixup as *const () as u64)
 }
 
 /// Реализация [`UserCopy`]: направление задаётся порядком аргументов.
@@ -109,3 +131,23 @@ impl UserCopy for X86UserCopy {
 
 /// Глобальный исполнитель копий user-памяти (сид ядра).
 pub static USER_COPY: X86UserCopy = X86UserCopy;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_of_any_length_is_exact() {
+        let from: [u8; 64] = core::array::from_fn(|i| i as u8 + 1);
+        for start in 0..9 {
+            for len in 0..=50 {
+                let mut to = [0u8; 64];
+                // SAFETY: both arrays hold the range.
+                let n = unsafe { copy_bytes(to.as_mut_ptr().add(3), from.as_ptr().add(start), len) };
+                assert_eq!(n, len);
+                assert_eq!(to[3..3 + len], from[start..start + len]);
+                assert!(to[..3].iter().chain(&to[3 + len..]).all(|b| *b == 0));
+            }
+        }
+    }
+}

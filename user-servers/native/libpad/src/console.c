@@ -5,6 +5,7 @@
 #include <nomad/padwire.h>
 #include <nomad/proto/pad.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #define RING_BYTES ((size_t)4096 << NM_PAD_RING_ORDER)
@@ -20,10 +21,42 @@ struct console {
 
 static struct console console;
 
+/* What the program prints by itself (printf, the messages of a library)
+ * belongs into the window too: the runtime (nomad-rt), which every native
+ * program has, gives us each line of it. */
+void __nomad_window_attach(void (*put)(const char *line, size_t n));
+/* The pad of these lines: they come from any thread. */
+static struct pad printed;
+
+static void put_printed(const char *line, size_t n) {
+    pad__wire_text(&printed, PAD_NORMAL, line, n);
+}
+
+static void lock(void *, bool on) {
+    static int held;
+    if (!on) {
+        __atomic_store_n(&held, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_exchange_n(&held, 1, __ATOMIC_ACQUIRE))
+        nm_sleep_ms(1);
+}
+
 static void kick(void *ctx) {
     struct console *c = ctx;
     /* A full channel already holds a kick. */
     (void)nomad_ipc_try_send(c->door, NOMAD_CAP_REF, NM_PAD_OP_EVENT_KICK);
+}
+
+/* Whether the console is gone: it said so in the ring, or it died and the
+ * kernel closed the room lane, whose only sender it held. Takes the words
+ * that wait there, too. */
+static bool gone(struct console *c) {
+    uint64_t badge;
+    int64_t word;
+    for (unsigned n = 0; (word = nomad_ipc_try_recv(c->reply, NOMAD_CAP_OWNED, &badge)) >= 0 && n < 4096; n++) {}
+    return word == -(int64_t)NOMAD_E_IPC_CLOSED ||
+           __atomic_load_n((const uint32_t *)(c->ring.base + 36), __ATOMIC_ACQUIRE) != 0;
 }
 
 /* The ring is full at `stalled_tail` — the tail the failed write saw.
@@ -41,10 +74,10 @@ static bool wait_room(void *ctx, uint64_t stalled_tail) {
         if (pad_ring_want_room(&c->ring) != stalled_tail)
             return true;
         uint64_t bits = nm_waiter_wait(&c->waiter, deadline);
-        (void)nm_drain(c->reply);
+        bool lost = gone(c);
         if (__atomic_load_n(tailp, __ATOMIC_ACQUIRE) != stalled_tail)
             return true;
-        if (bits & NM_WAIT_TIMEOUT)
+        if (lost || bits & NM_WAIT_TIMEOUT)
             return false;
     }
 }
@@ -56,6 +89,7 @@ int pad_console_open(struct pad *p, uint64_t ring_va) {
     int64_t reply = nomad_ipc_channel_create(4);
     if (reply < 0)
         return -1;
+    (void)nomad_ipc_channel_orphan_close((uint64_t)reply); /* see gone() */
     int rc = -1;
     int64_t sender = nomad_cap_mint((uint64_t)reply, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
     uint64_t word = NM_PAD_OP_OPEN | NM_PAD_VERSION << 8, badge;
@@ -75,8 +109,9 @@ int pad_console_open(struct pad *p, uint64_t ring_va) {
             (void)nomad_cap_destroy(caps[1]);
         goto out;
     }
-    int64_t mapped = nm_map(caps[1], 0, ring_va, NOMAD_MAP_CACHE_DEFAULT);
-    /* The mapping holds its own reference. */
+    /* The frame is the console's; pinned, it outlives a console that goes
+     * away while this side still looks into the ring. */
+    int64_t mapped = nm_map_peer(caps[1], ring_va);
     (void)nomad_cap_destroy(caps[1]);
     if (mapped < 0)
         goto out;
@@ -95,7 +130,9 @@ int pad_console_open(struct pad *p, uint64_t ring_va) {
         nm_unmap(ring_va, RING_BYTES);
         goto out;
     }
-    pad_open_wire(p, ring, (struct pad_wire_io){kick, wait_room, &console});
+    pad_open_wire(p, ring, (struct pad_wire_io){.kick = kick, .wait = wait_room, .ctx = &console, .lock = lock});
+    printed = *p;
+    __nomad_window_attach(put_printed);
     /* The reply channel stays: it is the room lane. */
     return 0;
 out:
@@ -114,8 +151,10 @@ int pad_console_ask(struct pad *p, const char *prompt, bool secret, char *buf, s
     size_t len = strlen(prompt);
     for (;;) {
         bool want_kick;
+        lock(c, true);
         enum pad_put st = pad_ring_put(&c->ring, NM_PAD_KIND_ASK, secret ? NM_PAD_ASK_SECRET : NM_PAD_ASK_LINE,
                                        prompt, len, &want_kick);
+        lock(c, false);
         if (want_kick)
             kick(c);
         if (st == PAD_PUT_OK)
@@ -130,11 +169,9 @@ int pad_console_ask(struct pad *p, const char *prompt, bool secret, char *buf, s
         int got = pad_ring_take_answer(&c->ring, buf, cap);
         if (got != -1)
             return got;
-        /* The console went away: no answer will come. */
-        if (__atomic_load_n((const uint32_t *)(c->ring.base + 36), __ATOMIC_ACQUIRE))
-            return -1;
+        if (gone(c))
+            return -1; /* no answer will come */
         (void)nm_waiter_wait(&c->waiter, nm_deadline_ms(STALL_MS));
-        (void)nm_drain(c->reply);
     }
 }
 
@@ -153,6 +190,7 @@ int64_t pad_console_child(struct pad *p, uint64_t kind, const char *name, uint64
     int64_t lane = nomad_ipc_channel_create(2);
     if (lane < 0)
         return -1;
+    (void)nomad_ipc_channel_orphan_close((uint64_t)lane); /* a console that dies now answers nobody */
     int64_t result = -1;
     int64_t sender = nomad_cap_mint((uint64_t)lane, NOMAD_CAP_OWNED, NOMAD_RIGHT_WRITE | NOMAD_RIGHT_TRANSFER, 0);
     uint64_t word = NM_PAD_OP_CHILD | kind << 8, badge = 0;
@@ -186,6 +224,10 @@ void pad_console_child_end(struct pad *p, uint64_t session, int status) {
     (void)nomad_ipc_try_send(console.door, NOMAD_CAP_REF, word);
 }
 
+bool pad_console_gone(const struct pad *p) {
+    return p->backend != PAD_BACKEND_WIRE || console.reply == 0 || gone(&console);
+}
+
 uint32_t pad_console_cancels(const struct pad *p) {
     if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
         return 0;
@@ -214,6 +256,9 @@ uint64_t pad_console_wake(const struct pad *p) {
 void pad_console_close(struct pad *p) {
     if (p->backend != PAD_BACKEND_WIRE || console.reply == 0)
         return;
+    /* What stdio still holds is of the window. */
+    (void)fflush(nullptr);
+    __nomad_window_attach(nullptr);
     (void)nomad_ipc_try_send(console.door, NOMAD_CAP_REF, NM_PAD_OP_CLOSE);
     /* This side's own resources go back: the waiter's sleep handle,
      * the room lane and the ring mapping (the door is the tranche's

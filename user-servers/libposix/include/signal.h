@@ -21,10 +21,20 @@
 #define SIGTSTP 20
 #define SIGTTIN 21
 #define SIGTTOU 22
+#define SIGURG 23
+#define SIGXCPU 24
+#define SIGXFSZ 25
+#define SIGVTALRM 26
+#define SIGPROF 27
 #define SIGWINCH 28
+#define SIGIO 29
+#define SIGPOLL SIGIO
+#define SIGPWR 30
+#define SIGSYS 31
 #define NSIG 32
 
 typedef unsigned long sigset_t;
+typedef void (*sighandler_t)(int);
 
 /* siginfo_t (B.3 SA_SIGINFO): musl's x86-64 layout — 128 bytes, the
  * payload union at offset 16 (si_pid/si_uid for kill, si_addr for a
@@ -75,6 +85,7 @@ struct sigaction {
 int sigaction(int sig, const struct sigaction *act, struct sigaction *old);
 int sigprocmask(int how, const sigset_t *set, sigset_t *old);
 int sigpending(sigset_t *set);
+int sigsuspend(const sigset_t *set);
 int sigemptyset(sigset_t *set);
 int sigfillset(sigset_t *set);
 int sigaddset(sigset_t *set, int sig);

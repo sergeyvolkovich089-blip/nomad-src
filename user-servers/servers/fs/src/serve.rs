@@ -26,14 +26,12 @@
 //! ## The clock
 //!
 //! `now_ms` is injected (nvfs's discipline): the host tests pass
-//! synthetic times; the run loop's clock is the **timer connect**
-//! (план #6, 2026-11-15): the loader's `tsrv` grant, discovered by
-//! brand in main.rs, and one `TIME_NOW` CALL per served invocation —
-//! monotone milliseconds since boot, real time at last (mtimes stop
-//! being call counters). Absent connect or a refused dialogue — the
-//! synthetic tick (the old contract, a documented degradation):
-//! the seam still takes time as a parameter, so the swap was one
-//! field plus the wiring.
+//! synthetic times. A stamp is the wall clock, which srv-timer publishes
+//! before srv-fs is up; a machine without one stamps its uptime. Limits
+//! and the flusher's pace count uptime only: the wall clock may step
+//! back. Uptime is the kernel's, else the **timer connect**'s (план #6,
+//! 2026-11-15: the loader's `tsrv` grant, discovered by brand in
+//! main.rs), else a synthetic tick per invocation.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -52,7 +50,7 @@ use fs::{
 
 use crate::backend::NodeId;
 use crate::lanes::{Done, Job, Lanes, Work};
-use crate::server::{Vfs, R_ALL};
+use crate::server::{Vfs, R_ALL, R_HISTORY, R_PURGE};
 use crate::shared::BackendCell;
 use crate::transport::{KernelSeam, MapView};
 use crate::media::{self, Media};
@@ -164,6 +162,8 @@ pub fn handle_budget_for(pool_left_pages: Option<u64>) -> u64 {
 
 /// One read/write step of COPY inside the server.
 const COPY_STEP: usize = 64 * 1024;
+/// What COPY takes at a time of a file that is in memory.
+const COPY_HELD: usize = 1 << 20;
 
 /// The FS server: the VFS core, the kernel seam, and the brand policy
 /// — everything the loop needs, nothing the wire says.
@@ -211,12 +211,16 @@ pub struct FsServer<K: KernelSeam> {
     timer_ep: Option<u64>,
     /// The timer dialogue's correlation tag.
     timer_tag: u64,
-    /// Bound data areas (`FS_OP_BIND_DATA`), by connection brand:
-    /// mapped once, pinned, until the connection ends.
+    /// Bound data areas (`FS_OP_BIND_DATA`), by connection
+    /// ([`Self::area_key`]): mapped once, pinned, until it ends. Not by
+    /// brand: srv-exec reads an image over the launching program's own
+    /// session, beside that program's connection and its area.
     data_areas: alloc::collections::BTreeMap<u64, crate::transport::MapView>,
     /// The media workers (`crate::lanes`); `None`: every byte moves on
     /// this thread.
     lanes: Option<alloc::boxed::Box<dyn Lanes>>,
+    /// The root's lane (`ROLE_PARENT`), for the answer to `FS_LINE_SYNC`.
+    supervisor: Option<nomad::cap::CapHandle>,
     /// Mounted media volumes by VFS backend index: (lane, engine).
     routes: alloc::collections::BTreeMap<usize, (usize, BackendCell)>,
     /// Replies waiting for their worker, by job id.
@@ -275,7 +279,6 @@ struct Pending {
 /// What finishing a job's reply needs (the front's half of the job).
 struct JobState {
     tag: u64,
-    brand: u64,
     lane: usize,
     backend: usize,
     node: NodeId,
@@ -284,14 +287,20 @@ struct JobState {
     cell: BackendCell,
     /// A client frame mapped for the job (unmapped when it is done).
     view: Option<MapView>,
-    /// The job reads or writes the brand's data area.
-    area: bool,
+    /// The data area the job reads or writes, by its key.
+    area: Option<u64>,
+    /// COPY: the file the bytes come from, pinned too.
+    source: Option<Target>,
+    /// COPY from a file that is in memory: its bytes, for the job to write.
+    held: Vec<u8>,
     then: Then,
 }
 
 enum Then {
     /// The count is the answer (READ, READ_DATA).
     Count,
+    /// FSYNC: only whether it worked. No node is pinned for it.
+    Fence,
     /// A write: the count, and the event on success.
     Write { generation: u64 },
     /// APPEND (v10): the count and the worker's new end, the event on
@@ -331,6 +340,7 @@ impl<K: KernelSeam> FsServer<K> {
             timer_tag: 0,
             data_areas: alloc::collections::BTreeMap::new(),
             lanes: None,
+            supervisor: None,
             routes: alloc::collections::BTreeMap::new(),
             pending: alloc::collections::BTreeMap::new(),
             next_job: 1,
@@ -340,6 +350,21 @@ impl<K: KernelSeam> FsServer<K> {
             retired_areas: Vec::new(),
             batch_completions: alloc::collections::VecDeque::new(),
         }
+    }
+
+    pub fn set_supervisor(&mut self, lane: Option<nomad::cap::CapHandle>) {
+        self.supervisor = lane;
+    }
+
+    /// The machine is about to stop: all changes on their media, then the
+    /// checkpoints, so the next mount has nothing to replay. The order
+    /// matters when time runs out: what was written comes first.
+    fn sync_volumes(&mut self) {
+        let synced: Vec<bool> = self.routes.values().map(|(_, cell)| cell.lock().flush().is_ok()).collect();
+        // The unmount also refuses for a lost write nobody has asked about.
+        let clean = self.routes.values().zip(synced).filter(|((_, cell), synced)| cell.lock().unmount().is_ok() && *synced).count();
+        let refused = self.routes.len() - clean;
+        nomad::log::log(alloc::format!("fs: synced volumes={} refused={refused}", self.routes.len()).as_bytes());
     }
 
     /// The media workers: from now on a mounted medium's data requests
@@ -352,6 +377,31 @@ impl<K: KernelSeam> FsServer<K> {
     /// Re-reads the mounted volumes' lanes (after any media change).
     pub fn refresh_routes(&mut self) {
         self.routes = self.media.routes().into_iter().map(|(backend, slot, cell)| (backend, (slot, cell))).collect();
+        if let Some(lanes) = self.lanes.as_mut() {
+            let volumes: Vec<_> = self.routes.values().cloned().collect();
+            lanes.watch(&volumes);
+        }
+    }
+
+    /// After a request that may have changed a volume: its flusher makes the
+    /// change durable in time. Without workers nobody would, so the reply
+    /// waits for the media.
+    fn note_unsynced(&mut self) {
+        for (lane, cell) in self.routes.values() {
+            match (self.lanes.as_mut(), cell.try_lock()) {
+                (Some(lanes), Some(engine)) => {
+                    if engine.unsynced().is_some() {
+                        lanes.unsynced(*lane, engine.pressed());
+                    }
+                }
+                // A worker is at it: the flusher looks for itself.
+                (Some(lanes), None) => lanes.unsynced(*lane, false),
+                (None, Some(mut engine)) if engine.unsynced().is_some() => {
+                    let _ = engine.flush();
+                }
+                (None, _) => {}
+            }
+        }
     }
 
     /// Replies waiting for a worker (tests, diagnostics).
@@ -369,7 +419,15 @@ impl<K: KernelSeam> FsServer<K> {
         self.media_connect = Some(alloc::boxed::Box::new(connect));
     }
 
-    /// The mutation plane's clock. The ladder (the audit's own order):
+    /// The time a mutation is stamped with, in Unix ms.
+    fn stamp_ms(&mut self) -> u64 {
+        match self.kernel.kernel_unix_now() {
+            Some(ns) => ns / 1_000_000,
+            None => self.uptime_ms(),
+        }
+    }
+
+    /// Time that never steps back. The ladder (the audit's own order):
     /// the kernel's `SYS_TIME_NOW` first (one syscall — the hot path's
     /// fast lane; the kernel's clock is the same word srv-auth's
     /// window check reads), the timer connect second (the old world's
@@ -377,7 +435,7 @@ impl<K: KernelSeam> FsServer<K> {
     /// synthetic tick last (the host tests' own clock). A refused step
     /// falls to the next for THIS invocation — a degraded clock beats
     /// no clock, and the refusal is not the mutation's failure.
-    fn now_ms(&mut self) -> u64 {
+    fn uptime_ms(&mut self) -> u64 {
         if let Some(ns) = self.kernel.kernel_time_now() {
             return ns / 1_000_000;
         }
@@ -489,8 +547,11 @@ impl<K: KernelSeam> FsServer<K> {
     pub fn handle(&mut self, invocation: &Invocation) -> ([u64; 4], [u64; 4]) {
         // The clock is a system call (or a timer round trip): only the
         // ops that stamp anything pay it (2026-12-09).
-        let now = if reads_no_clock(invocation.request().opcode) { 0 } else { self.now_ms() };
+        let now = if reads_no_clock(invocation.request().opcode) { 0 } else { self.stamp_ms() };
         let reply = self.serve(invocation, now);
+        if now != 0 {
+            self.note_unsynced();
+        }
         let (mut data, mut caps) = ([0u64; 4], [VOID_CAP; 4]);
         reply.encode(&mut data, &mut caps);
         (data, caps)
@@ -504,10 +565,15 @@ impl<K: KernelSeam> FsServer<K> {
         if fs::is_media_opcode(req.opcode) {
             return self.serve_media(inv, req, now_ms);
         }
+        if fs::is_install_opcode(req.opcode) {
+            let reply = self.serve_install(inv, &req, now_ms).unwrap_or_else(|status| Reply::err(req.tag, status));
+            self.refresh_routes();
+            return reply;
+        }
 
         // A utility's media badge is never a file session — not even
         // through the policy's auto-registration below.
-        if fs::is_media_user_brand(brand) {
+        if fs::is_media_user_brand(brand) || fs::is_installer_brand(brand) {
             return Reply::err(req.tag, fs::FS_E_PERM);
         }
 
@@ -573,11 +639,11 @@ impl<K: KernelSeam> FsServer<K> {
             || req.opcode == fs::FS_OP_OFD_END
             || req.opcode == fs::FS_OP_LOCK_MOVE_COMMIT;
         if !quota_exempt {
-            let (start, ops) = self.brand_ops.get(&brand).copied().unwrap_or((now_ms, 0));
+            let (start, ops) = self.brand_ops.get(&brand).copied().unwrap_or_default();
             let window = if ops < FS_BRAND_OPS_PER_WINDOW {
                 (start, ops + 1)
             } else {
-                let now = if now_ms != 0 { now_ms } else { self.now_ms() };
+                let now = self.uptime_ms();
                 if now.saturating_sub(start) < FS_BRAND_WINDOW_MS {
                     return Reply::err(req.tag, FS_E_BUSY);
                 }
@@ -595,6 +661,10 @@ impl<K: KernelSeam> FsServer<K> {
                 self.op_append(req.tag, brand, req.handle, req.frame_cap, req.opcode, now_ms)
             }
             fs::FS_OP_SEARCH => self.op_search(req.tag, brand, &req, inv),
+            op if fs::is_history_opcode(op) => match self.serve_history(brand, &req, now_ms) {
+                Ok((r0, r1)) => Reply::ok(req.tag, r0, r1),
+                Err(e) => Reply::err(req.tag, e),
+            },
             fs::FS_OP_BIND_DATA => self.op_bind_data(req.tag, brand, req.frame_cap),
             fs::FS_OP_READ_DATA => self.op_read_data(req.tag, brand, req.handle, req.offset),
             fs::FS_OP_WRITE_DATA => self.op_write_data(req.tag, brand, req.handle, req.offset, now_ms),
@@ -627,6 +697,13 @@ impl<K: KernelSeam> FsServer<K> {
                 Ok(()) => Reply::ok(req.tag, 0, 0),
                 Err(e) => Reply::err(req.tag, e),
             },
+            fs::FS_OP_SCOPE_READ | fs::FS_OP_SCOPE_FULL => {
+                let read_only = req.opcode == fs::FS_OP_SCOPE_READ;
+                match self.vfs.scope(brand, req.handle, req.offset, read_only) {
+                    Ok(()) => Reply::ok(req.tag, 0, 0),
+                    Err(e) => Reply::err(req.tag, e),
+                }
+            }
             fs::FS_OP_LOCK => self.op_lock(req.tag, brand, req.handle, req.frame_cap),
             fs::FS_OP_LOCK_MOVE | fs::FS_OP_LOCK_MOVE_PREPARE | fs::FS_OP_LOCK_MOVE_COMMIT => {
                 let result = match req.opcode {
@@ -663,6 +740,11 @@ impl<K: KernelSeam> FsServer<K> {
                 }
             }
             fs::FS_OP_CACHE_PAGE => self.op_cache_page(req.tag, brand, req.handle, req.offset),
+            fs::FS_OP_CONTENT if !crate::contents::seeded() => Reply::err(req.tag, fs::FS_E_UNSUPPORTED),
+            fs::FS_OP_CONTENT => match self.vfs.content(brand, req.handle) {
+                Ok((name, size)) => Reply::ok(req.tag, name, size),
+                Err(e) => Reply::err(req.tag, e),
+            },
             FS_OP_BATCH => self.op_batch(inv, async_mode, now_ms),
             // v3 — the POSIX primitives row (docs/fs-abi-v2.md §11):
             // the same frame plumbing, six more shapes.
@@ -701,10 +783,7 @@ impl<K: KernelSeam> FsServer<K> {
                 Ok(handle) => Reply::ok(req.tag, handle, 0),
                 Err(e) => Reply::err(req.tag, e),
             },
-            FS_OP_FSYNC => match self.vfs.fsync(brand, req.handle) {
-                Ok(()) => Reply::ok(req.tag, 0, 0),
-                Err(e) => Reply::err(req.tag, e),
-            },
+            FS_OP_FSYNC => self.op_fsync(req.tag, brand, req.handle),
             FS_OP_STATVFS => self.op_statvfs(req.tag, brand, req.handle, req.frame_cap),
             // v4 — the attribute plane (HLFS-spec ЗВ-5): the same
             // frame plumbing, seven more shapes. GETATTR answers a
@@ -752,6 +831,157 @@ impl<K: KernelSeam> FsServer<K> {
         reply
     }
 
+    /// The installer's plane (v16, `crate::install`).
+    fn serve_install(&mut self, inv: &Invocation, req: &fs::Request, now_ms: u64) -> Result<Reply, u64> {
+        if !fs::is_installer_brand(inv.brand) {
+            return Err(fs::FS_E_PERM);
+        }
+        if inv.resume_cap == VOID_CAP {
+            return Err(FS_E_BAD_OPCODE);
+        }
+        let (id, frame) = (req.handle, req.frame_cap);
+        let framed = req.opcode != fs::FS_OP_INSTALLED;
+        let absent = |cap: u64| cap == VOID_CAP || cap == 0;
+        if framed == absent(frame) || inv.caps[1..].iter().any(|&cap| !absent(cap)) {
+            return Err(FS_E_BOUNDS);
+        }
+        let (r0, r1) = match req.opcode {
+            fs::FS_OP_DISKS => {
+                let room = self.kernel.map_frame(frame, true).map_err(|_| FS_E_IO)?;
+                let count = room.bytes().len() / fs::DiskRow::LEN;
+                self.kernel.unmap(&room).map_err(|_| FS_E_IO)?;
+                let (rows, next) = self.media.disks(&self.vfs, id, count);
+                let rows = rows.into_iter();
+                (self.fill_rows(frame, fs::DiskRow::LEN, rows, |row, out| row.encode_into(out).is_some())? as u64, next)
+            }
+            fs::FS_OP_INSTALL => {
+                let place = self.frame_record(frame, fs::InstallFrame::decode)?;
+                // An installer whose window was closed may have left a piece
+                // of a copy on the disk's worker.
+                for backend in self.media.in_the_way(id) {
+                    self.quiesce(backend);
+                }
+                let (boot, root) = self.media.install(&mut self.vfs, inv.brand, id, req.offset, &place, now_ms)?;
+                (boot.into(), root.into())
+            }
+            _ => {
+                for backend in self.media.backends(id) {
+                    self.quiesce(backend);
+                }
+                self.media.installed(&mut self.vfs, inv.brand, id)?;
+                (0, 0)
+            }
+        };
+        Ok(Reply::ok(req.tag, r0, r1))
+    }
+
+    /// The history plane (v14): the core decides, this moves the frames.
+    fn serve_history(&mut self, brand: u64, req: &fs::Request, now_ms: u64) -> Result<(u64, u64), u64> {
+        let (handle, word) = (req.handle, req.offset);
+        match req.opcode {
+            fs::FS_OP_VERSIONS => {
+                let states = self.vfs.states(brand, handle)?;
+                let from = states.partition_point(|state| u64::from(state.no) < word);
+                let rows = states[from..].iter().map(|state| {
+                    let mut label = [0; 64];
+                    let n = state.label.len().min(label.len());
+                    label[..n].copy_from_slice(&state.label[..n]);
+                    let kept = if state.kept { fs::FS_VERSION_KEPT } else { 0 };
+                    let present = if state.present { fs::FS_VERSION_PRESENT } else { 0 };
+                    fs::VersionRow {
+                        no: state.no,
+                        flags: (kept | present) as u32,
+                        size: state.size,
+                        mtime_ms: state.mtime_ms,
+                        until_ms: state.until_ms,
+                        label,
+                    }
+                });
+                let filled = self.fill_rows(req.frame_cap, fs::VersionRow::LEN, rows, |row, out| row.encode_into(out).is_some())?;
+                Ok((filled as u64, states.get(from + filled).map_or(0, |next| u64::from(next.no))))
+            }
+            fs::FS_OP_KEEP => {
+                let label = match req.frame_cap == VOID_CAP {
+                    true => String::new(),
+                    false => {
+                        let frame = self.frame_record(req.frame_cap, fs::LabelFrame::decode)?;
+                        String::from(padded(&frame.label).filter(|label| !label.is_empty()).ok_or(FS_E_BAD_PATH)?)
+                    }
+                };
+                self.vfs.keep(brand, handle, &label, now_ms).map(|no| (u64::from(no), 0))
+            }
+            fs::FS_OP_DROP => self.vfs.drop_state(brand, handle, word, now_ms).map(|left| (left, 0)),
+            fs::FS_OP_TRASH => {
+                let gone = self.vfs.trash(brand, handle)?;
+                let from = gone.partition_point(|gone| gone.id <= word);
+                let rows = gone[from..].iter().map(|gone| {
+                    let mut name = [0; 256];
+                    // Of 255 bytes at most, so a NUL ends it.
+                    let n = gone.name.len().min(name.len() - 1);
+                    name[..n].copy_from_slice(&gone.name.as_bytes()[..n]);
+                    fs::TrashRow {
+                        id: gone.id,
+                        time_ms: gone.time_ms,
+                        bytes: gone.bytes.unwrap_or(fs::FS_TRASH_UNCOUNTED),
+                        kind: gone.kind.as_byte().into(),
+                        flags: if gone.kept { fs::FS_TRASH_KEPT as u32 } else { 0 },
+                        name,
+                    }
+                });
+                let filled = self.fill_rows(req.frame_cap, fs::TrashRow::LEN, rows, |row, out| row.encode_into(out).is_some())?;
+                let more = from + filled < gone.len();
+                Ok((filled as u64, if more { gone[from + filled - 1].id } else { 0 }))
+            }
+            fs::FS_OP_RESTORE => {
+                let place = match req.frame_cap == VOID_CAP {
+                    true => None,
+                    false => Some(self.frame_record(req.frame_cap, fs::PlaceFrame::decode)?),
+                };
+                let to = match &place {
+                    None => None,
+                    Some(place) => Some((place.dir, padded(&place.name).ok_or(FS_E_BAD_PATH)?)),
+                };
+                self.vfs.restore(brand, handle, word, to, now_ms).map(|()| (0, 0))
+            }
+            fs::FS_OP_PURGE => self.vfs.purge(brand, handle, word, now_ms).map(|()| (0, 0)),
+            fs::FS_OP_HISTORY => self.vfs.history(brand, handle, word, now_ms).map(|(own, kept)| (own, kept.into())),
+            fs::FS_OP_REMOVE_TREE => self.vfs.remove_tree(brand, handle, now_ms).map(|()| (0, 0)),
+            _ => Err(FS_E_BAD_OPCODE),
+        }
+    }
+
+    /// As many `rows` of `size` bytes as the frame holds; how many that was.
+    /// A frame too small for one is the client's mistake, not an end.
+    fn fill_rows<T>(
+        &mut self,
+        frame: u64,
+        size: usize,
+        mut rows: impl ExactSizeIterator<Item = T>,
+        encode: impl Fn(&T, &mut [u8]) -> bool,
+    ) -> Result<usize, u64> {
+        let mut filled = 0;
+        let all = rows.len();
+        self.fill_frame(frame, |out| {
+            for slot in out.chunks_exact_mut(size) {
+                let Some(row) = rows.next() else { break };
+                if !encode(&row, slot) {
+                    return false;
+                }
+                filled += 1;
+            }
+            filled > 0 || all == 0
+        })?;
+        Ok(filled)
+    }
+
+    /// The record a request's frame carries.
+    fn frame_record<T>(&mut self, frame: u64, decode: impl FnOnce(&[u8]) -> Option<T>) -> Result<T, u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let record = decode(view.bytes());
+        self.kernel.unmap(&view).map_err(|_| FS_E_IO)?;
+        record.ok_or(FS_E_BOUNDS)
+    }
+
     fn retire_provider(&mut self, id: u64) -> Result<(), u64> {
         for backend in self.media.backends(id) {
             self.quiesce(backend);
@@ -786,17 +1016,17 @@ impl<K: KernelSeam> FsServer<K> {
         }
         let id = req.handle;
         let result = match req.opcode {
-            fs::FS_OP_MEDIA_ARRIVE if req.offset == 0 => {
+            fs::FS_OP_MEDIA_ARRIVE if req.offset & !fs::FS_MEDIA_WHOLE == 0 => {
                 if absent(inv.caps[0]) || absent(inv.caps[1]) {
                     return Reply::err(tag, FS_E_BOUNDS);
                 }
-                let name = match self.frame_name(inv.caps[1]) {
-                    Ok(name) => name,
+                let (name, model) = match self.frame_medium(inv.caps[1]) {
+                    Ok(label) => label,
                     Err(status) => return Reply::err(tag, status),
                 };
-                if fs::is_virtio_media(id) {
+                if fs::is_fixed_media(id) {
                     // The server-minted connection is the provider's lease
-                    // and orders successive incarnations of the same BDF.
+                    // and orders successive runs of the same disk's driver.
                     let Some(conn) = self.defer.map(|token| token.conn())
                         .filter(|&conn| nomad::wire::is_conn_badge(conn))
                     else {
@@ -813,12 +1043,15 @@ impl<K: KernelSeam> FsServer<K> {
                 let Some(connect) = self.media_connect.as_mut() else {
                     return Reply::err(tag, fs::FS_E_UNSUPPORTED);
                 };
-                match self.media.arrive(&mut self.vfs, id, &name, |slot| connect(inv.caps[0], slot)) {
-                    Ok(mount) => return Reply::ok(tag, id, mount.err().unwrap_or(fs::FS_OK)),
+                match self.media.arrive(&mut self.vfs, id, &name, req.offset, |slot| connect(inv.caps[0], slot)) {
+                    Ok(mount) => {
+                        self.media.describe(id, model);
+                        return Reply::ok(tag, id, mount.err().unwrap_or(fs::FS_OK));
+                    }
                     Err(status) => Err(status),
                 }
             }
-            fs::FS_OP_MEDIA_REMOVE if req.offset == 0 && fs::is_virtio_media(id) => {
+            fs::FS_OP_MEDIA_REMOVE if req.offset == 0 && fs::is_fixed_media(id) => {
                 match self.defer.map(|token| token.conn()) {
                     Some(conn) if self.media_generations.get(&id) == Some(&conn) =>
                         self.retire_provider(id),
@@ -946,7 +1179,7 @@ impl<K: KernelSeam> FsServer<K> {
             };
             let out = view.bytes_mut();
             let work = Work::Read { dst: out.as_mut_ptr(), len: out.len(), fill: false };
-            let job = self.job_state(tag, brand, target, Some(view), false, Then::Count);
+            let job = self.job_state(tag, target, Some(view), None, Then::Count);
             return self.launch(job, offset, work);
         }
         let mut view = match self.kernel.map_frame(frame, true) {
@@ -1002,7 +1235,7 @@ impl<K: KernelSeam> FsServer<K> {
             };
             let work = Work::Write { src: payload.as_ptr(), len: payload.len(), now_ms };
             let generation = target.generation;
-            let job = self.job_state(tag, brand, target, Some(view), false, Then::Write { generation });
+            let job = self.job_state(tag, target, Some(view), None, Then::Write { generation });
             return self.launch(job, request.offset, work);
         }
         let n = payload.ok_or(FS_E_BOUNDS).and_then(|payload| {
@@ -1071,7 +1304,7 @@ impl<K: KernelSeam> FsServer<K> {
         };
         let work = Work::Append { src: payload.as_ptr(), len: payload.len(), now_ms };
         let generation = target.generation;
-        let job = self.job_state(tag, brand, target, Some(view), false, Then::Append { generation });
+        let job = self.job_state(tag, target, Some(view), None, Then::Append { generation });
         self.launch(job, 0, work)
     }
 
@@ -1140,6 +1373,12 @@ impl<K: KernelSeam> FsServer<K> {
 
     // -- The session data area (2026-12-09) -------------------------------
 
+    /// Whose the data area of the request being served is: the
+    /// connection's; the brand's when no reply token names one.
+    fn area_key(&self, brand: u64) -> u64 {
+        self.defer.as_ref().map_or(brand, |token| token.conn())
+    }
+
     /// BIND_DATA: map the client's frame once, pinned, as this
     /// connection's data area (a second bind replaces the first).
     fn op_bind_data(&mut self, tag: u64, brand: u64, frame: u64) -> Reply {
@@ -1151,8 +1390,9 @@ impl<K: KernelSeam> FsServer<K> {
             Err(_) => return Reply::err(tag, FS_E_IO),
         };
         let len = view.pages * 4096;
-        if let Some(old) = self.data_areas.insert(brand, view) {
-            self.retire_area(brand, old);
+        let key = self.area_key(brand);
+        if let Some(old) = self.data_areas.insert(key, view) {
+            self.retire_area(key, old);
         }
         Reply::ok(tag, len, 0)
     }
@@ -1160,7 +1400,8 @@ impl<K: KernelSeam> FsServer<K> {
     /// READ_DATA: up to `len` bytes at `offset` into the data area.
     fn op_read_data(&mut self, tag: u64, brand: u64, word: u64, offset: u64) -> Reply {
         let (handle, len) = fs::decode_data_arg(word);
-        let Some(area) = self.data_areas.get_mut(&brand) else {
+        let key = self.area_key(brand);
+        let Some(area) = self.data_areas.get_mut(&key) else {
             return Reply::err(tag, fs::FS_E_BAD_OPCODE);
         };
         let Some(out) = area.bytes_mut().get_mut(..len) else {
@@ -1170,13 +1411,13 @@ impl<K: KernelSeam> FsServer<K> {
         if let Some(target) = self.lane_target(brand, handle, false) {
             return match target {
                 Ok(target) => {
-                    let job = self.job_state(tag, brand, target, None, true, Then::Count);
+                    let job = self.job_state(tag, target, None, Some(key), Then::Count);
                     self.launch(job, offset, work)
                 }
                 Err(e) => Reply::err(tag, e),
             };
         }
-        let Some(out) = self.data_areas.get_mut(&brand).and_then(|area| area.bytes_mut().get_mut(..len)) else {
+        let Some(out) = self.data_areas.get_mut(&key).and_then(|area| area.bytes_mut().get_mut(..len)) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
         match self.vfs.read(brand, handle, offset, out) {
@@ -1188,7 +1429,8 @@ impl<K: KernelSeam> FsServer<K> {
     /// WRITE_DATA: the data area's first `len` bytes at `offset`.
     fn op_write_data(&mut self, tag: u64, brand: u64, word: u64, offset: u64, now_ms: u64) -> Reply {
         let (handle, len) = fs::decode_data_arg(word);
-        let Some(area) = self.data_areas.get(&brand) else {
+        let key = self.area_key(brand);
+        let Some(area) = self.data_areas.get(&key) else {
             return Reply::err(tag, fs::FS_E_BAD_OPCODE);
         };
         let Some(payload) = area.bytes().get(..len) else {
@@ -1199,13 +1441,13 @@ impl<K: KernelSeam> FsServer<K> {
             return match target {
                 Ok(target) => {
                     let generation = target.generation;
-                    let job = self.job_state(tag, brand, target, None, true, Then::Write { generation });
+                    let job = self.job_state(tag, target, None, Some(key), Then::Write { generation });
                     self.launch(job, offset, work)
                 }
                 Err(e) => Reply::err(tag, e),
             };
         }
-        let Some(payload) = self.data_areas.get(&brand).and_then(|area| area.bytes().get(..len)) else {
+        let Some(payload) = self.data_areas.get(&key).and_then(|area| area.bytes().get(..len)) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
         match self.vfs.write(brand, handle, offset, payload, now_ms) {
@@ -1222,6 +1464,34 @@ impl<K: KernelSeam> FsServer<K> {
             // The file's forks travel with its bytes (best effort: a
             // destination that cannot hold them still gets the data).
             let _ = self.vfs.copy_forks(brand, from, to, now_ms);
+        }
+        // To a disk the bytes go on its lane: an installer copies a whole
+        // system, and everybody else is served meanwhile.
+        if let Some(target) = self.lane_target(brand, to, true) {
+            let target = match target {
+                Ok(target) => target,
+                Err(e) => return Reply::err(tag, e),
+            };
+            let then = Then::Write { generation: target.generation };
+            let mut job = self.job_state(tag, target, None, None, then);
+            let work = match self.lane_target(brand, from, false) {
+                Some(Ok(source)) => {
+                    let work = Work::Copy { from: source.cell.clone(), node: source.node, now_ms };
+                    self.vfs.pin(source.backend, source.node);
+                    job.source = Some(source);
+                    work
+                }
+                Some(Err(e)) => return Reply::err(tag, e),
+                None => {
+                    job.held = alloc::vec![0; COPY_HELD];
+                    match self.vfs.read(brand, from, offset, &mut job.held) {
+                        Ok(0) => return Reply::ok(tag, 0, 0),
+                        Ok(n) => Work::Write { src: job.held.as_ptr(), len: n as usize, now_ms },
+                        Err(e) => return Reply::err(tag, e),
+                    }
+                }
+            };
+            return self.launch(job, offset, work);
         }
         let mut buf = alloc::vec![0u8; COPY_STEP];
         let mut done = 0u64;
@@ -1316,6 +1586,18 @@ impl<K: KernelSeam> FsServer<K> {
         let name = fs::decode_name(view.bytes()).map(String::from);
         let _ = self.kernel.unmap(&view);
         name.ok_or(FS_E_BAD_PATH)
+    }
+
+    /// A medium's label: `name NUL`, then the maker's name of the disk,
+    /// `model NUL`, which older providers leave out.
+    fn frame_medium(&mut self, frame: u64) -> Result<(String, String), u64> {
+        let view = self.kernel.map_frame(frame, false).map_err(|_| FS_E_IO)?;
+        let bytes = view.bytes();
+        let name = fs::decode_name(bytes).map(String::from);
+        let model = name.as_ref().and_then(|name| nul_str(&bytes[name.len() + 1..]));
+        let model = model.filter(|text| !text.chars().any(char::is_control)).map(|text| String::from(text.trim()));
+        let _ = self.kernel.unmap(&view);
+        Ok((name.ok_or(FS_E_BAD_PATH)?, model.unwrap_or_default()))
     }
 
     /// Maps a frame and decodes its two NUL-terminated components —
@@ -1875,7 +2157,7 @@ impl<K: KernelSeam> FsServer<K> {
             let work = Work::Read { dst: view.bytes_mut().as_mut_ptr(), len: valid as usize, fill: true };
             // Counted while it fills: concurrent fills share the budget.
             self.window_outstanding_pages += pages;
-            let job = self.job_state(tag, brand, target, Some(view), false, Then::Window { frame, pages, exec, key });
+            let job = self.job_state(tag, target, Some(view), None, Then::Window { frame, pages, exec, key });
             return self.launch(job, offset, work);
         }
         let read = self.vfs.read(brand, handle, offset, &mut fill[..valid as usize]);
@@ -1963,16 +2245,17 @@ impl<K: KernelSeam> FsServer<K> {
         )
     }
 
-    fn job_state(&self, tag: u64, brand: u64, target: Target, view: Option<MapView>, area: bool, then: Then) -> JobState {
+    fn job_state(&self, tag: u64, target: Target, view: Option<MapView>, area: Option<u64>, then: Then) -> JobState {
         JobState {
             tag,
-            brand,
             lane: target.lane,
             backend: target.backend,
             node: target.node,
             cell: target.cell,
             view,
             area,
+            source: None,
+            held: Vec::new(),
             then,
         }
     }
@@ -1982,7 +2265,7 @@ impl<K: KernelSeam> FsServer<K> {
     fn launch(&mut self, state: JobState, offset: u64, work: Work) -> Reply {
         let id = self.next_job;
         self.next_job += 1;
-        let job = Job { id, lane: state.lane, cell: state.cell.clone(), node: state.node, offset, work };
+        let job = Job::new(id, state.lane, state.cell.clone(), state.node, offset, work);
         self.vfs.pin(state.backend, state.node);
         let submitted = match (self.defer.take(), self.lanes.as_mut()) {
             (Some(token), Some(lanes)) => lanes.submit(job).map(|()| token),
@@ -1995,20 +2278,49 @@ impl<K: KernelSeam> FsServer<K> {
                 self.deferred = Some(id);
                 Reply::ok(tag, 0, 0)
             }
-            Err(job) => {
+            Err(mut job) => {
                 let result = job.run();
                 self.finish(state, result)
             }
         }
     }
 
+    /// FSYNC. The flush of a slow disk takes seconds, and the loop serves
+    /// everybody: the lane's flusher does it, and the reply waits there.
+    fn op_fsync(&mut self, tag: u64, brand: u64, handle: u64) -> Reply {
+        let route = self.vfs.handle_node(brand, handle).ok().and_then(|(b, node)| Some((b, node, self.routes.get(&b)?.clone())));
+        if let (Some((backend, node, (lane, cell))), Some(token), Some(lanes)) = (route, self.defer, self.lanes.as_mut()) {
+            let id = self.next_job;
+            let job = Job::new(id, lane, cell.clone(), node, 0, Work::Fence);
+            if lanes.submit(job).is_ok() {
+                self.next_job += 1;
+                self.defer = None;
+                let state = JobState { tag, lane, backend, node, cell, view: None, area: None, source: None, held: Vec::new(), then: Then::Fence };
+                self.pending.insert(id, Pending { token, caps: [VOID_CAP; 4], job: state });
+                self.deferred = Some(id);
+                return Reply::ok(tag, 0, 0);
+            }
+        }
+        match self.vfs.fsync(brand, handle) {
+            Ok(()) => Reply::ok(tag, 0, 0),
+            Err(e) => Reply::err(tag, e),
+        }
+    }
+
     /// The reply of a job that ran.
     fn finish(&mut self, state: JobState, result: Result<(u32, u64), u64>) -> Reply {
-        let JobState { tag, brand, backend, node, cell, view, area, then, .. } = state;
+        let JobState { tag, backend, node, cell, view, area, source, then, .. } = state;
         // A medium removed meanwhile took its handles and pins with it;
         // the index may name another mount now.
-        let live = self.routes.get(&backend).is_some_and(|(_, c)| alloc::sync::Arc::ptr_eq(c, &cell));
-        if live {
+        let mounted = |backend: usize, cell: &BackendCell| self.routes.get(&backend).is_some_and(|(_, c)| alloc::sync::Arc::ptr_eq(c, cell));
+        let live = mounted(backend, &cell);
+        let source = source.map(|source| (mounted(source.backend, &source.cell), source));
+        // A copy at the source's end wrote nothing.
+        let wrote = source.is_none() || !matches!(result, Ok((0, _)));
+        if let Some((true, source)) = source {
+            self.vfs.unpin(source.backend, source.node);
+        }
+        if live && !matches!(then, Then::Fence) {
             self.vfs.unpin(backend, node);
         }
         let unmapped = view.as_ref().is_none_or(|view| self.kernel.unmap(view).is_ok());
@@ -2017,9 +2329,9 @@ impl<K: KernelSeam> FsServer<K> {
             Err(e) => Reply::err(tag, e),
         };
         let reply = match then {
-            Then::Count => count(result),
+            Then::Count | Then::Fence => count(result),
             Then::Write { generation } | Then::Append { generation } => {
-                if result.is_ok() && live {
+                if result.is_ok() && live && wrote {
                     self.vfs.note_write(backend, node, generation);
                 }
                 count(result)
@@ -2035,8 +2347,8 @@ impl<K: KernelSeam> FsServer<K> {
                 self.page_filled(tag, frame, key, len, execute, result.map(|(n, _)| n))
             }
         };
-        if area {
-            self.release_retired(brand);
+        if let Some(key) = area {
+            self.release_retired(key);
         }
         reply
     }
@@ -2052,13 +2364,14 @@ impl<K: KernelSeam> FsServer<K> {
         Some((pending.token, nomad::server::Reply::Transfer { r0: 0, data, caps }))
     }
 
-    /// Waits until the lane of `backend` has no job in flight (its
-    /// replies queue for the loop).
+    /// Waits until no worker moves bytes of `backend` (the replies queue
+    /// for the loop). A fence is no hindrance: it waits for the end of a
+    /// group itself.
     fn quiesce(&mut self, backend: usize) {
-        let Some(lane) = self.routes.get(&backend).map(|(lane, _)| *lane) else {
-            return;
+        let moves = |job: &JobState| {
+            job.backend == backend && !matches!(job.then, Then::Fence) || job.source.as_ref().is_some_and(|s| s.backend == backend)
         };
-        while self.pending.values().any(|p| p.job.lane == lane) {
+        while self.pending.values().any(|p| moves(&p.job)) {
             let next = match self.lanes.as_mut() {
                 Some(lanes) => lanes.take(),
                 None => return,
@@ -2080,21 +2393,31 @@ impl<K: KernelSeam> FsServer<K> {
 
     /// A data area leaves its connection: unmapped now, or when the
     /// last job moving bytes through it is done.
-    fn retire_area(&mut self, brand: u64, area: MapView) {
-        if self.pending.values().any(|p| p.job.area && p.job.brand == brand) {
-            self.retired_areas.push((brand, area));
+    fn area_in_use(&self, key: u64) -> bool {
+        self.pending.values().any(|p| p.job.area == Some(key))
+    }
+
+    fn drop_area(&mut self, key: u64) {
+        if let Some(area) = self.data_areas.remove(&key) {
+            self.retire_area(key, area);
+        }
+    }
+
+    fn retire_area(&mut self, key: u64, area: MapView) {
+        if self.area_in_use(key) {
+            self.retired_areas.push((key, area));
         } else {
             let _ = self.kernel.unmap(&area);
         }
     }
 
-    fn release_retired(&mut self, brand: u64) {
-        if self.pending.values().any(|p| p.job.area && p.job.brand == brand) {
+    fn release_retired(&mut self, key: u64) {
+        if self.area_in_use(key) {
             return;
         }
         let mut i = 0;
         while i < self.retired_areas.len() {
-            if self.retired_areas[i].0 == brand {
+            if self.retired_areas[i].0 == key {
                 let (_, area) = self.retired_areas.swap_remove(i);
                 let _ = self.kernel.unmap(&area);
             } else {
@@ -2158,11 +2481,17 @@ impl<K: KernelSeam> FsServer<K> {
 
     fn op_clone_session(&mut self, tag: u64, parent: u64, read_only: bool, handles: u64, flags: u64) -> Reply {
         let open_files = flags == fs::FS_CLONE_HANDLES && !read_only && handles == 0;
-        if !open_files && flags & !fs::FS_CLONE_POSIX != 0 {
+        let rights = if read_only { 0 } else { fs::FS_CLONE_HISTORY | fs::FS_CLONE_PURGE };
+        if !open_files && flags & !(fs::FS_CLONE_POSIX | rights) != 0 {
             return Reply::err(tag, FS_E_BOUNDS);
         }
-        let posix = flags == fs::FS_CLONE_POSIX;
-        if self.link_sessions.len() >= LINK_SESSIONS_MAX {
+        let posix = flags & fs::FS_CLONE_POSIX != 0;
+        let asked = match flags {
+            f if f & fs::FS_CLONE_PURGE != 0 => R_HISTORY | R_PURGE,
+            f if f & fs::FS_CLONE_HISTORY != 0 => R_HISTORY,
+            _ => 0,
+        };
+        if self.link_sessions.len() >= link_sessions_for(self.vfs.handle_budget().0) {
             return Reply::err(tag, FS_E_BUSY);
         }
         // A full session, including a managed native app's cloned view,
@@ -2181,7 +2510,7 @@ impl<K: KernelSeam> FsServer<K> {
             }
             self.vfs.clone_open_files(parent, brand)
         } else {
-            self.vfs.clone_view(parent, brand, handles, read_only, posix)
+            self.vfs.clone_view(parent, brand, handles, read_only, posix, asked)
         };
         if let Err(status) = cloned {
             return Reply::err(tag, status);
@@ -2200,7 +2529,7 @@ impl<K: KernelSeam> FsServer<K> {
         let Ok(uid) = u32::try_from(uid) else {
             return Reply::err(tag, fs::FS_E_BOUNDS);
         };
-        if self.link_sessions.len() >= LINK_SESSIONS_MAX {
+        if self.link_sessions.len() >= link_sessions_for(self.vfs.handle_budget().0) {
             return Reply::err(tag, FS_E_BUSY);
         }
         let Some(brand) = self.link_brand() else {
@@ -2254,7 +2583,7 @@ impl<K: KernelSeam> FsServer<K> {
                 let work = Work::Read { dst: out.as_mut_ptr(), len: out.len(), fill: true };
                 self.window_outstanding_pages += 1;
                 let then = Then::Page { frame, key, len, execute };
-                let job = self.job_state(tag, brand, target, Some(view), false, then);
+                let job = self.job_state(tag, target, Some(view), None, then);
                 return self.launch(job, offset, work);
             }
             let result = (|| {
@@ -2755,10 +3084,19 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
         destroy_invocation_caps(inv.caps);
     }
 
-    fn disconnected(&mut self, badge: u64) {
-        if let Some(area) = self.data_areas.remove(&badge) {
-            self.retire_area(badge, area);
+    fn irq(&mut self, line: u64) {
+        if line != fs::FS_LINE_SYNC {
+            return; // A worker's "done": the loop takes it from the lanes.
         }
+        self.sync_volumes();
+        if let Some(lane) = self.supervisor {
+            let word = platabi::window::Request::Synced.encode() as usize;
+            let _ = nomad::ipc::ipc_try_send(lane, nomad::cap::CapKind::Ref, word);
+        }
+    }
+
+    fn disconnected(&mut self, badge: u64) {
+        self.drop_area(badge);
         // A read clone (the linker's child) dies with its client; a
         // full clone or a user session outlives its connections (a
         // program reconnects; FS_OP_END_SESSION ends it).
@@ -2771,6 +3109,7 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
     }
 
     fn connection_closed(&mut self, conn: u64, principal: u64) {
+        self.drop_area(conn);
         if principal != fs::FS_MEDIA_BRAND {
             return;
         }
@@ -2789,14 +3128,19 @@ impl<K: KernelSeam> nomad::server::Handler for FsServer<K> {
 
 /// The ops that never stamp a time (the read plane): `handle` skips the
 /// clock for them. Anything not listed gets the clock.
-/// How many quota-counted operations one brand gets in one window.
-const FS_BRAND_OPS_PER_WINDOW: u32 = 65_536;
+/// How many quota-counted operations one brand gets in one window: more
+/// than a program with a thread on each processor asks for in earnest, since
+/// past them it is refused, not slowed.
+const FS_BRAND_OPS_PER_WINDOW: u32 = 1 << 18;
 /// The quota window.
 const FS_BRAND_WINDOW_MS: u64 = 1_000;
 
-/// The most link sessions (per-program clones, users) at once: each
-/// dies with its last connection.
-pub const LINK_SESSIONS_MAX: usize = 1024;
+/// The most link sessions (per-program clones, users) at once, each of
+/// which dies with its last connection: one for 16 KiB of the handles'
+/// budget, five for each program the memory has room for.
+fn link_sessions_for(handle_budget: u64) -> usize {
+    (handle_budget >> 14).clamp(1024, 1 << 15) as usize
+}
 
 fn reads_no_clock(opcode: u64) -> bool {
     matches!(
@@ -2813,11 +3157,14 @@ fn reads_no_clock(opcode: u64) -> bool {
             | FS_OP_READ_WINDOW
             | fs::FS_OP_IMAGE_WINDOW
             | fs::FS_OP_CACHE_PAGE
+            | fs::FS_OP_CONTENT
             | fs::FS_OP_CLONE_READ_SESSION
             | fs::FS_OP_CLONE_SESSION
             | fs::FS_OP_USER_SESSION
             | fs::FS_OP_SESSION_LIMITS
             | fs::FS_OP_SESSION_USER
+            | fs::FS_OP_VERSIONS
+            | fs::FS_OP_TRASH
             | FS_OP_OPENAT
             | FS_OP_DUP
             | FS_OP_STATVFS
@@ -2827,6 +3174,12 @@ fn reads_no_clock(opcode: u64) -> bool {
             | FS_OP_WATCH
             | FS_OP_EVENTS
     )
+}
+
+/// The text of a NUL-padded field, `None` when it is not UTF-8.
+fn padded(field: &[u8]) -> Option<&str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    core::str::from_utf8(&field[..end]).ok()
 }
 
 /// Session trains move REF entries into this process. Once dispatch has
@@ -2977,6 +3330,32 @@ mod tests {
         assert_ne!(ask(&mut srv), fs::FS_E_BUSY, "the next window is open");
     }
 
+    /// A file is stamped with the date; what is limited in time counts
+    /// uptime, and the wall clock may step back meanwhile.
+    #[test]
+    fn stamps_are_dates_and_limits_count_uptime() {
+        let mut srv = world();
+        let root = open_inline(&mut srv, 7, "/").result0;
+        srv.kernel.clock_ns = Some(5_000_000_000);
+        let stamp = |srv: &mut FsServer<FakeKernel>, name: &[u8]| {
+            let frame = srv.kernel.frame(name);
+            let made = call(srv, 7, [FS_OP_CREATE, 5, root, FS_KIND_FILE as u64], [frame, VOID_CAP, VOID_CAP, VOID_CAP]);
+            assert_eq!(made.status, fs::FS_OK);
+            srv.vfs.stat(7, made.result0).unwrap().stat.mtime_ms
+        };
+        assert_eq!(stamp(&mut srv, b"early\0"), 5000, "no date yet: uptime");
+        const DATE_MS: u64 = 1_798_200_000_000;
+        srv.kernel.unix_ns = Some(DATE_MS * 1_000_000 + 999);
+        assert_eq!(stamp(&mut srv, b"dated\0"), DATE_MS);
+        let ask = |srv: &mut FsServer<FakeKernel>| call(srv, 7, [FS_OP_TRUNCATE, 1, root, 0], [VOID_CAP; 4]).status;
+        // The first limit only opens the window (above).
+        let limit = (0..=2 * FS_BRAND_OPS_PER_WINDOW).find(|_| ask(&mut srv) == fs::FS_E_BUSY);
+        assert!(limit.is_some());
+        srv.kernel.unix_ns = Some(1);
+        srv.kernel.clock_ns = Some(6_000_000_000);
+        assert_ne!(ask(&mut srv), fs::FS_E_BUSY, "the window ends whatever the date says");
+    }
+
     #[test]
     fn fork_file_handles_share_the_claim_and_release_it_on_session_end() {
         let mut srv = world();
@@ -3028,6 +3407,22 @@ mod tests {
         assert_eq!(srv.vfs.read(child, handle, 0, &mut buf).unwrap(), n);
         let fresh = open_inline(&mut srv, child, "/boot/note.txt").result0;
         assert!(fresh > handle);
+    }
+
+    #[test]
+    fn a_given_file_keeps_the_place_its_holders_share() {
+        let mut srv = world();
+        let caps = [VOID_CAP; 4];
+        let handle = open_inline(&mut srv, 7, "/boot/note.txt").result0;
+        let ask = |srv: &mut FsServer<FakeKernel>, who, op, value| call(srv, who, [op, 1, handle, value], caps);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_INIT, 13).status, fs::FS_OK);
+        let child = call(&mut srv, 7, [fs::FS_OP_CLONE_SESSION, 1, 0, 0], caps).result0;
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_GIVE, child).status, fs::FS_OK);
+        assert_eq!(ask(&mut srv, child, fs::FS_OP_OFD_BEGIN, 0).result0, 13);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0).status, fs::FS_E_BUSY);
+        assert_eq!(ask(&mut srv, child, fs::FS_OP_OFD_END, 20).status, fs::FS_OK);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_BEGIN, 0).result0, 20);
+        assert_eq!(ask(&mut srv, 7, fs::FS_OP_OFD_END, 20).status, fs::FS_OK);
     }
 
     #[test]
@@ -3108,7 +3503,7 @@ mod tests {
         let h = open_inline(&mut srv, 7, "/boot/note.txt").result0;
         assert_eq!(srv.vfs.lock(7, h, &rec(set, 9, 0, 0, 10)), Err(fs::FS_E_BAD_PATH));
         assert_eq!(srv.vfs.lock(7, h, &rec(set, wr, 5, 4, 10)), Err(fs::FS_E_BAD_PATH));
-        assert_eq!(srv.vfs.lock(7, h, &fs::LockRec { owner_kind: 1, ..rec(set, wr, 0, 0, 10) }), Err(fs::FS_E_BAD_PATH));
+        assert_eq!(srv.vfs.lock(7, h, &fs::LockRec { owner_kind: 2, ..rec(set, wr, 0, 0, 10) }), Err(fs::FS_E_BAD_PATH));
         // A read-only session takes shared locks and asks GET of any
         // kind; an exclusive lock needs the write right.
         let ro = call(&mut srv, 7, [fs::FS_OP_CLONE_READ_SESSION, 7, 0, 0], caps);
@@ -3118,6 +3513,34 @@ mod tests {
         assert_eq!(srv.vfs.lock(ro, rh, &rec(set, wr, 0, 0, 30)), Err(fs::FS_E_PERM));
         assert_eq!(srv.vfs.lock(ro, rh, &rec(get, wr, 0, 0, 30)).map(|r| r.kind), Ok(un));
         srv.vfs.lock(ro, rh, &rec(set, rd, 0, 0, 30)).unwrap();
+    }
+
+    /// v15: a lock of one handle keeps out the others of the same session,
+    /// and ends when that handle closes.
+    #[test]
+    fn a_handles_lock_ends_with_the_handle() {
+        let mut srv = world();
+        let rec = |kind| fs::LockRec {
+            cmd: fs::FS_LOCK_SET,
+            kind,
+            owner_kind: fs::FS_LOCK_OWNER_HANDLE,
+            start: 0,
+            end: u64::MAX,
+            pid: 0,
+        };
+        let (rd, wr) = (rec(fs::FS_LOCK_SHARED), rec(fs::FS_LOCK_EXCLUSIVE));
+        let [a, b, c] = [(); 3].map(|_| open_inline(&mut srv, 7, "/boot/note.txt").result0);
+        srv.vfs.lock(7, a, &wr).unwrap();
+        assert_eq!(srv.vfs.lock(7, b, &rd), Err(fs::FS_E_LOCKED));
+        // Another handle's close, and the session's own unlock, leave it.
+        srv.vfs.close(7, c).unwrap();
+        srv.vfs.lock(7, a, &fs::LockRec { cmd: fs::FS_LOCK_UNLOCK_ALL, owner_kind: 0, ..wr }).unwrap();
+        assert_eq!(srv.vfs.lock(7, b, &rd), Err(fs::FS_E_LOCKED));
+        srv.vfs.close(7, a).unwrap();
+        srv.vfs.lock(7, b, &rd).unwrap();
+        srv.vfs.lock(7, b, &wr).unwrap();
+        srv.vfs.lock(7, b, &rec(fs::FS_LOCK_UNLOCK)).unwrap();
+        assert!(srv.vfs.locks().is_empty());
     }
 
     #[test]
@@ -3275,7 +3698,7 @@ mod tests {
         let mut srv = world();
         image_connector(&mut srv, image);
         let usb = srv.kernel.frame(b"usb\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], [42, usb, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, fs::FS_MEDIA_WHOLE], [42, usb, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
         let volumes = |srv: &FsServer<FakeKernel>| srv.media.volumes(4);
         assert_eq!(volumes(&srv), [("usb.1".into(), true), ("usb.2".into(), true), ("usb.3".into(), false)]);
@@ -3354,6 +3777,150 @@ mod tests {
         assert_eq!(open_inline(&mut srv, 7, "/usb").status, fs::FS_E_NOT_FOUND);
     }
 
+    /// A disk that must not change outside `open`, the sectors of the
+    /// system's own partition.
+    struct Fenced {
+        disk: crate::disk::MemDisk,
+        open: core::ops::Range<u64>,
+    }
+
+    impl crate::disk::Sectors for Fenced {
+        fn sector_size(&self) -> u32 {
+            self.disk.sector_size()
+        }
+        fn sectors(&self) -> u64 {
+            self.disk.sectors()
+        }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), crate::disk::DiskError> {
+            self.disk.read(lba, buf)
+        }
+        fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> Result<(), crate::disk::DiskError> {
+            let end = lba + data.len() as u64 / 512;
+            assert!(self.open.start <= lba && end <= self.open.end, "sectors {lba}..{end} are not the system's");
+            self.disk.write(lba, data, fua)
+        }
+        fn flush(&mut self) -> Result<(), crate::disk::DiskError> {
+            Ok(())
+        }
+    }
+
+    /// A built-in disk with other systems on it: an EFI partition, somebody's
+    /// HLFS with a journal to replay, the root volume, blank space.
+    #[test]
+    fn a_built_in_disk_changes_in_the_root_partition_only() {
+        use crate::disk::{MemDisk, Slice, shared};
+        use hadris_part::{DiskLayout, Guid, PartitionSpec as Spec, Size, gpt::types};
+        use hlfs::{mkfs::{MkfsOpts, mkfs}, volume::Volume};
+
+        let disk = shared(MemDisk::new(64 * 2048, 512));
+        let whole = Slice::whole(disk, false);
+        let layout = DiskLayout::gpt(Guid::from_bytes([5; 16]))
+            .partition(Spec::new(types::EFI_SYSTEM, Size::MiB(8)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::MiB(16)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::MiB(16)))
+            .partition(Spec::new(types::LINUX_FILESYSTEM, Size::Remaining));
+        let table = hadris_part::sync::create(&mut whole.clone(), &layout).unwrap();
+        let slice = |slot| {
+            let p = table.partition(slot).unwrap();
+            whole.sub(p.start(), p.len()).unwrap()
+        };
+        hadris_fat::sync::format(&mut slice(0), &hadris_fat::FatOptions::new()).unwrap();
+        for (slot, note) in [(1, "theirs"), (2, "ours")] {
+            mkfs(&mut slice(slot), &MkfsOpts {
+                vol_blocks: 16 * 256,
+                journal_len_blocks: 0,
+                ag_size_blocks: 0,
+                cluster_cap: 0,
+                uuid: [slot as u8; 16],
+                time_ns: 0,
+                embed: alloc::vec![(String::from("note"), note.as_bytes().to_vec())],
+            }).unwrap();
+            // Left as after a power cut.
+            let mut vol = Volume::mount(slice(slot)).unwrap();
+            vol.create("/late", b"in the journal").unwrap();
+            vol.sync().unwrap();
+        }
+        let mut image = alloc::vec![0; 64 << 20];
+        whole.read_sectors(0, &mut image).unwrap();
+        let guid = table.partition(2).unwrap().unique_guid().unwrap().to_bytes();
+        let (start, len) = (table.partition(2).unwrap().start(), table.partition(2).unwrap().len());
+        let mut swapped = guid;
+        swapped[..4].reverse();
+
+        let mut kind = [0; 16];
+        kind[0] = 0x0c;
+        let mut mbr = alloc::vec![0; 4096];
+        fs::PartitionFrame::new([3; 16], &[fs::PartitionSpec { kind, size: 0 }]).unwrap().encode_into(&mut mbr).unwrap();
+        // The right GUID, one with its bytes in another order, none; and the
+        // right one on a disk that refuses writes by itself.
+        for (root, read_only) in [(Some(guid), false), (Some(swapped), false), (None, false), (Some(guid), true)] {
+            let ours = root == Some(guid);
+            let open = if ours && !read_only { start..start + len } else { 0..0 };
+            let mut srv = world();
+            if let Some(root) = root {
+                srv.vfs.set_root_volume(root);
+            }
+            let bytes = image.clone();
+            srv.set_media_connector(move |_, _| {
+                let mut disk = MemDisk::new(0, 512);
+                disk.data = bytes.clone();
+                Ok(media::Device { disk: Box::new(Fenced { disk, open: open.clone() }), read_only })
+            });
+            let name = srv.kernel.frame(b"sata\0");
+            let caps = [42, name, VOID_CAP, VOID_CAP];
+            // A word nobody defined is refused, not taken for a permission.
+            assert_eq!(call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 2], caps).status, fs::FS_E_BAD_PATH);
+            let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], caps);
+            assert_eq!(arrive.status, fs::FS_OK);
+            assert_eq!(arrive.result1 == fs::FS_OK, ours, "{root:?}");
+            let state = |srv: &FsServer<FakeKernel>| srv.media.volumes(4).iter().map(|v| v.1).collect::<alloc::vec::Vec<_>>();
+            assert_eq!(state(&srv), [false, false, ours, false]);
+            if ours {
+                // What the journal holds is read without a write.
+                assert_eq!(read_all(&mut srv, "//note"), b"ours");
+                assert_eq!(read_all(&mut srv, "//late"), b"in the journal");
+                let root = open_inline(&mut srv, 7, "//").result0;
+                let new = srv.vfs.create(7, root, "new", u64::from(fs::FS_KIND_FILE), 1);
+                assert_eq!(new.is_err(), read_only);
+                if let Ok((file, _)) = new {
+                    srv.vfs.write(7, file, 0, &[7; 9000], 1).unwrap();
+                    srv.vfs.fsync(7, file).unwrap();
+                    srv.vfs.close(7, file).unwrap();
+                }
+                srv.vfs.close(7, root).unwrap();
+            }
+            for op in 0..2 {
+                // Asked for, the others mount as they are.
+                assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_MOUNT, 4, 0, &[]), fs::FS_OK);
+                assert_eq!(state(&srv), [true, true, true, false]);
+                assert_eq!(read_all(&mut srv, "/sata.2/late"), b"in the journal");
+                for volume in ["/sata.1", "/sata.2"] {
+                    let dir = open_inline(&mut srv, 7, volume).result0;
+                    let new = srv.vfs.create(7, dir, "x", u64::from(fs::FS_KIND_FILE), 1);
+                    assert_eq!(new.err(), Some(fs::FS_E_READ_ONLY), "{volume} {op}");
+                    srv.vfs.close(7, dir).unwrap();
+                }
+                assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_EJECT, 4, 0, &[]), fs::FS_OK);
+                assert_eq!(state(&srv), [false; 4]);
+                for level in 0..=2 {
+                    for part in 1..=4 {
+                        let out = srv.kernel.frame(&[]);
+                        call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_FSCK, 94, 4, level << 32 | part], [out, VOID_CAP, VOID_CAP, VOID_CAP]);
+                    }
+                }
+                for part in 0..=4 {
+                    for engine in [fs::FS_FORMAT_HLFS, fs::FS_FORMAT_FAT, fs::FS_FORMAT_EXFAT] {
+                        assert_eq!(media_op(&mut srv, fs::FS_OP_FORMAT, 4, engine, &format_frame(part, "X")), fs::FS_E_READ_ONLY);
+                    }
+                }
+                for (table, frame) in [(fs::FS_TABLE_MBR, &mbr), (fs::FS_TABLE_GPT, &mbr)] {
+                    assert_eq!(media_op(&mut srv, fs::FS_OP_PARTITION, 4, table, frame), fs::FS_E_READ_ONLY);
+                }
+            }
+            assert_eq!(media_op(&mut srv, fs::FS_OP_MEDIA_REMOVE, 4, 0, &[]), fs::FS_OK);
+        }
+    }
+
     #[test]
     fn a_superfloppy_fat_stick_mounts_whole() {
         use crate::disk::{MemDisk, Slice, shared};
@@ -3365,20 +3932,25 @@ mod tests {
         let mut srv = world();
         image_connector(&mut srv, image);
         let name = srv.kernel.frame(b"flash\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, 0], [42, name, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 1, 4, fs::FS_MEDIA_WHOLE], [42, name, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
         assert_eq!(srv.media.volumes(4), [("flash".into(), true)]);
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_OK);
     }
 
     #[test]
-    fn virtio_replacement_retires_old_handles_and_ignores_stale_events() {
+    fn a_restarted_disk_driver_replaces_its_disk_and_old_events_are_ignored() {
+        for id in [fs::FS_VIRTIO_MEDIA_PREFIX | 0x28, fs::FS_SATA_MEDIA_PREFIX | 5 << 16 | 0xa02] {
+            a_restarted_disk_driver(id);
+        }
+    }
+
+    fn a_restarted_disk_driver(id: u64) {
         use nomad::server::{Handler as _, ReplyToken};
         use hlfs::mkfs::{MkfsOpts, mkfs};
 
         let mut srv = world();
         let brand = fs::FS_MEDIA_BRAND;
-        let id = fs::FS_VIRTIO_MEDIA_PREFIX | 0x28;
         let name = srv.kernel.frame(b"vd0028\0");
         let old = nomad::wire::CONN_BADGE | 1;
         let new = nomad::wire::CONN_BADGE | 2;
@@ -3406,7 +3978,7 @@ mod tests {
 
         let arrive = |srv: &mut FsServer<FakeKernel>, conn, ep| {
             let reply = srv.request_token(ReplyToken::for_test(conn, 0), brand,
-                [fs::FS_OP_MEDIA_ARRIVE, id, id, 0], [ep, name, VOID_CAP, VOID_CAP]);
+                [fs::FS_OP_MEDIA_ARRIVE, id, id, fs::FS_MEDIA_WHOLE], [ep, name, VOID_CAP, VOID_CAP]);
             let nomad::server::Reply::Transfer { data, .. } = reply else { panic!("missing reply") };
             data
         };
@@ -3457,7 +4029,7 @@ mod tests {
         });
 
         let flash = srv.kernel.frame(b"flash\0");
-        let args = [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0];
+        let args = [fs::FS_OP_MEDIA_ARRIVE, 31, 4, fs::FS_MEDIA_WHOLE];
         let caps = [42, flash, VOID_CAP, VOID_CAP];
         assert_eq!(call(&mut srv, 7, args, caps).status, fs::FS_E_PERM);
         let result = call(&mut srv, supervisor, args, caps);
@@ -3482,7 +4054,7 @@ mod tests {
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_E_NOT_FOUND);
 
         let usb = srv.kernel.frame(b"usb\0");
-        let arrive = [fs::FS_OP_MEDIA_ARRIVE, 37, 6, 0];
+        let arrive = [fs::FS_OP_MEDIA_ARRIVE, 37, 6, fs::FS_MEDIA_WHOLE];
         let caps = [42, usb, VOID_CAP, VOID_CAP];
         nomad::server::Handler::notify(&mut srv, 7, arrive, caps);
         assert_eq!(open_inline(&mut srv, 7, "/usb/note").status, FS_E_NOT_FOUND);
@@ -3500,7 +4072,7 @@ mod tests {
         assert_eq!(srv.vfs.stat(7, disk), Err(FS_E_BAD_HANDLE));
         assert_eq!(srv.vfs.close(7, watch), Err(FS_E_BAD_HANDLE));
 
-        let blank = call(&mut srv, supervisor, [fs::FS_OP_MEDIA_ARRIVE, 35, 5, 0], [43, flash, VOID_CAP, VOID_CAP]);
+        let blank = call(&mut srv, supervisor, [fs::FS_OP_MEDIA_ARRIVE, 35, 5, fs::FS_MEDIA_WHOLE], [43, flash, VOID_CAP, VOID_CAP]);
         assert_eq!((blank.status, blank.result1), (fs::FS_OK, FS_E_IO));
         assert_eq!(call(&mut srv, supervisor, [fs::FS_OP_FORMAT, 36, 5, fs::FS_FORMAT_HLFS], format_caps).status, fs::FS_E_READ_ONLY);
         assert_eq!(open_inline(&mut srv, 7, "/flash").status, fs::FS_E_NOT_FOUND);
@@ -3509,6 +4081,14 @@ mod tests {
     /// A mounted HLFS stick behind queue lanes: the media world of the
     /// worker tests ("/flash/note" holds "before").
     fn laned_world() -> (FsServer<FakeKernel>, crate::lanes::QueueLanes) {
+        let mut srv = stick_world();
+        let lanes = crate::lanes::QueueLanes::default();
+        srv.set_lanes(lanes.boxed());
+        (srv, lanes)
+    }
+
+    /// The same stick without workers.
+    fn stick_world() -> FsServer<FakeKernel> {
         use crate::disk::MemDisk;
         use hlfs::mkfs::{MkfsOpts, mkfs};
 
@@ -3531,11 +4111,142 @@ mod tests {
             Ok(media::Device { disk, read_only: false })
         });
         let flash = srv.kernel.frame(b"flash\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, fs::FS_MEDIA_WHOLE], [42, flash, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
-        let lanes = crate::lanes::QueueLanes::default();
-        srv.set_lanes(lanes.boxed());
-        (srv, lanes)
+        srv
+    }
+
+    /// CREATE of a file at the stick's root.
+    fn create(srv: &mut FsServer<FakeKernel>, name: &str) -> Reply {
+        let root = open_inline(srv, 7, "/flash").result0;
+        let frame = srv.kernel.frame(alloc::format!("{name}\0").as_bytes());
+        call(srv, 7, [FS_OP_CREATE, 5, root, FS_KIND_FILE as u64], [frame, VOID_CAP, VOID_CAP, VOID_CAP])
+    }
+
+    fn owes(srv: &FsServer<FakeKernel>) -> bool {
+        srv.routes.values().any(|(_, cell)| cell.lock().unsynced().is_some())
+    }
+
+    /// A change is in memory until FSYNC or the worker's deadline; the
+    /// worker hears of it. Without workers the reply itself is the fence.
+    #[test]
+    fn a_change_is_made_durable_by_the_worker_or_by_the_reply() {
+        let (mut srv, lanes) = laned_world();
+        assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, fs::FS_OK);
+        assert_eq!((lanes.woken(), lanes.look(0)), (0, None), "reading owes nothing");
+        let made = create(&mut srv, "new");
+        assert_eq!(made.status, fs::FS_OK);
+        assert!(owes(&srv) && lanes.woken() > 0);
+        assert_eq!(call(&mut srv, 7, [fs::FS_OP_FSYNC, 5, made.result0, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        assert!(!owes(&srv), "FSYNC is the fence");
+        assert_eq!(create(&mut srv, "next").status, fs::FS_OK);
+        let next = lanes.look(0).expect("owed");
+        assert!(owes(&srv));
+        assert_eq!(lanes.look(next), None);
+        assert!(!owes(&srv), "the deadline is the fence");
+        assert_eq!(create(&mut srv, "last").status, fs::FS_OK);
+        nomad::server::Handler::irq(&mut srv, 0xF5);
+        assert!(owes(&srv), "a worker's line");
+        nomad::server::Handler::irq(&mut srv, fs::FS_LINE_SYNC);
+        assert!(!owes(&srv), "the machine may stop");
+
+        let mut srv = stick_world();
+        assert_eq!(create(&mut srv, "new").status, fs::FS_OK);
+        assert!(!owes(&srv), "without workers the reply is the fence");
+    }
+
+    /// An installer copies for minutes: COPY to a disk runs on its lane,
+    /// from a disk as from memory, and others are served meanwhile.
+    #[test]
+    fn copy_to_a_disk_runs_on_its_lane() {
+        let (mut srv, lanes) = laned_world();
+        let body: Vec<u8> = (0..700_000u32).map(|i| (i * 7) as u8).collect();
+        let (root, _, _) = srv.vfs.open(7, "/").unwrap();
+        let (held, _) = srv.vfs.create(7, root, "held", FS_KIND_FILE as u64, 0).unwrap();
+        assert_eq!(srv.vfs.write(7, held, 0, &body, 0), Ok(body.len() as u32));
+        let (first, second) = (create(&mut srv, "first").result0, create(&mut srv, "second").result0);
+        for (from, to) in [(held, first), (first, second)] {
+            let word = fs::copy_arg(from, to).unwrap();
+            let mut at = 0;
+            while at < body.len() as u64 {
+                let r = ring(&mut srv, 80 + at, [fs::FS_OP_COPY, 41, word, at], [VOID_CAP; 4]);
+                assert!(matches!(r, nomad::server::Reply::Deferred));
+                // A client gets its answers while the copy waits.
+                assert_eq!(open_inline(&mut srv, 7, "/flash/note").status, fs::FS_OK);
+                assert_eq!(lanes.run_all(), 1);
+                let reply = completed(&mut srv).unwrap();
+                assert_eq!((reply.tag, reply.status), (41, fs::FS_OK));
+                assert_ne!(reply.result0, 0);
+                at += reply.result0;
+            }
+            assert_eq!(at, body.len() as u64);
+            // The source's end.
+            assert_eq!(call(&mut srv, 7, [fs::FS_OP_COPY, 42, word, at], [VOID_CAP; 4]).result0, 0);
+            let mut out = alloc::vec![0u8; body.len() + 10];
+            let mut got = 0;
+            while let Ok(n @ 1..) = srv.vfs.read(7, to, got as u64, &mut out[got..]) {
+                got += n as usize;
+            }
+            assert!(out[..got] == body[..]);
+        }
+        // Handles that may not be read or written are refused at once.
+        for (from, to) in [(999, first), (first, 999)] {
+            let r = ring(&mut srv, 90, [fs::FS_OP_COPY, 42, fs::copy_arg(from, to).unwrap(), 0], [VOID_CAP; 4]);
+            assert!(matches!(r, nomad::server::Reply::Transfer { .. }));
+        }
+        let r = ring(&mut srv, 91, [fs::FS_OP_COPY, 43, fs::copy_arg(first, held).unwrap(), 0], [VOID_CAP; 4]);
+        assert!(matches!(r, nomad::server::Reply::Transfer { .. }), "to memory: here");
+        assert_eq!(srv.pending_jobs(), 0);
+    }
+
+    /// The disk may flush for seconds: FSYNC answers later, from the lane's
+    /// flusher, and what drains a lane does not wait for it.
+    #[test]
+    fn fsync_answers_when_the_flusher_is_done() {
+        let (mut srv, lanes) = laned_world();
+        let made = create(&mut srv, "new").result0;
+        let fsync = |srv: &mut _, n| ring(srv, n, [fs::FS_OP_FSYNC, 40 + n, made, 0], [VOID_CAP; 4]);
+        assert!(matches!(fsync(&mut srv, 1), nomad::server::Reply::Deferred));
+        assert!(owes(&srv) && completed(&mut srv).is_none(), "not before it is so");
+        assert_eq!(lanes.run_all(), 1);
+        let reply = completed(&mut srv).unwrap();
+        assert_eq!((reply.tag, reply.status, reply.result0), (41, fs::FS_OK, 0));
+        assert!(!owes(&srv));
+
+        // A handle that is not there is refused at once.
+        let r = ring(&mut srv, 2, [fs::FS_OP_FSYNC, 42, 999, 0], [VOID_CAP; 4]);
+        assert!(matches!(r, nomad::server::Reply::Transfer { .. }));
+
+        // A full queue: the reply itself is the fence.
+        assert_eq!(create(&mut srv, "next").status, fs::FS_OK);
+        lanes.refuse(true);
+        assert!(matches!(fsync(&mut srv, 3), nomad::server::Reply::Transfer { .. }));
+        assert!(!owes(&srv));
+        lanes.refuse(false);
+
+        // The medium leaves under it; the client still gets its answer.
+        assert!(matches!(fsync(&mut srv, 4), nomad::server::Reply::Deferred));
+        assert_eq!(call(&mut srv, 7, [FS_OP_CLOSE, 5, made, 0], [VOID_CAP; 4]).status, fs::FS_OK);
+        srv.retire_provider(4).unwrap();
+        assert_eq!(lanes.queued(), 1, "nobody waited for the flusher");
+
+        // Its connection is still in use: the next medium gets another one.
+        let slots = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let seen = slots.clone();
+        srv.set_media_connector(move |_, slot| {
+            seen.borrow_mut().push(slot);
+            Ok(media::Device { disk: Box::new(crate::disk::MemDisk::new(2048 * 8, 512)), read_only: false })
+        });
+        let arrive = |srv: &mut FsServer<FakeKernel>, id: u64| {
+            let name = srv.kernel.frame(alloc::format!("disk{id}\0").as_bytes());
+            call(srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, id, fs::FS_MEDIA_WHOLE], [50 + id, name, VOID_CAP, VOID_CAP]).status
+        };
+        assert_eq!(arrive(&mut srv, 5), fs::FS_OK);
+        lanes.run_all();
+        assert_eq!(completed(&mut srv).unwrap().tag, 44);
+        assert_eq!(srv.pending_jobs(), 0);
+        assert_eq!(arrive(&mut srv, 6), fs::FS_OK);
+        assert_eq!(*slots.borrow(), [1, 0]);
     }
 
     /// A ring REQ with a reply token (the loop's road to deferral).
@@ -3631,6 +4342,36 @@ mod tests {
     }
 
     #[test]
+    fn two_connections_of_one_session_keep_their_own_data_areas() {
+        use nomad::server::{Handler, Reply as Sent, ReplyToken};
+        let (mut srv, lanes) = laned_world();
+        let note = open_inline(&mut srv, 7, "/flash/note").result0;
+        let areas = [srv.kernel.frame(&[0u8; 4096]), srv.kernel.frame(&[0u8; 8192])];
+        let arg = fs::data_arg(note, 100).unwrap();
+        for (conn, area) in [(70, areas[0]), (71, areas[1])] {
+            let caps = [area, VOID_CAP, VOID_CAP, VOID_CAP];
+            let r = srv.request_token(ReplyToken::for_test(conn, 1), 7, [fs::FS_OP_BIND_DATA, 1, 0, 0], caps);
+            assert!(matches!(r, Sent::Transfer { data, .. } if data[1] == fs::FS_OK));
+        }
+        // The first still reads into its own area, a worker's read included.
+        let read = |srv: &mut FsServer<FakeKernel>, conn| {
+            srv.request_token(ReplyToken::for_test(conn, 2), 7, [fs::FS_OP_READ_DATA, 2, arg, 0], [VOID_CAP; 4])
+        };
+        assert!(matches!(read(&mut srv, 70), Sent::Deferred));
+        // The other one's end takes its area alone.
+        let before = unmaps(&srv);
+        srv.connection_closed(71, 7);
+        assert_eq!(unmaps(&srv), before + 1);
+        lanes.run_all();
+        assert_eq!(completed(&mut srv).unwrap().result0, 6);
+        assert_eq!(&srv.kernel.frame_bytes(areas[0]).unwrap()[..6], b"before");
+        assert_eq!(&srv.kernel.frame_bytes(areas[1]).unwrap()[..6], &[0; 6]);
+        assert!(matches!(read(&mut srv, 71), Sent::Transfer { data, .. } if data[1] == fs::FS_E_BAD_OPCODE));
+        srv.connection_closed(70, 7);
+        assert!(srv.data_areas.is_empty());
+    }
+
+    #[test]
     fn a_window_fills_on_the_lane_and_a_removed_medium_drops_its_jobs() {
         let (mut srv, lanes) = laned_world();
         let note = open_inline(&mut srv, 7, "/flash/note").result0;
@@ -3652,7 +4393,7 @@ mod tests {
         assert!(matches!(r, nomad::server::Reply::Deferred));
         assert_eq!(call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_REMOVE, 5, 4, 0], [VOID_CAP; 4]).status, fs::FS_OK);
         let flash = srv.kernel.frame(b"flash\0");
-        let back = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 6, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        let back = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 6, 4, fs::FS_MEDIA_WHOLE], [42, flash, VOID_CAP, VOID_CAP]);
         assert_eq!(back.status, fs::FS_OK);
         let fresh = open_inline(&mut srv, 7, "/flash/note").result0;
         lanes.run_all();
@@ -4441,7 +5182,7 @@ mod tests {
             Ok(media::Device { disk, read_only: false })
         });
         let flash = srv.kernel.frame(b"flash\0");
-        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, 0], [42, flash, VOID_CAP, VOID_CAP]);
+        let arrive = call(&mut srv, fs::FS_MEDIA_BRAND, [fs::FS_OP_MEDIA_ARRIVE, 31, 4, fs::FS_MEDIA_WHOLE], [42, flash, VOID_CAP, VOID_CAP]);
         assert_eq!((arrive.status, arrive.result1), (fs::FS_OK, fs::FS_OK));
 
         let mount = |srv: &mut FsServer<FakeKernel>, op: u64, handle: u64, path: &str| {
@@ -4830,7 +5571,7 @@ mod tests {
     assert_eq!(r.result0, fs::FS_ATTR_ROW_FIXED as u64);
     assert_eq!(r.result1, srv.vfs.handle_backend(brand, file).unwrap() as u64 + 1);
     let (row, _) = fs::AttrRow::decode(srv.kernel.frame_bytes(rframe).unwrap()).unwrap();
-    assert_eq!(row.mode, 0x8000 | 0o666);
+    assert_eq!(row.mode, 0x8000 | 0o777);
     assert_eq!(row.nlink, 1);
 
     // SETATTR: chmod 0600 through the request record (the frame

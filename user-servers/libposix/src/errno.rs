@@ -22,8 +22,7 @@ pub enum Errno {
     Intr = 4,
     /// I/O error (`EIO`, musl 5).
     Io = 5,
-    /// `ENOEXEC`: not a launchable image (no manifest fork, a manifest
-    /// that does not parse).
+    /// `ENOEXEC`: neither a program nor a `#!` script.
     NoExec = 8,
     /// Resource unavailable, try again (`EAGAIN`, musl 11) — the
     /// non-blocking v1's own word (the tty read and the pipe/socket

@@ -223,63 +223,57 @@ size_t File::copy_data_from_buf(uint8_t *data, size_t len) {
 
 FileIOResult File::read_unlocked_fbf(uint8_t *data, size_t len) {
   // Read data from the buffer first.
-  size_t available_data = copy_data_from_buf(data, len);
-  if (available_data == len)
-    return available_data;
+  size_t done = copy_data_from_buf(data, len);
 
-  // Update the dataref to reflect that fact that we have already
-  // copied |available_data| into |data|.
-  size_t to_fetch = len - available_data;
-  cpp::span<uint8_t> dataref(static_cast<uint8_t *>(data) + available_data,
-                             to_fetch);
-
-  if (to_fetch > bufsize) {
-    FileIOResult result = platform_read(this, dataref.data(), to_fetch);
+  // A pipe or a console gives what it has: only a read of nothing is the
+  // end of the stream.
+  while (done < len) {
+    size_t to_fetch = len - done;
+    bool direct = to_fetch > bufsize;
+    FileIOResult result = direct ? platform_read(this, data + done, to_fetch)
+                                 : platform_read(this, buf, bufsize);
     size_t fetched_size = result.value;
-    if (result.has_error() || fetched_size < to_fetch) {
-      if (!result.has_error())
-        eof = true;
-      else
-        err = true;
-      return {available_data + fetched_size, result.error};
+    if (direct) {
+      done += fetched_size;
+    } else {
+      size_t transfer_size = fetched_size >= to_fetch ? to_fetch : fetched_size;
+      inline_memcpy(data + done, buf, transfer_size);
+      // What is left stays in the buffer; an empty one starts anew.
+      bool left = transfer_size < fetched_size;
+      pos = left ? transfer_size : 0;
+      read_limit = left ? fetched_size : 0;
+      done += transfer_size;
     }
-    return len;
-  }
-
-  // Fetch and buffer another buffer worth of data.
-  FileIOResult result = platform_read(this, buf, bufsize);
-  size_t fetched_size = result.value;
-  read_limit += fetched_size;
-  size_t transfer_size = fetched_size >= to_fetch ? to_fetch : fetched_size;
-  inline_memcpy(dataref.data(), buf, transfer_size);
-  pos += transfer_size;
-  if (result.has_error() || fetched_size < to_fetch) {
-    if (!result.has_error())
-      eof = true;
-    else
+    if (result.has_error()) {
       err = true;
+      return {done, result.error};
+    }
+    if (fetched_size == 0) {
+      eof = true;
+      break;
+    }
   }
-  return {transfer_size + available_data, result.error};
+  return done;
 }
 
 FileIOResult File::read_unlocked_nbf(uint8_t *data, size_t len) {
   // Check whether there is a character in the ungetc buffer.
-  size_t available_data = copy_data_from_buf(data, len);
-  if (available_data == len)
-    return available_data;
+  size_t done = copy_data_from_buf(data, len);
 
   // Directly copy the data into |data|.
-  cpp::span<uint8_t> dataref(static_cast<uint8_t *>(data) + available_data,
-                             len - available_data);
-  FileIOResult result = platform_read(this, dataref.data(), dataref.size());
-
-  if (result.has_error() || result < dataref.size()) {
-    if (!result.has_error())
-      eof = true;
-    else
+  while (done < len) {
+    FileIOResult result = platform_read(this, data + done, len - done);
+    done += result.value;
+    if (result.has_error()) {
       err = true;
+      return {done, result.error};
+    }
+    if (result.value == 0) {
+      eof = true;
+      break;
+    }
   }
-  return {result + available_data, result.error};
+  return done;
 }
 
 int File::ungetc_unlocked(int c) {

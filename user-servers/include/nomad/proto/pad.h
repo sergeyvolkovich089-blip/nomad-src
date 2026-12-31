@@ -173,7 +173,7 @@ extern "C" {
  */
 #define NM_PAD_E_BAD_OPCODE UINT64_C(1)
 /*
- * The session is already open, or closed for good.
+ * The session is closed for good.
  */
 #define NM_PAD_E_BUSY UINT64_C(2)
 /*
@@ -185,7 +185,9 @@ extern "C" {
 /* Opcodes: stable, never renumbered. */
 /*
  * Open the session: the provider allocates the ring frame (order
- * RING_ORDER, stamped) and grants it.
+ * RING_ORDER, stamped) and grants it. A second OPEN is the program's
+ * next image (`execve`): what the first one left unfinished ends, and
+ * the ring starts anew.
  */
 #define NM_PAD_OP_OPEN UINT64_C(1)
 /*
@@ -404,7 +406,9 @@ static inline bool nm_pad_record_decode(struct nm_pad_record *v, const uint8_t *
 
 /*
  * Open the session: the provider allocates the ring frame (order
- * RING_ORDER, stamped) and grants it.
+ * RING_ORDER, stamped) and grants it. A second OPEN is the program's
+ * next image (`execve`): what the first one left unfinished ends, and
+ * the ring starts anew.
  */
 struct nm_pad_open_request {
     uint64_t tag;

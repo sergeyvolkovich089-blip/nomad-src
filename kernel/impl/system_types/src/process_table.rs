@@ -74,6 +74,10 @@ pub struct ProcessTable<A: Arch> {
     /// через неё не идёт — иначе она стала бы общим локом на wake-пути.
     directory: Mutex<SlotMap<ProcessId, ()>>,
     slots: Vec<Mutex<ProcessSlot<A>>>,
+    /// Which slots hold a process, a bit for each: the walks over all the
+    /// processes, which every copy and every drop of a reference makes, look
+    /// at the living ones only. A bit changes under its slot's lock.
+    live: Vec<AtomicU64>,
     max_procs: usize,
     /// Бюджет роста кап-таблиц (правка 2026-12-08): группы задач, с
     /// которых списываются страницы за рост. `None` — рост выключен
@@ -109,12 +113,34 @@ impl<A: Arch> ProcessTable<A> {
                     })
                 })
                 .collect(),
+            live: (0..(max_procs + 1).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             max_procs,
             budget: None,
             cpu: (0..max_procs + 1)
                 .map(|_| CpuCell { version: AtomicU32::new(0), ticks: AtomicU64::new(0) })
                 .collect(),
         }
+    }
+
+    /// The slots of the living processes with their indexes. One that is
+    /// created or ends during the walk may be met or missed; one that lived
+    /// before the walk and lives after it is met.
+    fn occupied(&self) -> impl Iterator<Item = (usize, &Mutex<ProcessSlot<A>>)> {
+        self.live.iter().enumerate().flat_map(move |(word, bits)| {
+            let mut left = bits.load(Ordering::SeqCst);
+            core::iter::from_fn(move || {
+                let bit = left.trailing_zeros() as usize;
+                left &= left.wrapping_sub(1);
+                let index = word * 64 + bit;
+                (bit < 64).then(|| (index, &self.slots[index]))
+            })
+        })
+    }
+
+    /// The slot's lock is held.
+    fn set_live(&self, index: usize, live: bool) {
+        let (word, bit) = (&self.live[index / 64], 1 << (index % 64));
+        if live { word.fetch_or(bit, Ordering::SeqCst) } else { word.fetch_and(!bit, Ordering::SeqCst) };
     }
 
     /// Charges `ticks` of run time to `pid` (lock-free: the dispatcher's
@@ -211,6 +237,7 @@ impl<A: Arch> ProcessTable<A> {
             }
         };
         let mut slot = cell.lock();
+        self.set_live(slot_of(pid), true);
         slot.version = version_of(pid);
         slot.proc = Some(boxed);
         if let Some(c) = self.cpu.get(slot_of(pid)) {
@@ -259,6 +286,7 @@ impl<A: Arch> ProcessTable<A> {
             if let Some(c) = self.cpu.get(slot_of(pid)) {
                 c.version.store(0, Ordering::Release);
             }
+            self.set_live(slot_of(pid), false);
             slot.proc.take().expect("process slot checked above")
         };
         if let (Some(groups), Some(group)) = (self.budget, p.group()) {
@@ -375,7 +403,7 @@ impl<A: Arch> ProcessTable<A> {
     /// Глобальный подсчёт живых ссылок на объект: сумма по всем процессам.
     pub fn count_refs<O: KernelObjectIndex>(&self, object_id: usize) -> usize {
         let mut total = 0;
-        for cell in &self.slots {
+        for (_, cell) in self.occupied() {
             let slot = cell.lock();
             if let Some(p) = slot.proc.as_ref() {
                 total += p.count_refs_by_object::<O>(object_id);
@@ -394,7 +422,7 @@ impl<A: Arch> ProcessTable<A> {
     /// держателей осталось у записи владельца (с самим владельцем; `1` —
     /// ссылок больше нет).
     pub fn release_source<O: KernelObjectIndex>(&self, object_id: usize) -> Option<usize> {
-        for cell in &self.slots {
+        for (_, cell) in self.occupied() {
             let mut slot = cell.lock();
             if let Some(p) = slot.proc.as_mut()
                 && let Some(left) = p.decrement_owned_reference::<O>(object_id)
@@ -415,7 +443,7 @@ impl<A: Arch> ProcessTable<A> {
     ) -> bool {
         let skip_idx = slot_of(except);
         let skip_ver = version_of(except);
-        for (idx, cell) in self.slots.iter().enumerate() {
+        for (idx, cell) in self.occupied() {
             let mut slot = cell.lock();
             if idx == skip_idx && slot.version == skip_ver {
                 continue;
@@ -440,7 +468,7 @@ impl<A: Arch> ProcessTable<A> {
     /// шаг 9), поэтому довставки после sweep не бывает.
     pub fn remove_refs_everywhere(&self, object_type: usize, object_id: usize) -> usize {
         let mut total = 0;
-        for cell in &self.slots {
+        for (_, cell) in self.occupied() {
             let mut slot = cell.lock();
             if let Some(p) = slot.proc.as_mut() {
                 total += p.remove_refs_by_object_raw(object_type, object_id);
@@ -452,7 +480,7 @@ impl<A: Arch> ProcessTable<A> {
     /// Remove an owning cap for an object that has already died.
     /// The caller serializes this with cap derivation.
     pub fn remove_owned_everywhere<O: KernelObjectIndex>(&self, object_id: usize) {
-        for cell in &self.slots {
+        for (_, cell) in self.occupied() {
             if let Some(p) = cell.lock().proc.as_mut() {
                 p.remove_owned_by_object::<O>(object_id);
             }
@@ -471,7 +499,7 @@ impl<A: Arch> ProcessTable<A> {
     ) -> bool {
         let skip_idx = slot_of(except);
         let skip_ver = version_of(except);
-        for (idx, cell) in self.slots.iter().enumerate() {
+        for (idx, cell) in self.occupied() {
             let mut slot = cell.lock();
             if idx == skip_idx && slot.version == skip_ver {
                 continue;
@@ -489,7 +517,7 @@ impl<A: Arch> ProcessTable<A> {
     /// CAP_REVOKE изымает её, смерть владельца уносит с собой. Ссылка в
     /// полёте не должна пережить запись-источник (аудит 2026-12-19).
     pub fn owned_record_alive(&self, object_type: usize, object_id: usize) -> bool {
-        for cell in self.slots.iter() {
+        for (_, cell) in self.occupied() {
             let slot = cell.lock();
             if let Some(p) = slot.proc.as_ref()
                 && p.owns_raw(object_type, object_id)
@@ -512,7 +540,7 @@ impl<A: Arch> ProcessTable<A> {
 
     /// [`Self::decrement_source_raw`] со счётом (см. [`Self::release_source`]).
     pub fn release_source_raw(&self, object_type: usize, object_id: usize) -> Option<usize> {
-        for cell in &self.slots {
+        for (_, cell) in self.occupied() {
             let mut slot = cell.lock();
             if let Some(p) = slot.proc.as_mut()
                 && let Some(left) = p.decrement_owned_raw(object_type, object_id)
@@ -521,25 +549,6 @@ impl<A: Arch> ProcessTable<A> {
             }
         }
         None
-    }
-
-    /// Шаг 24 (TASK_GROUP_KILL): живые процессы (pid, группа) — снимок
-    /// по одной ячейке за раз (без удержания директорного лока). Группа
-    /// `None` — процесс вне группового учёта (ранний boot).
-    pub fn group_snapshot(&self) -> Vec<(ProcessId, Option<usize>)> {
-        let mut out = Vec::new();
-        for (idx, cell) in self.slots.iter().enumerate() {
-            let slot = cell.lock();
-            let Some(p) = slot.proc.as_ref() else {
-                continue;
-            };
-            // Версия ячейки — по индексу слота: ключи SlotMap младше
-            // своей ячейки не бывают (create держит директорию).
-            let pid_key = slotmap::KeyData::from_ffi(((slot.version as u64) << 32) | idx as u64);
-            let pid = ProcessId::try_from(pid_key).expect("KeyData живой ячейки валиден");
-            out.push((pid, p.group()));
-        }
-        out
     }
 }
 
@@ -570,6 +579,23 @@ mod tests {
     fn ref_count(t: &ProcessTable<TestArch>, pid: ProcessId, id: CapId<SyncKObj>) -> usize {
         t.with_process_ref(pid, |p| p.owned_cap(id).unwrap().reference_count())
             .unwrap()
+    }
+
+    #[test]
+    fn a_walk_meets_the_living_only() {
+        let t = ProcessTable::<TestArch>::new(200);
+        let pids: Vec<_> = (0..200).map(|_| t.create(Process::new()).unwrap()).collect();
+        assert_eq!(t.occupied().map(|(i, _)| i).collect::<Vec<_>>(), (1..=200).collect::<Vec<_>>());
+        for pid in &pids {
+            if slot_of(*pid) % 3 != 0 {
+                t.destroy(*pid).unwrap();
+            }
+        }
+        let left: Vec<_> = t.occupied().map(|(i, _)| i).collect();
+        assert_eq!(left, (1..=200).filter(|i| i % 3 == 0).collect::<Vec<_>>());
+        let again = t.create(Process::new()).unwrap();
+        assert!(t.occupied().any(|(i, _)| i == slot_of(again)));
+        assert_eq!(t.occupied().count(), left.len() + 1);
     }
 
     /// Владелец записи в pid1 плюс ссылка, выданная в pid2.

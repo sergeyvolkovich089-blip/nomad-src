@@ -6,7 +6,7 @@
 //! ```text
 //! flatten  ELF OUT                      the loader's flat memory image
 //! trim     ELF OUT                      an ELF without its unloaded tail
-//! manifest OUT NAME [--grant S]... [--lib FILE]... [--fs-root posix] [--plugin-dir DIR]...
+//! manifest OUT NAME [--grant S]... [--lib FILE]... [--fs-root posix] [--memory MIB] [--plugin-dir DIR]...
 //!                                       an app's (unsigned) sidecar
 //! sign     KEY IMAGE TEXT OUT           a driver's signed manifest
 //! net-profile TEXT OUT                  netcfg's profile as a facts page
@@ -28,7 +28,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: build-bundle flatten|trim|manifest|sign|net-profile|facts|pack ... (see src/main.rs)";
+const USAGE: &str = "usage: nomad-bundle manifest OUT.mf NAME [--grant SERVICE]... [--memory MIB], or flatten|trim|sign|net-profile|facts|pack (src/main.rs)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
-            eprintln!("build-bundle: {why}");
+            eprintln!("nomad-bundle: {why}");
             ExitCode::FAILURE
         }
     }
@@ -81,19 +81,44 @@ fn pair(word: &str) -> Result<(&str, &str), String> {
     word.split_once('=').ok_or_else(|| format!("{word}: expected NAME=FILE"))
 }
 
+/// The name for the manifest of the program at `path`. srv-exec takes 31
+/// letters of `[a-z0-9._-]` and starts nothing under another name.
+fn app_name(path: &str) -> Result<String, String> {
+    let file = Path::new(path).file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("{path:?}: not a program's name"))?;
+    let letter = |c: char| match c.to_ascii_lowercase() {
+        c @ ('a'..='z' | '0'..='9' | '.' | '_' | '-') => c,
+        _ => '-',
+    };
+    Ok(file.chars().take(31).map(letter).collect())
+}
+
 /// An app manifest with an empty signature (the stand's development
 /// gate: `perm.signcheck off`). A library is pinned by the hash of the
 /// file the image serves.
 fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
     use sha2::{Digest, Sha256};
+    let name = app_name(name)?;
     let mut grants = String::new();
     let mut libs = String::new();
     let mut root = "";
+    let mut memory = String::new();
     let mut plugins = String::new();
     for option in options.chunks(2) {
         match option {
-            ["--grant", service] => grants += &format!("<grant service=\"{service}\"/>"),
+            // "fs history=read": the service, then its attributes.
+            ["--grant", words] => {
+                let mut words = words.split_whitespace();
+                grants += &format!("<grant service=\"{}\"", words.next().ok_or("a grant without a service")?);
+                for word in words {
+                    let (name, value) = pair(word)?;
+                    grants += &format!(" {name}=\"{value}\"");
+                }
+                grants += "/>";
+            }
             ["--fs-root", "posix"] if root.is_empty() => root = " fs-root=\"posix\"",
+            ["--memory", mib] if memory.is_empty() && mib.parse::<u32>().is_ok_and(|n| n > 0) => {
+                memory = format!(" memory=\"{mib}\"");
+            }
             ["--plugin-dir", dir] => plugins += &format!("<plugin dir=\"{dir}\"/>"),
             ["--lib", file] => {
                 let hex: String = Sha256::digest(read(file)?).iter().map(|b| format!("{b:02x}")).collect();
@@ -103,7 +128,7 @@ fn app_manifest(name: &str, options: &[&str]) -> Result<Vec<u8>, String> {
             _ => return Err(USAGE.into()),
         }
     }
-    let mut manifest = format!("<app name=\"{name}\"{root}>{grants}{libs}{plugins}</app>").into_bytes();
+    let mut manifest = format!("<app name=\"{name}\"{root}{memory}>{grants}{libs}{plugins}</app>").into_bytes();
     manifest.extend([0; 64]);
     Ok(manifest)
 }
@@ -124,7 +149,9 @@ fn boot_pack(plan: &str, files: &[&str]) -> Result<Vec<u8>, String> {
                 names.push(page);
             } else if let Some(list) = option.strip_prefix("modules=") {
                 names.extend(list.split(',').filter(|m| !m.is_empty()));
-            } else {
+            } else if let Some(disk) = option.strip_prefix("disk=") {
+                names.push(disk);
+            } else if !option.starts_with("doors=") { // `doors=` names no file
                 return Err(format!("{option}: an unknown plan option"));
             }
         }
@@ -168,7 +195,19 @@ fn collect_facts(args: &[&str]) -> Result<Vec<Fact>, String> {
             text => facts.extend(parse_facts(&read_text(text)?).map_err(|e| format!("{text}: {e}"))?),
         }
     }
+    agreeing(&facts)?;
     Ok(facts)
+}
+
+/// A profile adds its facts to those of the one it inherits from, and a
+/// reader takes the first of a name: two values are somebody's mistake.
+fn agreeing(facts: &[Fact]) -> Result<(), String> {
+    for (i, fact) in facts.iter().enumerate() {
+        if facts[..i].iter().any(|f| name_of(f) == name_of(fact) && f != fact) {
+            return Err(format!("{} has two values", name_of(fact)));
+        }
+    }
+    Ok(())
 }
 
 /// The driver signing key: 32 bytes in hex (`sign/driver.key`, kept
@@ -231,6 +270,15 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
     u64::from_le_bytes(w)
 }
 
+/// The kernel starts a thread only at an address divisible by 16: a program
+/// that breaks this would be refused on the machine, not here.
+fn aligned_entry(elf: &[u8]) -> Result<(), String> {
+    match rd_u64(elf, 24) {
+        entry if entry % 16 == 0 => Ok(()),
+        entry => Err(format!("the entry {entry:#x} is not aligned to 16")),
+    }
+}
+
 /// Turns cargo's static-PIE ELF into the loader's flat memory image:
 /// every `PT_LOAD`'s file bytes land at its link-time `p_vaddr`, the
 /// `.bss` tails and the inter-segment gaps are zero, the length is
@@ -269,6 +317,7 @@ fn flatten_memory_image(raw: &[u8]) -> Result<Vec<u8>, String> {
     if phentsize != 56 || phnum == 0 || phnum > 64 {
         return Err(format!("bad phdr table (entsize={phentsize}, num={phnum})"));
     }
+    aligned_entry(raw)?;
     let mut loads: Vec<Phdr64> = Vec::new();
     for i in 0..phnum {
         let p = phoff + i * phentsize;
@@ -350,6 +399,7 @@ fn trim_elf(raw: &[u8]) -> Result<Vec<u8>, String> {
     if phentsize != 56 || phoff + phnum * 56 > raw.len() {
         return Err("program headers outside the file".into());
     }
+    aligned_entry(raw)?;
     let mut end = phoff + phnum * 56;
     for i in 0..phnum {
         let p = phoff + i * 56;
@@ -375,6 +425,7 @@ fn trim_elf(raw: &[u8]) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------
 
 /// One manifest fact.
+#[derive(PartialEq)]
 enum Fact {
     U64(String, u64),
     Str(String, String),
@@ -521,6 +572,14 @@ mod tests {
     }
 
     #[test]
+    fn a_fact_has_one_value() {
+        let facts = |text| parse_facts(text).unwrap();
+        assert!(agreeing(&facts("u64 a 1\nstr b x\nu64 a 1\n")).is_ok());
+        assert!(agreeing(&facts("u64 a 1\nu64 a 2\n")).is_err());
+        assert!(agreeing(&facts("u64 a 1\nstr a 1\n")).is_err());
+    }
+
+    #[test]
     fn a_facts_page_round_trips() {
         let facts = parse_facts("# the probe\nu64 probe.one 7\nstr probe.word kerberos # a comment\n").unwrap();
         let page = var_table_of(&facts);
@@ -554,6 +613,7 @@ mod tests {
         let pack = boot_pack("# plan\nx x 1 srv-x facts=facts-x.bin\ny y 1 srv-x\n", &given).unwrap();
         let holds = |needle: &[u8]| pack.windows(needle.len()).any(|w| w == needle);
         assert!(holds(b"facts-x.bin") && !holds(b"unused"));
+        assert!(boot_pack("x x 1 srv-x doors=install\n", &given).is_ok(), "doors name no file");
         assert!(boot_pack("x x 1 srv-y\n", &given).unwrap_err().contains("srv-y"));
         assert!(boot_pack("x x 1\n", &given).is_err());
         assert!(boot_pack("x x 1 srv-x fact=facts-x.bin\n", &given).is_err());
@@ -561,10 +621,30 @@ mod tests {
     }
 
     #[test]
+    fn a_program_starts_at_an_aligned_address() {
+        let mut elf = [0u8; 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        (elf[32], elf[54]) = (64, 56); // e_phoff, e_phentsize
+        elf[24..26].copy_from_slice(&0x70e8u16.to_le_bytes());
+        assert!(trim_elf(&elf).unwrap_err().contains("0x70e8"));
+        elf[24] = 0xf0;
+        assert!(trim_elf(&elf).is_ok());
+    }
+
+    #[test]
     fn an_app_manifest_lists_its_grants() {
-        let text = app_manifest("lynx", &["--grant", "fs", "--grant", "net"]).unwrap();
+        let text = app_manifest("lynx", &["--grant", "fs handles=64 history=read", "--grant", "net"]).unwrap();
         let (xml, signature) = text.split_at(text.len() - 64);
-        assert_eq!(xml, b"<app name=\"lynx\"><grant service=\"fs\"/><grant service=\"net\"/></app>");
+        assert_eq!(xml, b"<app name=\"lynx\"><grant service=\"fs\" handles=\"64\" history=\"read\"/><grant service=\"net\"/></app>");
         assert_eq!(signature, [0; 64]);
+        let text = app_manifest("cc", &["--memory", "1024", "--fs-root", "posix"]).unwrap();
+        assert!(text.starts_with(b"<app name=\"cc\" fs-root=\"posix\" memory=\"1024\"></app>"));
+        assert!(app_manifest("cc", &["--memory", "0"]).is_err());
+        let text = app_manifest("target/debug/My App+1", &[]).unwrap();
+        assert!(text.starts_with(b"<app name=\"my-app-1\"></app>"));
+        assert_eq!(app_name(&"x".repeat(40)).unwrap().len(), 31);
+        assert!(app_manifest("", &[]).is_err());
+        assert!(app_manifest("lynx", &["--grant", ""]).is_err());
+        assert!(app_manifest("lynx", &["--grant", "fs history"]).is_err());
     }
 }

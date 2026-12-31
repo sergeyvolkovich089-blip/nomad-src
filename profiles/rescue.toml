@@ -1,0 +1,17 @@
+# One file that starts anywhere: from a CD, from a stick written with dd,
+# or as an ISO on a Ventoy stick, where nobody can find the medium once the
+# firmware is gone. So the root volume rides in the boot pack and changes
+# stay in memory until power-off. Built-in disks are only read.
+description = "спасательный ISO: корневой том в памяти, встроенные диски только для чтения"
+inherits = "console"
+
+drivers = ["ahci-ro"]
+
+commands = [
+    "part", "df", "uptime", "free", "logread", "stat", "head", "tail", "grep", "wc", "hexdump",
+    "netstat", "find", "du", "resolve", "tcpcheck", "sha256sum",
+]
+
+[root]
+in_memory = true
+size_mib = 64

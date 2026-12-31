@@ -12,6 +12,7 @@ smoke-auth = "srv-auth"
 drv-nic = "drv-net"
 drv-rng = "drv-net"
 drv-virtio-gpu = "drv-gpu"
+drv-ahci-ro = "drv-ahci"
 
 # PCI drivers SRV.Dev spawns: /system/drv/<name>.elf, the manifest is
 # the file's signed `nomad.driver` fork.
@@ -24,6 +25,7 @@ usb = { bin = "drv-usb", manifest = "drivers/usb/usb.drv" }
 gpu = { bin = "drv-virtio-gpu", manifest = "drivers/gpu/gpu.drv" }
 disk = { bin = "ioserver-disk", manifest = "servers/disk/disk.drv" }
 ahci = { bin = "drv-ahci", manifest = "drivers/ahci/ahci.drv" }
+ahci-ro = { bin = "drv-ahci-ro", manifest = "drivers/ahci/ahci-ro.drv" }
 
 # How a C source is compiled. The same source in two flavors is two objects.
 [flavor.smoke]
@@ -53,13 +55,21 @@ include = ["native/srv-acpi/include", "../third_party/uacpi/include", "../third_
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
 include = ["native/libnomad-c/include", "include"]
 
+[flavor.keymap]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-ffunction-sections", "-fdata-sections"]
+include = ["native/libkeymap/include"]
+
 [flavor.login]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
-include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+include = ["native/liblogon/src", "native/libconsole/include", "native/libconsole/src", "native/libkeymap/include", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
 
 [flavor.utility]
 flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
 include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
+
+[flavor.install]
+flags = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
+include = ["native/libinstall/include", "native/libgfx/include", "native/libpad/include", "native/libnomad-c/include", "include"]
 
 [flavor.utility-posix]
 flags = ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror", "-Wvla", "-ffunction-sections", "-fdata-sections"]
@@ -70,6 +80,9 @@ include = ["native/libgfx/include", "native/libpad/include", "native/libnomad-c/
 # `libs`: shared libraries linked in and pinned by hash in the manifest.
 [program.c-smoke]
 parts = [{ flavor = "smoke", sources = ["libc/tests/c-smoke.c"] }]
+
+[program.smp-stress]
+parts = [{ flavor = "smoke", sources = ["libc/tests/smp-stress.c"] }]
 
 [program.display-smoke]
 parts = [{ flavor = "client", sources = ["libc/tests/display-smoke.c", "native/libnomad-c/src/nm.c"] }]
@@ -103,6 +116,21 @@ parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-smoke.c"] }]
 link = ["--cxx"]
 grants = ["fs"]
 parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/cxx-smoke.cpp", "libcxx/tests/cxx-throw.cpp"] }]
+
+# The `compositor` role from C++ (DISPLAY.md §11), in place of the desktop.
+[program.role-smoke]
+link = ["--cxx"]
+parts = [
+    { flavor = "smoke-cxx", sources = ["libcxx/tests/role-smoke.cpp"] },
+    { flavor = "client", sources = ["native/libnomad-c/src/nm.c"] },
+]
+
+# An image and a heap the size of a compiler's.
+[program.big-smoke]
+link = ["--cxx"]
+grants = []
+memory = 1024
+parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/big-smoke.cpp"] }]
 
 [program.cxx-shared-smoke]
 link = ["--cxx", "--libc-shared"]
@@ -142,6 +170,7 @@ plugin_dirs = ["/lib/plug"]
 parts = [{ flavor = "smoke-posix", sources = ["libc/tests/posix-root-smoke.c"] }]
 
 [program.zig-smoke]
+grants = []
 zig = "tools/toolchain/zig/smoke.zig"
 
 [program.rust-smoke]
@@ -149,7 +178,67 @@ rust-std = ["--core", "-p", "nomad-rt", "--features", "smoke", "--bin", "rust-sm
 
 [program.rust-std-smoke]
 grants = ["fs"]
-rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-std-smoke"]
+
+# std::net; net_peer.py beside it is the other side.
+[program.rust-net-smoke]
+grants = ["fs", "net"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-net-smoke"]
+
+# What programs print, seen from the shell (profile `output`).
+[program.say-c]
+grants = ["fs"]
+parts = [{ flavor = "utility", sources = [
+    "libc/tests/say.c", "native/libpad/src/pad.c", "native/libpad/src/wire.c", "native/libpad/src/draw.c",
+    "native/libpad/src/console.c", "native/libnomad-c/src/nm.c", "native/libgfx/src/gfx.c", "native/libgfx/src/font8x16.c",
+] }]
+
+[program.say-posix]
+link = ["--posix"]
+grants = ["fs"]
+parts = [{ flavor = "smoke-posix", sources = ["libc/tests/say.c"], define = ["SAY_POSIX"] }]
+
+[program.say-cxx]
+link = ["--cxx"]
+grants = []
+parts = [{ flavor = "smoke-cxx", sources = ["libcxx/tests/say.cpp"] }]
+
+[program.say-rust]
+grants = ["fs"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "say-rust"]
+
+# A program that holds the ones it starts to one directory.
+[program.rust-scope-smoke]
+grants = ["fs"]
+rust-std = ["--manifest-path", "tools/toolchain/rust-std/smoke/Cargo.toml", "--bin", "rust-scope-smoke"]
+
+# Claude in the system. What it starts gets neither net nor anything
+# this list does not name.
+[program.agent]
+grants = ["fs", "net"]
+# What it starts, compilers too, lives on half of this.
+memory = 4096
+rust-std = ["--manifest-path", "native/agent/Cargo.toml", "--bin", "agent"]
+
+# Writes the manifest a program needs to be started; the SDK for Linux has
+# the same one.
+[program.nomad-bundle]
+grants = ["fs"]
+rust-std = ["-p", "build-bundle", "--bin", "nomad-bundle"]
+
+# The package manager (npkg/): the only writer of /apps, and its command.
+[program.srv-pkg]
+rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "srv-pkg"]
+
+[program.npkg]
+rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "npkg"]
+# What `npkg run` starts has no more services and memory than this.
+grants = ["fs", "net", "pkg"]
+memory = 1024
+
+[program.pkg-smoke]
+grants = ["fs", "pkg"]
+rust-std = ["-p", "npkg-nomad", "--features", "boot", "--bin", "pkg-smoke"]
 
 [program.srv-acpi]
 parts = [
@@ -174,12 +263,45 @@ parts = [{ flavor = "login", sources = [
     "native/libpad/src/draw.c",
     "native/libnomad-c/src/nm.c",
     "native/libnomad-c/src/fsc.c",
+    "native/libnomad-c/src/launch.c",
+    "native/libconsole/src/console.c",
+    "native/libconsole/src/keymap.c",
+    "native/libkeymap/src/keymap.c",
+    "native/libkeymap/src/layouts.c",
+    "native/libconsole/src/padhost.c",
+    "native/libconsole/src/panel.c",
+    "native/libconsole/src/term.c",
+    "native/libconsole/src/terminal.c",
+    "native/liblogon/src/account.c",
+    "native/liblogon/src/clock.c",
+    "native/liblogon/src/form.c",
+    "native/liblogon/src/seats.c",
     "native/lwsyslogin/src/login.c",
-    "native/lwsyslogin/src/keymap.c",
-    "native/lwsyslogin/src/term.c",
-    "native/lwsyslogin/src/terminal.c",
-    "native/lwsyslogin/src/padhost.c",
     "native/lwsyslogin/src/main.c",
+] }]
+
+# The login of the graphical system, the `login` role (DISPLAY.md §11).
+[program.desklogin]
+parts = [{ flavor = "login", sources = [
+    "native/libgfx/src/gfx.c",
+    "native/libgfx/src/font8x16.c",
+    "native/libpad/src/pad.c",
+    "native/libnomad-c/src/nm.c",
+    "native/libnomad-c/src/fsc.c",
+    "native/libnomad-c/src/launch.c",
+    "native/libnomad-c/src/screen.c",
+    "native/libconsole/src/keymap.c",
+    "native/libkeymap/src/keymap.c",
+    "native/libkeymap/src/layouts.c",
+    "native/libconsole/src/panel.c",
+    "native/liblogon/src/account.c",
+    "native/liblogon/src/clock.c",
+    "native/liblogon/src/form.c",
+    "native/liblogon/src/seats.c",
+    "native/desklogin/src/ask.c",
+    "native/desklogin/src/font.c",
+    "native/desklogin/src/view.c",
+    "native/desklogin/src/main.c",
 ] }]
 
 # The shell as a program (2026-12-15): a pad client of the console, it
@@ -187,12 +309,15 @@ parts = [{ flavor = "login", sources = [
 # ceiling of everything it starts; the console narrows them to the
 # account's rights at launch.
 [program.nsh]
-grants = ["fs", "auth", "devices", "media", "net"]
+grants = ["fs history=purge", "auth", "devices", "media", "net", "netconf", "pkg", "install"]
+# Its share is what the programs started from it have between them.
+memory = 16384
 parts = [{ flavor = "utility", sources = [
     "native/nsh/src/nsh.c",
     "native/nsh/src/main.c",
     "native/libnomad-c/src/nm.c",
     "native/libnomad-c/src/fsc.c",
+    "native/libnomad-c/src/launch.c",
     "native/libpad/src/pad.c",
     "native/libpad/src/wire.c",
     "native/libpad/src/console.c",
@@ -225,12 +350,25 @@ parts = [
 
 [program.netcfg]
 link = ["--posix"]
-grants = ["fs", "net"]
+grants = ["fs", "net", "netconf"]
 parts = [
     { flavor = "utility-posix", sources = ["native/utils/main.c"], define = ["NOMAD_UTILITY=netcfg"] },
     { flavor = "utility-posix", sources = ["native/utils/netcfg.c"] },
     { flavor = "utility", sources = [
-        "native/utils/network.c", "native/libnomad-c/src/nm.c", "native/libpad/src/pad.c",
+        "native/utils/network.c", "native/utils/netset.c", "native/libnomad-c/src/nm.c",
+        "native/libnomad-c/src/net.c", "native/libnomad-c/src/netconf.c", "native/libpad/src/pad.c",
+        "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
+    ] },
+]
+
+# Puts the system on a disk; the installer's image alone has its door.
+[program.sysinst]
+grants = ["fs", "install"]
+parts = [
+    { flavor = "install", sources = ["native/utils/main.c"], define = ["NOMAD_UTILITY=sysinst"] },
+    { flavor = "install", sources = ["native/utils/sysinst.c", "native/libinstall/src/*.c"] },
+    { flavor = "utility", sources = [
+        "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libpad/src/pad.c",
         "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
     ] },
 ]
@@ -241,7 +379,7 @@ parts = [
 flavor = "utility"
 main = "native/utils/main.c"
 sources = [
-    "native/utils/files.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
+    "native/utils/files.c", "native/utils/history.c", "native/utils/sha256.c", "native/utils/system.c", "native/utils/network.c",
     "native/utils/proc.c", "native/utils/usr.c", "native/utils/disk.c", "native/utils/dev.c",
     "native/libnomad-c/src/nm.c", "native/libnomad-c/src/fsc.c", "native/libpad/src/pad.c",
     "native/libpad/src/wire.c", "native/libpad/src/console.c", "native/libgfx/src/gfx.c",
@@ -249,41 +387,52 @@ sources = [
 # Entry points whose name libc already takes.
 entry = { date = "nomad_date", free = "nomad_free", stat = "nomad_stat" }
 
-# command = the services its manifest grants
+# command = the services its manifest grants. After the service's name its
+# attributes: `history=read` lets a program open `name;12`, `history=purge`
+# destroy history as well (HLFS-spec §9).
+# Whoever only prints has "fs" too: without it `free > file` cannot write.
 [utility.commands]
 ld = ["fs"]
-catf = ["fs"]
-cpf = ["fs"]
+catf = ["fs history=read"]
+cpf = ["fs history=read"]
+cpt = ["fs"]
 crd = ["fs"]
 dlf = ["fs"]
+dlt = ["fs history=read"]
+vers = ["fs history=read"]
+keepv = ["fs history=read"]
+trash = ["fs history=read"]
+undel = ["fs history=read"]
+purge = ["fs history=purge"]
+hist = ["fs history=purge"]
 mvf = ["fs"]
 chn = ["fs"]
 lvolfs = ["fs"]
-head = ["fs"]
-tail = ["fs"]
-grep = ["fs"]
-wc = ["fs"]
-hexdump = ["fs"]
+head = ["fs history=read"]
+tail = ["fs history=read"]
+grep = ["fs history=read"]
+wc = ["fs history=read"]
+hexdump = ["fs history=read"]
 find = ["fs"]
 du = ["fs"]
 df = ["fs"]
-stat = ["fs"]
+stat = ["fs history=read"]
 logread = ["fs"]
-sha256sum = ["fs"]
-date = []
-load = []
-tasks = []
-pst = []
-uptime = []
-free = []
-usr = ["auth"]
+sha256sum = ["fs history=read"]
+date = ["fs"]
+load = ["fs"]
+tasks = ["fs"]
+pst = ["fs"]
+uptime = ["fs"]
+free = ["fs"]
+usr = ["auth", "fs"]
 chpass = ["auth"]
-devtree = ["devices"]
+devtree = ["devices", "fs"]
 salvol = ["media"]
 invol = ["media"]
-part = ["media"]
-netstat = ["net"]
-resolve = ["net"]
-tcpcheck = ["net"]
+part = ["media", "fs"]
+netstat = ["net", "fs"]
+resolve = ["net", "fs"]
+tcpcheck = ["net", "fs"]
 # Built, in no profile: it needs a power grant the manifest schema does not offer.
 shut = []

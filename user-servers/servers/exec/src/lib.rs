@@ -8,6 +8,7 @@
 //! * [`manifest`] — the app manifest's fail-closed parser (the
 //!   sidecar's text half: `<app name="…"><grant service="…"/>…`) and
 //!   the sidecar split (the text plus the 64-byte signature tail);
+//! * [`cache`] — the programs kept in memory between launches;
 //! * [`policy`] — the grant plan (the manifest ∩ the conveyed caps);
 //! * [`registry`] — the per-brand app table (fixed slots, no
 //!   allocator: a request cannot move the server's memory);
@@ -65,6 +66,10 @@
 //! the documented dev mode — the remote gate answers `Unsigned`.
 #![no_std]
 
+extern crate alloc;
+
+pub mod cache;
+pub mod image;
 pub mod launch;
 pub mod manifest;
 pub mod pipes;

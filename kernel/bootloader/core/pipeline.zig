@@ -58,8 +58,9 @@ pub const Handoff = struct {
     /// HPET (из ACPI): точные задержки INIT-SIPI в bringUp
     /// (0 — HPET нет: грубые циклы, как раньше).
     hpet_phys: u64,
-    /// AP-список (без BSP) + параллельные стеки (VMA).
-    apic_ids: []const u64,
+    /// APIC ID всех ядер, `[0]` — BSP, и стеки (VMA) по их логическим
+    /// номерам. После подъёма AP — `keepCpus`.
+    apic_ids: []u64,
     ap_stacks_vma: []const u64,
     /// ELF ядра (буфер LoaderData): сегменты копируются на место ПОСЛЕ
     /// ExitBootServices — до него по p_paddr может жить память прошивки.
@@ -75,13 +76,24 @@ pub fn placeFixed(h: *const Handoff) void {
     smp.writeCode(physSlice(u8, h.tramp_page, 4096), h.tramp_page);
 }
 
+/// Оставить в BootInfo только те ядра, что есть: `ids` — их APIC ID по
+/// логическим номерам. Ядро системы раздаёт задачи очередям всех ядер
+/// списка. Между `smp.bringUp` и прыжком: карта прошивки ещё жива.
+pub fn keepCpus(h: *const Handoff, ids: []const u64) void {
+    const bi = &physSlice(bootinfo.BootInfo, h.bootinfo_phys, 1)[0];
+    const cpus = physSlice(bootinfo.CpuInfo, @intFromPtr(bi.cpus_ptr) - h.hhdm_base, @intCast(bi.cpus_len));
+    for (ids, 0..) |id, i| cpus[i] = .{ .id = i, .apic_id = id };
+    bi.cpus_len = ids.len;
+}
+
 // --- лимиты и статическое состояние -----------------------------------------
 
 pub const Limits = struct {
     pub const REGIONS = 64; //BootInfo-страница: регионы после сплита
     pub const FW_REGIONS = 128;
     pub const MODULES = 8;
-    pub const CPUS = 128;
+    /// Как у ядра системы (`percpu::MAX_CPUS`): больше оно не примет.
+    pub const CPUS = 64;
     // KERNEL_ELF/MODULE_ELF (статические 1 и 16 МиБ, поднимались руками
     // по мере роста srv-init) убраны 2026-12-08: ELF'ы читаются в буферы
     // прошивки ровно по размеру файла (`Firmware.loadFile`).
@@ -107,7 +119,8 @@ const Pipeline = struct {
     module_segs: [Limits.MODULES][16]bootinfo.SegmentInfo = undefined,
     module_lsegs: [Limits.MODULES][16]paging.LoadSeg = undefined,
     modules_meta: [Limits.MODULES]bootinfo.ModuleInfo = undefined,
-    ram_spans: [Limits.FW_REGIONS]frames.Span = undefined,
+    /// Карта памяти, регистры IOMMU, LAPIC, IO-APIC, HPET, фреймбуфер.
+    ram_spans: [Limits.FW_REGIONS + acpi.MAX_IOMMU + 4]frames.Span = undefined,
     owned: [Limits.LOADER_SPANS]frames.Span = undefined,
     ap_ids: [Limits.CPUS]u64 = undefined,
     ap_stacks: [Limits.CPUS]u64 = undefined,
@@ -747,18 +760,13 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
         acp = acpi.scanLowMemory(self.cpus[0..]);
     }
     self.fw_fb = fw.framebuffer();
-    const a = acp orelse ParsedEmpty;
-    // Логический CPU 0 — всегда BSP: порядок MADT этого не обещает.
-    if (a.lapic_mmio != 0) {
-        const bsp = smp.currentApicId(a.lapic_mmio);
-        for (self.cpus[0..a.cpus.len], 0..) |c, i| {
-            if (c.apic_id != bsp) continue;
-            self.cpus[i].apic_id = self.cpus[0].apic_id;
-            self.cpus[0].apic_id = bsp;
-            break;
-        }
-    }
+    var a = acp orelse ParsedEmpty;
     if (a.cpus.len == 0) l.write("acpi: ядер не найдено — продолжаю с 1 CPU\n");
+    if (a.cpus_left != 0) l.print("acpi: ещё {d} ядер сверх {d} — без них\n", .{ a.cpus_left, Limits.CPUS });
+    if (a.lapic_mmio != 0) {
+        const n = acpi.bspFirst(self.cpus[0..], a.cpus.len, smp.currentApicId(a.lapic_mmio));
+        a.cpus = self.cpus[0..n];
+    }
     l.print("acpi: cpus={d} lapic={x} ioapic={x} hpet={x} vtd={d}\n", .{ a.cpus.len, a.lapic_mmio, a.ioapic_phys, a.hpet_phys, a.n_vtd });
     if (a.fadt.present) {
         const s5 = a.fadt.s5 orelse [2]u8{ 0xFF, 0xFF };
@@ -982,7 +990,6 @@ pub fn run(l: log.Log, fw: firmware.Firmware, pol: policy.Policy, hhdm_base: u64
 
     var nap: usize = 0;
     for (a.cpus) |cpu| {
-        if (nap >= Limits.CPUS) return error.NoSpaceLeft;
         const phys = try self.fr.alloc(@intCast(Limits.AP_STACK_PAGES));
         self.ap_ids[nap] = cpu.apic_id;
         self.ap_stacks[nap] = hhdm_base + phys + Limits.AP_STACK_PAGES * 4096;

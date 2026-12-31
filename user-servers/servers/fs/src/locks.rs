@@ -4,7 +4,9 @@
 //! handle: every session numbers its handles itself, one file is seen
 //! through many bindings, a path changes under RENAME. The owner is the
 //! session's brand (a POSIX process: its threads share the session, a
-//! `fork` child has a session of its own and so no locks).
+//! `fork` child has a session of its own and so no locks), or one open
+//! handle of a session (v15, Rust's `File::lock`): that one ends with
+//! the handle, and two handles of one program do exclude each other.
 //!
 //! The rules are POSIX's: an owner's own locks never conflict with
 //! each other — a new range replaces what the owner held under it
@@ -23,10 +25,24 @@ pub const LOCKS_PER_OWNER: usize = 256;
 /// The entries the server holds in all.
 pub const LOCKS_MAX: usize = 4096;
 
+/// Who holds a lock: a session, or one open handle of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub brand: u64,
+    pub handle: Option<u64>,
+}
+
+/// The session itself.
+impl From<u64> for Owner {
+    fn from(brand: u64) -> Self {
+        Owner { brand, handle: None }
+    }
+}
+
 /// One held range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lock {
-    pub owner: u64,
+    pub owner: Owner,
     pub start: u64,
     /// Inclusive; `u64::MAX` — to the end of any size.
     pub end: u64,
@@ -72,14 +88,22 @@ impl LockTable {
         self.count == 0
     }
 
-    /// The entries `owner` holds on every node.
-    pub fn held_by(&self, owner: u64) -> usize {
-        self.nodes.values().flatten().filter(|l| l.owner == owner).count()
+    /// The entries session `brand` holds on every node, its handles' too.
+    pub fn held_by(&self, brand: u64) -> usize {
+        self.nodes.values().flatten().filter(|l| l.owner.brand == brand).count()
     }
 
     /// The first other owner's lock that refuses `[start, end]` taken
     /// as `exclusive` (shared ranges refuse only exclusive ones).
-    pub fn conflict(&self, key: NodeKey, owner: u64, start: u64, end: u64, exclusive: bool) -> Option<Lock> {
+    pub fn conflict(
+        &self,
+        key: NodeKey,
+        owner: impl Into<Owner>,
+        start: u64,
+        end: u64,
+        exclusive: bool,
+    ) -> Option<Lock> {
+        let owner = owner.into();
         self.nodes
             .get(&key)?
             .iter()
@@ -92,12 +116,13 @@ impl LockTable {
     pub fn set(
         &mut self,
         key: NodeKey,
-        owner: u64,
+        owner: impl Into<Owner>,
         pid: u64,
         start: u64,
         end: u64,
         kind: Option<bool>,
     ) -> Result<(), LockRefusal> {
+        let owner = owner.into();
         if let Some(exclusive) = kind {
             if self.conflict(key, owner, start, end, exclusive).is_some() {
                 return Err(LockRefusal::Conflict);
@@ -136,7 +161,7 @@ impl LockTable {
         let after = merged.len();
         if after > before {
             let grow = after - before;
-            if self.held_by(owner) + grow > LOCKS_PER_OWNER || self.count + grow > LOCKS_MAX {
+            if self.held_by(owner.brand) + grow > LOCKS_PER_OWNER || self.count + grow > LOCKS_MAX {
                 return Err(LockRefusal::Full);
             }
         }
@@ -151,13 +176,21 @@ impl LockTable {
     }
 
     /// Drops every lock `owner` holds on the node.
-    pub fn unlock_all(&mut self, key: NodeKey, owner: u64) {
+    pub fn unlock_all(&mut self, key: NodeKey, owner: impl Into<Owner>) {
+        let owner = owner.into();
         self.retain(|k, l| k != key || l.owner != owner);
     }
 
-    /// Drops every lock of `owner`'s (its session ended).
-    pub fn drop_owner(&mut self, owner: u64) {
-        self.retain(|_, l| l.owner != owner);
+    /// Drops what this one handle holds (it closed).
+    pub fn drop_handle(&mut self, brand: u64, handle: u64) {
+        if self.count != 0 {
+            self.retain(|_, l| l.owner != Owner { brand, handle: Some(handle) });
+        }
+    }
+
+    /// Drops every lock of the session's and of its handles (it ended).
+    pub fn drop_session(&mut self, brand: u64) {
+        self.retain(|_, l| l.owner.brand != brand);
     }
 
     /// Drops the node's locks (its last open reference went: a node
@@ -174,14 +207,14 @@ impl LockTable {
     }
 
     /// `from`'s locks on the nodes `keep` names become `to`'s (an
-    /// `execve`'s new session).
+    /// `execve`'s new session). Those of its handles stay theirs.
     pub fn move_owner(&mut self, from: u64, to: u64, keep: impl Fn(NodeKey) -> bool) {
         for (&key, list) in self.nodes.iter_mut() {
             if !keep(key) {
                 continue;
             }
-            for l in list.iter_mut().filter(|l| l.owner == from) {
-                l.owner = to;
+            for l in list.iter_mut().filter(|l| l.owner == from.into()) {
+                l.owner = to.into();
             }
         }
     }
@@ -210,7 +243,7 @@ mod tests {
     const ALL: u64 = u64::MAX;
 
     fn ranges(t: &LockTable, owner: u64) -> Vec<(u64, u64, bool)> {
-        let mut v: Vec<_> = t.on(N).iter().filter(|l| l.owner == owner).map(|l| (l.start, l.end, l.exclusive)).collect();
+        let mut v: Vec<_> = t.on(N).iter().filter(|l| l.owner == owner.into()).map(|l| (l.start, l.end, l.exclusive)).collect();
         v.sort();
         v
     }
@@ -251,7 +284,7 @@ mod tests {
         assert_eq!(ranges(&t, 1), [(0, 9, false)]);
         // Another node is another file.
         t.set((0, 8), 1, 10, 0, ALL, Some(true)).unwrap();
-        t.drop_owner(2);
+        t.drop_session(2);
         t.set(N, 1, 10, 0, ALL, Some(true)).unwrap();
         assert_eq!(t.len(), 2);
     }
@@ -266,10 +299,29 @@ mod tests {
         t.unlock_all(N, 1);
         assert_eq!(t.len(), 2);
         t.move_owner(2, 5, |k| k == N);
-        assert_eq!(t.conflict(N, 1, 0, ALL, false).map(|l| (l.owner, l.pid)), Some((5, 20)));
+        assert_eq!(t.conflict(N, 1, 0, ALL, false).map(|l| (l.owner, l.pid)), Some((5.into(), 20)));
         t.drop_backend(1);
         assert_eq!(t.len(), 1);
         t.drop_node(N);
+        assert!(t.is_empty());
+    }
+
+    /// Two handles of one session are two owners, and neither is the
+    /// session; the session's end takes all of them, its move none.
+    #[test]
+    fn a_handle_owns_its_locks_alone() {
+        let mut t = LockTable::new();
+        let handle = |h| Owner { brand: 1, handle: Some(h) };
+        t.set(N, handle(5), 10, 0, ALL, Some(false)).unwrap();
+        t.set(N, handle(6), 10, 0, ALL, Some(false)).unwrap();
+        assert_eq!(t.set(N, handle(5), 10, 0, ALL, Some(true)), Err(LockRefusal::Conflict));
+        t.unlock_all(N, handle(6));
+        t.set(N, handle(5), 10, 0, ALL, Some(true)).unwrap();
+        assert_eq!(t.set(N, 1, 10, 0, 0, Some(false)), Err(LockRefusal::Conflict));
+        t.unlock_all(N, 1);
+        t.move_owner(1, 2, |_| true);
+        assert_eq!((t.held_by(1), t.held_by(2)), (1, 0));
+        t.drop_session(1);
         assert!(t.is_empty());
     }
 

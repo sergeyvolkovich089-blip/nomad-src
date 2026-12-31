@@ -80,15 +80,26 @@ extern crate alloc;
 
 pub mod backend;
 pub mod constfs;
+pub mod contents;
+#[cfg(test)]
+mod content_tests;
 pub mod disk;
+mod guards;
+#[cfg(test)]
+mod guard_tests;
 pub mod hadris_backend;
 pub mod heap;
 pub mod hlfs_backend;
 pub mod lanes;
 pub mod locks;
+pub mod install;
+#[cfg(test)]
+mod install_tests;
 pub mod media;
 pub mod mounts;
 pub mod namespace;
+#[cfg(test)]
+mod past_tests;
 pub mod ramfs;
 pub mod serve;
 pub mod server;

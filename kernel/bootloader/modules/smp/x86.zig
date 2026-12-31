@@ -220,6 +220,7 @@ pub fn writeCtrl(page: []u8, target: u64, stack_top_vma: u64, cr3: u64, cpu_id: 
     w(page, CTRL_CR3, u64, cr3);
     w(page, CTRL_CPU_ID, u32, @intCast(cpu_id));
     w(page, CTRL_MAGIC, u32, CTRL_MAGIC_VALUE);
+    w(page, CTRL_DEBUG, u32, 0);
     w(page, CTRL_STARTED, u32, 0);
 }
 
@@ -295,20 +296,26 @@ pub fn writeHandoffStub(page: []u8, bi_vma: u64, stack_vma: u64, target: u64) vo
 // --- IPI (ICR) --------------------------------------------------------------
 
 /// INIT IPI: DM=101, level-assert.
-pub fn icrInit(dest_apic_id: u64) [2]u32 {
-    return .{ 0x0000_4500, @intCast((dest_apic_id & 0xFF) << 24) };
-}
+pub const ICR_INIT: u32 = 0x0000_4500;
 
 /// SIPI: DM=110 (биты 10:8 ICR low => 0x600), вектор = страница трамплина
 /// (P>>12, биты 7:0). Level/Trigger не выставляем: 0x6000 давало DM=000
 /// (Fixed) с вектором 0x90 плюс зарезервированный бит 13 — AP в
 /// wait-for-SIPI такое игнорировал и stage оставался 0 (смоук 2026-11-29).
-pub fn icrSipi(dest_apic_id: u64, page_phys: u64) [2]u32 {
+pub fn icrSipi(page_phys: u64) u32 {
     const vec: u32 = @intCast(page_phys >> 12);
     std.debug.assert(vec < 0x100);
-    // DM=110 в битах 10:8 => 0x600 (не 0x6000: это Fixed-доставка с вектором
-    // P>>12 и зарезервированным битом 13 — AP в wait-for-SIPI её игнорирует).
-    return .{ 0x0000_0600 | vec, @intCast((dest_apic_id & 0xFF) << 24) };
+    return 0x0000_0600 | vec;
+}
+
+/// Старшая половина ICR — получатель: в x2APIC это весь номер, в xAPIC —
+/// биты 31:24. `null` — такого ядра режим не назовёт: в xAPIC номера от
+/// 255 обрезались бы до чужих, а 255 — это все ядра сразу.
+pub fn icrDest(x2apic: bool, apic_id: u64) ?u32 {
+    const everyone: u64 = if (x2apic) 0xFFFF_FFFF else 0xFF;
+    if (apic_id >= everyone) return null;
+    const id: u32 = @intCast(apic_id);
+    return if (x2apic) id else id << 24;
 }
 
 // --- runtime (UEFI/QEMU only; хост-тесты не вызывают) ------------------------
@@ -425,31 +432,31 @@ fn delayUs(us: u32) void {
     delayLoops(us * 30);
 }
 
-fn sendIcr(lapic_mmio: u64, x2apic: bool, pair: [2]u32) void {
+fn sendIcr(lapic_mmio: u64, x2apic: bool, dest: u32, command: u32) void {
     if (x2apic) {
-        wrMsrIcr((@as(u64, pair[1]) << 32) | pair[0]);
+        // Запись в MSR x2APIC не упорядочена с записями в память: ядро
+        // могло бы проснуться раньше, чем увидит свой CTRL-блок.
+        asm volatile (
+            \\mfence
+            \\lfence
+            ::: .{ .memory = true });
+        wrMsrGeneric(0x830, (@as(u64, dest) << 32) | command);
     } else {
         // xAPIC: сначала HIGH (dest), затем LOW (триггер отправки).
-        mmioWr(lapic_mmio + 0x310, pair[1]);
-        mmioWr(lapic_mmio + 0x300, pair[0]);
+        mmioWr(lapic_mmio + 0x310, dest);
+        mmioWr(lapic_mmio + 0x300, command);
     }
 }
 
 /// ESR (регистр ошибок LAPIC) — write-to-read: сначала запись 0, потом чтение.
 /// Ненулевой = IPI не дошёл (illegal vector / dest unavailable и т.п.).
 fn esrRead(lapic_mmio: u64, x2apic: bool) u32 {
-    if (x2apic) return @truncate(rdmsr(0x828));
+    if (x2apic) {
+        wrMsrGeneric(0x828, 0);
+        return @truncate(rdmsr(0x828));
+    }
     mmioWr(lapic_mmio + 0x280, 0);
     return mmioRd(lapic_mmio + 0x280);
-}
-
-inline fn wrMsrIcr(v: u64) void {
-    asm volatile ("wrmsr"
-        :
-        : [idx] "{ecx}" (@as(u32, 0x830)),
-          [lo] "{eax}" (@as(u32, @truncate(v))),
-          [hi] "{edx}" (@as(u32, @intCast(v >> 32))),
-        : .{ .memory = true });
 }
 
 /// Включить LAPIC BSP (xAPIC: SVR bit8); x2APIC включён прошивкой.
@@ -480,19 +487,24 @@ pub const Plan = struct {
     lapic_mmio: u64,
     /// HPET для точных задержек INIT-SIPI (0 — грубые циклы).
     hpet_phys: u64 = 0,
-    apic_ids: []const u64,
-    stack_tops_vma: []const u64, // 1:1 к apic_ids
+    /// Все ядра, `[0]` — BSP. После подъёма первые `n` — те, что есть, в
+    /// порядке логических номеров (см. `startAll`).
+    apic_ids: []u64,
+    stack_tops_vma: []const u64, // по логическому номеру
 };
 
-/// Подъём всех AP (вызывать ПОСЛЕ ExitBootServices). AP, не поднявшийся за
-/// таймаут, логируется и пропускается — boot продолжается меньшим числом ядер.
-/// Логический номер CPU = индекс в `apic_ids` (порядок BootInfo.cpus);
-/// APIC ID — только адрес: у Ryzen 5 они идут с дырой (0–5, 8–13).
-pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log, mark: *const fn (started: bool) void) void {
+/// Подъём всех AP (вызывать ПОСЛЕ ExitBootServices). Возвращает число
+/// ядер вместе с BSP. Не поднявшийся за таймаут AP логируется и
+/// пропускается: ядро узнаёт только о тех, кто есть, — задачи на очереди
+/// ядра, которого нет, ждали бы вечно.
+/// Логический номер CPU = место среди поднявшихся; APIC ID — только
+/// адрес: у Ryzen 5 они идут с дырой (0–5, 8–13).
+pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log, mark: *const fn (started: bool) void) usize {
     const x2 = isX2apic();
+    if (plan.apic_ids.len == 0) return 0;
     if (plan.cr3 >= 0x1_0000_0000) {
         l.print("smp: CR3={x} >= 4ГиБ — AP не поднять (инвариант трамплина)\n", .{plan.cr3});
-        return;
+        return 1;
     }
     ensureLapicEnabled(plan.lapic_mmio, x2);
     // HPET-проба: точные задержки протокола (период+пуск счётчика);
@@ -504,13 +516,49 @@ pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log, mark: *const fn (sta
         l.print("smp: hpet нет/крив ({x}) — грубые циклы задержек\n", .{plan.hpet_phys});
     }
     l.print("smp: tramp @ {x}, cr3={x}, target={x}, x2apic={}\n", .{ plan.tramp_page_phys, plan.cr3, plan.target_vma, x2 });
+    var board: Board = .{ .plan = &plan, .page = identity_page, .x2 = x2 };
+    return startAll(&board, plan.apic_ids, l, mark);
+}
 
-    for (plan.apic_ids, 0..) |id, i| {
-        if (id == currentApicId(plan.lapic_mmio)) continue; // BSP уже исполняется
-        const stack = if (i < plan.stack_tops_vma.len) plan.stack_tops_vma[i] else 0;
-        writeCtrl(identity_page, plan.target_vma, stack, plan.cr3, i);
+/// Будит ядра `ids[1..]` по одному и сдвигает поднявшихся к началу:
+/// `ids[0..n]` — ядра машины по логическим номерам, `n` — результат.
+fn startAll(board: anytype, ids: []u64, l: log.Log, mark: *const fn (started: bool) void) usize {
+    var n: usize = 1;
+    for (ids[1..]) |id| {
+        if (id == ids[0]) continue; // BSP уже исполняется
+        const dest = icrDest(board.x2, id) orelse {
+            l.print("smp: AP apic_id={d} из этого режима LAPIC не назвать — пропуск\n", .{id});
+            mark(false);
+            continue;
+        };
         l.print("smp: INIT -> {d}\n", .{id});
-        sendIcr(plan.lapic_mmio, x2, icrInit(id));
+        const started = board.start(dest, n);
+        mark(started);
+        if (started) {
+            l.print("smp: AP apic_id={d} стартовал (cpu_id={d})\n", .{ id, n });
+            ids[n] = id;
+            n += 1;
+        } else {
+            // Опоздавший прочёл бы CTRL-блок следующего ядра и пошёл бы
+            // на его стек под его номером: INIT возвращает его в ожидание.
+            l.print("smp: AP apic_id={d} НЕ ответил\n", .{id});
+            board.park(dest, l);
+        }
+    }
+    return n;
+}
+
+/// Настоящая плата для `startAll`.
+const Board = struct {
+    plan: *const Plan,
+    page: []u8,
+    x2: bool,
+
+    fn start(self: *Board, dest: u32, cpu: usize) bool {
+        const plan = self.plan;
+        const stack = if (cpu < plan.stack_tops_vma.len) plan.stack_tops_vma[cpu] else 0;
+        writeCtrl(self.page, plan.target_vma, stack, plan.cr3, cpu);
+        sendIcr(plan.lapic_mmio, self.x2, dest, ICR_INIT);
         // MP-протокол: пауза между INIT и первым SIPI. SIPI, пришедший ДО
         // обработки INIT, теряется: do_cpu_init делает cpu_reset, который
         // чистит CPU_INTERRUPT_SIPI (QEMU hw/i386/x86.c do_cpu_init).
@@ -519,20 +567,20 @@ pub fn bringUp(plan: Plan, identity_page: []u8, l: log.Log, mark: *const fn (sta
         // стартует AP. Три СИПИ с паузами — против гонок планирования TCG.
         var attempt: usize = 0;
         while (attempt < 4) : (attempt += 1) {
-            sendIcr(plan.lapic_mmio, x2, icrSipi(id, plan.tramp_page_phys));
+            sendIcr(plan.lapic_mmio, self.x2, dest, icrSipi(plan.tramp_page_phys));
             delayMs(5);
             if (mmioRd(plan.tramp_page_phys + CTRL_STARTED) != 0) break;
         }
-        const started = mmioRd(plan.tramp_page_phys + CTRL_STARTED) != 0;
-        const stage = mmioRd(plan.tramp_page_phys + CTRL_DEBUG);
-        mark(started);
-        if (started) {
-            l.print("smp: AP apic_id={d} стартовал (cpu_id={d}, stack={x})\n", .{ id, i, stack });
-        } else {
-            l.print("smp: AP apic_id={d} НЕ ответил: stage={x} esr={x}\n", .{ id, stage, esrRead(plan.lapic_mmio, x2) });
-        }
+        return mmioRd(plan.tramp_page_phys + CTRL_STARTED) != 0;
     }
-}
+
+    fn park(self: *Board, dest: u32, l: log.Log) void {
+        const stage = mmioRd(self.plan.tramp_page_phys + CTRL_DEBUG);
+        l.print("smp: stage={x} esr={x}\n", .{ stage, esrRead(self.plan.lapic_mmio, self.x2) });
+        sendIcr(self.plan.lapic_mmio, self.x2, dest, ICR_INIT);
+        delayMs(10);
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Хост-тесты: побайтовая верификация blob'а и чистые функции.
@@ -641,15 +689,57 @@ test "smp: handoff-стаб — побайтовая раскладка" {
     try std.testing.expect(STUB_OFF + expect.len <= PAGE);
 }
 
-test "smp: icr-энкодинг INIT/SIPI" {
-    const ini = icrInit(0x2A);
-    try std.testing.expectEqual(@as(u32, 0x4500), ini[0]);
-    try std.testing.expectEqual(@as(u32, 0x2A << 24), ini[1]);
-    const sip = icrSipi(0x2A, 0x90_000);
+test "smp: icr — команда и получатель в обоих режимах" {
+    try std.testing.expectEqual(@as(u32, 0x4500), ICR_INIT);
     // DM=110 (биты 10:8) | вектор 0x90; биты 13/14 обязаны быть нулевыми.
-    try std.testing.expectEqual(@as(u32, 0x690), sip[0]);
-    try std.testing.expectEqual(@as(u32, 0), sip[0] & 0xC000);
-    try std.testing.expectEqual(@as(u32, 0x2A << 24), sip[1]);
+    try std.testing.expectEqual(@as(u32, 0x690), icrSipi(0x90_000));
+    // xAPIC: биты 31:24; номера от 255 ему недоступны, а не чужие.
+    try std.testing.expectEqual(@as(?u32, 0x2A << 24), icrDest(false, 0x2A));
+    try std.testing.expectEqual(@as(?u32, 0xFE << 24), icrDest(false, 0xFE));
+    for ([_]u64{ 0xFF, 0x100, 0x12A }) |id| try std.testing.expectEqual(@as(?u32, null), icrDest(false, id));
+    // x2APIC: весь номер, как он есть.
+    for ([_]u32{ 0x2A, 0xFF, 0x100, 0x1_0002 }) |id| try std.testing.expectEqual(@as(?u32, id), icrDest(true, id));
+    try std.testing.expectEqual(@as(?u32, null), icrDest(true, 0xFFFF_FFFF));
+}
+
+test "smp: ядра получают номера по порядку поднявшихся" {
+    const Fake = struct {
+        x2: bool,
+        dead: []const u32,
+        asked: [8][2]u32 = undefined,
+        n: usize = 0,
+        parked: u32 = 0,
+
+        fn start(self: *@This(), dest: u32, cpu: usize) bool {
+            self.asked[self.n] = .{ dest, @intCast(cpu) };
+            self.n += 1;
+            return std.mem.indexOfScalar(u32, self.dead, dest) == null;
+        }
+        fn park(self: *@This(), dest: u32, _: log.Log) void {
+            self.parked = dest;
+        }
+    };
+    const quiet = struct {
+        fn write(_: *anyopaque, _: []const u8) void {}
+        fn mark(_: bool) void {}
+    };
+    var nothing: u8 = 0;
+    const l: log.Log = .{ .ctx = &nothing, .writeFn = quiet.write };
+
+    // Номера с дырами; ядро 4 не отвечает, и его место занимает следующее.
+    var ids = [_]u64{ 1, 0, 2, 4, 5, 0x102 };
+    var board: Fake = .{ .x2 = true, .dead = &.{4} };
+    try std.testing.expectEqual(@as(usize, 5), startAll(&board, &ids, l, quiet.mark));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 0, 2, 5, 0x102 }, ids[0..5]);
+    try std.testing.expectEqualSlices([2]u32, &.{ .{ 0, 1 }, .{ 2, 2 }, .{ 4, 3 }, .{ 5, 3 }, .{ 0x102, 4 } }, board.asked[0..board.n]);
+    try std.testing.expectEqual(@as(u32, 4), board.parked);
+
+    // xAPIC ядра 0x102 не назовёт — и никого вместо него не разбудит.
+    var few = [_]u64{ 0, 0x102, 3 };
+    var old: Fake = .{ .x2 = false, .dead = &.{} };
+    try std.testing.expectEqual(@as(usize, 2), startAll(&old, &few, l, quiet.mark));
+    try std.testing.expectEqualSlices(u64, &.{ 0, 3 }, few[0..2]);
+    try std.testing.expectEqualSlices([2]u32, &.{.{ 3 << 24, 1 }}, old.asked[0..old.n]);
 }
 
 test "smp: pickTrampolinePage — non-MMIO, вне excluded, иначе NoLowPage" {

@@ -1,0 +1,11 @@
+description = "установщик без рабочего стола: живая консоль, sysinst ставит installed"
+inherits = "console"
+
+drivers = ["ahci"]
+commands = ["sysinst"]
+doors = ["install"]
+
+[root]
+in_memory = true
+size_mib = 192
+installs = "installed"

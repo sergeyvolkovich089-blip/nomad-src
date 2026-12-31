@@ -28,6 +28,8 @@ ENTRY_SECTORS = ENTRIES * ENTRY_SIZE // SECTOR  # 32
 ESP_TYPE = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 # The Nomad root volume's partition type (proto: srv-fs media probe).
 NOMAD_ROOT_TYPE = uuid.UUID("e6c5aea4-5110-45fa-82e7-1b729bd0a6fb")
+# The disk GUID of every image without a root volume (mkimage.zig, DISK_GUID).
+STICK_GUID = uuid.UUID("616d6f6e-2d64-7365-7000-000000000001")
 
 
 def esp_partition(esp_image: bytes) -> bytes:
@@ -60,24 +62,26 @@ def _header(current, backup, first_usable, last_usable, disk_guid, entries_lba, 
     return fields.ljust(SECTOR, b"\0")
 
 
-def write_disk(out: Path, esp: bytes, root: bytes, seed: str, root_guid: uuid.UUID):
-    """Writes the two-partition GPT image. `seed` makes the other GUIDs
-    stable for one build; `root_guid` is the root partition's unique GUID,
-    the one srv-fs (fs.root.guid) pivots `//` to."""
-    for name, part in (("esp", esp), ("root", root)):
-        if len(part) % SECTOR:
-            raise SystemExit(f"{name}: not a whole number of sectors")
-    esp_first = ALIGN
-    esp_last = esp_first + len(esp) // SECTOR - 1
-    root_first = _align(esp_last + 1)
-    root_last = root_first + len(root) // SECTOR - 1
-    last_usable = _align(root_last + 1) - 1
-    total = last_usable + 1 + ENTRY_SECTORS + 1
+def write_disk(out: Path, esp: bytes | None, root: bytes, seed: str, root_guid: uuid.UUID):
+    """Writes the GPT image: the ESP (a stick has one, a disk in memory
+    does not) and the root volume. `seed` makes the other GUIDs stable for
+    one build; `root_guid` is the root partition's unique GUID, the one
+    srv-fs (fs.root.guid) pivots `//` to."""
     guid = lambda tag: uuid.uuid5(uuid.NAMESPACE_URL, f"nomad:{seed}:{tag}")
+    parts = [(ESP_TYPE, guid("esp"), esp, "EFI system")] * (esp is not None)
+    parts.append((NOMAD_ROOT_TYPE, root_guid, root, "nomad"))
 
     entries = bytearray(ENTRIES * ENTRY_SIZE)
-    entries[0:ENTRY_SIZE] = _entry(ESP_TYPE, guid("esp"), esp_first, esp_last, "EFI system")
-    entries[ENTRY_SIZE:2 * ENTRY_SIZE] = _entry(NOMAD_ROOT_TYPE, root_guid, root_first, root_last, "nomad")
+    starts, end = [], ALIGN
+    for n, (kind, unique, data, name) in enumerate(parts):
+        if len(data) % SECTOR:
+            raise SystemExit(f"{name}: not a whole number of sectors")
+        first = _align(end)
+        end = first + len(data) // SECTOR
+        starts.append(first)
+        entries[n * ENTRY_SIZE:(n + 1) * ENTRY_SIZE] = _entry(kind, unique, first, end - 1, name)
+    last_usable = _align(end) - 1
+    total = last_usable + 1 + ENTRY_SECTORS + 1
     entries_crc = zlib.crc32(entries)
     disk_guid = guid("disk")
 
@@ -92,10 +96,9 @@ def write_disk(out: Path, esp: bytes, root: bytes, seed: str, root_guid: uuid.UU
         f.write(mbr)
         f.write(_header(1, total - 1, 34, last_usable, disk_guid, 2, entries_crc))
         f.write(entries)
-        f.seek(esp_first * SECTOR)
-        f.write(esp)
-        f.seek(root_first * SECTOR)
-        f.write(root)
+        for first, (_, _, data, _) in zip(starts, parts):
+            f.seek(first * SECTOR)
+            f.write(data)
         f.seek((total - 1 - ENTRY_SECTORS) * SECTOR)
         f.write(entries)
         f.write(_header(total - 1, 1, 34, last_usable, disk_guid, total - 1 - ENTRY_SECTORS, entries_crc))

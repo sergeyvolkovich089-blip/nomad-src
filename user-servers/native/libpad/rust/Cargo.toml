@@ -1,0 +1,14 @@
+[package]
+name = "nomad-pad"
+version = "0.1.0"
+edition = "2024"
+description = "A Rust program's window in the shell: text, tables and questions as records of proto/pad.nidl"
+
+# std for Nomad comes from build-std: outside the servers' workspace.
+[workspace]
+
+[dependencies]
+padabi = { package = "mimoza-padabi", path = "../../../abi/padabi" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

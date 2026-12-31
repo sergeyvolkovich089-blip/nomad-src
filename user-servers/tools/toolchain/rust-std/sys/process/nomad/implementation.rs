@@ -26,6 +26,19 @@ pub(crate) fn error(e: Error) -> io::Error {
     io::Error::new(k, format!("Nomad process: {e:?}"))
 }
 
+/// Why a program was not started: what its manifest has to do with it, in words.
+fn refused(e: Error) -> io::Error {
+    let why = match e {
+        Error::Pm(w::PM_E_BAD_HANDLE) => "it has no manifest",
+        Error::Pm(w::PM_E_BAD_MANIFEST) => "its manifest is not valid",
+        Error::Pm(w::PM_E_SIGNATURE) => "its manifest is not signed by a key this system trusts",
+        Error::Pm(w::PM_E_NO_AUTHORITY) => "its manifest asks for rights that the user or the program starting it does not have",
+        Error::Pm(w::PM_E_NO_SERVICE) => "its manifest asks for a service this system does not have",
+        _ => return error(e),
+    };
+    io::Error::new(error(e).kind(), why)
+}
+
 fn absolute(base: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_owned() } else { base.join(path) }
 }
@@ -109,7 +122,7 @@ pub(super) fn spawn(c: &mut Command, default: Stdio, needs_stdin: bool) -> io::R
     let (errors, stderr) = stream(c.stderr.as_ref().unwrap_or(&default), 2)?;
     let pid = exec::spawn_with_stdio(image, Some(&sidecar), &args, &env,
         cwd.to_str().ok_or(io::ErrorKind::InvalidInput)?,
-        [input.spec(), output.spec(), errors.spec()]).map_err(error)?;
+        [input.spec(0), output.spec(1), errors.spec(2)]).map_err(refused)?;
     drop((input, output, errors));
     Ok((Process { pid, status: None }, StdioPipes { stdin, stdout, stderr }))
 }

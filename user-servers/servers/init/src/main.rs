@@ -185,6 +185,22 @@ fn pack_file(name: &str) -> Option<&'static [u8]> {
     pack.find(name).map(|f| f.data)
 }
 
+/// A pack file as the child's own read-only window: a slice of the pack's
+/// cap, not a copy (a root volume is tens of megabytes).
+fn pack_slice(file: &[u8]) -> Option<Entry> {
+    let cap = boot::lookup_seed(abi::BOOT_CAP_PACK)?;
+    // Pack files start on a page, and the cap spans whole pages.
+    let at = file.as_ptr() as usize - PACK_VA as usize;
+    let span = file.len().next_multiple_of(4096);
+    let SysResult::Ok(slice) = nomad::mem::mem_slice_at(cap, CapKind::Owned, at, span) else { return None };
+    Some(Entry {
+        kind: tranche::ROLE_MEMORY_DISK | tranche::GRANT_FROM_REF,
+        handle: slice as u64,
+        badge: file.len() as u64,
+        aux: (span / 4096) as u64,
+    })
+}
+
 /// "init: <what> <name>" in one log line (names cut to fit).
 fn say_named(what: &[u8], name: &str) {
     let mut line = [b' '; 32];
@@ -266,6 +282,11 @@ fn load_plan(self_as: CapHandle) -> usize {
             say_named(b"no module", missing);
             continue;
         }
+        let disk = parsed.disk.and_then(|name| pack.find(name)).map(|f| f.data);
+        if let Some(name) = parsed.disk.filter(|_| disk.is_none()) {
+            say_named(b"no disk", name);
+            continue;
+        }
         let entry = BootEntry {
             name: parsed.name,
             role: parsed.role,
@@ -273,6 +294,8 @@ fn load_plan(self_as: CapHandle) -> usize {
             image,
             facts,
             modules: parsed.modules,
+            disk,
+            install: parsed.install,
         };
         // SAFETY: the single boot thread, before any reader.
         unsafe { (*core::ptr::addr_of_mut!(PLAN))[n] = entry };
@@ -297,9 +320,37 @@ struct Span {
     pages: u64,
 }
 
+/// The most important priority a program from the disk may ask for: the
+/// real-time classes (below 96, kernel/NOTES.md) are for the servers init
+/// raises. One thread at priority 0 would take four fifths of a CPU from
+/// everything else.
+const LAUNCHED_BEST_PRIO: u64 = 96;
+
+/// The groups of what the managers start at run time, kept across their
+/// restarts. The limits sit on the common parent, which nobody but init
+/// holds: a manager could lift its own group's limits, not that one's.
+struct Launched {
+    /// SRV.Exec's: the applications.
+    apps: CapHandle,
+    /// SRV.Dev's: the drivers.
+    drivers: CapHandle,
+}
+
+impl Launched {
+    fn create(root: CapHandle) -> Result<Self, u32> {
+        let child_of = |parent| checked(nomad::task_group::task_group_create(parent, CapKind::Owned)).map(CapHandle);
+        let bound = child_of(root)?;
+        checked(nomad::task_group::task_group_limit(bound, CapKind::Owned, abi::TG_QUOTA_PRIO, LAUNCHED_BEST_PRIO))?;
+        Ok(Self { apps: child_of(bound)?, drivers: child_of(bound)? })
+    }
+}
+
 /// Everything the boot and the keeper run on.
 struct World {
     group: CapHandle,
+    /// `None`: the kernel refused the groups, and the managers that start
+    /// programs do not run (never in the root group instead).
+    launched: Option<Launched>,
     self_as: CapHandle,
     pool: Option<CapHandle>,
     /// The root's supervision channel (created, owned): every child's
@@ -337,6 +388,9 @@ struct World {
     acpi_windows_left: u32,
     /// srv-acpi's command lane (a sender it gave away), once it opened it.
     acpi_cmd: Option<CapHandle>,
+    /// Who waits for the volumes to be on their media ([`ask_sync`]):
+    /// srv-acpi and the power role.
+    sync_asks: [Option<CapHandle>; 2],
     /// The next child's supervision badge (nonzero, never reused).
     next_badge: u64,
 }
@@ -409,8 +463,16 @@ fn discover_world() -> Option<World> {
             resource_cap(d).map(|cap| (cap, d.flags, d.len.div_ceil(0x1000) | rows << 32))
         });
 
+    let launched = Launched::create(group);
+    if let Err(code) = launched {
+        let mut msg = *b"init: app groups refused XXXX";
+        hex_into(&mut msg[25..29], u64::from(code));
+        say(&msg);
+    }
+
     Some(World {
         group,
+        launched: launched.ok(),
         self_as,
         pool,
         supervision,
@@ -428,6 +490,7 @@ fn discover_world() -> Option<World> {
         acpi_line: None,
         acpi_windows_left: ACPI_WINDOWS_MAX,
         acpi_cmd: None,
+        sync_asks: [None; 2],
         next_badge: 1,
     })
 }
@@ -629,7 +692,7 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // The device manager re-derives its pool for every driver
             // it spawns (the load purse, the DMA fund): a delegable
             // grant. Every other child just draws.
-            kind: if matches!(role, BootRole::Dev | BootRole::Console | BootRole::SmokeAuth) {
+            kind: if matches!(role, BootRole::Dev | BootRole::Console | BootRole::Login | BootRole::SmokeAuth) {
                 tranche::ROLE_POOL | tranche::GRANT_DELEGATE
             } else {
                 tranche::ROLE_POOL
@@ -669,10 +732,10 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
         }
         BootRole::Dev => {
             // The device manager's authority: the root task group
-            // (RESOURCE_CLAIM of the PCI BARs and lines, the drivers'
-            // AS_CREATE) and the whole ECAM window (the walk, the
-            // DEVICE_REGISTER gate, the drivers' function pages). No
-            // window — no PCI on this machine: a loud skip.
+            // (RESOURCE_CLAIM of the PCI BARs and lines), the drivers'
+            // own group (their AS_CREATE) and the whole ECAM window (the
+            // walk, the DEVICE_REGISTER gate, the drivers' function
+            // pages). No window — no PCI on this machine: a loud skip.
             push(
                 &mut grants,
                 &mut n,
@@ -680,6 +743,16 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     kind: tranche::ROLE_GROUP,
                     handle: world.group.0 as u64,
                     badge: 0,
+                    aux: 0,
+                },
+            );
+            push(
+                &mut grants,
+                &mut n,
+                Entry {
+                    kind: tranche::ROLE_GROUP,
+                    handle: world.launched.as_ref()?.drivers.0 as u64,
+                    badge: tranche::GROUP_BADGE_CHILDREN,
                     aux: 0,
                 },
             );
@@ -833,6 +906,10 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             if let Some(dev_door) = door_of(world, BootRole::Dev) {
                 push(&mut grants, &mut n, service_grant(dev_door, devabi::DEV_BRAND_SERVICE, 0));
             }
+            // Where the interface's configuration is kept.
+            if let Some(fs_door) = door_of(world, BootRole::SrvFs) {
+                push(&mut grants, &mut n, service_grant(fs_door, fs::FS_NET_BRAND, 0));
+            }
         }
         BootRole::SrvFs => {
             push(&mut grants, &mut n, Entry {
@@ -883,6 +960,9 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     );
                 }
             }
+            if let Some(image) = entry.disk {
+                push(&mut grants, &mut n, pack_slice(image)?);
+            }
         }
         BootRole::Usb => {
             let door = door_of(world, BootRole::SrvFs)?;
@@ -929,17 +1009,32 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 aux: 0,
             });
         }
+        BootRole::SrvPkg => {
+            let fs_door = door_of(world, BootRole::SrvFs)?;
+            push(&mut grants, &mut n, service_grant(fs_door, fs::FS_PKG_BRAND, 0));
+            // Without SRV.Keys nobody could say whose a package is.
+            let keys_door = door_of(world, BootRole::SrvKeys)?;
+            push(&mut grants, &mut n, service_grant(keys_door, keysabi::KEYS_SERVICE_BRAND, 0));
+            // The senders its worker and SRV.Keys wake it with.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_DOOR_MINT | tranche::GRANT_DELEGATE,
+                handle: 0,
+                badge: 0,
+                aux: 0,
+            });
+        }
         BootRole::SrvExec => {
-            // The application loader: the root task-group cap (the
+            // The application loader: the applications' group (the
             // children's `AS_CREATE` authority — the loader mints the
-            // child its own ref, rights by role) and SRV.Perm's door
-            // under the gate's `pgsv` brand (the consult's lane).
+            // child its own ref, rights by role; not the root group,
+            // which claims hardware) and SRV.Perm's door under the
+            // gate's `pgsv` brand (the consult's lane).
             push(
                 &mut grants,
                 &mut n,
                 Entry {
                     kind: tranche::ROLE_GROUP,
-                    handle: world.group.0 as u64,
+                    handle: world.launched.as_ref()?.apps.0 as u64,
                     badge: 0,
                     aux: 0,
                 },
@@ -976,6 +1071,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                     ..service_grant(fs_door, permabi::PM_MEDIA_BRAND, 0)
                 });
             }
+            // The same door again for the apps' `install` grants, on a
+            // system that is an installer's: elsewhere no manifest gets it.
+            if let Some(fs_door) = door_of(world, BootRole::SrvFs).filter(|_| entry.install) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
+                    ..service_grant(fs_door, permabi::PM_INSTALL_BRAND, 0)
+                });
+            }
             // SRV.Dev's door, delegable: the apps' `devices` grants (the
             // catalog, read-only — Dev refuses the viewer tag every
             // acting word).
@@ -983,6 +1086,13 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
                 push(&mut grants, &mut n, Entry {
                     kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
                     ..service_grant(dev_door, permabi::PM_DEVICES_BRAND, 0)
+                });
+            }
+            // SRV.Pkg's door, delegable: the apps' `pkg` grants.
+            if let Some(pkg_door) = door_of(world, BootRole::SrvPkg) {
+                push(&mut grants, &mut n, Entry {
+                    kind: tranche::ROLE_SERVICE | tranche::GRANT_DELEGATE | tranche::GRANT_UNBADGED,
+                    ..service_grant(pkg_door, permabi::PM_PKG_BRAND, 0)
                 });
             }
             // SRV.Net's door, delegable: the apps' `net` grants. Absent on
@@ -1179,17 +1289,46 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
         BootRole::Compositor => {
             // The screen through srv-display (never ROLE_DISPLAY: one
             // writer of the boot framebuffer) and seat0's input. SAS and
-            // SEAT_ADMIN stay out: they belong to the login screen.
+            // SEAT_ADMIN stay out: they belong to a login screen.
             let display = door_of(world, BootRole::SrvDisplay)?;
             let master = u64::from_le_bytes(*b"dmst\0\0\0\0");
             push(&mut grants, &mut n, service_grant(display, master, 0));
             let input = door_of(world, BootRole::SrvInput)?;
             push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_OWNER, 0));
-            // Fonts, themes and settings.
+            // Fonts, themes and settings. No programs: without a user there
+            // is nobody to start them for.
             let fs_door = door_of(world, BootRole::SrvFs)?;
             push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
             if let Some(timer_door) = door_of(world, BootRole::Timer) {
                 push(&mut grants, &mut n, service_grant(timer_door, timerabi::TIMER_SERVICE_BRAND, 0));
+            }
+        }
+        BootRole::Login => {
+            // It keeps the screen and seat0 and lends them: a copy of the
+            // desktop's doors goes with the launch, a copy of either
+            // owner's door with every SEAT_ASSIGN. No file session of the
+            // system's: the desktop is read and runs in the user's.
+            let lent = |mut grant: Entry| {
+                grant.kind |= tranche::GRANT_DELEGATE;
+                grant
+            };
+            let display = door_of(world, BootRole::SrvDisplay)?;
+            let master = displayabi::DISPLAY_MASTER_BRAND;
+            push(&mut grants, &mut n, service_grant(display, master, 0));
+            push(&mut grants, &mut n, lent(service_grant(display, master | displayabi::DISPLAY_MASTER_DESKTOP << 32, 0)));
+            let input = door_of(world, BootRole::SrvInput)?;
+            let owner = inputabi::INPUT_ROLE_OWNER;
+            push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_SEAT_ADMIN, 0));
+            push(&mut grants, &mut n, lent(service_grant(input, owner, 0)));
+            push(&mut grants, &mut n, lent(service_grant(input, owner | inputabi::INPUT_OWNER_DESKTOP << 32, 0)));
+            push(&mut grants, &mut n, service_grant(input, inputabi::INPUT_ROLE_SAS, 0));
+            let exec = door_of(world, BootRole::SrvExec)?;
+            push(&mut grants, &mut n, service_grant(exec, permabi::PM_SERVICE_BRAND, 0));
+            let auth = door_of(world, BootRole::SrvAuth)?;
+            push(&mut grants, &mut n, service_grant(auth, authabi::AUTH_SERVICE_BRAND, 0));
+            // Restarting and turning off are choices of its menu.
+            if let Some(power) = door_of(world, BootRole::Platform { hid: boot::plat::ACPI_POWER }) {
+                push(&mut grants, &mut n, service_grant(power, platabi::POWER_SERVICE_BRAND, 0));
             }
         }
         BootRole::CSmoke => {
@@ -1197,6 +1336,14 @@ fn grants_for(world: &World, badge: u64, entry: &facts::BootEntry) -> Option<all
             // files.
             let fs_door = door_of(world, BootRole::SrvFs)?;
             push(&mut grants, &mut n, service_grant(fs_door, fs::FS_SERVICE_BRAND, 0));
+            // The applications' group: it checks what takes a second
+            // process (a lent thread) and makes one.
+            push(&mut grants, &mut n, Entry {
+                kind: tranche::ROLE_GROUP,
+                handle: world.launched.as_ref()?.apps.0 as u64,
+                badge: 0,
+                aux: 0,
+            });
         }
         BootRole::Platform { hid } => {
             // Every record of the device (windows, lines): the driver
@@ -1753,6 +1900,7 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
             world.children.remove_by_badge(badge);
             // Its other threads too (a server with workers).
             kill_module(world, child.module as usize);
+            sync_died(world, child.module as usize);
             // The restart half: a crash with budget left re-raises
             // the bundle entry (a fresh child, one notch lower).
             match world.policy.on_crash(&child) {
@@ -1786,6 +1934,7 @@ fn handle_supervision(world: &mut World, badge: u64, sup: Supervision) {
             // Its other threads end with it; nobody will receive on
             // the door again.
             kill_module(world, child.module as usize);
+            sync_died(world, child.module as usize);
             retire_door(world, child.module as usize);
             let status = word & ((1u64 << 60) - 1);
             let mut tag: [u8; 32] = *b"init: exit task=XX code=XX......";
@@ -1835,6 +1984,50 @@ fn retire_door(world: &mut World, module: usize) {
     {
         let _ = nomad::cap::cap_revoke(door);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The volumes before the machine stops (platabi::window::Request::Sync)
+// ---------------------------------------------------------------------------
+
+fn sync_slot(role: BootRole) -> Option<usize> {
+    match role {
+        BootRole::Acpi => Some(0),
+        BootRole::Platform { hid: boot::plat::ACPI_POWER } => Some(1),
+        _ => None,
+    }
+}
+
+/// Passes the word to the file server and keeps the reply sender. The root
+/// never waits: a stuck file server costs the asker its deadline, not the
+/// machine its keeper. A dead one is answered for ([`sync_died`]).
+fn ask_sync(world: &mut World, slot: usize, reply: CapHandle) {
+    let Some(door) = door_of(world, BootRole::SrvFs) else {
+        return answer_sync(reply, platabi::window::WINDOW_OK);
+    };
+    match ipc::ipc_try_send(door, CapKind::Owned, nomad::server::irq_word(fs::FS_LINE_SYNC)) {
+        SysResult::Ok(_) => {
+            if let Some(old) = world.sync_asks[slot].replace(reply) {
+                let _ = nomad::cap::cap_destroy(old);
+            }
+        }
+        SysResult::Err(_) => answer_sync(reply, platabi::window::WINDOW_E_DENIED),
+    }
+}
+
+/// The file server died with the word in hand: the askers ask again, and
+/// meet its successor, or nobody and so nothing to sync.
+fn sync_died(world: &mut World, module: usize) {
+    if plan()[module].role == BootRole::SrvFs {
+        for ask in world.sync_asks.iter_mut().filter_map(Option::take) {
+            answer_sync(ask, platabi::window::WINDOW_E_DENIED);
+        }
+    }
+}
+
+fn answer_sync(reply: CapHandle, word: u64) {
+    let _ = ipc::ipc_try_send(reply, CapKind::Ref, word as usize);
+    let _ = nomad::cap::cap_destroy(reply);
 }
 
 // ---------------------------------------------------------------------------
@@ -2055,7 +2248,7 @@ extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
     say(&tag);
     let fresh_budget = world.policy.fresh_budget();
     for index in 0..planned {
-        raise_entry(&mut world, index, fresh_budget);
+        let _ = raise_entry(&mut world, index, fresh_budget);
     }
 
     // ---- the service door (the coordinator round's, honestly) ----
@@ -2093,6 +2286,21 @@ extern "C" fn _start(_arg0: usize, _arg1: usize) -> ! {
             {
                 if let Some(lane) = world.acpi_cmd {
                     let _ = ipc::ipc_try_send(lane, CapKind::Ref, platabi::ACPI_CMD_OFF as usize);
+                }
+            }
+            (Some(Some(platabi::window::Request::Sync)), Some(child))
+                if cap_count >= 1 && sync_slot(plan()[child.module as usize].role).is_some() =>
+            {
+                if let Some(slot) = sync_slot(plan()[child.module as usize].role) {
+                    ask_sync(&mut world, slot, CapHandle(caps[1] as usize));
+                    keep = 1;
+                }
+            }
+            (Some(Some(platabi::window::Request::Synced)), Some(child))
+                if plan()[child.module as usize].role == BootRole::SrvFs =>
+            {
+                for ask in world.sync_asks.iter_mut().filter_map(Option::take) {
+                    answer_sync(ask, platabi::window::WINDOW_OK);
                 }
             }
             (Some(Some(platabi::window::Request::CmdLane)), Some(child))

@@ -1,8 +1,10 @@
 /* display-smoke: a stand-in for the compositor. Takes the master door of
  * srv-display, reads the outputs, draws a test picture into a server
- * buffer and puts it on the screen with an atomic commit. On a video
+ * buffer and puts it on the screen with an atomic commit. Then come
+ * presents that do not wait: the end of one starts the next. On a video
  * card it goes on: another mode, page flips, the life of a shown buffer,
- * and then every change of the monitor gets a picture of the new size.
+ * the cursor, and then every change of the monitor gets a picture of the
+ * new size, and a card that replaces a lost one the old picture.
  * The verdict goes to the log; the picture is for the eye (and QEMU's
  * screendump). */
 #include <nomad.h>
@@ -80,16 +82,20 @@ static bool read_mode(uint32_t index, struct mode *m) {
     return true;
 }
 
-/* A buffer of the mode's size with the picture: a diagonal gradient, a
- * white frame, eight colour bars at `band` quarters of the height. */
-static uint32_t picture(const struct mode *m, uint32_t band) {
+/* A buffer mapped in one piece: its id (0: refused), pixels and pitch. */
+static uint32_t create(uint32_t width, uint32_t height, uint64_t format, uint32_t **pixels, uint32_t *pitch) {
     static uint64_t next_va = BUF_VA;
     uint64_t r[4], cap;
-    uint64_t size = (uint64_t)m->width | (uint64_t)m->height << 32;
-    if (call(NM_DISPLAY_OP_BUF_CREATE, size, NM_DISPLAY_FORMAT_XRGB8888, NM_VOID_CAP, r, &cap) != 0 ||
-        r[1] != NM_DISPLAY_OK || cap == NM_VOID_CAP)
+    uint64_t size = (uint64_t)width | (uint64_t)height << 32;
+    int lost = call(NM_DISPLAY_OP_BUF_CREATE, size, format, NM_VOID_CAP, r, &cap);
+    if (lost != 0 || r[1] != NM_DISPLAY_OK || cap == NM_VOID_CAP) {
+        char line[32];
+        snprintf(line, sizeof line, "ds: no buffer: %d, %u", lost, lost ? 0 : (uint32_t)r[1]);
+        nm_log(line);
         return 0;
-    uint32_t buffer = (uint32_t)r[2], pitch = (uint32_t)r[3];
+    }
+    uint32_t buffer = (uint32_t)r[2];
+    *pitch = (uint32_t)r[3];
     uint32_t pieces = (uint32_t)(r[3] >> 32 & 0xFFFF), order = (uint32_t)(r[3] >> 48 & 0xFF);
     uint64_t va = next_va;
     next_va += BUF_STRIDE;
@@ -101,8 +107,17 @@ static uint32_t picture(const struct mode *m, uint32_t band) {
         if (nm_map(cap, 0, va + i * ((uint64_t)PAGE << order), NOMAD_MAP_CACHE_DEFAULT) < 0)
             return 0;
     }
+    *pixels = (uint32_t *)(uintptr_t)va;
+    return buffer;
+}
+
+/* A buffer of the mode's size with the picture: a diagonal gradient, a
+ * white frame, eight colour bars at `band` quarters of the height. */
+static uint32_t picture(const struct mode *m, uint32_t band) {
+    uint32_t *px, pitch, buffer = create(m->width, m->height, NM_DISPLAY_FORMAT_XRGB8888, &px, &pitch);
+    if (!buffer)
+        return 0;
     static const uint32_t bars[8] = {0xFFFFFF, 0xFFFF00, 0x00FFFF, 0x00FF00, 0xFF00FF, 0xFF0000, 0x0000FF, 0x000000};
-    uint32_t *px = (uint32_t *)(uintptr_t)va;
     uint32_t width = m->width, height = m->height, top = height * band / 4;
     for (uint32_t y = 0; y < height; y++)
         for (uint32_t x = 0; x < width; x++) {
@@ -154,7 +169,7 @@ static bool flip(uint32_t buffer) {
 }
 
 /* The video card's half: 1024x768, forty flips between two pictures. */
-static const char *hardware(uint32_t modes, uint32_t *shown) {
+static const char *hardware(uint32_t modes, uint32_t *shown, struct mode *drawn) {
     struct mode m = {0};
     for (uint32_t i = 0; i < modes && m.width != 1024; i++)
         if (!read_mode(i, &m))
@@ -174,6 +189,98 @@ static const char *hardware(uint32_t modes, uint32_t *shown) {
     if (destroy(b) != NM_DISPLAY_OK)
         return "the flip kept the old buffer";
     *shown = a;
+    *drawn = m;
+    return nullptr;
+}
+
+static struct nm_waiter waiter;
+static uint64_t lane;
+
+static bool subscribe(void) {
+    uint64_t sender, r[4], cap;
+    int64_t made = nm_waiter_init(&waiter) == 0 ? nm_wake_lane(&waiter, 1, &sender) : -1;
+    lane = (uint64_t)made;
+    return made >= 0 && call(NM_DISPLAY_OP_SUBSCRIBE, 0, 0, sender, r, &cap) == 0 && r[1] == NM_DISPLAY_OK;
+}
+
+/* Sleeps until the server has news (EVENT_* bits). */
+static bool next_events(uint64_t deadline, uint64_t *events) {
+    uint64_t r[4];
+    (void)nm_waiter_wait(&waiter, deadline);
+    (void)nm_drain(lane);
+    if (!ask(NM_DISPLAY_OP_EVENTS, 0, 0, r))
+        return false;
+    *events = r[2];
+    return true;
+}
+
+static uint32_t micros(uint64_t ticks) {
+    return (uint32_t)(ticks * 1000000 / (uint64_t)nomad_time_freq());
+}
+
+/* Forty presents, `a` and `b` by turns. The word about the end of one
+ * starts the next, and nothing else does: a lost word is a failure. */
+static const char *queued(uint32_t a, uint32_t b) {
+    uint64_t r[4], calls = 0, ends = 0, whole = (uint64_t)nomad_time_now(), worst = 0;
+    for (uint32_t i = 1; i <= 40; i++) {
+        uint32_t buffer = i % 2 ? b : a;
+        uint64_t start = (uint64_t)nomad_time_now();
+        if (!ask(NM_DISPLAY_OP_PRESENT_QUEUE, buffer | (uint64_t)config << 32, (uint64_t)output << 56, r))
+            return "PRESENT_QUEUE";
+        calls += (uint64_t)nomad_time_now() - start;
+        uint64_t number = r[2], events = 0, deadline = nm_deadline_ms(5000);
+        while (!(events & NM_DISPLAY_EVENT_PRESENT)) {
+            if ((uint64_t)nomad_time_now() >= deadline)
+                return "no word about a present";
+            if (!next_events(deadline, &events))
+                return "EVENTS";
+        }
+        /* The outcome is above the number: equal words mean OK. */
+        if (!ask(NM_DISPLAY_OP_PRESENT_STATE, output, 0, r) || r[2] != number || r[3] < start)
+            return "PRESENT_STATE";
+        ends += r[3] - start;
+        uint64_t cycle = (uint64_t)nomad_time_now() - start;
+        worst = cycle > worst ? cycle : worst;
+    }
+    char line[96];
+    whole = (uint64_t)nomad_time_now() - whole;
+    snprintf(line, sizeof line, "ds: queue %uus, end %uus", micros(calls / 40), micros(ends / 40));
+    nm_log(line);
+    snprintf(line, sizeof line, "ds: cycle %uus, worst %uus", micros(whole / 40), micros(worst));
+    nm_log(line);
+    return nullptr;
+}
+
+static uint64_t set_cursor(uint32_t buffer, uint32_t x, uint32_t y) {
+    uint64_t r[4] = {0}, cap;
+    uint64_t image = buffer | (uint64_t)output << 32 | UINT64_C(4) << 40 | UINT64_C(2) << 48;
+    return call(NM_DISPLAY_OP_CURSOR_SET, image, x | (uint64_t)y << 32, NM_VOID_CAP, r, &cap) == 0 ? r[1] : UINT64_MAX;
+}
+
+/* An arrow with the hot spot at (4, 2): shown, moved, taken off, freed,
+ * and shown again for the eye. */
+static const char *cursor(void) {
+    uint32_t *px, pitch, arrow = create(64, 64, NM_DISPLAY_FORMAT_ARGB8888, &px, &pitch);
+    if (!arrow || pitch != 64)
+        return "a cursor image";
+    for (uint32_t y = 2; y < 42; y++)
+        for (uint32_t x = 4; x <= 4 + (y - 2) * 2 / 3; x++) {
+            bool edge = x < 6 || y >= 40 || x + 1 >= 4 + (y - 2) * 2 / 3;
+            px[y * pitch + x] = edge ? 0xFF000000 : 0xFFFF8000;
+        }
+    if (set_cursor(arrow, 100, 100) != NM_DISPLAY_OK)
+        return "CURSOR_SET";
+    uint64_t r[4], start = (uint64_t)nomad_time_now();
+    for (uint64_t i = 1; i <= 200; i++)
+        if (!ask(NM_DISPLAY_OP_CURSOR_MOVE, output, (100 + i) | (100 + i) << 32, r))
+            return "CURSOR_MOVE";
+    char line[96];
+    snprintf(line, sizeof line, "ds: cursor move %uus", micros(((uint64_t)nomad_time_now() - start) / 200));
+    nm_log(line);
+    if (destroy(arrow) != NM_DISPLAY_E_BUSY)
+        return "a shown cursor was destroyed";
+    if (set_cursor(0, 0, 0) != NM_DISPLAY_OK || set_cursor(arrow, 400, 300) != NM_DISPLAY_OK)
+        return "off and on again";
     return nullptr;
 }
 
@@ -194,39 +301,64 @@ int main(void) {
     snprintf(line, sizeof line, "display-smoke: output %ux%u, %u modes", m.width, m.height, modes);
     nm_log(line);
     uint32_t shown = picture(&m, 1);
+    struct mode drawn = m;
     if (!shown || !commit(&m, shown))
         return fail("commit");
     nm_log("DISPLAY-SMOKE-OK");
+    if (!subscribe())
+        return fail("SUBSCRIBE");
+    uint32_t second = picture(&m, 3);
+    const char *why = second ? queued(shown, second) : "the second picture";
+    if (why)
+        return fail(why);
+    if (destroy(second) != NM_DISPLAY_OK)
+        return fail("the queued present kept its buffer");
+    nm_log("DISPLAY-QUEUE-OK");
     if (features & NM_DISPLAY_FEATURE_HARDWARE) {
-        const char *why = hardware(modes, &shown);
+        why = hardware(modes, &shown, &drawn);
         if (why)
             return fail(why);
         nm_log("DISPLAY-MODES-OK");
     }
+    if (features & NM_DISPLAY_FEATURE_CURSOR) {
+        why = cursor();
+        if (why)
+            return fail(why);
+        nm_log("DISPLAY-CURSOR-OK");
+    }
     /* Stay up so the picture stays mapped and on the screen. No timeout:
      * only the card's interrupt gets a word into the lane. */
-    static struct nm_waiter waiter;
-    uint64_t sender, r[4], cap;
-    int64_t lane = nm_waiter_init(&waiter) == 0 ? nm_wake_lane(&waiter, 1, &sender) : -1;
-    if (lane < 0 || call(NM_DISPLAY_OP_SUBSCRIBE, 0, 0, sender, r, &cap) != 0 || r[1] != NM_DISPLAY_OK)
-        return fail("SUBSCRIBE");
     /* A change before the subscription woke nobody. */
     if (read_output() == 0)
         return fail("OUTPUT_INFO");
     for (;;) {
-        (void)nm_waiter_wait(&waiter, NM_WAIT_FOREVER);
-        (void)nm_drain((uint64_t)lane);
-        if (!ask(NM_DISPLAY_OP_EVENTS, 0, 0, r))
+        uint64_t events;
+        if (!next_events(NM_WAIT_FOREVER, &events))
             return fail("EVENTS");
-        if (r[2] & NM_DISPLAY_EVENT_DEVICE_LOST)
-            return fail("the card is lost");
-        if (!(r[2] & NM_DISPLAY_EVENT_HOTPLUG) || read_output() == 0)
+        if (events & NM_DISPLAY_EVENT_DEVICE_LOST)
+            nm_log("ds: the card is lost");
+        if (!(events & NM_DISPLAY_EVENT_HOTPLUG))
             continue;
-        uint32_t next;
-        if (!read_mode(0, &m) || !(next = picture(&m, 1)) || !commit(&m, next) || destroy(shown) != NM_DISPLAY_OK)
-            return fail("the changed monitor");
+        /* Another monitor, or another card: everything is read again.
+         * What fails here fails because it changed once more, and that
+         * change has its own word. */
+        if (!read_config(&features) || read_output() == 0 || !read_mode(0, &m))
+            continue;
+        bool fits = m.width == drawn.width && m.height == drawn.height;
+        uint32_t next = fits ? shown : picture(&m, 1);
+        if (!next)
+            return fail("a picture for the changed monitor");
+        if (!commit(&m, next)) {
+            nm_log("ds: commit refused");
+            if (!fits && destroy(next) != NM_DISPLAY_OK)
+                return fail("a buffer never shown");
+            continue;
+        }
+        if (!fits && destroy(shown) != NM_DISPLAY_OK)
+            return fail("the picture of the old monitor");
         shown = next;
-        snprintf(line, sizeof line, "display-smoke: monitor changed to %ux%u", m.width, m.height);
+        drawn = m;
+        snprintf(line, sizeof line, "ds: %s %ux%u", fits ? "again" : "monitor now", m.width, m.height);
         nm_log(line);
     }
 }

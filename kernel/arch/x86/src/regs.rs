@@ -80,6 +80,12 @@ pub fn halt() -> ! {
     }
 }
 
+/// Forgets this CPU's translation of the page at `va`. Serializes: what
+/// comes next walks the tables as they are now.
+pub fn invlpg(va: usize) {
+    x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va as u64));
+}
+
 /// Прочитать TSC (инвариантный на современных x86 счётчик циклов;
 /// частота публикуется калибровкой LAPIC в `apic::TSC_HZ`).
 /// Обёртки в x86_64 0.15 нет — inline asm (как в Linux read_tsc).
@@ -129,6 +135,15 @@ pub fn idle_halt() {
 /// `hlt` would leave the CPU asleep until its next alarm).
 pub fn enable_interrupts_and_halt() {
     x86_64::instructions::interrupts::enable_and_hlt();
+}
+
+/// Takes the interrupts that wait, then closes the door again. The caller
+/// holds no lock a handler could want.
+#[inline]
+pub fn let_interrupts_in() {
+    // SAFETY: ring 0. An interrupt is taken after the instruction that
+    // follows `sti`; the handlers save what they use.
+    unsafe { core::arch::asm!("sti", "nop", "cli") };
 }
 
 // ---------- GS-база (per-CPU, п.18) ----------

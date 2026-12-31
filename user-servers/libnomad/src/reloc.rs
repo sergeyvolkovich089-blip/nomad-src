@@ -33,6 +33,26 @@ const RELA_BYTES: usize = 24;
 /// Applies the image's relocations landing in one copy window (see the
 /// module docs). `tls` is the image's template, when it has one.
 pub fn apply_raw(image: &[u8], link_vaddr: u64, dst: &mut [u8], base: u64, tls: Option<&Template>) {
+    let win_end = link_vaddr.saturating_add(dst.len() as u64);
+    each_raw(image, base, tls, |r_offset, value| {
+        if r_offset >= link_vaddr && r_offset.saturating_add(8) <= win_end {
+            let at = (r_offset - link_vaddr) as usize;
+            dst[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    });
+}
+
+/// Whether a relocation writes any byte of `range` (link addresses).
+pub fn lands_in(image: &[u8], range: &core::ops::Range<u64>, tls: Option<&Template>) -> bool {
+    let mut lands = false;
+    each_raw(image, 0, tls, |r_offset, _| {
+        lands |= r_offset < range.end && r_offset.saturating_add(8) > range.start;
+    });
+    lands
+}
+
+/// Every word the image's relocations write: its link address, the value.
+fn each_raw(image: &[u8], base: u64, tls: Option<&Template>, mut each: impl FnMut(u64, u64)) {
     let rd16 = |off: usize| -> Option<u64> {
         image.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u64)
     };
@@ -93,7 +113,6 @@ pub fn apply_raw(image: &[u8], link_vaddr: u64, dst: &mut [u8], base: u64, tls: 
     else {
         return;
     };
-    let win_end = link_vaddr.saturating_add(dst.len() as u64);
     for rela in relas.chunks_exact(RELA_BYTES) {
         let word = |i: usize| {
             let mut w = [0u8; 8];
@@ -106,11 +125,7 @@ pub fn apply_raw(image: &[u8], link_vaddr: u64, dst: &mut [u8], base: u64, tls: 
             (R_X86_64_TPOFF64, 0, Some(t)) => tls::tpoff(t, addend),
             _ => continue,
         };
-        if r_offset < link_vaddr || r_offset.saturating_add(8) > win_end {
-            continue;
-        }
-        let at = (r_offset - link_vaddr) as usize;
-        dst[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        each(r_offset, value);
     }
 }
 
@@ -176,6 +191,15 @@ mod tests {
         let mut win = vec![0u8; 0x1000];
         apply_raw(&img, 0x1000, &mut win, 0x1_0000_0000, None);
         assert!(win.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn lands_in_sees_a_word_across_the_edge() {
+        let img = image(&[(0x1ffc, R_X86_64_RELATIVE, 0x40), (0x1810, R_X86_64_TPOFF64, 8)]);
+        assert!(lands_in(&img, &(0x1000..0x2000), None));
+        assert!(lands_in(&img, &(0x2000..0x3000), None), "its last four bytes");
+        assert!(!lands_in(&img, &(0x3000..0x4000), None));
+        assert!(!lands_in(&img, &(0x1000..0x1900), None), "no template, no word");
     }
 
     #[test]

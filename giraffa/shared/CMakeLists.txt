@@ -1,0 +1,8 @@
+add_subdirectory(protocol)
+add_subdirectory(ipc)
+add_subdirectory(i18n)
+add_subdirectory(objects)
+add_subdirectory(input)
+add_subdirectory(config)
+add_subdirectory(vfs)
+add_subdirectory(apps)

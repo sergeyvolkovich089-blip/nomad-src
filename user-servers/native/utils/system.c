@@ -87,13 +87,13 @@ int nomad_free(struct pad *out, int argc, char **argv) {
         pad_text(out, PAD_ERROR, "usage: free");
         return 2;
     }
-    const struct nm_entry *pool = nm_tranche_find(NM_ROLE_POOL, 0, 0);
-    int64_t available = pool ? nomad_pool_query(pool->handle, NOMAD_CAP_REF) : -1;
-    if (available < 0) {
-        pad_text(out, PAD_ERROR, "free: process pool unavailable");
+    uint64_t total = 0;
+    int64_t left = nomad_syscall3_aux(NOMAD_SYS_CPU_STATS, NOMAD_STATS_MEMORY, 0, 0, &total);
+    if (left < 0 || (uint64_t)left > total) {
+        pad_text(out, PAD_ERROR, "free: the kernel does not say");
         return 1;
     }
-    pad_text(out, PAD_NORMAL, "Process pool available: %llu KiB (%llu pages)",
-             (unsigned long long)available * 4, (unsigned long long)available);
+    /* Pages of 4 KiB. */
+    pad_text(out, PAD_NORMAL, "Memory: %llu MiB free of %llu MiB", (unsigned long long)left / 256, (unsigned long long)total / 256);
     return 0;
 }

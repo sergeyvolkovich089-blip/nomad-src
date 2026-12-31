@@ -1,0 +1,3 @@
+#!/bin/sh
+# The C++ compiler of the crates of rustc: see tools/toolchain/nomad-rust-cc.
+exec "$NOMAD_SDK/bin/nomad-clang" compile --cxx "$@"

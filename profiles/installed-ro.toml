@@ -1,0 +1,6 @@
+# The first run on a machine whose disk holds other systems: the driver has
+# no write command, so whatever is wrong shows without a trace on the disk.
+description = "installed, диск только для чтения"
+inherits = "console"
+
+drivers = ["ahci-ro"]

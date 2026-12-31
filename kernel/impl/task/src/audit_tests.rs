@@ -30,12 +30,6 @@ fn block(reg: &Reg, me: CpuId, id: TaskId) {
     reg.with_task_mut(me, id, |r| r.task.transition_running_to_blocked(WaitQueueId(1))).unwrap();
 }
 
-/// The timer's decision, as in `dispatcher::maybe_preempt`.
-fn need(reg: &Reg, rq: &mut RunQueue, me: CpuId, cur: usize) -> bool {
-    let best = rq.best_priority(reg, me);
-    best.is_some_and(|b| b < cur) || (best.is_some_and(|b| b <= cur) && rq.turn_over())
-}
-
 #[test]
 fn a_blocked_task_does_not_hide_a_better_one_from_the_timer() {
     let (reg, mut rq, _) = smp(16);
@@ -47,7 +41,7 @@ fn a_blocked_task_does_not_hide_a_better_one_from_the_timer() {
     assert_eq!(rq.pop_task(&reg, me).unwrap().id, hog);
     add(&reg, &mut rq, me, 10);
     let mut waited = 0;
-    while !need(&reg, &mut rq, me, 120) {
+    while !rq.must_yield(&reg) {
         rq.tick_ns(1_000_000);
         waited += 1;
         assert!(waited < 100_000, "prio 10 READY, prio 120 runs: no preemption in {waited} ms");
@@ -69,75 +63,43 @@ fn a_blocked_task_does_not_hide_an_equal_one_from_the_timer() {
     }
     add(&reg, &mut rq, me, 100);
     let mut waited = 0;
-    while !need(&reg, &mut rq, me, 100) {
+    while !rq.must_yield(&reg) {
         rq.tick_ns(1_000_000);
         waited += 1;
         assert!(waited < 100_000, "an equal READY task waited {waited} ms");
     }
 }
 
-/// A burst sheds a task that went to sleep; the burst ends; a later
-/// burst sheds a READY one. The sleeper's older key is first in L1.
+/// signal's CAS, the home CPU sharing out its tasks, then its enqueue
+/// (mailbox drain): the sleeper is not among those to give away.
 #[test]
-fn a_ready_task_behind_a_blocked_one_in_l1_is_stolen() {
-    let (reg, mut rq0, mut rq1) = smp(64);
-    let me = cpu(0);
-    for _ in 0..7 {
-        add(&reg, &mut rq0, me, 100);
-    }
-    let sleeper = rq0.pop_task(&reg, me).unwrap().id;
-    for _ in 0..9 {
-        rq0.tick_ns(1_000_000);
-    }
-    block(&reg, me, sleeper);
-    let mut busy = rq0.pop_task(&reg, me).unwrap().id;
-    rq0.tick_ns(1_000_000); // the 10th tick sheds the most served: the sleeper
-    for _ in 0..5 {
-        reg.exit(me, busy).unwrap();
-        rq0.forget(busy);
-        busy = rq0.pop_task(&reg, me).unwrap().id;
-    }
-    for _ in 0..500 {
-        rq0.tick_ns(1_000_000);
-    }
-    for _ in 0..5 {
-        add(&reg, &mut rq0, me, 100);
-    }
-    let mut shed = false;
-    for _ in 0..10 {
-        shed |= rq0.tick_ns(1_000_000);
-    }
-    assert!(shed, "the second burst shed nothing");
-    let got: Vec<_> = (0..20).map(|_| rq1.pop_task(&reg, cpu(1)).map(|p| p.id)).collect();
-    assert!(got.iter().any(|g| g.is_some()), "CPU1 idles for ever while a READY task waits in L1 behind {sleeper:?}");
-}
-
-/// signal's CAS, a steal, then the home CPU's enqueue (mailbox drain).
-#[test]
-fn a_wake_racing_a_steal_is_not_lost() {
-    let (reg, mut rq0, mut rq1) = smp(64);
-    let me = cpu(0);
-    for _ in 0..7 {
-        add(&reg, &mut rq0, me, 100);
-    }
-    let sleeper = rq0.pop_task(&reg, me).unwrap().id;
-    for _ in 0..9 {
-        rq0.tick_ns(1_000_000);
-    }
-    block(&reg, me, sleeper);
-    rq0.pop_task(&reg, me).unwrap();
-    rq0.tick_ns(1_000_000);
-    assert_eq!(reg.try_wake(sleeper), WakeOutcome::Awoke { home: me });
-    let stolen = rq1.pop_task(&reg, cpu(1)); // between the CAS and the enqueue
-    let r = rq0.enqueue_task(&reg, me, sleeper);
-    std::eprintln!("steal: {stolen:?}, enqueue: {r:?}, home {:?}", reg.home(sleeper));
-    let mut seen = stolen.map(|p| p.id) == Some(sleeper);
-    for _ in 0..50 {
-        for (rq, c) in [(&mut rq0, cpu(0)), (&mut rq1, cpu(1))] {
-            seen |= rq.pop_task(&reg, c).is_some_and(|p| p.id == sleeper);
+fn a_wake_racing_a_move_is_not_lost() {
+    for picked in [false, true] {
+        let (reg, mut rq0, mut rq1) = smp(64);
+        let me = cpu(0);
+        for _ in 0..3 {
+            add(&reg, &mut rq0, me, 100);
         }
+        let sleeper = rq0.pop_task(&reg, me).unwrap().id;
+        rq0.tick_ns(1_000_000);
+        block(&reg, me, sleeper);
+        if picked {
+            rq0.pop_task(&reg, me).unwrap();
+        }
+        assert_eq!(reg.try_wake(sleeper), WakeOutcome::Awoke { home: me });
+        let mut moved = Vec::new();
+        rq0.spread(&reg, me, 0b10, 0, |id, _| moved.push(id));
+        assert!(moved.len() == 1 && moved[0] != sleeper);
+        rq1.enqueue_task(&reg, cpu(1), moved[0]).unwrap();
+        rq0.enqueue_task(&reg, me, sleeper).unwrap();
+        let mut seen = false;
+        while let Some(p) = rq0.pop_task(&reg, me) {
+            seen |= p.id == sleeper;
+            reg.exit(me, p.id).unwrap();
+            rq0.forget(p.id);
+        }
+        assert!(seen, "the woken task never runs: {:?}", reg.shadow(sleeper));
     }
-    assert!(seen, "the woken task never runs: {:?}", reg.shadow(sleeper));
 }
 
 /// The slot generation grows at sleep/wake, not only at task launch.
@@ -163,7 +125,7 @@ fn how_fast_the_slot_generation_grows() {
 }
 
 #[test]
-fn a_shed_task_survives_a_slot_generation_past_16_bits() {
+fn a_moved_task_survives_a_slot_generation_past_16_bits() {
     let (reg, mut rq0, mut rq1) = smp(16);
     let me = cpu(0);
     for s in 0..10usize {
@@ -174,18 +136,18 @@ fn a_shed_task_survives_a_slot_generation_past_16_bits() {
         }
     }
     let ids: Vec<_> = (0..6).map(|_| add(&reg, &mut rq0, me, 100)).collect();
-    for _ in 0..10 {
-        rq0.tick_ns(1_000_000);
+    for _ in 0..3 {
+        rq0.spread(&reg, me, 0b10, 0, |id, to| rq1.enqueue_task(&reg, to, id).unwrap());
     }
     let mut seen = Vec::new();
-    for _ in 0..20 {
-        for (rq, c) in [(&mut rq1, cpu(1)), (&mut rq0, cpu(0))] {
-            if let Some(p) = rq.pop_task(&reg, c) {
-                seen.push(p.id);
-                reg.exit(c, p.id).unwrap();
-                rq.forget(p.id);
-            }
+    for (rq, c) in [(&mut rq1, cpu(1)), (&mut rq0, cpu(0))] {
+        let before = seen.len();
+        while let Some(p) = rq.pop_task(&reg, c) {
+            seen.push(p.id);
+            reg.exit(c, p.id).unwrap();
+            rq.forget(p.id);
         }
+        assert_eq!(seen.len() - before, 3);
     }
     let lost: Vec<_> = ids.iter().filter(|i| !seen.contains(i)).map(|i| reg.shadow(*i)).collect();
     assert!(lost.is_empty(), "READY and in no queue: {lost:?}");
@@ -225,7 +187,7 @@ fn a_more_important_fair_task_gets_no_less_cpu() {
     for _ in 0..10_000 {
         rq.tick_ns(1_000_000);
         if cur.id == hi { t_hi += 1 } else { t_lo += 1 }
-        if need(&reg, &mut rq, me, cur.prio) {
+        if rq.must_yield(&reg) {
             rq.put_prev(&reg, me, cur.id).unwrap();
             cur = rq.pop_task(&reg, me).unwrap();
         }
@@ -245,10 +207,33 @@ fn set_prio_moves_a_task_within_its_class() {
     assert_eq!(rq.pop_task(&reg, me).unwrap().id, a, "prio 2 waits behind prio 5");
 }
 
-/// TASK_SET_PRIO from another CPU and the PI boost write only the
-/// record; "the next requeue re-keys" is the contract.
+/// `TASK_SET_PRIO` on another CPU and the priority inheritance write only
+/// the record. Before 2026-12-22 the queue learned of it when the task
+/// woke next: a busy one kept its old class for good.
 #[test]
-fn a_new_prio_takes_effect_at_the_next_wake() {
+fn a_new_prio_reaches_a_running_and_a_waiting_task() {
+    let (reg, mut rq, _) = smp(16);
+    let me = cpu(0);
+    let server = add(&reg, &mut rq, me, 100);
+    rq.pop_task(&reg, me).unwrap();
+    // It serves a client of priority 5: priority 10 waits.
+    reg.update_task(server, |r| r.prio = 5).unwrap();
+    let other = add(&reg, &mut rq, me, 10);
+    assert!(!rq.must_yield(&reg), "the inherited priority is not seen");
+    reg.update_task(server, |r| r.prio = r.base_prio).unwrap();
+    assert!(rq.must_yield(&reg), "the inherited priority stays");
+    rq.put_prev(&reg, me, server).unwrap();
+    assert_eq!(rq.pop_task(&reg, me).unwrap().id, other);
+    // The same for the one that waits.
+    assert!(!rq.must_yield(&reg));
+    reg.update_task(server, |r| r.prio = 5).unwrap();
+    assert!(rq.must_yield(&reg), "a waiting task's new priority is not seen");
+    rq.put_prev(&reg, me, other).unwrap();
+    assert_eq!(rq.pop_task(&reg, me).unwrap().id, server);
+}
+
+#[test]
+fn a_new_prio_of_a_sleeper_takes_effect_when_it_wakes() {
     let (reg, mut rq, _) = smp(16);
     let me = cpu(0);
     let a = add(&reg, &mut rq, me, 100);

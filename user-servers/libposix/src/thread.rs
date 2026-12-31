@@ -36,9 +36,9 @@
 //!               readable from the surviving thread)
 //! +40  id       the book's thread id (the book's own cursor)
 //! +48  stack_base / +56 stack_size   the stack block's words
-//! +64  keys[32] the pthread_specific slots (the destructors live in
+//! +64  keys[128] the pthread_specific slots (the destructors live in
 //!               the GLOBAL key table — the block holds the values)
-//! +320 errno    the library's errno word for this thread; the main
+//! +1088 errno   the library's errno word for this thread; the main
 //!               thread keeps it at the same offset of its TCB
 //! ```
 //!
@@ -89,8 +89,8 @@ pub const STACK_DEFAULT: usize = 64 * 1024;
 /// The stack size's ceiling (8 MiB).
 pub const STACK_MAX: usize = 8 * 1024 * 1024;
 pub(crate) const UPCALL_STACK_SIZE: usize = 32 * 1024;
-/// How many specific-data keys the TLS block holds.
-pub const KEYS_MAX: usize = 32;
+/// How many specific-data keys the TLS block holds (POSIX's least).
+pub const KEYS_MAX: usize = 128;
 /// The TLS block's own size (one page, the keys inside).
 pub const TLS_BYTES: usize = tls::KICKED + 8;
 

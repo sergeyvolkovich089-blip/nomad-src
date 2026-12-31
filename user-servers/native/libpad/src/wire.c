@@ -163,6 +163,11 @@ void pad_open_wire(struct pad *p, struct pad_ring ring, struct pad_wire_io io) {
     *p = (struct pad){.backend = PAD_BACKEND_WIRE, .ring = ring, .io = io};
 }
 
+static void whole(struct pad *p, bool on) {
+    if (p->io.lock)
+        p->io.lock(p->io.ctx, on);
+}
+
 /* The longest prefix of s[0..n) that ends on a UTF-8 boundary and
  * holds at most `max` bytes. */
 static size_t utf8_cut(const char *s, size_t n, size_t max) {
@@ -178,12 +183,14 @@ void pad__wire_text(struct pad *p, enum pad_style style, const char *line, size_
      * cut at RECORD_MAX on a UTF-8 boundary (the console shows each
      * record as its own row, so nothing is lost to the ring's record
      * budget). An empty line keeps its one empty record. */
+    whole(p, true);
     do {
         size_t take = utf8_cut(line, n, PAYLOAD_MAX);
         wire_put(p, NM_PAD_KIND_TEXT, (unsigned)style, line, take);
         line += take;
         n -= take;
     } while (n);
+    whole(p, false);
 }
 
 /* One row's cells, each NUL-terminated, after `prefix` bytes; cut so
@@ -208,6 +215,7 @@ static size_t pack_row(const struct pad_table *t, int row, unsigned char *buf, s
 
 void pad__wire_table(struct pad *p, const struct pad_table *t) {
     static unsigned char buf[PAYLOAD_MAX];
+    whole(p, true);
     for (int c = 0; c < t->cols; c++)
         buf[c] = t->align[c] == PAD_RIGHT ? (unsigned char)NM_PAD_ALIGN_RIGHT : (unsigned char)NM_PAD_ALIGN_LEFT;
     size_t len = pack_row(t, 0, buf, (size_t)t->cols);
@@ -217,6 +225,7 @@ void pad__wire_table(struct pad *p, const struct pad_table *t) {
         wire_put(p, NM_PAD_KIND_ROW, (unsigned)t->cols, buf, len);
     }
     wire_put(p, NM_PAD_KIND_END, 0, nullptr, 0);
+    whole(p, false);
 }
 
 /* --- The consumer -------------------------------------------------------- */
@@ -373,4 +382,14 @@ void pad_reader_finish(struct pad_ring *r, struct pad_reader *rd, struct pad *ou
         end_table(rd, out);
     rd->asking = false;
     __atomic_store_n(word32(r, HDR_CLOSED), 1, __ATOMIC_RELEASE);
+}
+
+void pad_ring_restart(struct pad_ring *r, struct pad_reader *rd, struct pad *out, size_t frame_bytes) {
+    /* A client that goes on writing does not keep the console here. */
+    for (int i = 0; i < 64 && !rd->broken && pad_wire_take(r, rd, out, 256) > 0; i++) {}
+    if (!rd->broken)
+        pad_reader_finish(r, rd, out);
+    memset_explicit(r->base + NM_PAD_ANSWER_OFFSET, 0, NM_PAD_ANSWER_MAX);
+    pad_ring_stamp(r, frame_bytes);
+    pad_reader_init(rd, rd->max_rows);
 }

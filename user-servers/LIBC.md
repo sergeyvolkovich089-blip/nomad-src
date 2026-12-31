@@ -153,7 +153,7 @@ libc **не зависит от libposix**. Ей нужны только ABI я�
 
 ## 7. SDK
 
-`python3 scripts/build.py sdk` собирает SDK в `out/common/sdk` (ниже — DIR):
+`python3 scripts/build.py sdk` собирает SDK в `out/common/sdk` (ниже — DIR). Этим каталогом пользуется сама сборка. Рядом, в `out/sdk`, ложится [набор целиком](sdk/README.md): то же вместе с окнами рабочего стола, инструментами и примерами.
 
 ```
 DIR/include/     заголовки libc, <nomad.h>, <nomad/ring.h>, <nomad/fsfile.h>, <nomad/proto/*.h>

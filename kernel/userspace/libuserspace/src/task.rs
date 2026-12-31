@@ -34,7 +34,8 @@ pub fn task_create(aspace: CapHandle, as_kind: CapKind) -> SysResult {
 /// процесса-владельца), получает kernel-стек и приходит в `Init` БЕЗ
 /// регистров — до [`task_ctx_regs`] его нельзя запускать
 /// (`TASK_NO_REGS`). Результат — владельческий кап `TaskKObj`.
-/// `prio <= 2^20-1`.
+/// `prio <= 2^20-1`; важнее, чем разрешено группе программы
+/// (`TG_QUOTA_PRIO`), — `TASK_GROUP_QUOTA`.
 pub fn task_ctx_create(tcb: CapHandle, tcb_kind: CapKind, prio: usize) -> SysResult {
     syscall3(
         abi::SYS_TASK_CTX_CREATE,
@@ -264,6 +265,8 @@ pub fn task_yield() -> SysResult {
 
 /// `TASK_SET_PRIO(task, kind, prio)` — право `SCHED`: смена БАЗОВОГО
 /// приоритета (бустнутая PI-задача сохраняет эффективный до снятия).
+/// Важнее, чем разрешено группе задачи (`TG_QUOTA_PRIO`), —
+/// `TASK_GROUP_QUOTA`.
 pub fn task_set_prio(task: CapHandle, task_kind: CapKind, prio: usize) -> SysResult {
     syscall3(abi::SYS_TASK_SET_PRIO, task.0, task_kind.to_arg(), prio)
 }

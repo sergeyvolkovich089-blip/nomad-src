@@ -51,15 +51,13 @@ pub mod off {
     pub const CURRENT_TASK: usize = 48;
     /// `dying_task`.
     pub const DYING_TASK: usize = 64;
-    /// `last_tsc` (тиков на момент последнего таймер-IRQ).
-    pub const LAST_TSC: usize = 80;
     /// `next_tick_tsc` (TSC границы очередного тика).
-    pub const NEXT_TICK_TSC: usize = 88;
+    pub const NEXT_TICK_TSC: usize = 80;
     /// `lapic_bus_hz`.
-    pub const LAPIC_BUS_HZ: usize = 96;
+    pub const LAPIC_BUS_HZ: usize = 88;
     /// `pending_stack` (п.10: отложенный возврат kernel-стека).
     /// Naked-код поле НЕ читает (конец блока, не в контракте gs:).
-    pub const PENDING_STACK: usize = 104;
+    pub const PENDING_STACK: usize = 96;
 }
 
 /// Per-CPU данные ядра. Поля, которых касается naked-код, — первые и
@@ -83,18 +81,16 @@ pub struct PerCpu {
     pub current_task: UnsafeCell<u128>,
     /// Отложенный kill (фолт-жертва) этого CPU.
     pub dying_task: UnsafeCell<u128>,
-    /// TSC последнего обработанного таймер-IRQ (тик-дельты).
-    pub last_tsc: UnsafeCell<u64>,
     /// TSC-граница следующего периодического тика.
     pub next_tick_tsc: UnsafeCell<u64>,
     /// Частота шины LAPIC-таймера ЭТОГО CPU (калибровка per-CPU).
     pub lapic_bus_hz: UnsafeCell<u64>,
-    /// Отложенный возврат kernel-стека убитой задачи (п.10): упаковка
-    /// `phys | (order << 56)`, 0 — пусто. Пишет kill-путь (строя на
+    /// Отложенный возврат kernel-стека убитой задачи (п.10): вершина
+    /// стека, 0 — пусто. Пишет kill-путь (строя на
     /// стеке этой задачи или на idle — не важно: слот трогает только
     /// владелец-CPU), потребляет idle-континуация (стек задачи уже
     /// покинут) — [`defer_stack_free`]/[`take_deferred_stack`].
-    pub pending_stack: UnsafeCell<u64>,
+    pub pending_stack: UnsafeCell<usize>,
     /// Встроенный idle-контекст ЭТОГО CPU (шаг 15, фикс регрессии
     /// step-7: после переноса IDLE_CTX в GS-блок инициализация ссылки
     /// потерялась — поймано QEMU-полигоном 2026-12-02: dispatch_first
@@ -104,33 +100,21 @@ pub struct PerCpu {
     idle: UnsafeCell<Context>,
 }
 
-/// Упаковка отложенного стека: phys (мл. 56 бит) | order (ст. бит).
-fn pack_pending(phys: usize, order: u8) -> u64 {
-    (phys as u64) | ((order as u64) << 56)
-}
-
-fn unpack_pending(v: u64) -> Option<(usize, u8)> {
-    let order = (v >> 56) as u8;
-    let phys = (v & 0x00FF_FFFF_FFFF_FFFF) as usize;
-    (order <= 9 && phys != 0).then_some((phys, order))
-}
-
-/// Записать блок kernel-стека на отложенный возврат (kill-путь).
+/// Записать kernel-стек (вершину) на отложенный возврат (kill-путь).
 /// Перезапись слота невозможна по построению (блок — на kill).
-pub fn defer_stack_free(phys: usize) {
-    // KSTACK: 16К = 4 кадра — порядок 2 (2^2 = 4).
+pub fn defer_stack_free(top: usize) {
     let b = current();
     // SAFETY: слот этого CPU; kill-путь идёт на CPU-владельце задачи,
     // конкуренции нет (одна смерть — один стек).
-    unsafe { *b.pending_stack.get() = pack_pending(phys, 2) };
+    unsafe { *b.pending_stack.get() = top };
 }
 
 /// Забрать отложенный стек (idle-континуация): None — слот пуст.
-pub fn take_deferred_stack() -> Option<(usize, u8)> {
+pub fn take_deferred_stack() -> Option<usize> {
     let b = current();
     // SAFETY: слот этого CPU; читает-снимает владелец (idle-цикл).
-    let v = unsafe { core::mem::replace(&mut *b.pending_stack.get(), 0) };
-    unpack_pending(v)
+    let top = unsafe { core::mem::replace(&mut *b.pending_stack.get(), 0) };
+    (top != 0).then_some(top)
 }
 
 // Поля блока трогает только владелец-CPU (кроме `init` из boot);
@@ -174,7 +158,6 @@ pub fn init(cpu: usize) -> &'static PerCpu {
         idle_ctx: UnsafeCell::new(0),
         current_task: UnsafeCell::new(0),
         dying_task: UnsafeCell::new(0),
-        last_tsc: UnsafeCell::new(0),
         next_tick_tsc: UnsafeCell::new(0),
         lapic_bus_hz: UnsafeCell::new(0),
         pending_stack: UnsafeCell::new(0),

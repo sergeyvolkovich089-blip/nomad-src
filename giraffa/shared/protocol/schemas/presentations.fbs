@@ -1,0 +1,189 @@
+include "common.fbs";
+
+namespace giraffa.protocol;
+
+table KeyValue {
+  key: string (required);
+  value: string;
+}
+
+/// Typed live semantic object ("Presentation" in Genera OS terminology).
+/// Can live inside any Mode 2 DOM node, titlebar live widget, drag session,
+/// or clipboard transfer.
+table PresentationRef {
+  /// Hierarchical MIME / semantic type (e.g. "giraffa/proc.pid", "giraffa/fs.file",
+  /// "giraffa/export.save-source", "image/png").
+  object_type: string (required);
+  /// Stable object URI/identifier (e.g. "proc://4821", "file:///etc/giraffa.conf").
+  object_uri: string (required);
+  /// Human-readable display label (or fallback label).
+  label: string;
+  /// Optional icon/preview URI registered in ResourceStore.
+  preview_uri: string;
+  /// Data/export formats this presentation can produce when dropped (e.g. "text/markdown", "application/pdf").
+  offered_types: [string];
+  /// Optional lightweight key-value metadata.
+  metadata: [KeyValue];
+  /// Optional out-of-band OS capability/fd handle index carried by ipc::Packet (-1 if none).
+  capability_handle_index: int32 = -1;
+}
+
+/// Named placement slot inside the WM's HTML+CSS window titlebar theme.
+enum WidgetSlot : uint8 {
+  Left = 0,
+  Center = 1,
+  Right = 2,
+}
+
+/// Declarative Live Widget placed in the WM-rendered window titlebar,
+/// replacing traditional application menus and integrating with Live Presentations.
+table LiveWidgetDesc {
+  widget_id: string (required);
+  slot: WidgetSlot = Left;
+  label: string;
+  /// Optional i18n lookup key for label (translated by WM/compositor automatically).
+  i18n_key: string;
+  tooltip: string;
+  tooltip_i18n_key: string;
+  icon_uri: string;
+  badge_text: string;
+  enabled: bool = true;
+  toggled: bool = false;
+  /// If present, dragging or right-clicking this widget acts as a Live Presentation
+  /// (e.g. dragging a Save icon straight onto a Desktop folder).
+  presentation: PresentationRef;
+  /// Presentation types accepted when another Live Object is dropped onto this widget.
+  accepted_drop_types: [string];
+}
+
+/// Semantic verb/action registered for one or more presentation types.
+table ObjectActionDesc {
+  action_id: string (required);
+  label: string (required);
+  i18n_key: string;
+  icon_uri: string;
+  accepted_types: [string] (required);
+  destructive: bool = false;
+}
+
+enum TransferStatus : uint8 {
+  Ok = 0,
+  Rejected = 1,
+  Canceled = 2,
+  IoError = 3,
+  UnsupportedType = 4,
+}
+
+// ============================================================================
+// Client -> Server Presentation & Titlebar Live Widget requests
+// ============================================================================
+
+/// Switches a window between WM HTML+CSS themed decorations and custom client drawing.
+table SetDecorationMode {
+  surface_id: uint64;
+  mode: DecorationMode = Themed;
+}
+
+/// Replaces the set of Live Widgets hosted inside the WM's themed titlebar for `surface_id`.
+table SetTitlebarWidgets {
+  surface_id: uint64;
+  widgets: [LiveWidgetDesc];
+}
+
+/// Declares that `surface_id` is currently expecting a typed Live Object
+/// (e.g. terminal command or form field). Set `expectation_id == 0` to clear.
+table SetInputExpectation {
+  surface_id: uint64;
+  expectation_id: uint64 = 0;
+  accepted_types: [string];
+  prompt: string;
+}
+
+/// Registers semantic actions (verbs) that this client can execute on Live Objects.
+table RegisterObjectActions {
+  actions: [ObjectActionDesc] (required);
+}
+
+/// Notifies the compositor that a live object changed state (renamed, became stale/deleted),
+/// allowing all Mode 2 surfaces displaying `object_uri` to update reactively.
+table UpdatePresentationState {
+  object_uri: string (required);
+  stale: bool = false;
+  new_label: string;
+}
+
+/// Target client response to PresentationDropped: accepts or rejects the transfer,
+/// optionally supplying an out-of-band OS write/read capability handle (Powerbox).
+table AcceptTransfer {
+  transfer_id: uint64;
+  accepted: bool = true;
+  negotiated_type: string;
+  target_uri: string;
+  /// Out-of-band OsHandle index in ipc::Packet (e.g. writable file/SHM capability for save-on-drop).
+  target_handle_index: int32 = -1;
+}
+
+/// Source client notification that data transfer into the granted handle completed.
+table CompleteTransfer {
+  transfer_id: uint64;
+  status: TransferStatus = Ok;
+  message: string;
+}
+
+// ============================================================================
+// Server -> Client Presentation & Titlebar Live Widget events
+// ============================================================================
+
+/// Delivered to an expecting surface when the user picks a compatible Live Object
+/// from any window on the desktop.
+table PresentationPicked {
+  target_surface_id: uint64;
+  expectation_id: uint64;
+  source_surface_id: uint64;
+  object: PresentationRef (required);
+  /// Non-empty when a Presentation Translator converted from another type (e.g. fs.file -> fs.dir).
+  translated_from_type: string;
+}
+
+/// Step 1 of Live Transfer: delivered to the drop target surface (e.g. Desktop folder)
+/// when a Live Object or titlebar Live Widget is dropped onto `target_element_id`.
+table PresentationDropped {
+  transfer_id: uint64;
+  target_surface_id: uint64;
+  target_element_id: string (required);
+  source_surface_id: uint64;
+  object: PresentationRef (required);
+  local_pos: PointF;
+}
+
+/// Step 2 of Live Transfer: delivered to the source surface (e.g. Editor owning the Save widget)
+/// once the drop target accepted the transfer and granted `target_handle_index`.
+table TransferRequested {
+  transfer_id: uint64;
+  source_surface_id: uint64;
+  object_uri: string (required);
+  negotiated_type: string (required);
+  target_uri: string;
+  /// Out-of-band OsHandle index in ipc::Packet granted by the drop target.
+  target_handle_index: int32 = -1;
+}
+
+/// Step 3 of Live Transfer: delivered to the drop target when the source completes writing.
+table TransferFinished {
+  transfer_id: uint64;
+  status: TransferStatus = Ok;
+  message: string;
+}
+
+/// Delivered to the client that registered `action_id` when invoked on a Live Object.
+table PresentationActionInvoked {
+  action_id: string (required);
+  object: PresentationRef (required);
+  source_surface_id: uint64;
+}
+
+/// Delivered to the window owner when a user clicks one of its titlebar Live Widgets.
+table TitlebarWidgetActivated {
+  surface_id: uint64;
+  widget_id: string (required);
+}

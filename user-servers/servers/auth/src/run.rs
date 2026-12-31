@@ -329,6 +329,17 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> AuthHandler<'_, G, M, F> {
         self.users.settle(&|sid| sessions.iter_live().any(|s| s.id == sid));
     }
 
+    /// AUTH_E_REFUSED, and the request's capabilities are gone.
+    fn refused(&mut self, data: &[u64; 4], caps: &[u64; 4]) -> nomad::server::Reply {
+        for &c in caps.iter().filter(|&&c| c != VOID_CAP) {
+            self.frames.drop_cap(c);
+        }
+        let mut out = [0u64; 4];
+        let mut out_caps = [VOID_CAP; 4];
+        authabi::Reply::err(data[1], authabi::AUTH_E_REFUSED).encode(&mut out, &mut out_caps);
+        nomad::server::Reply::Sync { r0: 0, data: out, caps: out_caps }
+    }
+
     /// Carries account changes over to the open sessions.
     fn apply_session_changes(&mut self) {
         let mut ended = false;
@@ -405,6 +416,9 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> nomad::server::Handler
             self.apply_session_changes();
             return nomad::server::Reply::Sync { r0: 0, data, caps };
         }
+        if permabi::is_accounts_app_brand(badge) {
+            return self.refused(&data, &caps);
+        }
         self.users.caller(badge);
         let req_op = data[0];
         let req_name = (data[2], data[3]);
@@ -433,16 +447,10 @@ impl<G: Gate, M: MintSeam, F: FrameReadSeam> nomad::server::Handler
     ) -> nomad::server::Reply {
         // Per-brand serialization: reject overlapping auth requests from a
         // brand while its deferred LOGON is still hashing in the background.
-        if data[0] < USERS_OP_FIRST && self.pending.iter().flatten().any(|p| p.badge == badge) {
-            for &c in &caps {
-                if c != VOID_CAP {
-                    self.frames.drop_cap(c);
-                }
-            }
-            let mut out = [0u64; 4];
-            let mut out_caps = [VOID_CAP; 4];
-            authabi::Reply::err(data[1], authabi::AUTH_E_REFUSED).encode(&mut out, &mut out_caps);
-            return nomad::server::Reply::Sync { r0: 0, data: out, caps: out_caps };
+        if data[0] < USERS_OP_FIRST
+            && (permabi::is_accounts_app_brand(badge) || self.pending.iter().flatten().any(|p| p.badge == badge))
+        {
+            return self.refused(&data, &caps);
         }
         // Offload PBKDF2-SHA384 password hashing for LOGON to the background
         // worker so the main IPC loop never stalls.

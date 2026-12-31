@@ -168,6 +168,12 @@ pub trait Vfs {
         Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
     }
 
+    /// `FSYNC`: what the volume was told so far is on its medium.
+    fn fsync(&mut self, handle: u64) -> Result<(), VfsError> {
+        let _ = handle;
+        Err(VfsError::Fs(fs::FS_E_UNSUPPORTED))
+    }
+
     /// `TRUNCATE`: resize to `len` bytes (growth zero-fills).
     fn truncate(&mut self, handle: u64, len: u64) -> Result<(), VfsError>;
 

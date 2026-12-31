@@ -79,6 +79,10 @@ pub const ROLE_MODULE: u64 = 9;
 pub const ROLE_CONFIG: u64 = 10;
 /// The child's task group (worker spawning).
 pub const ROLE_GROUP: u64 = 11;
+/// The badge of the `ROLE_GROUP` grant whose group takes the processes a
+/// server starts, for one that holds another group for another reason
+/// (srv-dev: the root group is its authority to claim resources).
+pub const GROUP_BADGE_CHILDREN: u64 = u32::from_le_bytes(*b"kids") as u64;
 /// A PCIe device cap (`DEVICE_REGISTER`'s kind); the badge carries the
 /// function's ECAM id — the dev server's endowment (one per delegated
 /// function) and the driver birthright it re-delegates.
@@ -135,6 +139,10 @@ pub const ROLE_VBIOS: u64 = 22;
 pub const ROLE_FIRMWARE: u64 = 23;
 /// A pipe frame or channel passed to a child (PIPE_ROLE_FD_CAP).
 pub const ROLE_PIPE: u64 = 24;
+/// A disk image inside the boot pack: `handle` = a read-only slice of the
+/// pack (`READ | MAP`), `badge` = the image's byte length, `aux` = its page
+/// count. srv-fs keeps what is written to it in its own memory.
+pub const ROLE_MEMORY_DISK: u64 = 25;
 
 /// How many entries a tranche page holds (a 4 KiB page: 16-byte
 /// header + 32-byte entries).

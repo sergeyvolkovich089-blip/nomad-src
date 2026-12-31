@@ -1,0 +1,88 @@
+/// A connection between two processes: a byte stream each way and the
+/// capabilities that travel with it. It is what a UNIX socket is to
+/// Linux programs. The Wayland library (`libwayland`) and the desktop's
+/// own clients (`libnomad-c`, `nomad/stream.h`) speak it; the bytes are
+/// theirs.
+///
+/// Doorbell words travel on kernel channels: `kind << 56 | aux`, with at
+/// most one capability. The bytes travel in one frame that both ends
+/// map: a header page, then two single-producer rings.
+///
+/// ```text
+/// client                                      server
+/// CONNECT (sender of its channel, moved) ──▶  public door
+///         ◀── ACCEPT (sender of the connection, moved)
+/// FRAME   (the frame, a copy) ─────────────▶  asks the kernel for its
+///                                             size, maps it pinned
+/// ```
+///
+/// A server may answer ACCEPT with a sender of its listening channel (one
+/// channel, clients told apart by badge) or of a channel made for this
+/// client. With the second, `IPC_CHANNEL_ORPHAN_CLOSE` tells each end
+/// that the other is gone, however it ended.
+protocol stream version 1;
+prefix STREAM;
+out rust "libwayland/src/stream_proto.rs";
+out c "include/nomad/proto/stream.h";
+
+/// client → public door; aux = the dialect, cap = where to answer.
+const CONNECT: u64 = 1;
+/// server → client; cap = the connection's own sender.
+const ACCEPT: u64 = 2;
+/// client → server; cap = the frame (aux is a hint, never trusted).
+const FRAME: u64 = 3;
+/// both; the ring has bytes, or room again.
+const KICK: u64 = 4;
+/// both; cap = the next capability of the stream. The capabilities of a
+/// message are sent before its bytes, in order.
+const CAP: u64 = 5;
+/// both; the sender is leaving.
+const BYE: u64 = 6;
+/// server → client instead of ACCEPT; aux = why (REFUSE_*).
+const REFUSE: u64 = 7;
+
+/// CONNECT's aux: what the bytes will be. The Wayland wire format.
+const DIALECT_WAYLAND: u64 = 0;
+/// GiraffaDesktop's own protocol (packets of its FlatBuffers schemas).
+const DIALECT_GIRAFFA: u64 = 1;
+
+/// Too many clients.
+const REFUSE_FULL: u64 = 1;
+/// The server does not speak this dialect.
+const REFUSE_DIALECT: u64 = 2;
+
+/// "NMDWL001".
+const MAGIC: u64 = 0x3130_304C_5744_4D4E;
+const FRAME_VERSION: u64 = 1;
+/// The client → server ring's control block in the frame.
+const C2S_RING: usize = 64;
+/// The server → client ring's control block.
+const S2C_RING: usize = 256;
+/// Where the data starts: client → server first, then the other ring.
+/// Each has `((frame bytes - DATA_OFFSET) / 2) & !63` bytes.
+const DATA_OFFSET: usize = 4096;
+
+/// The frame's first bytes (the client writes them once).
+struct Header size 24 {
+    @0 magic: u64;
+    @8 version: u32;
+    @12 order: u32;
+    /// Bytes per ring. The server computes its own from the real size.
+    @16 capacity: u64;
+}
+
+/// One ring's control block. The peer can write here at any time: the
+/// positions are checked at every access.
+struct RingCtl size 64 {
+    /// Bytes ever written (the producer's).
+    @0 head: u64;
+    /// Bytes ever read (the consumer's).
+    @8 tail: u64;
+    /// 1 while a KICK is under way: the producer sends one only when it
+    /// turns 0 into 1, the consumer clears it before it reads.
+    @16 notify: u32;
+    /// The producer will write no more.
+    @20 closed: u32;
+    /// The producer found no room: the consumer KICKs it after reading.
+    @24 want_space: u32;
+}

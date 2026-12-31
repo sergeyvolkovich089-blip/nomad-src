@@ -286,7 +286,7 @@ fn corrupted_sector_poisons_one_page_only() {
         vol.dev.read_block(st.head_lba, &mut hbuf).expect("head");
         let head =
             hlfs::format::head::Head::parse(&hbuf, st.head_lba, oe.oid).expect("parse head");
-        let group_lba = head.extents[0].lba;
+        let group_lba = head.extents[0].lba();
         let mut gbuf = [0u8; BLK];
         vol.dev.read_block(group_lba, &mut gbuf).expect("group");
         let group = hlfs::format::cluster::Group::parse(&gbuf, group_lba, oe.oid)
@@ -337,13 +337,17 @@ fn read_only_medium_refuses_writes_honestly() {
         "отказ без обращения к серверу"
     );
 
-    // И на уровне Volume: читается, писать отказывается.
+    // И на уровне Volume: читается, а правку том держит в памяти, пока её
+    // не попросят записать. Барьер отказывает, и больше том не пишет. Кто
+    // знает о защите от записи заранее (srv-fs), до тома не доходит.
     let mut vol = Volume::mount(dev).expect("mount ro");
     let oe = vol.resolve_path("/r.txt").expect("resolve");
     let got = vol.read_to_vec(oe.oid, 0, 4).expect("read ro");
     assert_eq!(got, b"data");
-    assert!(vol.write(oe.oid, 0, b"xx").is_err());
+    assert!(vol.write(oe.oid, 0, b"xx").is_err() || vol.sync().is_err());
+    assert!(vol.poisoned);
     assert!(vol.create("/new.txt", b"y").is_err());
+    assert!(vol.sync().is_err());
 
     // Фейк-сервер сам отказал бы WRITE как настоящий: validate → E_MEDIA_RO.
     let mut ro = FakeChannel::new(8, 512, true);

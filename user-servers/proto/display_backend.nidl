@@ -6,13 +6,17 @@
 ///
 /// **Direction.** Only srv-display calls, the driver only answers. A
 /// call returns when the card has done the work, so the server never
-/// has to guess what the hardware holds. Nothing here may call back
-/// into srv-display: both loops would wait for each other.
+/// has to guess what the hardware holds. The one exception is PRESENT:
+/// it may answer FLIP_PENDING, and FLIP_STATE tells the end. Nothing
+/// here may call back into srv-display: both loops would wait for each
+/// other.
 ///
 /// **Events.** SET_WAKE gives the driver a sender of srv-display's own
-/// doorbell. When the monitors change or the card is lost, the driver
-/// sends one IRQ word with WAKE_LINE there (never blocking) and nothing
-/// more: the server looks with CARD_INFO.
+/// doorbell. The driver sends IRQ words there, never blocking: WAKE_LINE
+/// when the monitors change or the card is lost (the server looks with
+/// CARD_INFO), WAKE_FLIP when a pending present is over (FLIP_STATE). A
+/// word may be lost on a full doorbell, so the server also asks about a
+/// pending present from time to time.
 ///
 /// **Buffers.** srv-display owns the memory. BUF_BEGIN names a buffer
 /// and its layout, BUF_PIECES conveys its frames (READ | MAP
@@ -30,7 +34,7 @@
 ///
 /// When the session ends, the driver turns every output off and drops
 /// every buffer.
-protocol display_backend version 2;
+protocol display_backend version 3;
 prefix DISPLAY_BACKEND;
 out rust "abi/displayabi/src/backend_proto.rs";
 out c "include/nomad/proto/display_backend.h";
@@ -38,13 +42,23 @@ out c "include/nomad/proto/display_backend.h";
 /// The outputs one configuration names at most.
 const OUTPUTS_MAX: u64 = 8;
 
-/// The line number of the driver's wake word.
+/// The line numbers of the driver's wake words.
 const WAKE_LINE: u64 = 1;
+const WAKE_FLIP: u64 = 2;
+
+/// PRESENT and FLIP_STATE: the image is on the output, or the card is
+/// still at it.
+const FLIP_DONE: u64 = 0;
+const FLIP_PENDING: u64 = 1;
 
 /// CARD_INFO flags.
 /// PRESENT copies the image into the card: the buffer is free for the
-/// next frame as soon as the call returns, even while it is shown.
+/// next frame as soon as the present is over, even while it is shown.
 const FLAG_SYNC: u64 = 1;
+/// A present is over at the start of a refresh.
+const FLAG_VBLANK: u64 = 2;
+/// The outputs have a cursor.
+const FLAG_CURSOR: u64 = 4;
 
 /// Success.
 status OK = 0;
@@ -60,7 +74,7 @@ status E_BAD_MODE = 4;
 status E_BAD_BUFFER = 5;
 /// The card cannot drive the whole configuration at once.
 status E_RESOURCES = 6;
-/// The buffer is on an output.
+/// The buffer is on an output, or the output's last present is pending.
 status E_BUSY = 7;
 /// The kernel or the card refused memory.
 status E_NO_MEMORY = 8;
@@ -164,7 +178,8 @@ op APPLY = 9 {
     }
 }
 
-/// Show a buffer on a lit output.
+/// Show a buffer on a lit output. Until the present is over, the old and
+/// the new buffer are both on the output.
 op PRESENT = 10 {
     request {
         /// `buffer | output << 32`.
@@ -173,11 +188,50 @@ op PRESENT = 10 {
         /// cut to the mode.
         b damage: u64;
     }
+    reply {
+        /// FLIP_*.
+        r0 state: u64;
+        /// FLIP_DONE: when, in TIME_NOW ticks.
+        r1 time: u64;
+    }
 }
 
 /// The sender for the card's wake words (moved). Repeating replaces it.
 op SET_WAKE = 11 {
     request {
         cap0 wake: cap;
+    }
+}
+
+/// The last PRESENT of an output: FLIP_*, or the status it failed with
+/// (the old image is back then). The answer stays until the next one.
+op FLIP_STATE = 12 {
+    request {
+        a output: u64;
+        /// Nonzero: answer when the present is over.
+        b wait: u64;
+    }
+    reply {
+        r0 state: u64;
+        r1 time: u64;
+    }
+}
+
+/// The cursor of a lit output, as in the client protocol. The image is
+/// in the card when the call returns.
+op CURSOR_SET = 13 {
+    request {
+        /// `buffer | output << 32 | hot_x << 40 | hot_y << 48`.
+        a image: u64;
+        /// `x | y << 32`.
+        b position: u64;
+    }
+}
+
+/// Move a shown cursor.
+op CURSOR_MOVE = 14 {
+    request {
+        a output: u64;
+        b position: u64;
     }
 }

@@ -53,6 +53,9 @@ pub struct Task {
     pub weight: u32,
     /// Запрашиваемый квант: короче => раньше виртуальный дедлайн.
     pub slice_ns: i64,
+    /// How long the task usually runs before it sleeps, ns; `i64::MAX` —
+    /// not known. See [`Self::request_ns`].
+    pub burst_ns: i64,
     /// Смещение батча, ограничено.
     pub bias_ns: i64,
 
@@ -106,6 +109,13 @@ pub struct Task {
     // ---- состояние в L0 ----
     /// Готова ли исполняться (не спит).
     pub runnable: bool,
+    /// Since when the task has been waiting for the CPU or, running, has
+    /// had its present turn, ns. Equal keys go in this order: the least
+    /// served first, as it was, let a newcomer hold the CPU against an
+    /// equal system task until it caught up with all its past.
+    pub since: i64,
+    /// When it came to this CPU.
+    pub came_at: i64,
     /// Где стоит в локальных кучах: 0 нигде, 1 rt, 2 ready, 3 wait,
     /// 4 running (зеркало `arena::Sub`, но Copy-примитив).
     pub queued: u8,
@@ -122,6 +132,7 @@ impl Task {
             prio: 0,
             weight: 1,
             slice_ns: 3_000_000,
+            burst_ns: i64::MAX,
             bias_ns: 0,
             vtime: 0,
             vd: 0,
@@ -152,6 +163,8 @@ impl Task {
             last_cpu: 0,
             local_streak: 0,
             runnable: false,
+            since: 0,
+            came_at: 0,
             queued: 0,
             jobs: 0,
             misses: 0,
@@ -188,19 +201,42 @@ impl Task {
         self.runnable
     }
 
-    /// Тай-брейк: наименее обслуженный, нормированный на вес. Q20.
+    /// The length of the task's next request, ns: after it woke as long
+    /// as it usually runs, so a short job gets an early deadline; a task
+    /// that has run longer than that asks for full slices.
+    #[inline]
+    pub fn request_ns(&self) -> i64 {
+        let slice = if self.demoted { crate::DEMOTE_SLICE_NS } else { self.slice_ns };
+        if self.served_ns as i64 >= self.burst_ns { slice } else { slice.min(self.burst_ns) }
+    }
+
+    /// Whether the task uses the CPU in earnest: it has run a full slice
+    /// without a sleep, or nothing is known of it.
+    #[inline]
+    pub fn is_busy(&self) -> bool {
+        self.burst_ns == i64::MAX || self.served_ns as i64 >= self.slice_ns
+    }
+
+    /// Тай-брейк очереди L1: наименее обслуженный, нормированный на вес,
+    /// нс. Без множителя Q20: с ним число переполнялось за 2.4 часа работы.
     #[inline]
     pub fn tie(&self) -> i64 {
-        (self.served_ns as i128 * crate::FP as i128 / self.weight.max(1) as i128) as i64
+        (self.served_ns / self.weight.max(1) as u64) as i64
     }
 
     /// Fair-класс для механики локального ядра: честные, фоновые и
     /// демоционированные SRT обслуживаются по виртуальному времени.
     /// Буст учитывается: бустованная в Sys/Srt считается rt-классом.
+    ///
+    /// Метку `demoted` здесь не проверяли: перерасходовавшая SRT
+    /// возвращалась в rt-кучу, и бюджет ничего не ограничивал (2026-12-22).
     #[inline]
     pub fn is_fair_now(&self) -> bool {
-        let eff = self.effective_class();
-        eff == Class::Fair || eff == Class::Idle
+        match self.effective_class() {
+            Class::Fair | Class::Idle => true,
+            Class::Srt => self.demoted,
+            Class::Sys => false,
+        }
     }
 
     /// Есть ли активные бусты.

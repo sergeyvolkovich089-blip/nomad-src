@@ -113,6 +113,9 @@ static bool from_device_tree(struct pltb_table *table) {
     return all && fdt_scan_into_pltb(all + off, size, table) == FDT_OK;
 }
 
+/* The file server's time to put the volumes on their media. */
+#define SYNC_MS 30000
+
 static volatile bool power_button;
 
 /* Runs where the main thread waits for the SCI: only notes the press. */
@@ -162,12 +165,16 @@ int main(void) {
     for (;;) {
         (void)acpi_host_poll(60000);
         uint64_t word;
+        bool off = false;
         while (be_command(&word))
-            if (word == ACPI_CMD_OFF)
-                power_button = true;
+            off |= word == ACPI_CMD_OFF; /* the asker has synced the volumes */
         if (power_button) {
             power_button = false;
-            power_off();
+            off = true;
+            if (!be_sync_volumes(SYNC_MS))
+                nm_log("acpi: the volumes did not sync in time");
         }
+        if (off)
+            power_off();
     }
 }

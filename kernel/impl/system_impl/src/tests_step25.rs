@@ -26,6 +26,7 @@ use system_types::traits::usercopy::UserCopy;
 use task_manager::notification::NotificationTable;
 
 use crate::abi;
+use system_types::requesters::Requesters;
 use crate::dma::{DmaBridge, DmaState, dma_code};
 use crate::dispatch::SyscallFlow;
 use crate::mock::{call, frame, setup, Ctx, MockArch};
@@ -330,10 +331,10 @@ impl DmaBridge for MsiBridge {
     }
     fn attach_new_domain(
         &self,
-        _dev: DeviceId,
+        _who: Requesters,
     ) -> Result<
         Box<dyn system_types::traits::iommu::IommuDomain + Send>,
-        system_types::traits::iommu::IommuError,
+        crate::dma::AttachFailed,
     > {
         unreachable!("MSI-тесты домены не поднимают")
     }
@@ -360,23 +361,23 @@ impl DmaBridge for MsiBridge {
     }
     fn detach(
         &self,
-        _dev: DeviceId,
+        _who: Requesters,
         _domain: &mut dyn system_types::traits::iommu::IommuDomain,
     ) -> Result<(), system_types::traits::iommu::IommuError> {
         unreachable!("MSI-тесты домены не поднимают")
     }
-    fn iova_window(&self) -> (system_types::traits::iommu::DmaAddress, usize) {
+    fn iova_window(&self, _dev: DeviceId) -> (system_types::traits::iommu::DmaAddress, usize) {
         (system_types::traits::iommu::DmaAddress::new(0x10_0000), 1 << 32)
     }
     fn alloc_msi(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         irq: IrqId,
         cpu: Option<CpuId>,
     ) -> Result<MsiMessage, system_types::traits::msix::MsiError> {
         self.calls.lock().push((
             "alloc",
-            dev.as_u32(),
+            who.device().as_u32(),
             cpu.map(|c| c.as_u32()).unwrap_or(u32::MAX),
         ));
         self.live.lock().push(irq);
@@ -407,9 +408,10 @@ impl DmaBridge for MsiBridge {
     }
 }
 
-/// Контроллер-мок GSI: журнал route-вызовов.
+/// Контроллер-мок GSI: журнал route-вызовов и снятий маски.
 struct MockIntc {
     routes: Arc<Mutex<Vec<(u32, u32)>>>,
+    opened: Arc<Mutex<Vec<u32>>>,
 }
 
 impl IrqController for MockIntc {
@@ -431,7 +433,8 @@ impl IrqController for MockIntc {
     fn mask(&self, _irq: IrqId) -> Result<(), IrqError> {
         Ok(())
     }
-    fn unmask(&self, _irq: IrqId) -> Result<(), IrqError> {
+    fn unmask(&self, irq: IrqId) -> Result<(), IrqError> {
+        self.opened.lock().push(irq.as_u32());
         Ok(())
     }
     fn pending(&self, _irq: IrqId) -> Result<bool, IrqError> {
@@ -447,6 +450,7 @@ struct MsiCtx {
     dma: DmaState,
     calls: Arc<Mutex<Vec<(&'static str, u32, u32)>>>,
     routes: Arc<Mutex<Vec<(u32, u32)>>>,
+    opened: Arc<Mutex<Vec<u32>>>,
     dev_handle: usize,
 }
 
@@ -479,6 +483,7 @@ fn msi_setup() -> MsiCtx {
         dma,
         calls,
         routes,
+        opened: Arc::default(),
         dev_handle,
     }
 }
@@ -488,6 +493,7 @@ impl MsiCtx {
     fn call(&self, number: usize, args: [usize; 6]) -> usize {
         let intc = MockIntc {
             routes: self.routes.clone(),
+            opened: self.opened.clone(),
         };
         let sc = self
             .env
@@ -617,9 +623,59 @@ fn msi_free_returns_line_to_pool_for_reuse() {
         Some(code::CAP_NOT_FOUND),
         "кап пережил MSI_FREE"
     );
-    // LIFO-реюз: следующий alloc выдаёт ту же линию.
+    // LIFO-реюз: следующий alloc выдаёт ту же линию под новым именем —
+    // ссылка с прошлой выдачи (в канале, в пути) её не назовёт.
     let (_, _, h2) = c.alloc(abi::MSI_CPU_DEFAULT);
-    assert_eq!(irq_object_of(&c, h2), obj, "снятая линия реюзится (LIFO-пул)");
+    let again = irq_object_of(&c, h2);
+    let line = crate::sleep::irq_from_object_id;
+    assert_eq!(line(again), line(obj), "снятая линия реюзится (LIFO-пул)");
+    assert_ne!(again, obj);
+}
+
+/// Кап линии ушёл общим путём (не `MSI_FREE`): линия возвращается в пул
+/// и там, иначе её прерывания шли бы дальше, а сама она терялась до
+/// смерти драйвера (2026-12-22).
+#[test]
+fn giving_up_the_line_cap_frees_the_line() {
+    for number in [abi::SYS_CAP_DESTROY_OWNED, abi::SYS_CAP_REVOKE] {
+        let c = msi_setup();
+        let (_, _, h) = c.alloc(abi::MSI_CPU_DEFAULT);
+        let obj = irq_object_of(&c, h);
+        assert_eq!(decode_error(c.call(number, [h, 0, 0, 0, 0, 0])), None);
+        assert_eq!(c.calls.lock().last(), Some(&("free", MSI_IRQ_BASE, 0)));
+        let (_, _, h2) = c.alloc(abi::MSI_CPU_DEFAULT);
+        let line = crate::sleep::irq_from_object_id;
+        assert_eq!(line(irq_object_of(&c, h2)), line(obj), "линия снова выдаётся");
+    }
+}
+
+/// Два снятия одной линии (два потока драйвера): второе приходит, когда
+/// линия уже у следующего владельца, и не должно её тронуть.
+#[test]
+fn a_late_second_free_does_not_reach_the_next_owner() {
+    let c = msi_setup();
+    let (_, _, h) = c.alloc(abi::MSI_CPU_DEFAULT);
+    let old = irq_object_of(&c, h);
+    assert_eq!(c.call(abi::SYS_MSI_FREE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    let _ = c.alloc(abi::MSI_CPU_DEFAULT);
+    let calls = c.calls.lock().len();
+    c.env.syscall().with_dma(&c.dma).retire_irq_object(old);
+    assert_eq!(c.calls.lock().len(), calls, "IRTE новой линии не погашен");
+    assert!(c.dma.msi.take(IrqId::new(MSI_IRQ_BASE)), "владелец новой линии на месте");
+}
+
+/// Бэкенд не погасил IRTE: устройство ещё может поднять линию, поэтому
+/// другому драйверу она не достаётся.
+#[test]
+fn a_line_the_backend_did_not_clear_is_not_reused() {
+    let c = msi_setup();
+    let (_, _, h) = c.alloc(abi::MSI_CPU_DEFAULT);
+    // Мок забыл линию: `free_msi` ответит отказом.
+    c.dma.bridge.free_msi(IrqId::new(MSI_IRQ_BASE)).unwrap();
+    assert!(decode_error(c.call(abi::SYS_MSI_FREE, [h, abi::CAP_KIND_OWNED, 0, 0, 0, 0])).is_some());
+    let (_, _, h2) = c.alloc(abi::MSI_CPU_DEFAULT);
+    let line = crate::sleep::irq_from_object_id(irq_object_of(&c, h2));
+    assert_eq!(line, Some(IrqId::new(MSI_IRQ_BASE + 1)));
 }
 
 #[test]
@@ -668,6 +724,22 @@ fn irq_affinity_routes_msi_and_gsi() {
         Some(code::CAP_NOT_FOUND),
         "аффинность погашенной линии — кап снят"
     );
+}
+
+/// The kernel as it boots has the IO-APIC and nothing else to connect
+/// (2026-12-24: a second seam, never connected, refused every ack, and a
+/// level line fired once in its life).
+#[test]
+fn an_ack_opens_the_line_and_leaves_a_message_alone() {
+    let c = msi_setup();
+    let line = msi_seed_irq(&c, IrqId::new(9));
+    for _ in 0..2 {
+        assert_eq!(c.call(abi::SYS_IRQ_ACK, [line, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    }
+    assert_eq!(*c.opened.lock(), [9, 9]);
+    let (_, _, message) = c.alloc(abi::MSI_CPU_DEFAULT);
+    assert_eq!(c.call(abi::SYS_IRQ_ACK, [message, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0);
+    assert_eq!(*c.opened.lock(), [9, 9]);
 }
 
 #[test]

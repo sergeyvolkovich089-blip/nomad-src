@@ -119,13 +119,15 @@ def main():
         task.add_argument("--net-profile", type=Path, help="профиль IPv4, созданный netcfg")
 
     image_task("image", "synthetic", "загрузочный GPT/ESP-образ")
-    image_task("iso", "console", "загрузочный EFI ISO")
+    image_task("iso", "rescue", "загрузочный EFI ISO (CD, флешка, Ventoy)")
     image_task("usb", "console", "образ USB-флешки: ESP и корневой том HLFS")
     image_task("userspace", "a", "srv-init и boot.pak")
     port = tasks.add_parser("port", help="отдельный порт", parents=[common])
-    port.add_argument("name", nargs="+", help=f"имя из user-servers/ports ({', '.join(ports.names())})")
+    port.add_argument("name", nargs="+", help=f"имя из ports ({', '.join(ports.names())})")
+    programs = tasks.add_parser("programs", help="программы на C: названные или все", parents=[common])
+    programs.add_argument("program", nargs="*", help="имя из build/components.toml")
     for name, text in (("kernel", "ELF ядра с отладочными символами"), ("bootloader", "BOOTX64.efi"),
-                       ("sdk", "SDK для программ на C и Zig"), ("programs", "все программы на C"),
+                       ("sdk", "SDK целиком: C, C++, Rust, POSIX, Zig, окна рабочего стола"),
                        ("test", "тесты user-servers на машине сборки"),
                        ("profiles", "показать профили"), ("fetch", "заранее скачать всё для сборки без сети"),
                        ("clean", "удалить out/")):
@@ -157,8 +159,11 @@ def main():
             chosen = profiles.load(profile)
             if chosen.get("abstract"):
                 raise BuildError(f"профиль «{profile}» — только основа для других")
-            if args.task == "usb" and "root" not in chosen:
-                raise BuildError(f"у профиля «{profile}» нет корневого тома ([root])")
+            root = chosen.get("root")
+            if args.task == "usb" and (root is None or root.get("in_memory")):
+                raise BuildError(f"у профиля «{profile}» нет корневого тома на диске ([root])")
+            if args.task == "iso" and root is not None and not root.get("in_memory"):
+                raise BuildError(f"корневой том профиля «{profile}» не попадёт в ISO: нужен in_memory в [root], как у «rescue»")
             if args.task == "userspace" and "boot" not in chosen:
                 raise BuildError(f"профиль «{profile}» не содержит серверов")
         check_host(args)
@@ -166,7 +171,8 @@ def main():
         configure()
         if args.task == "test":
             return run_tests(args)
-        targets = {"kernel": ["kernel-elf"], "bootloader": ["bootloader"], "sdk": ["sdk"], "programs": ["programs"],
+        targets = {"kernel": ["kernel-elf"], "bootloader": ["bootloader"], "sdk": ["sdk-full"],
+                   "programs": [f"out/common/programs/{name}" for name in getattr(args, "program", ())] or ["programs"],
                    "port": [f"port/{name}" for name in getattr(args, "name", ())]}
         ninja(targets.get(args.task) or [f"{args.profile}/{args.task}"], args)
         results = {
@@ -174,7 +180,7 @@ def main():
             "iso": [OUT / str(profile) / "nomad.iso"], "usb": [OUT / str(profile) / "usb.img"],
             "userspace": [OUT / str(profile) / "boot.pak"],
             "kernel": [COMMON / "cargo/kernel/x86_64-unknown-none/release/nomad_kernel"],
-            "bootloader": [COMMON / "bootloader/bin/BOOTX64.efi"], "sdk": [COMMON / "sdk"],
+            "bootloader": [COMMON / "bootloader/bin/BOOTX64.efi"], "sdk": [OUT / "sdk"],
             "programs": [COMMON / "programs"], "port": [COMMON / "ports" / n for n in getattr(args, "name", ())],
         }
         for path in results[args.task]:

@@ -11,17 +11,48 @@ const std = @import("std");
 
 const SECTOR: usize = 512;
 const PART_START_LBA: u64 = 34; // после GPT-записей (LBA 2..33)
-const PART_SECTORS: u64 = 65000; // ~31.7 МиБ (внутри диска, backup GPT цел)
 const BACKUP_ENTRIES_SECTORS: u64 = 32;
-const DISK_SECTORS: u64 = PART_START_LBA + PART_SECTORS + BACKUP_ENTRIES_SECTORS + 1;
 
 // FAT16-геометрия (в секторах относительно начала раздела).
-const FAT_SECTORS: u32 = 256; // 65247 кластеров * 2Б / 512
+const FAT_SECTORS: u32 = 256; // 65536 записей * 2Б / 512: хватает при любом числе кластеров
 const ROOT_SECTORS: u32 = 32; // 512 записей
 const DATA_START: u32 = 1 + FAT_SECTORS + ROOT_SECTORS; // 289
-const CLUSTERS: u16 = @intCast(PART_SECTORS - RESERVED - FAT_SECTORS - ROOT_SECTORS); // 65247
-
 const RESERVED: u32 = 1;
+const CLUSTERS_MAX: u64 = 65524; // больше — уже не FAT16
+const DIRECTORIES: u64 = 3;
+
+/// Размер раздела под его файлы. Обычный образ — 65000 секторов
+/// (~31.7 МиБ) по сектору на кластер; когда в boot pack лежит корневой
+/// том, кластер удваивается, пока файлы не войдут.
+const Geometry = struct {
+    part_sectors: u64 = 65000,
+    cluster: u32 = 1, // секторов
+
+    fn of(sizes: []const usize) !Geometry {
+        var g = Geometry{};
+        while (g.cluster <= 64) : (g.cluster *= 2) {
+            var need: u64 = DIRECTORIES;
+            for (sizes) |size| need += std.math.divCeil(u64, size, g.cluster * SECTOR) catch unreachable;
+            if (g.cluster > 1) g.part_sectors = std.mem.alignForward(u64, DATA_START + (need + 2) * g.cluster, 2048);
+            // Последний кластер образа не занимаем, как и раньше.
+            if (need + 1 < g.clusters() and g.clusters() <= CLUSTERS_MAX) return g;
+        }
+        return error.NoSpaceLeft;
+    }
+
+    fn clusters(g: Geometry) u64 {
+        return (g.part_sectors - DATA_START) / g.cluster;
+    }
+
+    fn diskSectors(g: Geometry) u64 {
+        return PART_START_LBA + g.part_sectors + BACKUP_ENTRIES_SECTORS + 1;
+    }
+
+    /// Смещение кластера в разделе: зона данных начинается с DATA_START.
+    fn clusterOff(g: Geometry, cluster: u16) usize {
+        return (DATA_START + @as(usize, cluster - 2) * g.cluster) * SECTOR;
+    }
+};
 
 // GUID'ы (GPT, mixed-endian).
 const ESP_TYPE_GUID = [_]u8{ 0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B };
@@ -38,29 +69,16 @@ fn put(comptime T: type, buf: []u8, off: usize, v: T) void {
 
 /// Выделить n кластеров (последовательные), записать данные, проставить
 /// FAT-цепочку. Возвращает первый кластер.
-fn addFileData(part: []u8, fat: []u16, st: *ClusterState, data: []const u8) !u16 {
-    const n: u16 = @intCast((data.len + SECTOR - 1) / SECTOR);
-    if (n == 0) return 0;
-    if (st.next + n - 1 >= CLUSTERS) return error.NoSpaceLeft;
+fn addFileData(g: Geometry, part: []u8, fat: []u16, st: *ClusterState, data: []const u8) !u16 {
+    if (data.len == 0) return 0;
+    const n = std.math.divCeil(u64, data.len, g.cluster * SECTOR) catch unreachable;
+    if (st.next + n - 1 >= g.clusters()) return error.NoSpaceLeft;
     const first = st.next;
-    var c = first;
-    var i: u16 = 0;
-    while (i < n) : (i += 1) {
-        const sector = DATA_START + @as(u32, c - 2);
-        const off = sector * SECTOR;
-        const take = @min(SECTOR, data.len - i * SECTOR);
-        @memcpy(part[off..][0..take], data[i * SECTOR ..][0..take]);
-        fat[c] = if (i + 1 < n) c + 1 else 0xFFFF;
-        c += 1;
-    }
-    st.next += n;
+    st.next += @intCast(n);
+    // Кластеры идут подряд, значит и данные ложатся одним куском.
+    @memcpy(part[g.clusterOff(first)..][0..data.len], data);
+    for (first..st.next) |c| fat[c] = if (c + 1 < st.next) @intCast(c + 1) else 0xFFFF;
     return first;
-}
-
-/// Смещение кластера в разделе: зона данных начинается с DATA_START,
-/// кластер N -> сектор DATA_START + (N-2) (spc=1).
-fn clusterOff(cluster: u16) usize {
-    return (DATA_START + (@as(u32, cluster) - 2)) * SECTOR;
 }
 
 /// Кластер-каталог: одна запись (16 записей на сектор).
@@ -82,9 +100,9 @@ fn dirEntry(out: []u8, off: usize, nm83: *const [11]u8, attr: u8, cluster: u16, 
 /// Обязательные «.» и «..» в начале подкаталога (родитель-корень — 0).
 /// Без них Linux считает каталог битым, а драйвер прошивки вправе не
 /// найти в нём файлы.
-fn dotEntries(part: []u8, dir: u16, parent: u16) void {
-    dirEntry(part, clusterOff(dir), ".          ", 0x10, dir, 0);
-    dirEntry(part, clusterOff(dir) + 32, "..         ", 0x10, parent, 0);
+fn dotEntries(g: Geometry, part: []u8, dir: u16, parent: u16) void {
+    dirEntry(part, g.clusterOff(dir), ".          ", 0x10, dir, 0);
+    dirEntry(part, g.clusterOff(dir) + 32, "..         ", 0x10, parent, 0);
 }
 
 fn name83(buf: *[11]u8, base: *const [8]u8, ext: *const [3]u8) void {
@@ -92,8 +110,8 @@ fn name83(buf: *[11]u8, base: *const [8]u8, ext: *const [3]u8) void {
     @memcpy(buf[8..11], ext);
 }
 
-/// Собрать раздел FAT16 в part (PART_SECTORS*512).
-pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []const u8, pack: ?[]const u8) !void {
+/// Собрать раздел FAT16 в part (part_sectors*512).
+fn buildPartition(g: Geometry, part: []u8, efi: []const u8, kernel: []const u8, init: []const u8, pack: ?[]const u8) !void {
     @memset(part, 0);
 
     // --- boot sector + BPB ---
@@ -102,7 +120,7 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
     part[2] = 0x90;
     @memcpy(part[3..11], "NOMADIMG");
     put(u16, part, 11, 512); // bytes/sector
-    part[13] = 1; // sectors/cluster
+    part[13] = @intCast(g.cluster); // sectors/cluster
     put(u16, part, 14, RESERVED);
     part[16] = 1; // nfats
     put(u16, part, 17, @intCast(ROOT_SECTORS * 16)); // root entries
@@ -112,7 +130,7 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
     put(u16, part, 24, 63); // spt
     put(u16, part, 26, 255); // heads
     put(u32, part, 28, 0); // hidden
-    put(u32, part, 32, @intCast(PART_SECTORS)); // total32
+    put(u32, part, 32, @intCast(g.part_sectors)); // total32
     put(u32, part, 36, 0); // reserved? — FAT16: drive num @36
     part[36] = 0x80; // drive
     part[37] = 0; // reserved
@@ -124,7 +142,7 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
 
     // --- FAT ---
     const fat_off = RESERVED * SECTOR;
-    const fat: []u16 = @as([*]u16, @ptrCast(@alignCast(part.ptr + fat_off)))[0..CLUSTERS + 2];
+    const fat: []u16 = @as([*]u16, @ptrCast(@alignCast(part.ptr + fat_off)))[0 .. FAT_SECTORS * SECTOR / 2];
     fat[0] = 0xFFF8;
     fat[1] = 0xFFFF;
 
@@ -136,10 +154,10 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
     const nomad_dir = try addDirCluster(fat, &st);
 
     // --- файлы ---
-    const bootx64 = try addFileData(part, fat, &st, efi);
-    const kernel_cl = try addFileData(part, fat, &st, kernel);
-    const initf_cl = try addFileData(part, fat, &st, init);
-    const pack_cl: u16 = if (pack) |p| try addFileData(part, fat, &st, p) else 0;
+    const bootx64 = try addFileData(g, part, fat, &st, efi);
+    const kernel_cl = try addFileData(g, part, fat, &st, kernel);
+    const initf_cl = try addFileData(g, part, fat, &st, init);
+    const pack_cl: u16 = if (pack) |p| try addFileData(g, part, fat, &st, p) else 0;
 
     // --- корневой каталог ---
     const root_off = (RESERVED + FAT_SECTORS) * SECTOR;
@@ -152,25 +170,25 @@ pub fn buildPartition(part: []u8, efi: []const u8, kernel: []const u8, init: []c
     // Метка тома — та же, что в загрузочном секторе.
     dirEntry(part, root_off + 64, "NOMAD ESP  ", 0x08, 0, 0);
 
-    dotEntries(part, efi_dir, 0);
-    dotEntries(part, boot_dir, efi_dir);
-    dotEntries(part, nomad_dir, 0);
+    dotEntries(g, part, efi_dir, 0);
+    dotEntries(g, part, boot_dir, efi_dir);
+    dotEntries(g, part, nomad_dir, 0);
 
     // /efi: BOOT; /efi/boot: BOOTX64 EFI
     name83(&nm, "BOOT    ", "   ");
-    dirEntry(part, clusterOff(efi_dir) + 64, &nm, 0x10, boot_dir, 0);
+    dirEntry(part, g.clusterOff(efi_dir) + 64, &nm, 0x10, boot_dir, 0);
     name83(&nm, "BOOTX64 ", "EFI");
-    dirEntry(part, clusterOff(boot_dir) + 64, &nm, 0x20, bootx64, @intCast(efi.len));
+    dirEntry(part, g.clusterOff(boot_dir) + 64, &nm, 0x20, bootx64, @intCast(efi.len));
 
     // /nomad: KERNEL ELF, INIT ELF
     name83(&nm, "KERNEL  ", "ELF");
-    dirEntry(part, clusterOff(nomad_dir) + 64, &nm, 0x20, kernel_cl, @intCast(kernel.len));
+    dirEntry(part, g.clusterOff(nomad_dir) + 64, &nm, 0x20, kernel_cl, @intCast(kernel.len));
     name83(&nm, "INIT    ", "ELF");
-    dirEntry(part, clusterOff(nomad_dir) + 96, &nm, 0x20, initf_cl, @intCast(init.len));
+    dirEntry(part, g.clusterOff(nomad_dir) + 96, &nm, 0x20, initf_cl, @intCast(init.len));
     if (pack) |p| {
         // Boot pack (core/bootpak.zig): все серверы init'а одним файлом.
         name83(&nm, "BOOT    ", "PAK");
-        dirEntry(part, clusterOff(nomad_dir) + 128, &nm, 0x20, pack_cl, @intCast(p.len));
+        dirEntry(part, g.clusterOff(nomad_dir) + 128, &nm, 0x20, pack_cl, @intCast(p.len));
     }
 
     // FAT-записи каталогов проставлены (addDirCluster).
@@ -301,15 +319,16 @@ pub fn syntheticInit(buf: []u8) []const u8 {
 }
 
 /// Собрать весь диск: MBR + GPT + раздел + backup GPT.
-pub fn buildDisk(disk: []u8, efi: []const u8, kernel: []const u8, init: []const u8, pack: ?[]const u8) !void {
+fn buildDisk(g: Geometry, disk: []u8, efi: []const u8, kernel: []const u8, init: []const u8, pack: ?[]const u8) !void {
     @memset(disk, 0);
+    const sectors = g.diskSectors();
     const part_off = PART_START_LBA * SECTOR;
-    try buildPartition(disk[part_off..][0 .. PART_SECTORS * SECTOR], efi, kernel, init, pack);
+    try buildPartition(g, disk[part_off..][0 .. g.part_sectors * SECTOR], efi, kernel, init, pack);
 
     // --- protective MBR (LBA 0) ---
     disk[446 + 4] = 0xEE; // type: GPT protective
     put(u32, disk, 446 + 8, 1); // start LBA
-    put(u32, disk, 446 + 12, @intCast(DISK_SECTORS - 1));
+    put(u32, disk, 446 + 12, @intCast(sectors - 1));
     put(u16, disk, 510, 0xAA55);
 
     // --- записи разделов (LBA 2) — ДО CRC заголовка! ---
@@ -317,7 +336,7 @@ pub fn buildDisk(disk: []u8, efi: []const u8, kernel: []const u8, init: []const 
     @memcpy(ent[0..16], &ESP_TYPE_GUID);
     @memcpy(ent[16..32], &PART_GUID);
     put(u64, ent, 32, PART_START_LBA);
-    put(u64, ent, 40, PART_START_LBA + PART_SECTORS - 1);
+    put(u64, ent, 40, PART_START_LBA + g.part_sectors - 1);
     put(u64, ent, 48, 0); // attributes
     // name UTF-16 "ESP"
     ent[56] = 'E';
@@ -331,9 +350,9 @@ pub fn buildDisk(disk: []u8, efi: []const u8, kernel: []const u8, init: []const 
     put(u32, hdr, 12, 92); // header size
     put(u32, hdr, 16, 0); // crc (ниже)
     put(u64, hdr, 24, 1); // current LBA
-    put(u64, hdr, 32, DISK_SECTORS - 1); // backup LBA
+    put(u64, hdr, 32, sectors - 1); // backup LBA
     put(u64, hdr, 40, PART_START_LBA); // first usable
-    put(u64, hdr, 48, DISK_SECTORS - 33 - 1); // last usable
+    put(u64, hdr, 48, sectors - 33 - 1); // last usable
     @memcpy(hdr[56..72], &DISK_GUID);
     put(u64, hdr, 72, 2); // entries LBA
     put(u32, hdr, 80, 128); // entry count
@@ -343,13 +362,13 @@ pub fn buildDisk(disk: []u8, efi: []const u8, kernel: []const u8, init: []const 
     put(u32, hdr, 16, std.hash.Crc32.hash(hdr[0..92]));
 
     // --- backup GPT: записи (DISK-33) + заголовок (DISK-1) ---
-    const be_off = (DISK_SECTORS - 33) * SECTOR;
+    const be_off = (sectors - 33) * SECTOR;
     @memcpy(disk[be_off..][0 .. 32 * SECTOR], disk[2 * SECTOR .. (2 + 32) * SECTOR]);
-    const bh = disk[(DISK_SECTORS - 1) * SECTOR ..][0..SECTOR];
+    const bh = disk[(sectors - 1) * SECTOR ..][0..SECTOR];
     @memcpy(bh[0..92], hdr[0..92]);
-    put(u64, bh, 24, DISK_SECTORS - 1); // current
+    put(u64, bh, 24, sectors - 1); // current
     put(u64, bh, 32, 1); // backup
-    put(u64, bh, 72, DISK_SECTORS - 33); // entries LBA
+    put(u64, bh, 72, sectors - 33); // entries LBA
     put(u32, bh, 16, 0);
     put(u32, bh, 16, std.hash.Crc32.hash(bh[0..92]));
 }
@@ -383,18 +402,19 @@ pub fn main(init: std.process.Init) !void {
         break :blk b;
     } else syntheticInit(&init_buf);
 
-    const disk = try gpa.alloc(u8, @intCast(DISK_SECTORS * SECTOR));
-    defer gpa.free(disk);
     var pack_owned: ?[]u8 = null;
     defer if (pack_owned) |b| gpa.free(b);
-    if (pack_path) |p| pack_owned = try readAll(io, gpa, p, 28 << 20);
-    try buildDisk(disk, efi, kernel, initf, pack_owned);
+    if (pack_path) |p| pack_owned = try readAll(io, gpa, p, 512 << 20);
+    const g = try Geometry.of(&.{ efi.len, kernel.len, initf.len, if (pack_owned) |b| b.len else 0 });
+    const disk = try gpa.alloc(u8, @intCast(g.diskSectors() * SECTOR));
+    defer gpa.free(disk);
+    try buildDisk(g, disk, efi, kernel, initf, pack_owned);
 
     var out = try std.Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true });
     defer out.close(io);
     try out.writePositionalAll(io, disk, 0);
     std.debug.print("mkimage: {s}: {d} секторов ({d} МиБ), efi={d}Б kernel={d}Б init={d}Б ({s})\n", .{
-        out_path, DISK_SECTORS, DISK_SECTORS * 512 >> 20,
+        out_path, g.diskSectors(), g.diskSectors() * 512 >> 20,
         efi.len,  kernel.len,   initf.len,
         if (init_path != null) "userspace" else "synthetic",
     });
@@ -418,12 +438,13 @@ fn readAll(io: std.Io, gpa: std.mem.Allocator, path: []const u8, max: usize) ![]
 
 test "mkimage: GPT/BPB/каталоги/FAT-цепочка" {
     const gpa = std.testing.allocator;
-    const disk = try gpa.alloc(u8, @intCast(DISK_SECTORS * SECTOR));
+    const g = Geometry{};
+    const disk = try gpa.alloc(u8, @intCast(g.diskSectors() * SECTOR));
     defer gpa.free(disk);
 
     const efi_data: [700]u8 = @splat(0xDE); // 2 кластера данных
     const kernel_data: [1000]u8 = @splat(0xAD);
-    try buildDisk(disk, &efi_data, &kernel_data, &kernel_data, null);
+    try buildDisk(g, disk, &efi_data, &kernel_data, &kernel_data, null);
 
     // MBR: 55AA, тип 0xEE.
     try std.testing.expectEqual(@as(u16, 0xAA55), std.mem.readInt(u16, disk[510..512], .little));
@@ -436,7 +457,7 @@ test "mkimage: GPT/BPB/каталоги/FAT-цепочка" {
     std.mem.writeInt(u32, hdr_copy[16..20], 0, .little);
     try std.testing.expectEqual(std.hash.Crc32.hash(&hdr_copy), std.mem.readInt(u32, hdr[16..20], .little));
     // BPB: 55AA, "FAT16   ", bps 512.
-    const part = disk[PART_START_LBA * SECTOR ..][0 .. PART_SECTORS * SECTOR];
+    const part = disk[PART_START_LBA * SECTOR ..][0 .. g.part_sectors * SECTOR];
     try std.testing.expectEqual(@as(u16, 0xAA55), std.mem.readInt(u16, part[510..512], .little));
     try std.testing.expectEqualStrings("FAT16   ", part[54..62]);
     try std.testing.expectEqual(@as(u16, 512), std.mem.readInt(u16, part[11..13], .little));
@@ -450,37 +471,70 @@ test "mkimage: GPT/BPB/каталоги/FAT-цепочка" {
     const efi_cluster = std.mem.readInt(u16, root[26..28], .little);
     try std.testing.expectEqual(@as(u16, 2), efi_cluster);
     // «.» на себя, «..» на родителя (корень — 0): без них каталог битый.
-    const dots = part[clusterOff(efi_cluster)..][0..64];
+    const dots = part[g.clusterOff(efi_cluster)..][0..64];
     try std.testing.expectEqualStrings(".          ", dots[0..11]);
     try std.testing.expectEqual(efi_cluster, std.mem.readInt(u16, dots[26..28], .little));
     try std.testing.expectEqualStrings("..         ", dots[32..43]);
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, dots[58..60], .little));
-    const boot_entry = part[clusterOff(efi_cluster) + 64 ..][0..32];
+    const boot_entry = part[g.clusterOff(efi_cluster) + 64 ..][0..32];
     try std.testing.expectEqualStrings("BOOT       ", boot_entry[0..11]);
     const boot_cluster = std.mem.readInt(u16, boot_entry[26..28], .little);
-    const bx_entry = part[clusterOff(boot_cluster) + 64 ..][0..32];
+    const bx_entry = part[g.clusterOff(boot_cluster) + 64 ..][0..32];
     try std.testing.expectEqualStrings("BOOTX64 EFI", bx_entry[0..11]);
     // FAT-цепочка: кластер 5 -> 6 -> FFFF (700Б = 2 кластера).
-    const fat: []const u16 = @as([*]const u16, @ptrCast(@alignCast(part.ptr + RESERVED * SECTOR)))[0 .. CLUSTERS + 2];
+    const fat: []const u16 = @as([*]const u16, @ptrCast(@alignCast(part.ptr + RESERVED * SECTOR)))[0 .. g.clusters() + 2];
     try std.testing.expectEqual(@as(u16, 6), fat[5]);
     try std.testing.expectEqual(@as(u16, 0xFFFF), fat[6]);
     // Данные файла на месте.
-    try std.testing.expectEqual(@as(u8, 0xDE), part[clusterOff(5)]);
+    try std.testing.expectEqual(@as(u8, 0xDE), part[g.clusterOff(5)]);
 }
 
 test "mkimage: boot pack ложится третьим файлом /nomad" {
     const gpa = std.testing.allocator;
-    const disk = try gpa.alloc(u8, @intCast(DISK_SECTORS * SECTOR));
+    const g = Geometry{};
+    const disk = try gpa.alloc(u8, @intCast(g.diskSectors() * SECTOR));
     defer gpa.free(disk);
     const blob: [3000]u8 = @splat(0x5A);
     const pack: [1500]u8 = @splat(0xC3);
-    try buildDisk(disk, &blob, &blob, &blob, &pack);
-    const part = disk[PART_START_LBA * SECTOR ..][0 .. PART_SECTORS * SECTOR];
+    try buildDisk(g, disk, &blob, &blob, &blob, &pack);
+    const part = disk[PART_START_LBA * SECTOR ..][0 .. g.part_sectors * SECTOR];
     const root = part[(RESERVED + FAT_SECTORS) * SECTOR ..][0..SECTOR];
     const nomad_cluster = std.mem.readInt(u16, root[32 + 26 ..][0..2], .little);
-    const e = part[clusterOff(nomad_cluster) + 128 ..][0..32];
+    const e = part[g.clusterOff(nomad_cluster) + 128 ..][0..32];
     try std.testing.expectEqualStrings("BOOT    PAK", e[0..11]);
     try std.testing.expectEqual(@as(u32, 1500), std.mem.readInt(u32, e[28..32], .little));
     const first = std.mem.readInt(u16, e[26..28], .little);
-    try std.testing.expectEqual(@as(u8, 0xC3), part[clusterOff(first)]);
+    try std.testing.expectEqual(@as(u8, 0xC3), part[g.clusterOff(first)]);
+}
+
+test "mkimage: раздел растёт под большой boot pack" {
+    const gpa = std.testing.allocator;
+    // Всё, что входило раньше, лежит в прежнем образе.
+    const small = try Geometry.of(&.{ 90_000, 1 << 20, 80_000, 28 << 20 });
+    try std.testing.expectEqual(Geometry{}, small);
+
+    const pack = try gpa.alloc(u8, 70 << 20);
+    defer gpa.free(pack);
+    for (pack, 0..) |*b, i| b.* = @truncate(i / 511);
+    const blob: [3000]u8 = @splat(0x5A);
+    const g = try Geometry.of(&.{ blob.len, blob.len, blob.len, pack.len });
+    try std.testing.expect(g.cluster > 1 and g.clusters() >= 4085 and g.clusters() <= CLUSTERS_MAX);
+    const disk = try gpa.alloc(u8, @intCast(g.diskSectors() * SECTOR));
+    defer gpa.free(disk);
+    try buildDisk(g, disk, &blob, &blob, &blob, pack);
+    const part = disk[PART_START_LBA * SECTOR ..][0 .. g.part_sectors * SECTOR];
+    try std.testing.expectEqual(@as(u8, @intCast(g.cluster)), part[13]);
+    try std.testing.expectEqual(@as(u32, @intCast(g.part_sectors)), std.mem.readInt(u32, part[32..36], .little));
+    // Файл собирается обратно по цепочке FAT.
+    const fat: []const u16 = @as([*]const u16, @ptrCast(@alignCast(part.ptr + RESERVED * SECTOR)))[0 .. g.clusters() + 2];
+    const root = part[(RESERVED + FAT_SECTORS) * SECTOR ..][0..SECTOR];
+    const nomad = part[g.clusterOff(std.mem.readInt(u16, root[32 + 26 ..][0..2], .little))..];
+    var cluster = std.mem.readInt(u16, nomad[128 + 26 ..][0..2], .little);
+    var at: usize = 0;
+    while (at < pack.len) : (cluster = fat[cluster]) {
+        const take = @min(g.cluster * SECTOR, pack.len - at);
+        try std.testing.expectEqualSlices(u8, pack[at..][0..take], part[g.clusterOff(cluster)..][0..take]);
+        at += take;
+    }
+    try std.testing.expectEqual(@as(u16, 0xFFFF), cluster);
 }

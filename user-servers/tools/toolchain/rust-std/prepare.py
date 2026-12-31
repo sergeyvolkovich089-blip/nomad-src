@@ -61,6 +61,7 @@ def prepare(library, destination):
         "paths": "mod nomad;\n        use nomad as imp;",
         "process": "pub(super) mod nomad;\n        use nomad as imp;",
         "pipe": "pub(super) mod nomad;\n        pub use nomad::{Pipe, pipe};",
+        "net/connection": "mod nomad;\n        pub use nomad::*;",
     }.items():
         replace_once(sys / name / "mod.rs", '    target_os = "motor" => {',
                      f'    target_os = "nomad" => {{\n        {declaration}\n    }}\n    target_os = "motor" => {{')
@@ -79,10 +80,11 @@ def prepare(library, destination):
                  '    target_os = "motor" => {')
     replace_once(sys / "exit.rs", '        target_os = "motor" => moto_rt::process::exit(code),',
                  '        target_os = "motor" => moto_rt::process::exit(code),\n'
-                 '        target_os = "nomad" => nomad_rt::exit(code),')
+                 '        target_os = "nomad" => nomad_rt::exit_process(code),')
     replace_once(sys / "thread_local/mod.rs", '        target_os = "solid_asp3" => {\n            mod solid;',
                  '        target_os = "nomad" => {\n            pub(crate) fn enable() {}\n        }\n'
                  '        target_os = "solid_asp3" => {\n            mod solid;')
+    replace_once(sys / "path/unix.rs", 'target_os = "motor"', 'target_os = "motor", target_os = "nomad"')
     # Reuse the pinned std command builder, including its env bookkeeping.
     # Only the platform-dependent process methods are replaced.
     proc = sys / "process/nomad.rs"
@@ -130,27 +132,41 @@ def prepare(library, destination):
 }""")
     replace_once(proc, 'panic!("no pids on this platform")', 'nomad_rt::exec::id()')
     shutil.copytree(HERE / "sys", sys, dirs_exist_ok=True)
+    replace_once(sys.parent / "os/mod.rs", '#[cfg(target_os = "motor")]\npub mod motor;',
+                 '#[cfg(target_os = "motor")]\npub mod motor;\n#[cfg(target_os = "nomad")]\npub mod nomad;')
+    shutil.copyfile(HERE / "os/nomad.rs", sys.parent / "os/nomad.rs")
 
 
-def build(args, core_only=False):
-    parent = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "out/common/cargo/user"))
-    parent.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env["RUSTC_BOOTSTRAP"] = "1"
-    env["CARGO_UNSTABLE_JSON_TARGET_SPEC"] = "true"
-    env["CARGO_TARGET_DIR"] = str(parent)
-    command = [
-        "cargo", "build", "-Zjson-target-spec",
-        "-Zbuild-std=core,alloc" if core_only else "-Zbuild-std=std,panic_abort",
-        "-Zbuild-std-features=compiler-builtins-mem", "--target",
-        str(HERE.parent / "x86_64-unknown-nomad.json"), *args,
-    ]
-    if core_only:
-        return subprocess.call(command, env=env)
+def runtime_sources():
+    """The files of nomad-rt and of every crate of the tree it is made of."""
+    workspace = tomllib.loads((USER_SERVERS / "Cargo.toml").read_text())["workspace"].get("dependencies", {})
+    crates, queue = [], [USER_SERVERS / "nomad-rt"]
+    while queue:
+        crate = queue.pop().resolve()
+        if crate in crates:
+            continue
+        crates.append(crate)
+        manifest = tomllib.loads((crate / "Cargo.toml").read_text())
+        for name, about in manifest.get("dependencies", {}).items():
+            base = crate
+            if isinstance(about, dict) and about.get("workspace"):
+                base, about = USER_SERVERS, workspace[name]
+            if isinstance(about, dict) and "path" in about:
+                queue.append(base / about["path"])
+    return [path for crate in sorted(crates) for path in (crate / "Cargo.toml", *sorted((crate / "src").rglob("*.rs")))]
 
-    library = rust_library()
-    digest = hashlib.sha256(str(library).encode())
-    for path in [Path(__file__), *sorted((HERE / "sys").rglob("*.rs"))]:
+
+def staged(library, parent):
+    """The copy of rust-src with the Nomad PAL, made once per content."""
+    # The staged std names nomad-rt by its absolute path: a copied target
+    # directory must not go on building the other tree's.
+    digest = hashlib.sha256(f"{library}\0{USER_SERVERS}".encode())
+    # cargo does not look at the files of the crates std is made of: a
+    # new place of the source is what makes it build them again.
+    for path in runtime_sources():
+        digest.update(str(path.relative_to(REPOSITORY)).encode())
+        digest.update(path.read_bytes())
+    for path in [HERE / "prepare.py", *sorted((HERE / "sys").rglob("*.rs")), HERE / "os/nomad.rs"]:
         digest.update(str(path.relative_to(HERE)).encode())
         digest.update(path.read_bytes())
     source = parent / f"nomad-rust-src-{digest.hexdigest()[:16]}"
@@ -163,11 +179,93 @@ def build(args, core_only=False):
             except OSError:
                 if not source.is_dir():
                     raise
+        # 80 MB each: those of earlier contents are of no use.
+        for old in parent.glob("nomad-rust-src-*"):
+            if old != source:
+                shutil.rmtree(old, ignore_errors=True)
+    return source
+
+
+# The compiled std comes in three kinds.
+KINDS = {
+    "sdk": [],  # for programs built by nomad-cargo
+    # For a program with C++ in it (ports/compilers/rust): crt1.o starts it, and
+    # libc.a has what std then leaves out, mem* too.
+    "crt": ["--cfg", "nomad_crt"],
+    # For the rustc that runs on Nomad: a library remembers the name of its
+    # target, and there it is a built-in one, not a file.
+    "native": ["-Zunstable-options"],
+}
+
+
+def build(args, core_only=False, sysroot=None, kind="sdk"):
+    parent = Path(os.environ.get("CARGO_TARGET_DIR", REPOSITORY / "out/common/cargo/user"))
+    parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["RUSTC_BOOTSTRAP"] = "1"
+    env["CARGO_UNSTABLE_JSON_TARGET_SPEC"] = "true"
+    env["CARGO_TARGET_DIR"] = str(parent)
+    # What a crate's build script compiles in C (the cc crate).
+    env.setdefault("CC_x86_64_unknown_nomad", str(HERE.parent / "nomad-rust-cc"))
+    env.setdefault("AR_x86_64_unknown_nomad", str(HERE.parent / "nomad-ar"))
+    command = [
+        "cargo", "build", "-Zjson-target-spec",
+        "-Zbuild-std=core,alloc" if core_only else "-Zbuild-std=std,panic_abort",
+        "-Zbuild-std-features=compiler-builtins-mem", "--target",
+        str(HERE.parent / "x86_64-unknown-nomad.json"), *args,
+    ]
+    if core_only:
+        return subprocess.call(command, env=env)
+
+    library = rust_library()
+    source = staged(library, parent)
     env["__CARGO_TESTS_ONLY_SRC_ROOT"] = str(source / "library")
-    return subprocess.call(command, env=env)
+    if sysroot is None:
+        return subprocess.call(command, env=env)
+    # What the SDK carries must not name this machine's directories.
+    remap = [f"--remap-path-prefix={old}={new}" for old, new in (
+        (REPOSITORY, "/nomad"), (source, "/rust"), (os.environ.get("CARGO_HOME", Path.home() / ".cargo"), "/cargo"))]
+    # Bitcode lets a program with `lto` take std in.
+    env["RUSTFLAGS"] = " ".join(["-Cembed-bitcode=yes", *remap, *KINDS[kind]])
+    if kind == "crt":
+        command.remove("-Zbuild-std-features=compiler-builtins-mem")
+    elif kind == "native":
+        command[command.index("--target") + 1] = "x86_64-unknown-nomad"
+        env["RUST_TARGET_PATH"] = str(HERE.parent)
+        # `cargo test` there: a test program links with libtest.
+        command[command.index("-Zbuild-std=std,panic_abort")] += ",test"
+    # Other flags, other libraries: beside those of the programs.
+    env["CARGO_TARGET_DIR"] = str(parent / f"{kind}-std")
+    command.append("--message-format=json-render-diagnostics")
+    done = subprocess.run(command, env=env, stdout=subprocess.PIPE, text=True)
+    if done.returncode:
+        return done.returncode
+    made = {}
+    for line in done.stdout.splitlines():
+        message = json.loads(line)
+        # Build scripts and proc macros are the host's.
+        for name in message.get("filenames", ()) if message["reason"] == "compiler-artifact" else ():
+            if name.endswith(".rlib") and "/x86_64-unknown-nomad/" in name:
+                made[Path(name).name] = Path(name).read_bytes()
+    listing = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(made.items()))
+    stamp = sysroot / "libraries.txt"
+    if not stamp.exists() or stamp.read_text() != listing:
+        libraries = sysroot / "lib/rustlib/x86_64-unknown-nomad/lib"
+        if sysroot.exists():
+            shutil.rmtree(sysroot)
+        libraries.mkdir(parents=True)
+        for name, data in made.items():
+            (libraries / name).write_bytes(data)
+        stamp.write_text(listing)
+    return 0
 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[:1] == ["--sysroot"]:
+        # The compiled std by itself: --sysroot DIR [KIND].
+        smoke = str(HERE / "smoke/Cargo.toml")
+        sys.exit(build(["--manifest-path", smoke, "--bin", "rust-std-smoke", "--release"], sysroot=Path(args[1]),
+                       kind=args[2] if len(args) > 2 else "sdk"))
     core_only = args[:1] == ["--core"]
     sys.exit(build(args[1:] if core_only else args, core_only))

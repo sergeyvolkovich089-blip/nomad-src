@@ -2,7 +2,7 @@
 """Writes out/build.ninja: one graph for every profile.
 
 The inputs are data: profiles/*.toml (what an image holds),
-build/components.toml (what the parts are made of), user-servers/ports/
+build/components.toml (what the parts are made of), ports/
 */recipe.toml, build/versions.toml, and out/settings.json (the switches
 of scripts/build.py). cargo and zig keep their own dependency graphs: the
 graph runs them every time and goes on only from outputs that changed.
@@ -21,6 +21,7 @@ import fetch
 import ports
 import profiles
 import toolchain
+from disk import STICK_GUID
 from common import BUILD, COMMON, KERNEL, OUT, PORTS, PROFILES, ROOT, SETTINGS, TARGET, USER, BuildError, write_if_changed
 
 sys.path += [str(USER / "libc"), str(USER / "libcxx")]
@@ -104,6 +105,7 @@ class Build:
         if SETTINGS.is_file():
             self.settings |= json.loads(SETTINGS.read_text())
         self.parts = tomllib.loads((BUILD / "components.toml").read_text())
+        self.release = tomllib.loads((BUILD / "release.toml").read_text())["number"]
         self.zig = toolchain.zig(download=False)
         self.lib_dir = toolchain.zig_lib_dir(self.zig)
         # Files whose change means another graph.
@@ -124,7 +126,7 @@ class Build:
         cache = f"ZIG_GLOBAL_CACHE_DIR={shlex.quote(str(COMMON / 'zig-cache'))}"
         tools = f"env {cache} ZIG={zig} NOMAD_SDK={shlex.quote(str(COMMON / 'sdk'))}"
         clang = f"{tools} {rel(USER / 'tools/toolchain/nomad-clang')}"
-        self.bundle = rel(COMMON / "cargo/user/release/build-bundle")
+        self.bundle = rel(COMMON / "cargo/user/release/nomad-bundle")
         g.rule("configure", f"{shlex.quote(sys.executable)} -B build/configure.py", generator=1, description="граф сборки")
         g.rule("step", f"env {cache} {step} $args", restat=1, description="$what $out")
         g.rule("cargo_user", f"{step} cargo --target-dir {rel(COMMON / 'cargo/user')} $args", restat=1, pool="cargo_user",
@@ -133,7 +135,7 @@ class Build:
                pool="cargo_kernel", description="CARGO $what")
         g.rule("rust_std", f"{step} cargo --target-dir {rel(COMMON / 'cargo/user')} $args", restat=1, pool="cargo_user",
                description="RUST-STD $what")
-        g.rule("port", f"env {cache} {step} port $args", pool="port", description="ПОРТ $what")
+        g.rule("port", f"env {cache} {step} port $args", pool="port", restat=1, description="ПОРТ $what")
         g.rule("libc_cxx", f"env {cache} {zig} clang -x c++ $flags -MD -MF $out.d -c $in -o $out", depfile="$out.d",
                deps="gcc", description="LIBC $in")
         g.rule("cc", f"{clang} compile $flags -MD -MF $out.d $in -o $out", depfile="$out.d", deps="gcc",
@@ -161,7 +163,7 @@ class Build:
 
     def make(self, output, name, args, inputs=()):
         """An edge of the build-bundle tool."""
-        self.host_tool("build-bundle", "build-bundle")
+        self.host_tool("build-bundle", "nomad-bundle")
         return self.g.build(output, "bundle", implicit=[*inputs, self.bundle], args=command(name, *args))
 
     # --- Rust --------------------------------------------------------------
@@ -238,8 +240,11 @@ class Build:
             ["--out", rel(sdk), "--stamp", rel(COMMON / "sdk.stamp"), "--libc-include", rel(out / "include"),
              "--protocols", protocols, "--protocols-version", pin["version"], "--zig-lib", self.lib_dir], "SDK",
             implicit=[headers, protocols, USER / "libc/contents.py", USER / "libc/iso-c.txt", USER / "libcxx/libcxx.py", *files_in(USER / "libcxx/include"), *files_in(USER / "libcxx/platform"), KERNEL / "userspace/libuserspace/include/nomad.h",
-                      *files_in(USER / "include/nomad"), *files_in(USER / "libwayland/c/include"),
-                      *files_in(USER / "libposix/include"), USER / "tools/toolchain",
+                      *files_in(USER / "include/nomad"), *files_in(USER / "native/libnomad-c/include"),
+                      *(p for n in ("libconsole", "libgfx", "libkeymap", "libpad") for p in files_in(USER / f"native/{n}/include")),
+                      *files_in(USER / "libwayland/c/include"),
+                      *files_in(USER / "libposix/include"), USER / "sdk/nomad.cmake", USER / "sdk/Platform/Nomad.cmake",
+                      USER / "tools/toolchain",
                       *sorted((USER / "tools/toolchain").glob("nomad-*")), *files_in(USER / "tools/toolchain/zig")])
         self.sdk_stamp = stamp
         lib = sdk / "lib"
@@ -260,12 +265,14 @@ class Build:
         # Rust half is already in them: libwayland/c).
         wayland = self.object(USER / "libwayland/c/wayland-c.c",
                               ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter"])
-        posix = [self.object(USER / f"libposix/c/{name}.c",
-                             ["--posix", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]) for name in ("names", "net", "exec")]
-        posix_pic = [self.object(USER / f"libposix/c/{name}.c",
-                                 ["--posix", "--pic", "-std=c23", "-O2", "-Wall", "-Wextra", "-Werror",
-                                  "-D__llvm_libc_errno=__nomad_posix_errno_slot"])
-                     for name in ("names", "net", "exec")]
+        musl = USER / "vendor/musl"
+        ours = ["-std=c23", "-O2", "-Wall", "-Wextra", "-Werror"]
+        theirs = ["-std=gnu17", "-O2", "-w", "-I", rel(musl / "shim"), "-include", rel(musl / "shim/nomad.h")]
+        sources = [*((USER / f"libposix/c/{name}.c", ours) for name in ("names", "net", "exec", "unix")),
+                   *((source, theirs) for source in sorted((musl / "src").glob("*.c")))]
+        posix = [self.object(source, ["--posix", *flags]) for source, flags in sources]
+        posix_pic = [self.object(source, ["--posix", "--pic", *flags, "-D__llvm_libc_errno=__nomad_posix_errno_slot"])
+                     for source, flags in sources]
         self.libc.append(g.build(lib / "libposix.so", "link", posix_pic,
                                  mode="shared --soname libposix.so", implicit=[stamp]))
         for name, package, extra in (("libmalloc", "mimoza-libmalloc-c", [wayland]),
@@ -274,6 +281,24 @@ class Build:
             self.libc.append(self.step(
                 lib / f"{name}.a", "archive", ["--out", rel(lib / f"{name}.a"), "--base", base, "--zig", self.zig, *extra],
                 "AR", implicit=[base, *extra], order_only=[stamp]))
+        # The system's own client layer for native programs built outside
+        # this graph (ports). Programs of the tree compile it themselves.
+        self.native = g.build(lib / "libnomad.a", "ar", [*self.flavored(
+            {"flavor": "client", "sources": [f"native/libnomad-c/src/{n}.c" for n in ("nm", "fsc", "launch", "accounts", "net", "netconf", "pkg", "stream")]})], order_only=[stamp])
+        # Text and tables in the shell's window.
+        self.pad = g.build(lib / "libpad.a", "ar", [*self.flavored(
+            {"flavor": "utility", "sources": [*(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "console")),
+                                              "native/libgfx/src/gfx.c"]})], order_only=[stamp])
+        # Keyboard layouts, for whoever turns keys into text.
+        self.keymap = g.build(lib / "libkeymap.a", "ar", [*self.flavored(
+            {"flavor": "keymap", "sources": [f"native/libkeymap/src/{n}.c" for n in ("keymap", "layouts")]})], order_only=[stamp])
+        # The console of nsh and its children, for a terminal window.
+        self.console = g.build(lib / "libconsole.a", "ar", [*self.flavored(
+            {"flavor": "login", "sources": [
+                *(f"native/libconsole/src/{n}.c" for n in ("console", "keymap", "padhost", "panel", "term", "terminal")),
+                *(f"native/libkeymap/src/{n}.c" for n in ("keymap", "layouts")),
+                *(f"native/libpad/src/{n}.c" for n in ("pad", "wire", "draw")),
+                *(f"native/libgfx/src/{n}.c" for n in ("gfx", "font8x16"))]})], order_only=[stamp])
         # C++'s runtime: one archive, outside self.libc so that a C
         # program does not wait for it.
         sources = libcxx.objects(self.lib_dir, self.local)
@@ -284,7 +309,7 @@ class Build:
                                   mode=command("shared", "--soname", "libcxx.so", "--eh-frame-hdr",
                                                "--gc-sections"),
                                   libs=command("--no-as-needed", self.shared_libc), implicit=[self.shared_libc, stamp])
-        return stamp, [*self.libc, self.libcxx, self.shared_crt, self.shared_libc, self.shared_cxx]
+        return stamp, [*self.libc, self.libcxx, self.native, self.pad, self.console, self.shared_crt, self.shared_libc, self.shared_cxx]
 
     @staticmethod
     def local(flag):
@@ -373,7 +398,11 @@ class Build:
 
     def flat(self, name):
         """A boot image: the loader's flat memory image."""
-        elf = self.program(name)[0] or self.rust_boot(name)
+        elf = self.program(name)[0]
+        if elf is None and name in ports.names():
+            recipe, built = self.port(name)
+            elf = built[recipe["files"][0]]
+        elf = elf or self.rust_boot(name)
         out = rel(COMMON / "images" / name)
         return self.make(out, "flatten", [elf, out], [elf])
 
@@ -381,11 +410,13 @@ class Build:
         out = rel(COMMON / "files" / name)
         return self.make(out, "trim", [elf, out], [elf])
 
-    def app_manifest(self, name, grants, libs=(), posix_root=False, plugin_dirs=()):
+    def app_manifest(self, name, grants, libs=(), posix_root=False, plugin_dirs=(), memory=None):
         out = rel(COMMON / "files" / f"{name}.mf")
         words = [w for g in grants for w in ("--grant", g)] + [w for lib in libs for w in ("--lib", lib)]
         if posix_root:
             words += ["--fs-root", "posix"]
+        if memory:
+            words += ["--memory", str(memory)]
         words += [w for d in plugin_dirs for w in ("--plugin-dir", d)]
         return self.make(out, "manifest", [out, name, *words], [BUILD / "components.toml", *libs])
 
@@ -397,18 +428,18 @@ class Build:
         about = self.parts["program"].get(name, {})
         libs = [self.app(lib)[0] for lib in about.get("libs", ())]
         return self.trimmed(name, elf), None if grants is None else self.app_manifest(
-            name, grants, libs, about.get("posix_root", False), about.get("plugin_dirs", ()),
+            name, grants, libs, about.get("posix_root", False), about.get("plugin_dirs", ()), about.get("memory"),
         )
 
     def port_files(self, name):
         recipe, built = self.port(name)
-        binary, *data = recipe["files"]
+        binary, *_ = recipe["files"]
         scoped = recipe.get("posix_root", False)
         libs = [self.app("libposix.so")[0]] if scoped else []
         return (
             recipe["prefix"], binary, self.trimmed(binary, built[binary]),
-            self.app_manifest(binary, recipe["grants"], libs, scoped, recipe.get("plugin_dirs", ())),
-            {f: built[f] for f in data}, libs,
+            self.app_manifest(binary, recipe["grants"], libs, scoped, recipe.get("plugin_dirs", ()), recipe.get("memory")),
+            libs,
         )
 
     def driver(self, name):
@@ -435,25 +466,91 @@ class Build:
     def port(self, name):
         """(the recipe, {file name: path}) of a port."""
         recipe, place = ports.load(name), COMMON / "ports" / name
-        stamp, libs = self.sdk_stamp, self.libc
+        stamp = self.sdk_stamp
+        libs = [*self.libc, *(rel(COMMON / "sdk/lib" / lib) for lib in recipe.get("sdk", []))]
         archives = [self.fetch(s) for s in recipe["source"]]
         own = [*files_in(PORTS / name), BUILD / "ports.py"]
         args = command("--dir", rel(place), "--sdk", rel(COMMON / "sdk"), "--zig", self.zig, "--name", name)
         prepared = self.g.build(place / "prepared.stamp", "port", implicit=[*own, *archives, stamp], order_only=libs,
                                 args=f"{args} --phase prepare", what=f"{name}: подготовка")
-        files = {f: rel(place / "files" / f) for f in recipe["files"]}
-        self.g.build(list(files.values()), "port", implicit=[prepared, *libs], args=f"{args} --phase build",
+        files = {f: rel(place / "files" / f) for f in ports.outputs(recipe)}
+        # Which of the tree's files are out of date, its own build system
+        # knows best.
+        always = ["always"] if "tree" in recipe else []
+        self.g.build(list(files.values()), "port", implicit=[prepared, *libs, *always], args=f"{args} --phase build",
                      what=f"{name}: сборка")
         self.g.phony(f"port/{name}", *files.values())
         return recipe, files
 
+    def full_sdk(self, stamp, libs):
+        """out/sdk: the SDK to take away, with the parts of the ports."""
+        parts = []
+        for name in ports.names():
+            recipe = ports.load(name)
+            if "toolkit" in recipe:
+                parts.append(self.port(name)[1][recipe["toolkit"]])
+        self.host_tool("build-bundle", "nomad-bundle")
+        rust = COMMON / "rust-sysroot"
+        std = self.cargo(rust / "libraries.txt", USER, [str(rust)], rule="rust_std",
+                         tool=[sys.executable, "-B", "tools/toolchain/rust-std/prepare.py", "--sysroot"])
+        version = toolchain.VERSIONS["rust"]
+        crates = [f for d in ("native/libpad/rust", "abi/padabi", "vendor/ring") for f in files_in(USER / d)]
+        self.sources += [p for p in (USER / "sdk", *(USER / "sdk").rglob("*")) if p.is_dir()]
+        done = COMMON / "sdk-full.stamp"
+        self.step(done, "full-sdk",
+                  ["--out", rel(OUT / "sdk"), "--stamp", rel(done), "--base", rel(COMMON / "sdk"),
+                   "--bundle", self.bundle, "--zig", self.zig, "--zig-version", toolchain.VERSIONS["zig"]["version"],
+                   "--rust", rel(rust), "--rust-version", f"{version['version']} {version['commit']}",
+                   *(w for part in parts for w in ("--toolkit", part))], "SDK целиком, с примерами",
+                  implicit=[stamp, *libs, self.bundle, std, *parts, *files_in(USER / "sdk"),
+                            ROOT / "giraffa/examples/describe/main.cxx", *crates])
+        self.g.phony("sdk-full", done)
+
+    def port_apps(self, name, doors):
+        """[(directory, file, manifest)]: the programs of a port's `[apps]`
+        that an image with these doors has."""
+        recipe, built = self.port(name)
+        found = []
+        for app, about in ports.apps(recipe, doors).items():
+            file = Path(app)
+            found.append((str(Path(recipe["prefix"]) / file.parent), self.trimmed(file.name, built[app]),
+                          self.app_manifest(file.name, about["grants"], memory=about.get("memory"))))
+        return found
+
+    def port_data(self, name, doors):
+        """{path on the volume: file}: what a port's steps left beside its
+        program, and what it takes from its tree as it is."""
+        recipe, built = self.port(name)
+        for source in recipe.get("data", {}).values():
+            path = ports.tree(recipe) / source
+            if path.is_dir():
+                self.sources += [path, *(p for p in sorted(path.rglob("*")) if p.is_dir())]
+        # `#!/its/path`: whoever starts programs starts the port's own and says
+        # by which name it was asked for.
+        program = f"{recipe['prefix']}/{recipe['files'][0]}"
+        script = self.written(COMMON / "files" / f"{name}.name", f"#!/{program}\n") if recipe.get("names") else None
+        beside = [*recipe["files"][1:], *(f for a in ports.apps(recipe, doors).values() for f in a.get("files", ()))]
+        return {f"{recipe['prefix']}/{f}": built[f] for f in beside} | {
+            f"{recipe['prefix']}/{dest}": str(path) for dest, path in ports.data(recipe).items()} | {
+            f"{recipe['prefix']}/{n}": script for n in recipe.get("names", ())}
+
     # --- profiles ----------------------------------------------------------------
 
-    def profile(self, name, profile):
+    def profile(self, name):
+        """Writes a profile's graph once. What an installer takes from it:
+        {name of the boot partition's file: file}, {the volume's path: file},
+        the volume's folders."""
+        if name in self.made:
+            return self.made[name]
+        profile = self.profiles[name]
         g, out, images = self.g, OUT / name, {}
         kernel, payload = self.kernel()
         efi, mkimage = self.bootloader()
         root = self.root(name, profile) if "root" in profile else None
+        if root:
+            volume = g.build(out / "root.hlfs", "mktree", implicit=[root[0], self.host_tool("hlfs-tools", "hlfs-mktree")],
+                             tree=rel(out / "root"), size=profile["root"].get("size_mib", 128))
+        in_memory = root and profile["root"].get("in_memory", False)
 
         served = [f for driver in profile.get("drivers", ()) for f in self.driver(driver)]
         for entry in profile.get("fs_files", ()):
@@ -461,7 +558,7 @@ class Build:
                 served.append((Path(entry["path"]).name, entry["path"], entry["file"]))
                 continue
             if "port" in entry:
-                prefix, binary, file, manifest, _, _ = self.port_files(entry["port"])
+                prefix, binary, file, manifest, _ = self.port_files(entry["port"])
                 served.append((binary, f"/{prefix}/{binary}", file))
                 served.append((f"{binary}.mf", f"/{prefix}/{binary}.mf", manifest))
                 continue
@@ -485,6 +582,10 @@ class Build:
                 pages.add(page)
             if entry.get("modules"):
                 line += f" modules={','.join(n for n, _, _ in served)}"
+                if in_memory:
+                    line += " disk=root.img"
+            if entry["role"] == "exec" and profile.get("doors"):
+                line += f" doors={','.join(profile['doors'])}"
             plan.append(line)
         if not profile.get("boot"):
             init = []
@@ -498,6 +599,10 @@ class Build:
                     if n in packed and packed[n] != f:
                         raise BuildError(f"конфликт имени модуля boot.pak: {n}; задайте отдельное module в fs_files")
                     packed[n] = f
+            if in_memory:
+                packed["root.img"] = self.step(out / "root.img", "memory-disk",
+                                               ["--out", rel(out / "root.img"), "--root", volume, "--guid", guid], "DISK",
+                                               implicit=[volume, guid, BUILD / "disk.py"])
             plan_file = self.written(out / "boot.plan", "\n".join(plan) + "\n")
             pack = self.make(out / "boot.pak", "pack",
                              [plan_file, rel(out / "boot.pak"), *(f"{n}={f}" for n, f in packed.items())],
@@ -512,13 +617,35 @@ class Build:
         iso = self.step(out / "nomad.iso", "iso", ["--out", rel(out / "nomad.iso"), "--esp", esp], "ISO",
                         implicit=[esp, BUILD / "disk.py"])
         g.phony(f"{name}/iso", iso, symbols)
-        if root:
-            volume = g.build(out / "root.hlfs", "mktree", implicit=[root[0], self.host_tool("hlfs-tools", "hlfs-mktree")],
-                             tree=rel(out / "root"), size=profile["root"].get("size_mib", 128))
+        if root and not in_memory:
             usb = self.step(out / "usb.img", "usb",
                             ["--out", rel(out / "usb.img"), "--esp", esp, "--root", volume, "--guid", guid], "USB",
                             implicit=[esp, volume, guid, BUILD / "disk.py"])
             g.phony(f"{name}/usb", usb, symbols)
+        boot = dict(zip(("BOOTX64.EFI", "kernel.elf", "init.elf", "boot.pak"), (rel(efi), payload, *init)))
+        self.made[name] = boot, *(root[2:] if root else ({}, []))
+        return self.made[name]
+
+    def install_set(self, name, target, files):
+        """What an installer's image holds beside its own system
+        (native/libinstall): {path: file}. The target's own files
+        are not doubled: they are copied from the running system."""
+        if target not in self.profiles:
+            raise BuildError(f"профиль «{name}»: installs: нет профиля «{target}»")
+        if self.profiles[target].get("root", {}).get("in_memory", "root" not in self.profiles[target]):
+            raise BuildError(f"профиль «{name}»: installs: у «{target}» нет тома на диске")
+        boot, held, dirs = self.profile(target)
+        for path, file in held.items():
+            if path.startswith(("state/", "home/")):
+                raise BuildError(f"профиль «{target}»: {path}: установщик не кладёт файлов в /state и /home")
+            if files.get(path) != file:
+                raise BuildError(f"профиль «{name}» ставит «{target}», но сам не содержит его {path}")
+        plan = rel(OUT / target / "root.json")
+        out = rel(OUT / name / "install.list")
+        boots = [f"{file}={path}" for file, path in boot.items()]
+        self.step(out, "install-list", ["--out", out, "--plan", plan, "--release", str(self.release), *boots], "LIST",
+                  implicit=[plan, *boot.values(), *held.values()])
+        return {"list": out} | {f"boot/{file}": path for file, path in boot.items()}
 
     def guid(self, name, out, held):
         target = rel(out / "root.guid")
@@ -547,14 +674,34 @@ class Build:
             inputs += [file for _, _, file in served]
             if guid:
                 words += ["--str", f"fs.root.guid={guid}"]
-                inputs.append(guid)
+                lines = f"u64 fs.release {self.release}\n"
+                # An installer must not take the stick it runs from.
+                if "install" in profile.get("doors", ()):
+                    lines += f"str fs.boot.disk {STICK_GUID}\n"
+                texts = [*texts, self.written(out / "release.txt", lines)]
+                inputs += [guid, texts[-1]]
         return self.make(target, "facts", [target, *words, *texts], inputs)
 
     def root(self, name, profile):
-        """The root volume's tree: (its stamp, the files it holds)."""
+        """The root volume's tree: (its stamp, what it is made of, {path on
+        it: file}, its folders). What the
+        profile puts under `system` is one release, `/releases/<n>`: srv-fs
+        shows it as `/system`, and no program can write there."""
         about, out = profile["root"], OUT / name
         files, dirs = dict(about.get("files", {})), [*about.get("dirs", ())]
-        dirs += ["system/binaries", "system/drv"]
+        # `state`: what the system's servers keep between releases. They
+        # cannot make their folders in it, srv-fs guards the names.
+        # `apps` is srv-pkg's: it waits for the folder to know its volume.
+        dirs += ["system/binaries", "system/drv", "system/lib", "state/auth", "state/net", "apps"]
+        # Whole folders that are made outside the graph (build/compilers.py).
+        for place, folder in about.get("trees", {}).items():
+            if not (ROOT / folder).is_dir():
+                files[place] = folder  # for ninja to name, if this profile is built
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.is_dir():
+                    self.sources.append(path)
+                else:
+                    files[f"{place}/{path.relative_to(ROOT / folder)}"] = rel(path)
 
         def app(place, file, manifest):
             files[f"{place}/{Path(file).name}"] = file
@@ -569,16 +716,30 @@ class Build:
             for _, served, file in self.driver(driver):
                 files[served.lstrip("/")] = file
         for port in profile.get("ports", ()):
-            prefix, _, file, manifest, data, libs = self.port_files(port)
+            prefix, _, file, manifest, libs = self.port_files(port)
             app(prefix, file, manifest)
-            files |= {f"{prefix}/{name}": source for name, source in data.items()}
             files |= {f"system/posix/lib/{Path(lib).name}": lib for lib in libs}
-        plan = self.written(out / "root.json", json.dumps({"dirs": sorted(dirs), "files": files}, indent=1, sort_keys=True))
+        # A port may also be a boot image: its program rides in the boot pack.
+        booted = [e["image"] for e in profile.get("boot", ()) if e["image"] in ports.names()]
+        for port in dict.fromkeys([*profile.get("ports", ()), *booted]):
+            doors = profile.get("doors", ())
+            files |= self.port_data(port, doors)
+            for place, file, manifest in self.port_apps(port, doors):
+                app(place, file, manifest)
+        def placed(path):
+            top, _, rest = path.partition("/")
+            return f"releases/{self.release}/{rest}" if top == "system" else path
+
+        dirs, files = sorted(placed(d) for d in dirs), {placed(place): file for place, file in files.items()}
+        if target := about.get("installs"):
+            files |= {placed(f"system/install/{path}"): file
+                      for path, file in self.install_set(name, target, files).items()}
+        plan = self.written(out / "root.json", json.dumps({"dirs": dirs, "files": files}, indent=1, sort_keys=True))
         held = [files[k] for k in sorted(files)]
         stamp = self.step(out / "root.stamp", "root-tree",
                           ["--out", rel(out / "root"), "--plan", plan, "--stamp", rel(out / "root.stamp")], "ROOT",
                           implicit=[plan, *held])
-        return stamp, [plan, *dict.fromkeys(held)]
+        return stamp, [plan, *dict.fromkeys(held)], files, dirs
 
     def write(self):
         self.rules()
@@ -589,11 +750,13 @@ class Build:
         stamp, libs = self.sdk()
         g = self.g
         g.phony("sdk", stamp, *libs)
-        for name, profile in profiles.load_all().items():
-            self.profile(name, profile)
+        self.profiles, self.made = profiles.load_all(), {}
+        for name in self.profiles:
+            self.profile(name)
         g.phony("kernel-elf", *self.kernel())
         g.phony("bootloader", *self.bootloader())
         g.phony("programs", *(self.program(n)[0] for n in (*self.parts["utility"]["commands"], *self.parts["program"])))
+        self.full_sdk(stamp, libs)
         for name in ports.names():
             self.port(name)
             self.sources += [PORTS / name, PORTS / name / "recipe.toml"]

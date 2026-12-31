@@ -9,5 +9,8 @@ target-dir = "../out/common/cargo/user"
 # on x86_64-unknown-none. `aes_force_soft` forces the pure-software
 # implementation for the bare-metal target only — host builds keep the
 # default (AES-NI where the CPU offers it).
+#
+# The kernel starts a thread only at an address divisible by 16 (LOWLEVEL.md,
+# 3.1). LLVM aligns a short function to its size alone, and `_start` is short.
 [target.x86_64-unknown-none]
-rustflags = ["--cfg", "aes_force_soft"]
+rustflags = ["--cfg", "aes_force_soft", "-C", "llvm-args=-align-all-functions=4"]

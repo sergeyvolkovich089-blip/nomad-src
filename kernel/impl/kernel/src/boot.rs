@@ -128,21 +128,21 @@ pub static CHANNELS: Once<system_types::channel::ChannelTable> = Once::new();
 pub static DMA: Once<system_impl::dma::DmaState> = Once::new();
 /// Пользовательский пул кадров (системный аллокатор кадров сисколлов).
 pub static USER_FRAMES: Once<UserFrames> = Once::new();
-/// Ready-очереди: per-CPU `RunQueue` за Mutex (общие арена+L1 кластера
-/// carbon — shed/steal между CPU; см. carbon_bridge). Индекс = cpu_id.
+/// Ready-очереди: per-CPU `RunQueue` за Mutex (арена кластера carbon
+/// общая; см. carbon_bridge). Индекс = cpu_id.
 pub static QUEUES: Once<Vec<Mutex<RunQueue>>> = Once::new();
 
 /// Число CPU (из bootinfo; фиксируется при init QUEUES).
 pub static CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
 
-/// Очередь CPU `cpu` (для будильника — enqueue пробуждённых).
+/// Очередь CPU `cpu`. Берёт её только он сам: чужое пробуждение идёт
+/// через mailbox.
 pub fn queue_of(cpu: CpuId) -> &'static Mutex<RunQueue> {
     let qs = QUEUES.get().expect("очереди не инициализированы");
     &qs[cpu.as_u32() as usize]
 }
 
-/// Вершина idle-стека CPU: BSP — boot-стек, AP — аллоцированный
-/// (16 КиБ из пейджера, HHDM).
+/// Вершина idle-стека CPU: BSP — boot-стек, AP — из [`crate::kstack`].
 pub fn idle_stack_of(cpu: CpuId) -> usize {
     if cpu.as_u32() == 0 {
         return boot_stack_top();
@@ -155,9 +155,13 @@ pub fn idle_stack_of(cpu: CpuId) -> usize {
 /// Idle-стеки AP (вершины; индекс = cpu_id; [0] не используется).
 static IDLE_STACKS: Once<Vec<usize>> = Once::new();
 
-/// Периодический тик планировщика, нс (1 мс): списание бюджетов,
-/// fair-ключи, shed/steal-решения carbon. Дедлайны будильников
-/// перекрывают очередной тик (rearm = min(тик, будильник)).
+/// Tasks of the whole machine: sizes the registry and everything indexed
+/// by a task's number.
+pub const MAX_TASKS: usize = 4096;
+
+/// Периодический тик планировщика, нс (1 мс): новые периоды, вопрос
+/// «уступить ли», раздача ждущих. Дедлайны будильников перекрывают
+/// очередной тик (rearm = min(тик, будильник)).
 pub const TICK_NS: i64 = 1_000_000;
 
 /// Шлюз SMP: AP, поднятые загрузчиком (trampoline + SIPI — modules/smp
@@ -323,6 +327,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     };
     ALLOCATOR.call_once(|| pager);
     say("nomad kernel: SystemPager ok, heap live");
+    assert!(memory_allocator::gallocator::set_reserve_aside(), "no memory for the heap's reserve");
     // Дымовая проверка кучи (kernel-heap: PagerSource над ALLOCATOR).
     let smoke = Vec::from([0u8; 64]);
     debug_assert_eq!(smoke.len(), 64);
@@ -332,7 +337,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     let pager = ALLOCATOR
         .get()
         .expect("ALLOCATOR только что инициализирован");
-    let watermark = (pager.total_frames() / 8).max(1024);
+    let watermark = (pager.usable_frames() / 8).max(1024);
     USER_FRAMES.call_once(|| UserFrames::new(pager, watermark));
     let uf = USER_FRAMES
         .get()
@@ -353,9 +358,10 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // арена kernel-стеков с guard-страницами под каждым стеком задачи.
     verify_kernel_wx_nx(kernel_root as u64, hhdm_base);
     let mod_cr3s: alloc::vec::Vec<u64> = modules.iter().map(|m| m.aspace_cr3).collect();
-    if crate::spawn::init_kstack_arena(kernel_root as u64, &mod_cr3s) {
-        say("nomad kernel: kstack guard arena ok");
+    if !crate::kstack::init(kernel_root as u64, &mod_cr3s) {
+        fatal("PANIC: арена kernel-стеков");
     }
+    say("nomad kernel: kstack guard arena ok");
     say(&alloc::format!(
         "nomad kernel: fpu {} (кадр {} Б, xcr0={:#x})",
         arch_x86::fpu::describe(),
@@ -364,17 +370,20 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     ));
 
     // 6. Глобальные таблицы ядра.
-    FRAMES.call_once(|| FrameTable::new(4096));
-    POOLS.call_once(|| PoolTable::new(256));
-    SPACES.call_once(|| AddressSpaceTable::new(1024));
+    let room = system_types::room::Room::new(pager.usable_frames(), MAX_TASKS);
+    say(&alloc::format!("nomad kernel: {room:?}"));
+    FRAMES.call_once(|| FrameTable::new(room.frames));
+    POOLS.call_once(|| PoolTable::new(room.pools));
+    SPACES.call_once(|| AddressSpaceTable::new(room.spaces));
     // Шаг 20: программы (TCB) для task-группы — как AS, монотонные
     // индексы, квоты не нужны (контейнер — не ресурс).
-    TCBS.call_once(|| TcbTable::new(1024));
+    TCBS.call_once(|| TcbTable::new(room.tcbs));
     // Шаг 22: группы задач. Корневая группа заводится ЗДЕСЬ (create(None)
     // без сисколла: безродительские группы — привилегия boot); init — её
     // член и держатель root-капа: дальше init строит подгруппы сервисов и
     // раздаёт их капы загрузчикам (mint с сужением, план 3.3).
-    TASK_GROUPS.call_once(|| system_types::task_group::TaskGroupTable::new(256));
+    // Every program has a group of its own (srv-exec, srv-dev).
+    TASK_GROUPS.call_once(|| system_types::task_group::TaskGroupTable::new(room.groups));
     let root_group = TASK_GROUPS
         .get()
         .unwrap()
@@ -405,37 +414,39 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
             core::sync::atomic::Ordering::Acquire,
         );
     }
-    CHANNELS.call_once(|| system_types::channel::ChannelTable::new(1024));
+    CHANNELS.call_once(|| system_types::channel::ChannelTable::new(room.channels));
     PROCS.call_once(|| {
-        let t = ProcessTable::new(256);
+        let t = ProcessTable::new(room.procs);
         match TASK_GROUPS.get() {
             // Рост кап-таблиц из бюджета памяти групп (правка 2026-12-08).
             Some(g) => t.with_cap_budget(g),
             None => t,
         }
     });
-    REGISTRY.call_once(|| TaskRegistry::new(core_count, 4096));
+    REGISTRY.call_once(|| TaskRegistry::new(core_count, MAX_TASKS));
+    crate::alarm::init(core_count, MAX_TASKS);
     // IRQ-линии: v3 — GSI-пространство таблицы ресурсов (q35: 0..23+);
     // было 16 — сид-капы RES_IRQ гасились выше 15. Шаг 25: + домен
     // MSI-линий (64..160) — привязки IRQ_BIND видят обе полосы.
     NOTIFICATIONS.call_once(|| {
         NotificationTable::new_with_task_limit(
             core_count,
-            256,
+            room.queues,
             64,
             (system_types::traits::irq::MSI_IRQ_BASE + system_types::traits::irq::MSI_IRQ_COUNT)
                 as usize,
-            4096, // same limit as TaskRegistry above
+            MAX_TASKS,
             Box::new(LapicKick),
         )
     });
     // carbon-планировщик: частота для списания бюджетов (кГц) — the
     // measured TSC rate (2026-12-09; budgets are TSC cycles). It was a
     // fixed 2 GHz. The LAPIC calibration below reuses the same value.
-    // Кластер ОБЩИЙ (арена + L1 + доска advisor'а): shed/steal между
-    // всеми CPU; каждому CPU — свой RunQueue за Mutex.
+    // Кластер (арена) ОБЩИЙ для всех CPU; каждому CPU — свой RunQueue
+    // за Mutex.
     let tsc_hz = arch_x86::apic::tsc_hz_estimate();
     arch_x86::apic::TSC_HZ.store(tsc_hz, Ordering::Release);
+    CLOCK_MULT.store((1_000_000_000u64 << 32) / tsc_hz.max(1), Ordering::Release);
     let cpu_khz: u32 = (tsc_hz / 1000).min(u32::MAX as u64) as u32;
     CPU_COUNT.store(core_count, Ordering::Release);
     // Шаг 15: число CPU для TLB-shootdown (IPI-маска/барьер). BSP в
@@ -480,27 +491,24 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     {
         let mut qs: Vec<Mutex<RunQueue>> = Vec::new();
         let (mut rq0, _cluster) = RunQueue::new_shared(0, cpu_khz);
-        rq0.bind_registry(4096);
+        rq0.bind_registry(MAX_TASKS);
+        rq0.set_clock(clock_ns);
         qs.push(Mutex::new(*rq0));
         for cpu in 1..core_count {
             let cluster = qs[0].lock().cluster();
             let mut rq = RunQueue::new_in_cluster(cluster, cpu as u8, cpu_khz);
-            rq.bind_registry(4096);
+            rq.bind_registry(MAX_TASKS);
+            rq.set_clock(clock_ns);
             qs.push(Mutex::new(*rq));
         }
         QUEUES.call_once(|| qs);
     }
-    // idle-стеки AP: 16 КиБ из пейджера на CPU (вершина = HHDM-адрес).
+    // idle-стеки AP: 16 КиБ с guard-страницей на CPU.
     {
-        let pager = ALLOCATOR.get().unwrap();
         let mut stacks: Vec<usize> = Vec::new();
         stacks.push(0); // [0]: BSP — boot-стек (idle_stack_of)
         for _ in 1..core_count {
-            let ks = pager
-                .alloc_frames(4)
-                .unwrap_or_else(|e| fatal_err("PANIC: idle-стек AP: ", &e));
-            let top = (pager.virt(ks.phys()) as usize) + (4 << 12);
-            stacks.push(top);
+            stacks.push(crate::kstack::alloc().unwrap_or_else(|| fatal("PANIC: idle-стек AP")));
         }
         IDLE_STACKS.call_once(|| stacks);
     }
@@ -536,6 +544,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // SAFETY: CPU0, единственный вызов (boot).
     arch_x86::gdt::init_ap(0, boot_stack_top());
     idt::init();
+    idt::set_fatal_hook(crate::panic_screen::show);
     syscall::enable_syscalls();
     let _ = usercopy::USER_COPY;
     say("nomad kernel: gdt/idt/lstar ok");
@@ -594,25 +603,23 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         hhdm_view,
         ecam,
         apic_ids,
+        regions,
+        bi.ioapic_phys,
     ) {
-        Ok((state, desc)) => {
+        Ok((state, desc, remap)) => {
+            if let Some(remap) = remap {
+                LINE_REMAP.call_once(|| remap);
+            }
             // Точка трассировки DMA-сисколлов: serial-смоук (диагностика
             // полевых испытаний IOMMU; убирается со стабильным IRQ-путём).
             system_impl::TRACE.call_once(|| |what: &str| {
                 trace(&alloc::format!("dma: {what}"));
             });
-            arch_x86::iommu::set_trace_sink(|what: &str| {
-                trace(&alloc::format!("vtd: {what}"));
-            });
             DMA.call_once(|| state);
             let msg = alloc::format!("nomad kernel: iommu ok: {desc}");
             say(&msg);
         }
-        Err(e) => {
-            let msg = alloc::format!("PANIC: {e}");
-            say(&msg);
-            fatal(&msg);
-        }
+        Err(e) => last_words(format_args!("PANIC: {e}")),
     }
 
     // 8. Корневой процесс из модуля 0.
@@ -767,12 +774,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         seeded += 1;
     }
 
-    // Задача модуля 0: kernel-стек из пейджера (16 КиБ, с guard-страницей).
-    let ks = pager
-        .alloc_frames(4)
-        .unwrap_or_else(|e| fatal_err("PANIC: kernel-стек: ", &e));
-    let ks_top = crate::spawn::alloc_guarded_kstack(ks.phys())
-        .unwrap_or_else(|| (pager.virt(ks.phys()) as usize) + (4 << 12));
+    // Задача модуля 0: kernel-стек 16 КиБ с guard-страницей.
+    let ks_top = crate::kstack::alloc().unwrap_or_else(|| fatal("PANIC: kernel-стек"));
     // XSAVE-кадр юзера (И11, шаг 11): 4К-выровненный обнулённый блок из
     // пейджера (порядок по размеру кадра; XRSTOR из чистого кадра =
     // init-состояние — см. arch_x86::fpu). Пейджер выдаёт кадры как есть —
@@ -808,7 +811,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         death_word: 0,
         death_bind: None,
         fault_bind: None,
-        restart_syscall: false,
+        ipc_turn: None,
         intr_pending: false,
         upcall: system_types::upcall::UpcallCfg { entry: 0, alt_base: 0, alt_len: 0 },
         kick_pending: false,
@@ -856,9 +859,6 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     arch_x86::idt::set_fault_hook(on_user_fault);
     arch_x86::idt::set_demand_hook(crate::dispatcher::demand_commit);
 
-    // IRQ-диспетчер: таблица векторов (до первого прерывания).
-    arch_x86::irq::init();
-
     // LAPIC: EOI/IPI/таймер. База — из bootinfo (MADT загрузчика).
     // Таймер-вектор: TIMER_VECTOR (0x40, регистрируется ниже).
     let _lapic = arch_x86::apic::init(
@@ -876,7 +876,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     LAPIC_MMIO.store(bi.lapic_mmio, Ordering::Release);
     // IO-APIC: линии маскируются (program зова bind-путь юзера).
     if bi.ioapic_phys != 0 {
-        arch_x86::ioapic::init(bi.ioapic_phys, hhdm_view);
+        arch_x86::ioapic::init(bi.ioapic_phys, hhdm_view, LINE_REMAP.get().copied(), apic_id_of(CPU0))
+            .expect("IO-APIC");
     }
     // Калибровка таймера LAPIC по TSC (boot-задержка ~10мс).
     let tsc_hz = arch_x86::apic::TSC_HZ.load(Ordering::Acquire);
@@ -933,33 +934,17 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // при вызове лока НЕ держит (см. irq::handle_timer).
     arch_x86::irq::bind_timer(alloc::boxed::Box::new(move |frame: &mut PreemptFrame| {
         let cpu = crate::dispatcher::current_cpu();
-        let b = arch_x86::percpu::current();
-        // TSC-частота (Гц) публикует калибровка LAPIC; до неё — 0:
-        // тик не списывает (страховка от мусорной частоты).
-        // A tickless (idle) CPU woke for an alarm: no tick to account —
-        // the idle loop restarts the grid when it picks work.
-        let hz = if is_tickless(cpu) { 0 } else { tsc_freq_fn() };
-        let tsc = arch_x86::regs::read_tsc();
-        // SAFETY: per-CPU слоты; мы в IRQ на этом CPU (IF=0).
-        let (last, next_tick) = unsafe { (*b.last_tsc.get(), *b.next_tick_tsc.get()) };
-        if hz > 0 {
-            if last != 0 && tsc > last {
-                let delta_ns =
-                    ((tsc - last) as u128 * 1_000_000_000u128 / hz as u128) as i64;
-                if delta_ns > 0 && delta_ns < 1_000_000_000 {
-                    // тик планировщика ЭТОГО CPU (бюджеты/fair/shed)
-                    let shed = crate::boot::queue_of(cpu).lock().tick_ns(delta_ns);
-                    if shed {
-                        kick_tickless_cpu(cpu);
-                    }
-                }
-            }
-            // граница очередного тика (1 мс сетка)
-            // SAFETY: см. выше.
+        let came = clock_ns();
+        // A tickless (idle) CPU woke for an alarm: no tick to take — the
+        // idle loop restarts the grid when it picks work.
+        if !is_tickless(cpu) {
+            let next_tick = &arch_x86::percpu::current().next_tick_tsc;
+            let tsc = arch_x86::regs::read_tsc();
+            // SAFETY: per-CPU слот; мы в IRQ на этом CPU (IF=0).
             unsafe {
-                *b.last_tsc.get() = tsc;
-                if next_tick <= tsc || next_tick == 0 {
-                    *b.next_tick_tsc.get() = tsc + (TICK_NS as u128 * hz as u128 / 1_000_000_000u128) as u64;
+                if *next_tick.get() <= tsc {
+                    *next_tick.get() = tsc + tick_period_tsc();
+                    crate::boot::queue_of(cpu).lock().tick();
                 }
             }
         }
@@ -977,14 +962,13 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         // EOI (п.9): до возможного свитча — иначе LAPIC держит вектор
         // в-service навсегда и перевзвод не доставится (таймер умрёт).
         arch_x86::apic::lapic().eoi(IrqId::new(arch_x86::irq::TIMER_VECTOR as u32));
-        // Вытеснение (п.9): кадр юзерский и есть кандидат строго лучше —
+        // Вытеснение (п.9): кадр юзерский и очередь велит уступить —
         // уходим свитчем (без возврата); иначе — прозрачный разворот стаба.
         // SAFETY: мы в IRQ этого CPU (IF=0); кадр — от стаба; слоты —
         // контракт диспетчера (И1/И12).
-        unsafe {
-            let _ = crate::dispatcher::maybe_preempt(frame);
-        }
-    }));
+        unsafe { crate::dispatcher::maybe_preempt(frame, came) };
+    }))
+    .expect("bind timer");
 
     // Wake-IPI (IntcKick): NotificationTable получает способность
     // будить (раньше — NoKick). Регистрируем IPI-обработчик вектора
@@ -997,13 +981,14 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     arch_x86::irq::bind_ipi(
         task_manager::ipi::WAKE_IPI_VECTOR as u8,
         alloc::boxed::Box::new(WakeDrain),
-    );
+    )
+    .expect("bind wake IPI");
 
     // Домен MSI (шаг 25): ОДИН обработчик на все линии 0x50..0xAF —
     // вектор опознаёт линию, привязки IRQ_BIND решают, кому доставить.
     // Регистрируется ДО включения прерываний (пул векторов уже жив в
     // IDT с шага 25 стабов).
-    arch_x86::irq::bind_msi_domain(alloc::boxed::Box::new(IrqNotify));
+    arch_x86::irq::bind_msi_domain(alloc::boxed::Box::new(IrqNotify)).expect("bind MSI");
 
     // Шов IRQ_AFFINITY для GSI-линий (шаг 25): IO-APIC с переводом
     // логического CPU в APIC ID. Нет IO-APIC — шов не подключен:
@@ -1021,37 +1006,12 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
         // it. The vector is the line's own (`gsi_vector`).
         {
             let ioapic = arch_x86::ioapic::ioapic();
-            for line in 0..ioapic.lines().min(arch_x86::irq::MAX_GSI) {
-                if line == HPET_LEGACY_GSI && bi.hpet_phys != 0 {
-                    continue;
-                }
-                ioapic
-                    .program(
-                        line,
-                        arch_x86::irq::gsi_vector(line),
-                        apic_id_of(CPU0),
-                        TriggerMode::Edge,
-                        Polarity::ActiveHigh,
-                    )
-                    .expect("program GSI");
-                let _ = arch_x86::irq::bind_gsi(line, alloc::boxed::Box::new(IrqNotify));
+            for line in 0..ioapic.lines() {
+                arch_x86::irq::bind_gsi(line, alloc::boxed::Box::new(IrqNotify)).expect("bind GSI");
             }
-        }
-        if bi.hpet_phys != 0 {
-            let ioapic = arch_x86::ioapic::ioapic();
-            let line = HPET_LEGACY_GSI;
-            ioapic
-                .program(
-                    line,
-                    arch_x86::irq::gsi_vector(line),
-                    apic_id_of(CPU0),
-                    TriggerMode::Edge,
-                    Polarity::ActiveHigh,
-                )
-                .expect("program HPET GSI");
-            arch_x86::irq::bind_gsi(line, alloc::boxed::Box::new(IrqNotify))
-                .expect("bind HPET GSI");
-            ioapic.unmask(IrqId::new(line)).expect("unmask HPET GSI");
+            if bi.hpet_phys != 0 {
+                ioapic.unmask(IrqId::new(HPET_LEGACY_GSI)).expect("unmask HPET GSI");
+            }
         }
     }
 
@@ -1062,7 +1022,8 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     arch_x86::irq::bind_ipi(
         arch_x86::tlb::TLB_VECTOR as u8,
         alloc::boxed::Box::new(arch_x86::tlb::ShootdownIpi),
-    );
+    )
+    .expect("bind shootdown IPI");
 
     // The direct map can take another memory type per 4 KiB page (pool
     // memory a driver maps write-combined): check the split on the
@@ -1082,8 +1043,7 @@ pub unsafe fn kmain(bootinfo: *const BootInfo) -> ! {
     // маской. Без явного взвода первого дедлайна таймер не приходит
     // ВООБЩЕ (полигон 2026-12-02: int-лог без единого Servicing после
     // handoff — включая BSP). Взводим ДО sti: IRQ отложится до
-    // включения. Границы слотов — как в ap_init: обработчик первого
-    // тика нормализует их и сам, но чистые слоты читаются лучше.
+    // включения.
     arm_first_tick(tsc_hz);
 
     // Включить прерывания: с этого момента юзер исполняется с IF=1
@@ -1120,6 +1080,8 @@ pub static RES_TABLE: Once<&'static [system_types::boot::ResDesc]> = Once::new()
 pub static BOOT_CAPS: Once<BootCaps> = Once::new();
 pub static PHYSICAL_REGIONS: Once<&'static [system_types::boot::MemoryRegion]> = Once::new();
 pub static RESOURCE_CLAIMS: system_impl::resources::ResourceClaims = system_impl::resources::ResourceClaims::new();
+/// `PANIC_WRITE`: the store [`crate::panic_screen::show`] does first.
+pub static PANIC_WRITE: system_impl::panic_write::PanicWrite = system_impl::panic_write::PanicWrite::new();
 
 /// Число записей IRQ-линий NotificationTable ядра (см. init NOTIFICATIONS).
 const KERNEL_IRQ_LINES: usize = 64;
@@ -1386,6 +1348,17 @@ fn maybe_enable_heap_front() {
     }
 }
 
+/// 2^32 nanoseconds in TSC ticks: 1e9 * 2^32 / TSC_HZ.
+static CLOCK_MULT: AtomicU64 = AtomicU64::new(0);
+
+/// The clock of the run queues: nanoseconds, the same on every CPU (as
+/// the TSC is — the alarms count on it too). Every switch reads it: one
+/// multiplication, no division.
+pub(crate) fn clock_ns() -> i64 {
+    let mult = CLOCK_MULT.load(Ordering::Relaxed);
+    ((arch_x86::regs::read_tsc() as u128 * mult as u128) >> 32) as i64
+}
+
 /// TSC-частота для TimerShim::freq (делегирует apic::TSC_HZ).
 fn tsc_freq_fn() -> u64 {
     arch_x86::apic::TSC_HZ.load(core::sync::atomic::Ordering::Acquire)
@@ -1398,19 +1371,15 @@ fn tsc_freq_fn() -> u64 {
 /// обработчике таймер-IRQ, а `calibrate` гасит LVT маской — без явного
 /// взвода первого дедлайна IRQ не приходит вовсе (полигон 2026-12-02:
 /// ни одного доставленного прерывания после handoff, включая BSP).
-/// Проставляет границы тика в GS-слоты (обработчик первого тика
-/// нормализует их и сам — здесь только ради чистой трассы) и ставит
+/// Проставляет границу тика в GS-слот и ставит
 /// one-shot на now + TICK_NS. Вызывается с выключенными прерываниями:
 /// IRQ просто отложится до sti.
 fn arm_first_tick(tsc_hz: u64) {
     let b = arch_x86::percpu::current();
     let tsc = arch_x86::regs::read_tsc();
     let tick = (TICK_NS as u128 * tsc_hz as u128 / 1_000_000_000u128) as u64;
-    // SAFETY: слоты этого CPU; пишет владелец до включения прерываний.
-    unsafe {
-        *b.last_tsc.get() = tsc;
-        *b.next_tick_tsc.get() = tsc + tick;
-    }
+    // SAFETY: слот этого CPU; пишет владелец до включения прерываний.
+    unsafe { *b.next_tick_tsc.get() = tsc + tick };
     // One-shot через шов (LapicTimer): set_deadline пишет LVT/ICR по
     // mmio_phys=0xFEE00000 — каждый CPU адресует СВОЙ LAPIC.
     let _ = TIMER_SHIM_REF
@@ -1424,16 +1393,21 @@ fn arm_first_tick(tsc_hz: u64) {
 //
 // A CPU with nothing to run stops its 1 ms tick: the idle loop arms the
 // timer for the earliest alarm only (or not at all) and halts. Work
-// reaches it by IPI — wakes (mailbox + `LapicKick`), alarm fires on
-// another CPU, and overload sheds (`kick_tickless_cpu`). The tick grid
-// restarts when the idle loop picks a task. Before, every idle CPU took
-// 1000 interrupts a second.
+// reaches it by IPI (mailbox + `LapicKick`): wakes, and the tasks that
+// wait on a busy CPU (`dispatcher::share_out`). The tick grid restarts
+// when the idle loop picks a task. Before, every idle CPU took 1000
+// interrupts a second.
 
 /// CPUs whose tick is stopped (bit = CPU number).
 static TICKLESS: AtomicU64 = AtomicU64::new(0);
 
 fn is_tickless(cpu: CpuId) -> bool {
     TICKLESS.load(Ordering::Acquire) & (1u64 << cpu.as_u32()) != 0
+}
+
+/// The other CPUs that have nothing to run (bit = CPU number).
+pub fn idle_cpus(me: CpuId) -> u64 {
+    TICKLESS.load(Ordering::Acquire) & !(1u64 << me.as_u32())
 }
 
 /// TSC ticks per scheduler tick (0 before calibration).
@@ -1485,31 +1459,16 @@ pub fn tick_pause(cpu: CpuId) {
     timer_rearm_local();
 }
 
-/// The idle loop picked a task: restart the tick grid from now (the
-/// idle stretch is not charged to anyone). IF=0.
+/// The idle loop picked a task: restart the tick grid from now. IF=0.
 pub fn tick_resume(cpu: CpuId) {
     let bit = 1u64 << cpu.as_u32();
     if TICKLESS.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
         return;
     }
-    let b = arch_x86::percpu::current();
-    let now = arch_x86::regs::read_tsc();
-    // SAFETY: per-CPU slots of this CPU, IF=0.
-    unsafe {
-        *b.last_tsc.get() = now;
-        *b.next_tick_tsc.get() = now + tick_period_tsc();
-    }
+    let next = arch_x86::regs::read_tsc() + tick_period_tsc();
+    // SAFETY: per-CPU slot of this CPU, IF=0.
+    unsafe { *arch_x86::percpu::current().next_tick_tsc.get() = next };
     timer_rearm_local();
-}
-
-/// This CPU's tick pushed a task to L1: wake one tickless CPU to take
-/// it (it used to find it on its own next tick).
-fn kick_tickless_cpu(me: CpuId) {
-    let idle = TICKLESS.load(Ordering::Acquire) & !(1u64 << me.as_u32());
-    if idle != 0 {
-        let lowest = idle & idle.wrapping_neg();
-        let _ = arch_x86::irq::wake_ipi(&[lowest]);
-    }
 }
 
 /// Wake-IPI for cross-CPU wakes (2026-12-09). The notification table
@@ -1583,12 +1542,13 @@ impl system_types::traits::irq::IpiHandler for WakeDrain {
         // IRQ-само-дедлок (полигон 2026-12-02): 0xFB приходит ВЛОЖЕННО в
         // таймер-IRQ этого же CPU (класс вектора 15 > 4 — LAPIC доставит
         // поверх in-service 0x40), который держит лок очереди в
-        // tick_ns/maybe_preempt — блокирующий lock здесь повесил бы ядро
+        // tick/maybe_preempt — блокирующий lock здесь повесил бы ядро
         // навсегда. Try: занято — wakes остаются в mailbox, их заберёт
         // pick_with_wakes ближайшего круга idle-цикла (тело — под cli).
         if let Some(mut q) = queue_of(cpu).try_lock() {
+            let came = q.sync();
             nt.drain_wakes(reg, cpu, &mut q);
-            crate::dispatcher::preempt_soon_if_better(&mut q);
+            crate::dispatcher::after_wakes(&mut q, came);
         }
         // PLAN 5.3 (2026-12-12): the kick IPI — the CURRENT task of this
         // CPU has a deliverable kick pending (TASK_KICK from another
@@ -1610,7 +1570,7 @@ impl system_types::traits::irq::IpiHandler for WakeDrain {
 ///
 /// Дедлок-дисциплина WakeDrain: MSI-векторы (0x50..0xAF, классы 5..10)
 /// могут приходить ВЛОЖЕННО в таймер-IRQ (0x40, класс 4), который в
-/// `tick_ns`/`alarm::fire` держит лок ready-очереди. Быстрый путь —
+/// `tick`/`alarm::fire` держит лок ready-очереди. Быстрый путь —
 /// try_lock и прямой сигнал; лок занят — будимые уходят в mailbox их
 /// home-ядра с пинком (адаптер `MailboxWake`): home-диспетчер заберёт
 /// на wake-IPI или ближайшем pick_with_wakes (drain — под тем же
@@ -1624,8 +1584,9 @@ impl system_types::traits::irq::IrqHandler for IrqNotify {
         let nt = NOTIFICATIONS.get().unwrap();
         let report = match queue_of(cpu).try_lock() {
             Some(mut q) => {
+                let came = q.sync();
                 let r = nt.signal_irq(reg, irq, cpu, &mut q);
-                crate::dispatcher::preempt_soon_if_better(&mut q);
+                crate::dispatcher::after_wakes(&mut q, came);
                 r
             }
             None => {
@@ -1684,8 +1645,11 @@ impl IrqController for RoutedIntc {
         arch_x86::ioapic::ioapic().set_trigger(irq, mode, polarity)
     }
     fn route(&self, irq: IrqId, cpu: CpuId) -> Result<(), IrqError> {
-        let apic = apic_id_of(cpu);
-        arch_x86::ioapic::ioapic().route(irq, apic)
+        // A CPU that is not there would lose the interrupts silently.
+        if cpu.as_u32() as usize >= CPU_COUNT.load(Ordering::Acquire) {
+            return Err(IrqError::NotRunning);
+        }
+        arch_x86::ioapic::ioapic().route(irq, apic_id_of(cpu))
     }
     fn mask(&self, irq: IrqId) -> Result<(), IrqError> {
         arch_x86::ioapic::ioapic().mask(irq)
@@ -1700,6 +1664,9 @@ impl IrqController for RoutedIntc {
         arch_x86::ioapic::ioapic().pending(irq)
     }
 }
+
+/// Who remaps the IO-APIC's lines (VT-d); without one they name their CPU.
+static LINE_REMAP: Once<&'static dyn arch_x86::ioapic::LineRemap> = Once::new();
 
 /// Шов `IRQ_AFFINITY` для GSI: поднимается при живом IO-APIC (boot).
 pub static IRQ_ROUTER: Once<&'static dyn IrqController> = Once::new();
@@ -1882,10 +1849,10 @@ fn on_user_fault(vector: u32, errcode: u64, rip: u64, cr2: u64, frame: &arch_x86
             );
         }
         // Остановленная задача не в очередях: idle-цикл выберет
-        // следующую; TASK_RESUME вернёт её в планировщик.
-        // SAFETY: стек задачи валиден (fault-кадр на нём); idle —
-        // вечный контекст CPU. Не возвращается.
-        unsafe { crate::dispatcher::idle_from_dead() }
+        // следующую; TASK_RESUME вернёт её в планировщик с этим кадром.
+        // SAFETY: ctx — кадр текущей задачи, полный (выше), мы на её
+        // ядерном стеке, IF=0.
+        unsafe { crate::dispatcher::idle_from_frame(arch_x86::syscall::current_ctx(), cpu) }
     }
     say_args(format_args!(
         "core: user fault v={vector} e={errcode:#x} rip={rip:#x} — kill task"
@@ -1963,31 +1930,31 @@ pub(crate) fn trace_args(msg: core::fmt::Arguments<'_>) {
 
 /// Печать литерала + останов (для путей без fmt).
 pub fn panic_print(msg: &str) -> ! {
-    debug::log(msg);
-    crate::panic_screen::show(format_args!("{msg}"));
+    last_words(format_args!("{msg}"))
+}
+
+/// Every panic of the kernel's own code ends here. Nothing below waits for
+/// a lock or asks the heap: a CPU that was stopped may hold either.
+fn last_words(msg: core::fmt::Arguments<'_>) -> ! {
+    arch_x86::stop::others();
+    let _ = debug::PanicSink.write_fmt(msg);
+    let _ = debug::PanicSink.write_str("\n");
+    crate::panic_screen::show(msg);
     regs::halt()
 }
 
 /// panic-handler ядра: сериализация PanicInfo в serial.
 pub fn panic_info(info: &PanicInfo) -> ! {
-    let mut sink = debug::PanicSink;
-    let _ = writeln!(sink, "PANIC: {info}");
-    crate::panic_screen::show(format_args!("{info}"));
-    regs::halt()
+    last_words(format_args!("PANIC: {info}"))
 }
 
 fn fatal(msg: &str) -> ! {
-    debug::log(msg);
-    crate::panic_screen::show(format_args!("{msg}"));
-    regs::halt()
+    panic_print(msg)
 }
 
-/// Паника с Debug-ошибкой подсистемы (heap уже жив: после ALLOCATOR).
+/// Паника с Debug-ошибкой подсистемы.
 pub(crate) fn fatal_err<T: core::fmt::Debug>(prefix: &str, e: &T) -> ! {
-    let msg = alloc::format!("{prefix}{e:?}");
-    debug::log(&msg);
-    crate::panic_screen::show(format_args!("{msg}"));
-    regs::halt()
+    last_words(format_args!("{prefix}{e:?}"))
 }
 
 /// Проверяет W^X и NX на страницах образа ядра и размапливает

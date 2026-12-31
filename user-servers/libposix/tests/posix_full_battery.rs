@@ -10,7 +10,7 @@ use mimoza_libposix::stat::{Stat, S_IFBLK, S_IFCHR, S_IFMT, S_IFREG, S_IFIFO, S_
 use mimoza_libposix::task::{SpawnRequest, WaitWord};
 use mimoza_libposix::vfs::{DirEntry, NodeStat, Vfs, VfsError, READDIR_END};
 use mimoza_libposix::{
-    Clock, Console, DevRegistry, Errno, FakeMem, MemPlane, NetPlane, O_APPEND, O_CREAT, O_NONBLOCK,
+    Clock, Console, DevRegistry, Errno, FakeMem, MemPlane, NetPlane, O_APPEND, O_CREAT, O_EXCL, O_NONBLOCK, O_TRUNC,
     O_RDONLY, O_RDWR, O_WRONLY, POLLNVAL, POLLERR, SEEK_SET, Planes, PollFd, POLLIN, POLLOUT, Posix, Sleeper,
     StreamSession, TaskPlane, F_DUPFD, F_GETFD, F_SETFD, F_GETFL, F_SETFL, FD_CLOEXEC,
 };
@@ -522,6 +522,11 @@ fn the_dev_tree_serves_the_snapshot() {
     assert_eq!(p.mkdir("/dev/x"), Err(Errno::RoFs));
     assert_eq!(p.unlink("/dev/null"), Err(Errno::RoFs));
     assert_eq!(p.open("/dev/nope", O_CREAT | O_WRONLY), Err(Errno::RoFs));
+    // What is there opens as `> /dev/null` of a shell asks for it.
+    let null = p.open("/dev/null", O_CREAT | O_TRUNC | O_WRONLY).unwrap();
+    assert_eq!(p.write(null, b"gone"), Ok(4));
+    p.close(null).unwrap();
+    assert_eq!(p.open("/dev/null", O_CREAT | O_EXCL | O_WRONLY), Err(Errno::Exist));
     assert_eq!(p.rename("/dev/null", "/dev/x"), Err(Errno::RoFs));
     // An unknown node: ENOENT.
     assert_eq!(p.stat("/dev/whatever", &mut st), Err(Errno::NoEnt));

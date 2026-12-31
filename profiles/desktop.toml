@@ -1,0 +1,11 @@
+description = "GiraffaDesktop: графическая сессия поверх srv-display и srv-input (DISPLAY.md §11)"
+inherits = "desktop-common"
+
+# The account of the first start: sergey / s3cret.
+[facts]
+auth = ["user-servers/tools/stand-facts/auth-console.txt"]
+
+# In memory: the image starts from any medium.
+[root]
+in_memory = true
+size_mib = 64

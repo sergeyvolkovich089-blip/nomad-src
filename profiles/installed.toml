@@ -1,0 +1,4 @@
+description = "console, установленная на раздел диска SATA"
+inherits = "console"
+
+drivers = ["ahci"]

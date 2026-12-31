@@ -60,6 +60,7 @@ use core::cell::Cell;
 use sha2::{Digest, Sha256};
 
 use crate::backend::{FsBackend, FsError, Kind, NodeId, NodeStat};
+use crate::contents::Contents;
 use fs::{AttrRow, AttrSet, StatVfs, TimeSet, FS_UTIME_OMIT, FS_XATTR_MAX_NAMES, FS_XATTR_MAX_VALUE};
 
 /// The symlink hop budget (v3): resolution follows at most this many
@@ -157,6 +158,7 @@ pub struct RamFs {
     /// Leave forks to the core's emulation (tests of the `.forks`
     /// tree on a writable backing).
     emulated_forks: bool,
+    contents: Contents,
 }
 
 /// A directory's entry count as clients see it: without the VFS's
@@ -200,6 +202,7 @@ impl RamFs {
             }]),
             free: Vec::new(),
             emulated_forks: false,
+            contents: Contents::new(),
         }
     }
 
@@ -435,15 +438,14 @@ impl RamFs {
             target,
             version: 0,
             mtime_ms: now_ms,
-            // The POSIX birth row (v4): the create discipline's own
-            // defaults — dirs 0777, files 0666, links 0777 — which the
-            // CLIENT'S umask narrows (POSIX's own rule: the server never
-            // sees the mask, the create's mode word does).
+            // POSIX clients set the mode of what they make (`open`'s, less
+            // the umask). The others know of none: what they write may
+            // well be a program.
             attrs: NodeAttrs {
                 mode: match kind {
                     Kind::Dir => 0o777,
                     Kind::Symlink => 0o777,
-                    Kind::File => 0o666,
+                    Kind::File => 0o777,
                 },
                 uid: 0,
                 gid: 0,
@@ -473,6 +475,8 @@ impl RamFs {
                 self.nodes.len() - 1
             }
         };
+        // A slot used again is another file.
+        self.contents.changed(idx);
         let d = self.live_mut(dir)?;
         d.children.insert(String::from(name), idx);
         d.version = d.version.wrapping_add(1);
@@ -584,6 +588,7 @@ impl FsBackend for RamFs {
         if end as u64 > RAMFS_MAX_FILE_BYTES {
             return Err(FsError::BadPath);
         }
+        self.contents.changed(node);
         let n = self.live_mut(node)?;
         if end > n.data.len() {
             // A refused growth is the client's ENOSPC, never an
@@ -613,6 +618,7 @@ impl FsBackend for RamFs {
                 Kind::Dir => return Err(FsError::NotFile),
             }
         }
+        self.contents.changed(node);
         let n = self.live_mut(node)?;
         // Down and up; growth zero-fills (the sparse-write rule). The
         // size ceiling: the pre-fix resize handed an absurd word to the
@@ -717,6 +723,10 @@ impl FsBackend for RamFs {
             }
             self.free.push(node);
         }
+    }
+
+    fn content(&mut self, node: NodeId) -> Option<u64> {
+        self.live(node).is_ok().then(|| self.contents.of(node))
     }
 
     fn node_gen(&self, node: NodeId) -> Option<u64> {
@@ -1002,7 +1012,7 @@ use super::*;
         let f = fs.create(docs, "a.txt", Kind::File, "root", 2_000).unwrap();
         fs.write(f, 0, b"hey", 3_000).unwrap();
 
-        // The born row: dir 0777 + S_IFDIR, file 0666 + S_IFREG, the
+        // The born row: dir 0777 + S_IFDIR, file 0777 + S_IFREG, the
         // times stamped at the mutations, the dir's nlink counts its
         // subdirs (none yet — 2).
         let row = fs.attr_row(docs).unwrap();
@@ -1010,7 +1020,7 @@ use super::*;
         assert_eq!(row.nlink, 2);
         assert_eq!(row.atime_sec, 1);
         let frow = fs.attr_row(f).unwrap();
-        assert_eq!(frow.mode, 0x8000 | 0o666);
+        assert_eq!(frow.mode, 0x8000 | 0o777);
         assert_eq!(frow.nlink, 1);
         assert_eq!(frow.size, 3);
         assert_eq!(frow.mtime_sec, 3);

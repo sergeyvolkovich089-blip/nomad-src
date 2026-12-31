@@ -1,0 +1,349 @@
+/// SRV.Pkg: the packages under `/apps` (programs, libraries, widgets, datatypes
+/// and themes). The system itself is updated by other means.
+///
+/// It keeps the list of repositories too, but gets nothing from them: a client
+/// downloads an index or an archive and hands the file over. A repository is a
+/// key: what is signed with the key it was added with, and is no older than
+/// what was here, is its index. That says nothing about the packages, which
+/// carry signatures of their own, by keys this system trusts.
+///
+/// Its clients are the `npkg` command and any number of stores at a time: who
+/// asks for nothing but reading never waits for an installation, and what takes
+/// long is a job with a number, a state and an end.
+///
+/// Rights are the client's own badge, `tag << 48 | pid`, minted by the process
+/// manager:
+/// - any door: the questions, WATCH, the jobs that only read (VERIFY, AUDIT,
+///   INSPECT and a transaction with TXN_FLAG_TEST), and everybody's JOB_STATUS;
+/// - `ADMIN_TAG`: the jobs that change something, and the jobs of others.
+///
+/// **The start.** The packages are on the root volume, which may come later
+/// than this server. Until then only WATCH and ATTACH_FS are served, all else
+/// is E_NO_STORE; EVENT_STORE says that the wait is over.
+///
+/// **Texts.** Many answers are lines of text, longer than a page as it may be.
+/// `at` is 0 for the first page; the reply's `mark` holds the whole length in
+/// its low 32 bits, and `mark` with these bits replaced by an offset is the
+/// `at` of another page. E_STALE: the packages changed in between, so begin
+/// again. A question in the same frame is written anew for every page.
+///
+/// **Jobs.** They run one at a time, those that change something first. A job
+/// that changes something outlives its client, one that only reads does not.
+/// JOB_STATUS is the truth about a job; a word of WATCH may be lost.
+protocol pkg version 3;
+prefix PKG;
+out rust "abi/pkgabi/src/proto.rs";
+out c "include/nomad/proto/pkg.h";
+
+const SERVICE_BRAND: u64 = tag("pkgs");
+/// The top 16 bits of a program's own badge.
+const APP_TAG: u64 = tag("pk");
+/// The same for a program that may change what is installed.
+const ADMIN_TAG: u64 = tag("pa");
+
+/// TXN_BEGIN flags. TEST: check everything, change nothing.
+const TXN_FLAG_TEST: u64 = 1;
+const TXN_FLAG_ALLOW_DEV: u64 = 2;
+const TXN_FLAG_NO_COMPAT_MF: u64 = 4;
+
+/// WATCH events (the high 32 bits of the word). The low ones: the generation,
+/// for GC and REVOKED a number of packages, for JOB the low half of its id.
+const EVENT_INSTALLED: u64 = 1;
+const EVENT_REMOVED: u64 = 2;
+const EVENT_ROLLED_BACK: u64 = 3;
+const EVENT_GC: u64 = 4;
+const EVENT_REVOKED: u64 = 5;
+/// A job began or ended.
+const EVENT_JOB: u64 = 6;
+/// The packages are there (or cannot be read: ask and see).
+const EVENT_STORE: u64 = 7;
+/// A repository came, went, or has a new index. The detail: how many there are.
+const EVENT_SOURCES: u64 = 8;
+
+/// JobInfo.kind.
+const KIND_TXN: u64 = 1;
+const KIND_ROLLBACK: u64 = 2;
+const KIND_GC: u64 = 3;
+/// These only read.
+const KIND_TEST: u64 = 4;
+const KIND_VERIFY: u64 = 5;
+const KIND_AUDIT: u64 = 6;
+const KIND_INSPECT: u64 = 7;
+/// SOURCE_SET and SOURCE_REMOVE.
+const KIND_SOURCE: u64 = 8;
+
+/// JobInfo.state. From DONE on it is final.
+const STATE_QUEUED: u64 = 1;
+const STATE_RUNNING: u64 = 2;
+const STATE_DONE: u64 = 3;
+const STATE_FAILED: u64 = 4;
+const STATE_CANCELLED: u64 = 5;
+
+/// JobInfo.phase, for a job that runs. Up to STAGE it can be cancelled.
+const PHASE_IDLE: u64 = 0;
+const PHASE_READ: u64 = 1;
+const PHASE_CHECK: u64 = 2;
+const PHASE_STORE: u64 = 3;
+const PHASE_STAGE: u64 = 4;
+const PHASE_SWITCH: u64 = 5;
+const PHASE_SWEEP: u64 = 6;
+const PHASE_UNDO: u64 = 7;
+
+/// JobInfo.flags: the job is the asking client's own.
+const JOB_MINE: u64 = 1;
+
+/// Records in one page of JOB_LIST.
+const JOBS_PER_PAGE: usize = 48;
+
+status OK = 0;
+status E_BAD_OPCODE = 1;
+status E_DENIED = 32;
+status E_NOT_FOUND = 33;
+status E_BAD_ARCHIVE = 34;
+status E_BAD_SIG = 35;
+status E_REVOKED = 36;
+status E_MISSING_DEP = 37;
+status E_FORBIDDEN_PATH = 38;
+/// This client has a transaction open already.
+status E_TXN_BUSY = 39;
+status E_NO_TXN = 40;
+status E_BAD_FRAME = 41;
+/// Too many jobs, packages in one transaction, or subscriptions.
+status E_FULL = 42;
+status E_IO = 43;
+status E_DEV_REQUIRED = 44;
+status E_CONFLICT = 45;
+/// Another package does not work without this one.
+status E_NEEDED = 46;
+/// Programs are changing places in `/apps` at this moment: ask again soon.
+status E_BUSY = 47;
+status E_CANCELLED = 48;
+/// The text changed between two pages.
+status E_STALE = 49;
+/// ATTACH_FS comes first.
+status E_NO_FS = 50;
+/// There is no root volume yet.
+status E_NO_STORE = 51;
+/// The database of the packages cannot be read. The server's log says why.
+status E_BAD_STORE = 52;
+
+struct QueryFrame size 4096 {
+    @0 len: u32;
+    @4 data: [u8; 4092];
+}
+
+struct JobInfo size 80 {
+    @0 id: u64;
+    /// Grows with every change; for JOB_WAIT.
+    @8 seq: u64;
+    /// KIND_*, STATE_*, PHASE_*.
+    @16 kind: u64;
+    @24 state: u64;
+    @32 phase: u64;
+    /// Units of the phase: bytes, or things to check. A `total` of 0: unknown.
+    @40 done: u64;
+    @48 total: u64;
+    /// E_* of a job that failed.
+    @56 status: u64;
+    /// TXN, ROLLBACK: the new generation (0: libraries only). GC: the packages
+    /// deleted. VERIFY, AUDIT: what is wrong. INSPECT: 1 for a DEV signature.
+    /// SOURCE: how many repositories there are.
+    @64 value: u64;
+    /// JOB_MINE.
+    @72 flags: u64;
+}
+
+/// `name TAB version TAB kind TAB store_id LF`, of what is in use, or of all
+/// that lies in the store.
+op LIST = 1 {
+    request { a store: u64; b at: u64; cap0 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// `key=value LF` about a package, by name or store id.
+op INFO = 2 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// `path TAB start of the SHA-256 TAB forks LF`.
+op FILES = 3 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// The package a path under `/apps` came from, as in LIST.
+op OWNER = 4 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// `store_id TAB name TAB capability TAB active|- LF`.
+op PROVIDES = 5 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// `library or package TAB store_id LF`.
+op REQUIRES = 6 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// `name LF` of the programs in use that need this.
+op WHATREQUIRES = 7 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// `key=value LF`: who signed a package and who installed it.
+op RECEIPT = 8 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// A job: every file of a package, or of all of them (no frame), against its
+/// hash. Its text: a line for each fault.
+op VERIFY = 9 {
+    request { cap0 name: frame<QueryFrame>; }
+    reply { r0 job: u64; }
+}
+
+/// A job: the signatures against today's keys. Its text: `state TAB store_id
+/// TAB detail LF` for every package in the store.
+op AUDIT = 10 {
+    reply { r0 job: u64; }
+}
+
+/// `number TAB time (ns since 1601) TAB programs TAB current|- TAB note LF`.
+op GENERATIONS = 11 {
+    request { b at: u64; cap0 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// A job: what is in an archive, by the client's own file handle (see
+/// ATTACH_FS). Its text: `key=value LF`.
+op INSPECT = 12 {
+    request { a file_handle: u64; }
+    reply { r0 job: u64; }
+}
+
+/// Events as words `EVENT_* << 32 | detail` on a channel of the client's, or
+/// always `custom_word` if it is not 0. One subscription per client.
+op WATCH = 13 {
+    request { a custom_word: u64; cap0 notify: cap; }
+}
+
+/// Hands over the sender of the client's own FS session: archives are read
+/// with its rights, by handles it opened. A program can give this sender away
+/// only once, so the server keeps it for as long as the client is there. A
+/// handle stays open until the job is past PHASE_READ.
+op ATTACH_FS = 14 {
+    request { cap0 fs: cap; }
+}
+
+/// The repositories: `key TAB edition TAB made (s since 1970) TAB seen (ns since
+/// 1601) TAB packages TAB url TAB name TAB about LF`.
+op SOURCES = 15 {
+    request { b at: u64; cap0 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// The index of the repository with this key (hexadecimal), as it is written
+/// in npkg/format/src/index.rs, without the signature: the server has checked
+/// it.
+op INDEX = 16 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// What to start: the query is `<app>` (its first executable) or `<app>/<exe>`,
+/// the answer `store_id LF bin_path LF lib_dir`, the last empty for a program
+/// without libraries of its own. A revoked signer is refused here.
+op PREPARE_RUN = 20 {
+    request { b at: u64; cap0 query_and_out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// A transaction is what COMMIT makes one job of; a client has one at a time.
+op TXN_BEGIN = 32 {
+    request { a flags: u64; }
+    reply { r0 txn: u64; }
+}
+
+op TXN_ADD = 33 {
+    request { a txn: u64; b file_handle: u64; }
+    reply { r0 queued: u64; }
+}
+
+op TXN_REMOVE = 34 {
+    request { a txn: u64; cap0 name: frame<QueryFrame>; }
+    reply { r0 queued: u64; }
+}
+
+/// The job's text: `+ TAB name TAB version TAB grants LF` for what is installed
+/// (`grants`: the services it asks for, a hexadecimal mask), `- TAB name LF`.
+op TXN_COMMIT = 35 {
+    request { a txn: u64; }
+    reply { r0 job: u64; }
+}
+
+op TXN_ABORT = 36 {
+    request { a txn: u64; }
+}
+
+/// A job: the packages of an earlier generation, as a new one.
+op ROLLBACK = 37 {
+    request { a generation: u64; }
+    reply { r0 job: u64; }
+}
+
+/// A job: deletes what none of the last generations uses.
+op GC = 38 {
+    request { a keep_generations: u64; }
+    reply { r0 job: u64; }
+}
+
+/// A job: takes a downloaded index, a file handle as in TXN_ADD. The query is
+/// `url LF key`: where it came from and whose it must be. A key that is not
+/// known yet adds the repository, so the user should have seen it.
+op SOURCE_SET = 39 {
+    request { a file_handle: u64; cap0 query: frame<QueryFrame>; }
+    reply { r0 job: u64; }
+}
+
+/// A job: forgets the repository with this key. Its packages stay.
+op SOURCE_REMOVE = 40 {
+    request { cap0 key: frame<QueryFrame>; }
+    reply { r0 job: u64; }
+}
+
+op JOB_STATUS = 48 {
+    request { a job: u64; cap0 out: frame<JobInfo>; }
+}
+
+/// What a finished job has to say; for one that failed, why. For the client
+/// whose job it is.
+op JOB_TEXT = 49 {
+    request { a job: u64; b at: u64; cap0 out: frame<QueryFrame>; }
+    reply { r0 bytes: u64; r1 mark: u64; }
+}
+
+/// Answers as soon as the job's `seq` is not `seen` (0: at once), and always
+/// when it is over.
+op JOB_WAIT = 50 {
+    request { a job: u64; b seen: u64; }
+    reply { r0 seq: u64; r1 state: u64; }
+}
+
+/// The wish is noted; whether it came in time is in the job's state.
+op JOB_CANCEL = 51 {
+    request { a job: u64; }
+}
+
+/// The jobs with an id above `after`, JOBS_PER_PAGE at most. Of those that are
+/// over only the last ones are known.
+op JOB_LIST = 52 {
+    request { a after: u64; cap0 out: frame<JobInfo>; }
+    reply { r0 count: u64; }
+}

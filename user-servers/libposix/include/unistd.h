@@ -24,6 +24,8 @@ int rmdir(const char *path);
 int getentropy(void *buf, size_t len);
 int truncate(const char *path, off_t size);
 int ftruncate(int fd, off_t size);
+int fsync(int fd);
+int fdatasync(int fd);
 /* lockf(3)'s commands (musl's numbers). */
 #define F_ULOCK 0
 #define F_LOCK 1
@@ -35,6 +37,9 @@ int symlink(const char *target, const char *path);
 int link(const char *old, const char *new_path);
 int access(const char *path, int mode);
 int chdir(const char *path);
+int fchdir(int fd);
+/* Refused: the view a program has of the files is its session's. */
+int chroot(const char *path);
 char *getcwd(char *buf, size_t size);
 int dup(int fd);
 int dup2(int fd, int to);
@@ -42,6 +47,7 @@ int isatty(int fd);
 pid_t getpid(void);
 pid_t getppid(void);
 int pause(void);
+unsigned alarm(unsigned seconds);
 pid_t getpgid(pid_t pid);
 pid_t getpgrp(void);
 int setpgid(pid_t pid, pid_t pgid);
@@ -55,10 +61,24 @@ gid_t getgid(void);
 gid_t getegid(void);
 int setuid(uid_t uid);
 int setgid(gid_t gid);
+int seteuid(uid_t uid);
+int setegid(gid_t gid);
 char *getlogin(void);
+int getgroups(int size, gid_t groups[]);
+int chown(const char *path, uid_t uid, gid_t gid);
+int fchown(int fd, uid_t uid, gid_t gid);
+int lchown(const char *path, uid_t uid, gid_t gid);
+char *ttyname(int fd);
+int ttyname_r(int fd, char *name, size_t size);
+void sync(void);
+int getopt(int argc, char *const argv[], const char *options);
+extern char *optarg;
+extern int optind, opterr, optopt;
 unsigned sleep(unsigned seconds);
 int usleep(unsigned long usec);
 pid_t fork(void);
+/* The same as fork here. */
+pid_t vfork(void);
 int execl(const char *path, const char *arg, ...);
 int execle(const char *path, const char *arg, ...);
 int execlp(const char *file, const char *arg, ...);
@@ -72,9 +92,13 @@ int gethostname(char *name, size_t len);
 long fpathconf(int fd, int name);
 long pathconf(const char *path, int name);
 long sysconf(int name);
+size_t confstr(int name, char *buf, size_t len);
 int getpagesize(void);
 int getdtablesize(void);
 int pipe(int fds[2]);
+#define _CS_PATH 0
+#define _SC_ARG_MAX 0
+#define _SC_CLK_TCK 2
 #define _SC_OPEN_MAX 4
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE _SC_PAGESIZE

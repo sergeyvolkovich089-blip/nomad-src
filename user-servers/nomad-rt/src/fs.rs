@@ -1,5 +1,6 @@
 //! Native FS_ABI client. One session and an exclusive scratch page per
-//! process. The runtime serializes access for every native language PAL.
+//! process, and from its first long read or write on an area the server
+//! fills and empties without a frame going with every page. The runtime serializes access for every native language PAL.
 pub use fsabi as wire;
 
 use nomad::cap::{CapHandle, CapKind, Rights};
@@ -15,6 +16,8 @@ pub const PAGE: usize = 4096;
 const RING_VA: usize = 0x0000_4001_0000_0000;
 const SCRATCH_OFFSET: usize = 0x10000;
 const WINDOW_OFFSET: usize = 0x20000;
+const DATA_OFFSET: usize = 0x30000;
+const DATA_BYTES: usize = wire::FS_DATA_MAX_PAGES as usize * PAGE;
 const VOID: CapHandle = CapHandle(VOID_CAP as usize);
 const IO: u64 = wire::FS_E_IO;
 
@@ -33,8 +36,19 @@ pub struct Client {
     scratch: CapHandle,
     scratch_va: usize,
     window_va: usize,
+    data_va: usize,
+    data: Data,
     tag: u64,
     broken: bool,
+}
+
+/// The area shared with the server.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Data {
+    Unasked,
+    /// The server takes none: a page a call.
+    Refused,
+    Bound(usize),
 }
 
 impl Client {
@@ -43,6 +57,7 @@ impl Client {
     unsafe fn connect(base: usize) -> Result<Self, u64> {
         let scratch_va = base + SCRATCH_OFFSET;
         let window_va = base + WINDOW_OFFSET;
+        let data_va = base + DATA_OFFSET;
         let t = crate::tranche().ok_or(wire::FS_E_UNSUPPORTED)?;
         let service = t
             .all(ROLE_SERVICE)
@@ -83,6 +98,8 @@ impl Client {
             scratch,
             scratch_va,
             window_va,
+            data_va,
+            data: Data::Unasked,
             tag: 1,
             broken: false,
         })
@@ -118,7 +135,7 @@ impl Client {
         opcode: u64,
         handle: u64,
         offset: u64,
-        frame: bool,
+        frame: Option<CapHandle>,
     ) -> Result<Reply, u64> {
         if self.broken {
             return Err(IO);
@@ -128,9 +145,9 @@ impl Client {
         let mut msg = MsgRegs::ZEROED;
         msg.r[1..5].copy_from_slice(&[opcode, tag, handle, offset]);
         let mut caps = [VOID; 4];
-        if frame {
+        if let Some(frame) = frame {
             caps[0] = CapHandle(value(cap::cap_mint(
-                self.scratch,
+                frame,
                 CapKind::Owned,
                 Rights::READ
                     .union(Rights::WRITE)
@@ -141,7 +158,7 @@ impl Client {
         }
         let mut reply_caps = [VOID; 4];
         if self.session.call(&mut msg, &caps, &mut reply_caps).is_err() {
-            if frame {
+            if frame.is_some() {
                 let _ = cap::cap_destroy(caps[0]);
             }
             // Handles belong to this generation. Never silently reconnect
@@ -178,7 +195,7 @@ impl Client {
         offset: u64,
         frame: bool,
     ) -> Result<Reply, u64> {
-        let r = self.request(opcode, handle, offset, frame)?;
+        let r = self.request(opcode, handle, offset, frame.then_some(self.scratch))?;
         if r.window_cap != VOID_CAP {
             let _ = cap::cap_destroy(CapHandle(r.window_cap as usize));
             return Err(IO);
@@ -186,11 +203,53 @@ impl Client {
         Ok(r)
     }
 
+    /// How many of `bytes` the shared area takes; `None`: a page a call.
+    /// Only a transfer longer than a page asks for the area.
+    fn data_room(&mut self, bytes: usize) -> Option<usize> {
+        if self.data == Data::Unasked && bytes > PAGE {
+            self.data = self.bind_data().map_or(Data::Refused, Data::Bound);
+        }
+        match self.data {
+            Data::Bound(room) => Some(bytes.min(room)),
+            _ => None,
+        }
+    }
+
+    fn bind_data(&mut self) -> Option<usize> {
+        let pool = CapHandle(crate::tranche()?.heap_pool()?.handle as usize);
+        let order = wire::FS_DATA_MAX_PAGES.trailing_zeros() as usize;
+        let frame = CapHandle(value(mem::mem_alloc_kind(pool, CapKind::Ref, order)).ok()?);
+        let both = Rights::READ.union(Rights::WRITE);
+        let mapped = value(mem::mem_map(frame, CapKind::Owned, self.aspace, CapKind::Ref, self.data_va, both)).is_ok();
+        let bound = if mapped { self.request(wire::FS_OP_BIND_DATA, 0, 0, Some(frame)).ok() } else { None };
+        let room = bound.map_or(0, |r| (r.result0 as usize).min(DATA_BYTES));
+        if room == 0 {
+            if mapped {
+                let _ = mem::mem_unmap_kind(self.aspace, CapKind::Ref, self.data_va, DATA_BYTES);
+            }
+            let _ = cap::cap_destroy_owned(frame);
+            return None;
+        }
+        Some(room)
+    }
+
     pub fn read(&mut self, handle: u64, offset: u64, out: &mut [u8]) -> Result<usize, u64> {
         if out.is_empty() {
             return Ok(0);
         }
-        let r = self.request(wire::FS_OP_READ, handle, offset, true)?;
+        if let Some(want) = self.data_room(out.len())
+            && let Some(word) = wire::data_arg(handle, want as u32)
+        {
+            let n = self.call(wire::FS_OP_READ_DATA, word, offset, false)?.result0 as usize;
+            if n > want {
+                return Err(IO);
+            }
+            // SAFETY: the bound area is ours for the client's life, and the
+            // server fills it only during a call.
+            out[..n].copy_from_slice(unsafe { core::slice::from_raw_parts(self.data_va as *const u8, n) });
+            return Ok(n);
+        }
+        let r = self.request(wire::FS_OP_READ, handle, offset, Some(self.scratch))?;
         if r.result0 > PAGE as u64 {
             if r.window_cap != VOID_CAP { let _ = cap::cap_destroy(CapHandle(r.window_cap as usize)); }
             return Err(IO);
@@ -239,6 +298,18 @@ impl Client {
         if data.is_empty() {
             return Ok((0, offset));
         }
+        if !append
+            && let Some(n) = self.data_room(data.len())
+            && let Some(word) = wire::data_arg(handle, n as u32)
+        {
+            // SAFETY: as in `read`.
+            unsafe { core::slice::from_raw_parts_mut(self.data_va as *mut u8, n) }.copy_from_slice(&data[..n]);
+            let wrote = self.call(wire::FS_OP_WRITE_DATA, word, offset, false)?.result0;
+            if wrote > n as u64 {
+                return Err(IO);
+            }
+            return Ok((wrote as usize, offset.checked_add(wrote).ok_or(IO)?));
+        }
         let n = data.len().min(PAGE - 8);
         self.page_mut()[..8].copy_from_slice(&(n as u64).to_le_bytes());
         self.page_mut()[8..8 + n].copy_from_slice(&data[..n]);
@@ -276,7 +347,15 @@ static SESSION: crate::lock::Lock<SessionSlot> = crate::lock::Lock::new(SessionS
     base: RING_VA, session: None,
 });
 
-pub(crate) fn set_base(base: usize) {
+/// # Safety
+/// In the child of a fork: the session is the parent's, and is not closed.
+pub(crate) unsafe fn reset_after_fork() {
+    let base = SESSION.with_for(core::time::Duration::ZERO, |s| s.base).unwrap_or(RING_VA);
+    unsafe { SESSION.renew(SessionSlot { base, session: None }) };
+}
+
+#[doc(hidden)]
+pub fn set_base(base: usize) {
     SESSION.with(|s| {
         if s.session.is_none() { s.base = base; }
     });

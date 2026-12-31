@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "The format steps of a boot image: flat images, facts pages, manifests, the boot pack (build/configure.py runs them)"
 
+# The name it has in the SDK and in the system.
+[[bin]]
+name = "nomad-bundle"
+path = "src/main.rs"
+
 [dependencies]
 # The boot pack writer (/nomad/boot.pak: the images, facts pages, plan).
 bootpak = { package = "mimoza-bootpak", path = "../../abi/bootpak", features = ["std"] }

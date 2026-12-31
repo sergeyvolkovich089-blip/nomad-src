@@ -1,35 +1,44 @@
-//! Путь записи (M2, §5): `create`/`write`/`remove`/`commit` через журнал.
-//! Каждая операция = одна транзакция: образы метаданных (голова, блок HLP1,
-//! узлы каталогов, таблица объектов, деревья аллокатора, суперблок) идут
-//! в журнал; данные кластеров и заголовки HLG1 пишутся прямо на носитель
-//! ДО коммита (§4.9, I2). Аллокатор и ссылки меняются в одной транзакции
-//! (I4). Перезапись — копия при записи: новые группы выделяются раньше,
-//! чем освобождаются старые, зафиксированные данные не рвутся на месте
-//! (НФТ-3). Каталоги — resident или цепочка листьев HLD1; таблица
-//! объектов — цепочка листьев HLT1 (внутренние уровни и HLX1 — следующий
-//! срез M2, сейчас явный отказ при переполнении).
+//! Операции над томом (§5): `create`/`write`/`truncate`/`remove`/`rename`.
+//! Каждая — целиком или никак: правки копятся в [`crate::txn::Stage`] и
+//! вливаются в открытую транзакцию, только если операция удалась. Данные
+//! кластеров и заголовки HLG1 пишутся сразу на свои места — до транзакции,
+//! которая на них сошлётся (§4.9, I2). Перезапись — копия при записи:
+//! зафиксированные данные не рвутся на месте (НФТ-3), а пишутся только
+//! тронутые страницы ([`crate::extents`]). Каталоги — resident или цепочка
+//! листьев HLD1, правка трогает один-два листа.
+//!
+//! Одна операция — одна транзакция, пока та помещается в кольцо. Дальше — по
+//! частям (§4.9): усечение идёт с конца файла, большая запись делится,
+//! а удалённый файл сперва теряет имя и лишь потом, по частям, блоки
+//! ([`Volume::bury`]).
 
-use crate::allocator::Place;
 use crate::block::BlockDevice;
 use crate::consts::*;
+use crate::dirmap::{self, LeafRef};
 use crate::err::{HlfsError, HlfsResult};
-use crate::format::cluster::{page_crc_of, Group as DiskGroup, GroupEntry};
-use crate::format::dir::{pack_resident, DirEntryRec, Hld1Leaf};
-use crate::format::head::{check_extent_layout, Extent, Head, Hlp1Block};
-use crate::format::objects::{Hlt1Leaf, ObjEntry};
+use crate::extents::{Edit, Map, Piece};
+use crate::format::dir::{pack_resident, parse_resident, DirEntryRec, Hld1Leaf, HLD_ROOM};
+use crate::format::extent::{pages_of, Extent};
+use crate::format::head::{Head, Hlp1Block};
+use crate::format::objects::ObjEntry;
+use crate::history::LINE_NAME;
 use crate::index::IndexUndo;
-use crate::journal::Journal;
-use crate::volume::{Group, HeadRef, Images, Undo, Volume};
+use crate::sip::siphash13;
+use crate::tree::{Home, Settled};
+use crate::volume::{HeadRef, Order, Volume};
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-
 
 /// Статистика `df`.
 #[derive(Debug, Clone)]
 pub struct DfStat {
     pub vol_blocks: u64,
+    /// Вместе с удержанными до checkpoint: место уже ничьё.
     pub free_blocks: u64,
+    /// Сколько ещё можно записать: и то, что займёт история, но без её доли.
+    pub avail_blocks: u64,
     pub free_extents: u64,
     pub objects: u64,
     pub journal_used: u64,
@@ -37,582 +46,492 @@ pub struct DfStat {
     pub ag_count: u32,
 }
 
+/// Лист цепочки каталога, пока её правят.
+struct DirLeaf {
+    /// 0 — ещё не выделен.
+    lba: u64,
+    next: u64,
+    /// Хеш первой записи.
+    first: u64,
+    /// Байт в записях.
+    used: usize,
+    /// `Some` — разобран и изменён.
+    entries: Option<Vec<DirEntryRec>>,
+}
+
+impl DirLeaf {
+    fn of(entries: Vec<DirEntryRec>) -> DirLeaf {
+        let mut leaf = DirLeaf { lba: 0, next: 0, first: 0, used: 0, entries: Some(entries) };
+        leaf.measure();
+        leaf
+    }
+
+    /// Первый хеш и размер — по записям после правки. Опустевший лист хранит
+    /// прежний хеш: по нему ищут место новой записи, и порядок не рвётся.
+    fn measure(&mut self) {
+        if let Some(entries) = &self.entries {
+            self.first = entries.first().map_or(self.first, |e| e.hash);
+            self.used = used(entries);
+        }
+    }
+}
+
+fn used(entries: &[DirEntryRec]) -> usize {
+    entries.iter().map(DirEntryRec::packed_len).sum()
+}
+
+fn insert_sorted(entries: &mut Vec<DirEntryRec>, new: DirEntryRec) {
+    let at = entries.partition_point(|e| (e.hash, &e.name) < (new.hash, &new.name));
+    entries.insert(at, new);
+}
+
+/// Экстентов, которые удаление по частям освобождает за одну транзакцию
+/// для начала: не поместились — вдвое меньше.
+const FREE_STEP: usize = 1024;
+/// Объектов за один [`Volume::bury`].
+const BURY_MOST: usize = 4096;
+/// То же для усечения: больше не бывает и в первой попытке, чтобы список
+/// освобождаемого не рос вместе с файлом.
+const CUT_STEP: usize = 1 << 16;
+
+/// Что стало с объектом, у которого не стало имени.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Unlinked {
+    /// Содержимое осталось в истории ([`crate::history`]).
+    Kept,
+    /// Блоки свободны в той же транзакции.
+    Freed,
+    /// Блоки освободит [`Volume::bury`].
+    Dying,
+}
+
+/// Что сделал перенос.
+struct Renamed<'a> {
+    oid: u64,
+    /// Замещённый, если цель существовала, и имя, под которым его помнит
+    /// история.
+    replaced: Option<(u64, Option<&'a [u8]>)>,
+    /// Куда встал дом форков переносимого.
+    settled: Option<Settled>,
+}
+
 impl<D: BlockDevice> Volume<D> {
-    // ---- Сервисное -----------------------------------------------------------
+    // ---- Головы ----------------------------------------------------------------
 
-    // ---- Откат незавершённой операции (план №2/№3, 2026-11-15) -------------
-
-    /// Начать операцию: журнал отката пуст. В открытой группе — no-op:
-    /// журнал копится с `group_begin` до `group_commit`/отката.
-    fn txn_begin(&mut self) {
-        if self.group.is_none() {
-            self.txn_undo.clear();
-        }
+    /// Полная голова объекта для правки; мини-голова становится полной
+    /// (§4.3) в той же операции.
+    pub(crate) fn head_for_write(&mut self, oid: u64) -> HlfsResult<Head> {
+        let oe = self.entry_of(oid)?;
+        let m = match &*self.load_head(&oe)? {
+            HeadRef::Full(h) => return Ok(h.clone()),
+            HeadRef::Mini(m) => m.clone(),
+        };
+        let mut h = Head::new_file(m.oid, m.gen);
+        h.kind = m.kind;
+        h.flags = m.flags & !HEAD_RESIDENT;
+        h.size = m.size;
+        h.cap = m.cap;
+        h.ver_cur = m.ver_cur;
+        h.mtime = m.mtime;
+        h.ctime = m.ctime;
+        h.type_id = m.type_id;
+        h.vlog_root = m.vlog_root;
+        h.extents = m.extents;
+        h.self_lba = self.take_run(oe.lba, 1)?;
+        self.clear_slot(&oe)?;
+        self.set_object(oid, Some(ObjEntry { lba: h.self_lba, slot: 0, ..oe }));
+        self.put_head(&mut h)?;
+        Ok(h)
     }
 
-    /// Завершить операцию: `Ok` — шаги уже в фиксации, журнал чист;
-    /// `Err` — проиграть обратно с конца. В группе отказ операции
-    /// откатывает **всю группу** (атомарность батча): вызывающий видит
-    /// `Err`, состояние тома — как до `group_begin`. Откат не трогает
-    /// `poisoned`: ошибку записи ставит сама точка отказа («исход
-    /// неизвестен», §8.6), откат лишь возвращает память к образу
-    /// на носителе.
-    fn txn_finish<T>(&mut self, r: HlfsResult<T>) -> HlfsResult<T> {
-        // Кеш голов чист всегда: мутация (успешная или откаченная)
-        // трогала головы — между мутациями кеш честен, во время — пуст.
-        self.heads_invalidate();
-        if self.group.is_some() {
-            if r.is_err() {
-                self.group = None;
-                // Индекс откатывается тем же моментом (§13): хуки уже
-                // отработавших операций группы больше не честны.
-                self.index_rollback();
-                self.txn_rollback();
-                self.txn_undo.clear();
-            }
-            return r;
-        }
-        if r.is_err() {
-            self.txn_rollback();
-        }
-        self.txn_undo.clear();
-        r
-    }
-
-    /// Проиграть журнал отката с конца (обратный порядок — шаги
-    /// встречными не путаются).
-    fn txn_rollback(&mut self) {
-        while let Some(step) = self.txn_undo.pop() {
-            match step {
-                Undo::Run { lba, n } => self.alloc.free_run(lba, n),
-                Undo::ObjHead { oid, lba, gen } => {
-                    if let Some(e) = self.obj_index(oid).map(|i| &mut self.objs[i]) {
-                        e.lba = lba;
-                        e.gen = gen;
-                    }
-                }
-                Undo::ObjPush { oid } => {
-                    if let Some(i) = self.obj_index(oid) {
-                        self.objs.remove(i);
-                    }
-                }
-                Undo::ObjRemove { entry } => {
-                    match self.objs.binary_search_by_key(&entry.oid, |e| e.oid) {
-                        Ok(_) => {} // чужая правка — не затираем
-                        Err(i) => self.objs.insert(i, entry),
-                    }
-                }
-                Undo::ObjRoot { lba } => self.sb.obj_root = lba,
-                Undo::OidNext { prev } => self.sb.oid_next = prev,
-            }
-        }
-    }
-
-    /// Выделение с записью в журнал отката (возврат при ошибке позже).
-    fn txn_alloc_run(&mut self, place: &Place, n: u64) -> HlfsResult<u64> {
-        let lba = self.alloc.alloc_run(place, n)?;
-        self.txn_undo.push(Undo::Run { lba, n });
-        Ok(lba)
-    }
-
-    /// Лист каталога/таблицы — 1 блок (запись в журнал отката та же).
-    fn txn_alloc_leaf(&mut self, hint: u64) -> HlfsResult<u64> {
-        let lba = self.alloc.alloc(&Place::Head(hint), 1)?;
-        self.txn_undo.push(Undo::Run { lba, n: 1 });
-        Ok(lba)
-    }
-
-    /// Полная голова — 1 блок, выровненный по 16.
-    fn txn_alloc_head(&mut self, hint: u64) -> HlfsResult<u64> {
-        let lba = self.alloc.alloc_head(hint)?;
-        self.txn_undo.push(Undo::Run { lba, n: 1 });
-        Ok(lba)
-    }
-
-    /// Освобождение с учётом группы: в открытой группе — отложенно
-    /// (до фиксации; откат группы ничего не освобождал — и не вернёт),
-    /// вне группы — немедленно (как всегда).
-    fn txn_free_run(&mut self, lba: u64, n: u64) {
-        if let Some(g) = self.group.as_mut() {
-            g.frees.push((lba, n));
+    /// Слот мини-головы больше не занят; без слотов блок свободен.
+    fn clear_slot(&mut self, oe: &ObjEntry) -> HlfsResult<()> {
+        let mut buf = Box::new([0u8; BLK]);
+        self.read_meta(oe.lba, &mut buf)?;
+        let mut block = Hlp1Block::parse(&buf, oe.lba)?;
+        block.bitmap &= !(1 << oe.slot);
+        block.slots.retain(|s| s.slot != oe.slot);
+        if block.bitmap == 0 {
+            self.drop_run(oe.lba, 1);
         } else {
-            self.alloc.free_run(lba, n);
-        }
-    }
-
-    /// Запись блока данных до коммита (I2). Ошибка — том в read-only
-    /// (§8.6/план №3: «исход неизвестен» — честное состояние) и `Err`;
-    /// откат операции допишет остальное.
-    fn txn_write_data(&mut self, lba: u64, buf: &[u8; BLK]) -> HlfsResult<()> {
-        // A block whose older metadata image still sits in the ring
-        // would be overwritten by that image at the next checkpoint or
-        // replay (freed metadata reused for data — found 2026-12-09 by
-        // a remount after an overwrite). Retire the ring first.
-        if self.journal.holds_image(lba) {
-            if let Err(e) = Journal::checkpoint(&mut self.dev, &mut self.journal, &mut self.sb, &mut self.sb_rot) {
-                self.poisoned = true;
-                return Err(e);
-            }
-        }
-        if let Err(e) = self.dev.write_block(lba, buf, false) {
-            self.poisoned = true;
-            return Err(e);
+            block.pack_into(&mut buf);
+            self.put_block(oe.lba, buf);
         }
         Ok(())
     }
 
-    /// Правка головы в таблице объектов (старая пара запоминается).
-    fn txn_set_obj_head(&mut self, oid: u64, lba: u64, gen: u32) {
-        if let Some(e) = self.obj_index(oid).map(|i| &mut self.objs[i]) {
-            self.txn_undo.push(Undo::ObjHead { oid, lba: e.lba, gen: e.gen });
-            e.lba = lba;
-            e.gen = gen;
-        }
-    }
-
-    /// Push в таблицу объектов (откат снимает).
-    fn txn_push_obj(&mut self, entry: ObjEntry) {
-        self.txn_undo.push(Undo::ObjPush { oid: entry.oid });
-        // Sorted insert (the table's invariant; the push + sort it
-        // replaced was O(n log n) per birth).
-        let at = match self.objs.binary_search_by_key(&entry.oid, |e| e.oid) {
-            Ok(i) => {
-                self.objs[i] = entry;
-                return;
-            }
-            Err(i) => i,
-        };
-        self.objs.insert(at, entry);
-    }
-
-    /// Снять объект из таблицы (откат возвращает).
-    fn txn_retain_obj(&mut self, oid: u64) {
-        if let Some(i) = self.obj_index(oid) {
-            self.txn_undo.push(Undo::ObjRemove { entry: self.objs[i].clone() });
-            self.objs.remove(i);
-        }
-    }
-
-    /// Новый корень цепочки HLT1 (откат возвращает прежний).
-    fn txn_set_obj_root(&mut self, lba: u64) {
-        self.txn_undo.push(Undo::ObjRoot { lba: self.sb.obj_root });
-        self.sb.obj_root = lba;
-    }
-
-    /// Новый `oid_next` (откат возвращает прежний).
-    fn txn_set_oid_next(&mut self, next: u64) {
-        self.txn_undo.push(Undo::OidNext { prev: self.sb.oid_next });
-        self.sb.oid_next = next;
-    }
-
-    fn head_image(head: &Head) -> (u64, [u8; BLK]) {
-        let mut buf = [0u8; BLK];
+    pub(crate) fn put_head(&mut self, head: &mut Head) -> HlfsResult<()> {
+        self.unload_head(head)?;
+        let mut buf = Box::new([0u8; BLK]);
         head.pack_into(&mut buf);
-        (head.self_lba, buf)
-    }
-
-    /// Образ суперблока (цель — копия A, LBA 0; §4.9: суперблок журналируется).
-    fn sb_image(&mut self) -> (u64, [u8; BLK]) {
-        self.sb.state = SB_DIRTY;
-        self.sb.mount_count = self.mount_count;
-        let mut buf = [0u8; BLK];
-        self.sb.pack_into(&mut buf);
-        (0, buf)
-    }
-
-    /// Записать кластер-выровненный диапазон как группы HLG1; страницы и
-    /// заголовки — прямо на носитель (до коммита, I2). Возвращает экстенты.
-    fn write_groups(
-        &mut self,
-        oid: u64,
-        gen: u32,
-        logical_off: u64,
-        data: &[u8],
-        hint: u64,
-    ) -> HlfsResult<Vec<Extent>> {
-        if data.is_empty() {
-            return Ok(Vec::new());
-        }
-        let cap = self.sb.cluster_cap as u64;
-        let kmax = group_k_max(self.sb.cluster_cap) as u64;
-        let clusters_total = div_ceil(data.len() as u64, cap);
-        let mut extents = Vec::new();
-        let mut coff = 0u64;
-        while coff < clusters_total {
-            let k = (clusters_total - coff).min(kmax) as u32;
-            let last_len = if (data.len() as u64) % cap != 0
-                && coff + k as u64 == clusters_total
-            {
-                ((data.len() as u64) % cap) as u32
-            } else {
-                0
-            };
-            let mut pages = 0u64;
-            for i in 0..k as u64 {
-                let clen = if last_len != 0 && i + 1 == k as u64 {
-                    last_len as u64
-                } else {
-                    cap
-                };
-                pages += div_ceil(clen, BLK as u64);
-            }
-            // Выделение ДО освобождения старых экстентов (НФТ-3); шаг — в
-            // журнал отката (ошибка ниже возвращает прогон).
-            let run = self.txn_alloc_run(&Place::Near(hint), 1 + pages)?;
-            let group_lba = run;
-            let payload_lba = run + 1;
-            let mut gents: Vec<GroupEntry> = Vec::new();
-            for i in 0..k as u64 {
-                let clen = if last_len != 0 && i + 1 == k as u64 {
-                    last_len as u64
-                } else {
-                    cap
-                };
-                gents.push(GroupEntry {
-                    logical_off: logical_off + (coff + i) * cap,
-                    len: clen as u32,
-                    prev_lba: 0,
-                    prev_ver: 0,
-                    flags: 0,
-                });
-            }
-            let mut gbuf = [0u8; BLK];
-            DiskGroup::build(&mut gbuf, oid, gen, payload_lba, &gents, 0)?;
-            let base = (coff * cap) as usize;
-            let gend = (base + k as usize * cap as usize).min(data.len());
-            let mut page = 0u64;
-            let mut off = base;
-            while off < gend {
-                let mut pbuf = [0u8; BLK];
-                let n = (gend - off).min(BLK);
-                pbuf[..n].copy_from_slice(&data[off..off + n]);
-                self.txn_write_data(payload_lba + page, &pbuf)?;
-                DiskGroup::set_page_crc_in_buf(
-                    &mut gbuf,
-                    gents.len(),
-                    page,
-                    page_crc_of(&pbuf, n),
-                );
-                page += 1;
-                off += n;
-            }
-            if page != pages {
-                return Err(HlfsError::Corrupt("write: подсчёт страниц".into()));
-            }
-            self.txn_write_data(group_lba, &gbuf)?;
-            extents.push(Extent {
-                lba: group_lba,
-                count: k,
-                last_len,
-                flags: EXT_GROUPED,
-            });
-            coff += k as u64;
-        }
-        Ok(extents)
-    }
-
-    /// Дополнить нулями последний кластер файла до `min(граница кластера,
-    /// to)` — шаг перед дырой или данными за концом файла. Частичным
-    /// бывает только последний экстент: запись меряет экстенты кластерами,
-    /// чтение — байтами, и короткий кластер в середине разводит их.
-    /// Resident-байты уходят в группу. Возвращает покрытые экстентами
-    /// байты; заменённый экстент — в `dropped` (освобождает вызывающий,
-    /// после всех выделений).
-    fn seal_tail(
-        &mut self,
-        oid: u64,
-        gen: u32,
-        head: &mut Head,
-        to: u64,
-        hint: u64,
-        dropped: &mut Vec<Extent>,
-    ) -> HlfsResult<u64> {
-        let cap = self.sb.cluster_cap as u64;
-        let size = head.size;
-        let covered = (div_ceil(size, cap) * cap).min(to.max(size));
-        if head.flags & HEAD_RESIDENT != 0 {
-            let mut bytes = head.resident[..size as usize].to_vec();
-            bytes.resize(covered as usize, 0);
-            head.extents = self.write_groups(oid, gen, 0, &bytes, hint)?;
-            head.flags &= !HEAD_RESIDENT;
-            return Ok(covered);
-        }
-        if covered == size {
-            return Ok(covered);
-        }
-        let Some(last) = head.extents.last().cloned() else {
-            return Err(HlfsError::Corrupt(format!("obj {oid}: {size} байт без экстентов")));
-        };
-        if last.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-            if let Some(e) = head.extents.last_mut() {
-                e.last_len = (covered % cap) as u32;
-            }
-            return Ok(covered);
-        }
-        let start = size
-            .checked_sub(last.byte_len(cap))
-            .ok_or_else(|| HlfsError::Corrupt(format!("obj {oid}: экстенты длиннее файла")))?;
-        let mut bytes = alloc::vec![0u8; (covered - start) as usize];
-        // Из головы в руках, не через `read(oid)`: промоушен мини-головы
-        // уже перевёл таблицу на ещё не записанный блок.
-        let old = HeadRef::Full(head.clone());
-        self.read_extents(&old, start, &mut bytes[..(size - start) as usize])?;
-        let sealed = self.write_groups(oid, gen, start, &bytes, hint)?;
-        head.extents.pop();
-        head.extents.extend(sealed);
-        dropped.push(last);
-        Ok(covered)
-    }
-
-    /// Дыра `[from, to)`; `from` — на границе кластера. Продолжает дыру,
-    /// которой список кончается: повторный рост не плодит экстенты.
-    fn push_hole(extents: &mut Vec<Extent>, from: u64, to: u64, cap: u64) {
-        if to <= from {
-            return;
-        }
-        let count = div_ceil(to - from, cap) as u32;
-        let last_len = ((to - from) % cap) as u32;
-        if let Some(e) = extents.last_mut().filter(|e| e.flags == EXT_HOLE && e.last_len == 0) {
-            if let Some(sum) = e.count.checked_add(count) {
-                e.count = sum;
-                e.last_len = last_len;
-                return;
-            }
-        }
-        extents.push(Extent { lba: 0, count, last_len, flags: EXT_HOLE });
-    }
-
-    /// Блоков под экстентом: заголовок группы + страницы.
-    fn extent_blocks(ext: &Extent, cap: u64) -> u64 {
-        let mut pages = 0u64;
-        for i in 0..ext.count as u64 {
-            pages += div_ceil(ext.cluster_len(i, cap), BLK as u64);
-        }
-        1 + pages
-    }
-
-    /// Освободить блоки экстента в аллокаторе (той же транзакцией, I4;
-    /// в группе — отложенно до фиксации).
-    fn free_extent_blocks(&mut self, ext: &Extent) {
-        if ext.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-            return;
-        }
-        let cap = self.sb.cluster_cap as u64;
-        let n = Self::extent_blocks(ext, cap);
-        self.txn_free_run(ext.lba, n);
-    }
-
-    /// Сериализация каталога: resident в голове или цепочка листьев HLD1.
-    /// Старые листья HLD1 (если были) освобождаются вызывающим.
-    fn pack_dir(&mut self, head: &mut Head, entries: &[DirEntryRec], hint: u64) -> HlfsResult<Images> {
-        // Плоская упаковка записей для расчёта.
-        let mut flats: Vec<Vec<u8>> = Vec::new();
-        for e in entries {
-            let mut b = Vec::new();
-            put_rec(&mut b, e);
-            flats.push(b);
-        }
-        let mut images: Images = Vec::new();
-        if flats.iter().map(|b| b.len()).sum::<usize>() + 2 <= RESIDENT_MAX {
-            head.flags = HEAD_RESIDENT;
-            head.ext_tree = 0;
-            head.extents.clear();
-            pack_resident(entries, &mut head.resident)?;
-            images.push(Self::head_image(head));
-            return Ok(images);
-        }
-        // Цепочка HLD1: жадное заполнение листьев.
-        head.flags = 0;
-        head.extents.clear();
-        head.resident = [0u8; RESIDENT_MAX];
-        let mut leaves: Vec<Vec<DirEntryRec>> = Vec::new();
-        let mut cur: Vec<DirEntryRec> = Vec::new();
-        let mut cur_bytes = 0usize;
-        for (i, e) in entries.iter().enumerate() {
-            let n = flats[i].len();
-            if cur_bytes + n > BLK - 4 - 32 && !cur.is_empty() {
-                leaves.push(cur);
-                cur = Vec::new();
-                cur_bytes = 0;
-            }
-            cur_bytes += n;
-            cur.push(e.clone());
-        }
-        if !cur.is_empty() {
-            leaves.push(cur);
-        }
-        let mut leaf_lbas = Vec::new();
-        for _ in &leaves {
-            let lba = self.txn_alloc_leaf(hint)?;
-            leaf_lbas.push(lba);
-        }
-        for (i, leaf_entries) in leaves.into_iter().enumerate() {
-            let lba = leaf_lbas[i];
-            let next = leaf_lbas.get(i + 1).copied().unwrap_or(0);
-            let leaf = Hld1Leaf {
-                self_lba: lba,
-                next_lba: next,
-                entries: leaf_entries,
-            };
-            let mut buf = [0u8; BLK];
-            leaf.pack_into(&mut buf);
-            self.txn_write_data(lba, &buf)?;
-            images.push((lba, buf));
-        }
-        head.ext_tree = leaf_lbas[0];
-        images.push(Self::head_image(head));
-        Ok(images)
-    }
-
-    /// Сериализация таблицы объектов: цепочка листьев HLT1. Старые листья
-    /// освобождаются вызывающим после вызова (новые уже выделены).
-    fn pack_obj_table(&mut self, hint: u64) -> HlfsResult<Images> {
-        let mut images: Images = Vec::new();
-        let mut leaf_lbas = Vec::new();
-        // Первый проход — только выделения: счёт по длине, без иммутабельного
-        // заимствования `objs` поперёк мутабельных вызовов (ребазный конфликт).
-        for _ in 0..self.objs.len().div_ceil(HLT1_ENTRIES) {
-            let lba = self.txn_alloc_leaf(hint)?;
-            leaf_lbas.push(lba);
-        }
-        for (i, lba) in leaf_lbas.iter().enumerate() {
-            let next = leaf_lbas.get(i + 1).copied().unwrap_or(0);
-            let lo = i * HLT1_ENTRIES;
-            let hi = ((i + 1) * HLT1_ENTRIES).min(self.objs.len());
-            let leaf = Hlt1Leaf {
-                self_lba: *lba,
-                next_lba: next,
-                entries: self.objs[lo..hi].to_vec(),
-            };
-            let mut buf = [0u8; BLK];
-            leaf.pack_into(&mut buf);
-            self.txn_write_data(*lba, &buf)?;
-            images.push((*lba, buf));
-        }
-        // Честный том всегда несёт корневой каталог — в таблице есть
-        // хотя бы один лист; пустая таблица — порча. Отказ вместо
-        // индексации в пустоту (аудит 2026-11-14, LOW, крафтовый диск).
-        let Some(&root) = leaf_lbas.first() else {
-            return Err(HlfsError::Corrupt("obj table: empty".into()));
-        };
-        self.txn_set_obj_root(root);
-        Ok(images)
-    }
-
-    /// Текущие листья цепочки HLT1 (до пересборки) — для освобождения.
-    fn old_table_leaves(&mut self) -> Vec<u64> {
-        let mut out = Vec::new();
-        let mut lba = self.sb.obj_root;
-        let mut buf = [0u8; BLK];
-        let mut hops = 0;
-        while lba != 0 && hops < 4096 {
-            hops += 1;
-            if self.read_through_group(lba, &mut buf).is_err() {
-                break;
-            }
-            if crate::format::get_u32(&buf, 0) != MAGIC_HLT1 {
-                break;
-            }
-            out.push(lba);
-            lba = crate::format::get_u64(&buf, 16);
-        }
-        out
-    }
-
-    /// Текущие листья цепочки HLD1 каталога (до пересборки) — для освобождения.
-    fn old_dir_leaves(&mut self, ext_tree: u64) -> Vec<u64> {
-        let mut out = Vec::new();
-        let mut lba = ext_tree;
-        let mut buf = [0u8; BLK];
-        let mut hops = 0;
-        while lba != 0 && hops < 4096 {
-            hops += 1;
-            if self.read_through_group(lba, &mut buf).is_err() {
-                break;
-            }
-            if crate::format::get_u32(&buf, 0) != MAGIC_HLD1 {
-                break;
-            }
-            out.push(lba);
-            lba = crate::format::get_u64(&buf, 16);
-        }
-        out
-    }
-
-    fn free_leaves(&mut self, leaves: &[u64]) {
-        for &lba in leaves {
-            self.txn_free_run(lba, 1);
-        }
-    }
-
-    /// Зафиксировать транзакцию: образы аллокатора + суперблок + переданные.
-    /// После фиксации образы немедленно пишутся по местам (кеш метаданных
-    /// сквозной: чтение идёт с диска); кольцо хранит их до checkpoint —
-    /// порча домашних блоков чинится повторным воспроизведением (I1).
-    /// Ошибка записи — том в read-only (§8.6).
-    fn commit_txn(&mut self, mut images: Images) -> HlfsResult<()> {
-        if self.poisoned {
-            return Err(HlfsError::Io("том в read-only после ошибки записи (§8.6)".into()));
-        }
-        // Групповой режим (план №4): образы копятся, журнал молчит —
-        // group_commit зафиксирует всё одной транзакцией.
-        if let Some(group) = self.group.as_mut() {
-            group.images.extend(images);
-            return Ok(());
-        }
-        images.extend(self.alloc.take_images()?);
-        images.push(self.sb_image());
-        images.sort_by_key(|&(lba, _)| lba);
-        let batch: Images = images.clone();
-        match Journal::commit_batch(
-            &mut self.dev,
-            &mut self.journal,
-            &mut self.sb,
-            &mut self.sb_rot,
-            &[batch],
-        ) {
-            Ok(()) => {}
-            Err(e) => {
-                // Состояние в памяти могло разойтись с диском — только чтение.
-                self.poisoned = true;
-                return Err(e);
-            }
-        }
-        // Немедленное применённое отражение (post-commit, безопасно: кольцо
-        // остаётся источником восстановления до checkpoint). Ошибка ЗДЕСИ —
-        // не откат: транзакция уже durable в кольце, и recovery её применит
-        // (replay идемпотентен — аудит 2026-11-14 это подтвердил). Ответ
-        // клиенту `Err` в этом месте означает «исход неизвестен», а не
-        // «не случилось» — та же семантика, что у записи, чей ответ
-        // потерялся в полёте; контракт зафиксирован явно вместо
-        // подразумеваемого (аудит 2026-11-14, error-semantics policy).
-        for &(lba, buf) in &images {
-            if self.dev.write_block(lba, &buf, false).is_err() {
-                self.poisoned = true;
-                return Err(HlfsError::Io("запись образа домой".into()));
-            }
-        }
+        self.put_block(head.self_lba, buf);
         Ok(())
+    }
+
+    /// Новое поколение содержимого: голова и запись таблицы.
+    pub(crate) fn save_content(&mut self, head: &mut Head, gen: u32) -> HlfsResult<()> {
+        head.gen = gen;
+        head.mtime = self.wall_ns;
+        self.put_head(head)?;
+        let oe = self.entry_of(head.oid)?;
+        self.set_object(head.oid, Some(ObjEntry { gen, ..oe }));
+        Ok(())
+    }
+
+    /// Объекта больше нет: блоки свободны, записи таблицы нет.
+    pub(crate) fn drop_object(&mut self, oe: &ObjEntry) -> HlfsResult<()> {
+        match &*self.load_head(oe)? {
+            HeadRef::Full(h) if h.kind == KIND_DIR => {
+                if h.flags & HEAD_RESIDENT == 0 {
+                    for leaf in self.walk_leaves(h, |_, _| {})? {
+                        self.drop_run(leaf.lba, 1);
+                    }
+                }
+                self.drop_run(oe.lba, 1);
+            }
+            HeadRef::Full(h) => {
+                debug_assert!(h.ver_last == 0, "версии уходят раньше файла");
+                self.drop_content(&mut h.clone())?;
+                self.drop_run(oe.lba, 1);
+            }
+            HeadRef::Mini(m) => {
+                self.lose(m.extents.clone())?;
+                self.clear_slot(oe)?;
+            }
+        }
+        if self.rules.contains_key(&oe.oid) {
+            self.put_rule(oe.oid, None)?;
+        }
+        self.set_object(oe.oid, None);
+        Ok(())
+    }
+
+    /// Блоки содержимого файла и его карты больше не нужны.
+    fn drop_content(&mut self, h: &mut Head) -> HlfsResult<()> {
+        if !h.crooked.is_empty() {
+            return self.lose(h.crooked.iter().flat_map(|e| e.in_pages(h.cap)).collect());
+        }
+        let map = h.map();
+        let found = self.extents_in(&map, 0, map.pages)?;
+        self.retire(h, found.extents.into_iter().map(|(_, e)| e).collect(), found.nodes)
+    }
+
+    // ---- Удаление по частям ------------------------------------------------------
+
+    /// Операция, которая оставляет объект без имени. Файл, чьи блоки не
+    /// освободить в той же транзакции (карта велика или испорчена, не
+    /// помещается в кольцо), теряет в ней только имя. `keep` — содержимое
+    /// останется в истории; но если ей нет места или она испорчена, удалить
+    /// важнее.
+    pub(crate) fn unlinking<T>(&mut self, keep: bool, mut op: impl FnMut(&mut Self, Unlinked) -> HlfsResult<T>) -> HlfsResult<T> {
+        let alone = !self.grouped;
+        if keep {
+            match self.mutate(|v| op(v, Unlinked::Kept)) {
+                Err(HlfsError::NoSpace | HlfsError::Corrupt(_)) if alone => self.unkept += 1,
+                r => return r,
+            }
+        }
+        if alone {
+            match self.mutate(|v| op(v, Unlinked::Freed)) {
+                Err(HlfsError::NoSpace) if self.ring_short => {}
+                Err(HlfsError::Corrupt(_)) => {}
+                r => return r,
+            }
+        }
+        // Внутри группы второй попытки нет: дерево — сразу по частям.
+        self.mutate(|v| op(v, Unlinked::Dying))
+    }
+
+    /// Содержимое объекта больше никому не нужно; `line` — вместе с прежними
+    /// файлами документа.
+    pub(crate) fn unlink_object(&mut self, oe: &ObjEntry, how: Unlinked, line: bool) -> HlfsResult<()> {
+        // Чья голова не читается, о линии не скажет: её файлы состарятся сами.
+        let line = line && self.load_head(oe).is_ok_and(|hr| hr.line() != 0);
+        let at_once = match how {
+            _ if oe.kind == KIND_DIR as u8 => self.dir_entry_count(oe.oid).is_ok_and(|n| n == 0),
+            _ if line => false,
+            Unlinked::Freed => {
+                let hr = self.load_head(oe)?;
+                hr.ver_last() == 0 && !self.map_is_long(&hr.map())?
+            }
+            // Ошибка чтения дерева истории откатила бы всю группу: правило
+            // снимется потом.
+            _ => {
+                let plain = self.grouped && !self.rules.contains_key(&oe.oid);
+                plain && self.load_head(oe).is_ok_and(|hr| hr.ver_last() == 0 && hr.map().root == 0)
+            }
+        };
+        if at_once {
+            return self.drop_object(oe);
+        }
+        self.set_object(oe.oid, Some(ObjEntry { kind: KIND_DYING as u8, dropping: line, ..oe.clone() }));
+        self.dying.push(oe.oid);
+        Ok(())
+    }
+
+    /// Освободить блоки объектов без имени и удалённых версий, по частям. Их
+    /// уже не видно, и отказ здесь — не отказ операции, которая их удалила:
+    /// чему не хватило кольца, дождётся следующей правки, а нечитаемая
+    /// карта — `fsck`. За раз — не больше [`BURY_MOST`] объектов: большое
+    /// дерево доделают следующие правки и [`Volume::tidy`].
+    pub(crate) fn bury(&mut self) {
+        if self.grouped || self.poisoned || self.dying.is_empty() {
+            return;
+        }
+        // Вложенные правки зовут `bury` снова: ни отложенных, ни отпущенных
+        // деревом они видеть не должны, иначе каждая пробовала бы их заново,
+        // а глубокое дерево заняло бы весь стек.
+        let mut queue = core::mem::take(&mut self.dying);
+        let mut later = Vec::new();
+        let busy = core::mem::replace(&mut self.aging.busy, true);
+        let mut at = 0;
+        while at < queue.len().min(BURY_MOST) {
+            let oid = queue[at];
+            at += 1;
+            let mut step = FREE_STEP;
+            loop {
+                let r = self.mutate(|v| v.bury_part(oid, step));
+                queue.append(&mut self.dying);
+                match r {
+                    Ok(true) => {
+                        if self.obj_index(oid).is_none() {
+                            self.forget_object(oid);
+                        }
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(HlfsError::NoSpace) if self.ring_short && step > 1 => step /= 2,
+                    Err(HlfsError::NoSpace) => {
+                        later.push(oid);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        self.aging.unburied = at < queue.len();
+        self.dying = queue.split_off(at);
+        self.dying.append(&mut later);
+        self.aging.busy = busy;
+    }
+
+    /// Шаг [`Self::bury`]: освободить не больше `step` прогонов объекта;
+    /// `true` — нечего.
+    pub(crate) fn bury_part(&mut self, oid: u64, step: usize) -> HlfsResult<bool> {
+        // Группа, снявшая имя или версию, могла откатиться.
+        let Some(oe) = self.obj_index(oid).map(|i| self.objs[i].clone()) else { return Ok(true) };
+        if oe.kind != KIND_DYING as u8 {
+            return if oe.dropping { self.drop_part(&oe, step) } else { Ok(true) };
+        }
+        if oe.dropping && !self.forget_line(&oe, step)? {
+            return Ok(false);
+        }
+        Ok(self.forget_part(&oe, step)? && self.free_part(&oe, step)?)
+    }
+
+    /// Последние `step` экстентов файла без имени — свободны, а каталог
+    /// отпустил столько же записей; `true` — не осталось ни их, ни объекта.
+    fn free_part(&mut self, oe: &ObjEntry, step: usize) -> HlfsResult<bool> {
+        let hr = self.load_head(oe)?;
+        if hr.kind() == KIND_DIR {
+            let empty = self.empty_part(oe, step)?;
+            if empty {
+                self.drop_object(oe)?;
+            }
+            return Ok(empty);
+        }
+        if let HeadRef::Full(h) = &*hr {
+            let map = h.map();
+            let cut = match h.crooked.is_empty() {
+                true => self.last_extents(&map, 0, step)?,
+                false => 0,
+            };
+            if cut > 0 {
+                let mut head = h.clone();
+                self.splice(&mut head, map.pages, &[Edit { a: cut, b: map.pages, new: Vec::new() }])?;
+                head.size = cut * BLK as u64;
+                self.put_head(&mut head)?;
+                return Ok(false);
+            }
+        }
+        self.drop_object(oe)?;
+        Ok(true)
     }
 
     /// Подсказка размещения: голова родителя (§4.8).
-    fn head_hint(&self, oid: u64) -> u64 {
-        self.obj_index(oid)
-            .map(|i| self.objs[i].head_block())
-            .unwrap_or(self.sb.journal_off + self.sb.journal_len)
+    pub(crate) fn head_hint(&self, oid: u64) -> u64 {
+        self.obj_index(oid).map_or(self.sb.journal_off + self.sb.journal_len, |i| self.objs[i].lba)
     }
 
-    /// Обновить запись таблицы объектов (gen/LBA головы) и пересобрать цепь.
-    fn update_obj_entry(&mut self, oid: u64, lba: u64, gen: u32, hint: u64) -> HlfsResult<Images> {
-        self.txn_set_obj_head(oid, lba, gen);
-        self.pack_obj_table(hint)
+    // ---- Каталоги --------------------------------------------------------------
+
+    /// Листья каталога для правки, уже без записей `gone` (объект и его
+    /// имя), и годится ли каталог для карты. По карте читаются только листья
+    /// этих имён, без неё — вся цепочка.
+    fn leaves_without(&mut self, head: &Head, gone: &[(u64, &[u8])]) -> HlfsResult<(Vec<DirLeaf>, bool)> {
+        let known = self.dirs.take(head.oid);
+        let mapped = known.is_some();
+        let mut order = Order::new(self.sb.uuid);
+        let mut hit: Vec<usize> = Vec::new();
+        let map = match known {
+            Some(map) => map,
+            None => self.walk_leaves(head, |at, e| {
+                order.see(&e);
+                if gone.iter().any(|(oid, _)| *oid == e.oid) {
+                    hit.push(at);
+                }
+            })?,
+        };
+        let sound = mapped || order.holds(&map);
+        let mut leaves: Vec<DirLeaf> = Vec::with_capacity(map.len() + 1);
+        for (at, l) in map.iter().enumerate() {
+            let next = map.get(at + 1).map_or(0, |l| l.lba);
+            leaves.push(DirLeaf { lba: l.lba, next, first: l.first, used: l.used as usize, entries: None });
+        }
+        if mapped {
+            for (oid, name) in gone {
+                let span = dirmap::span(&map, siphash13(&self.sb.uuid, name));
+                let mut found = false;
+                for at in span {
+                    if self.leaf_entries(&mut leaves[at])?.iter().any(|e| e.oid == *oid) {
+                        hit.push(at);
+                        found = true;
+                    }
+                }
+                if !found {
+                    return Err(HlfsError::Corrupt(format!("каталог {}: карта без записи объекта {oid}", head.oid)));
+                }
+            }
+        }
+        for at in hit {
+            let leaf = &mut leaves[at];
+            self.leaf_entries(leaf)?.retain(|e| !gone.iter().any(|(oid, _)| *oid == e.oid));
+        }
+        Ok((leaves, sound))
     }
 
-    fn wall_time(&self) -> u64 {
-        self.wall_ns
+    fn leaf_entries<'a>(&mut self, leaf: &'a mut DirLeaf) -> HlfsResult<&'a mut Vec<DirEntryRec>> {
+        if leaf.entries.is_none() {
+            let mut buf = [0u8; BLK];
+            self.read_meta(leaf.lba, &mut buf)?;
+            let read = Hld1Leaf::parse(&buf, leaf.lba)?;
+            if read.next_lba != leaf.next || read.entries.first().map_or(0, |e| e.hash) != leaf.first {
+                return Err(HlfsError::Corrupt(format!("HLD1 {}: лист не тот, что в карте", leaf.lba)));
+            }
+            leaf.entries = Some(read.entries);
+        }
+        Ok(leaf.entries.get_or_insert_with(Vec::new))
     }
 
-    // ---- Операции -------------------------------------------------------------
+    /// Правка каталога: убрать записи `gone` (объект и его имя), добавить
+    /// `new`. Карта каталога после неё — для новых листьев.
+    pub(crate) fn edit_dir(&mut self, dir: u64, gone: &[(u64, &[u8])], new: Option<DirEntryRec>) -> HlfsResult<()> {
+        let mut head = self.head_for_write(dir)?;
+        let resident = head.flags & HEAD_RESIDENT != 0;
+        let (mut leaves, sound) = if resident {
+            let mut entries = parse_resident(&head.resident)?;
+            entries.retain(|e| !gone.iter().any(|(oid, _)| *oid == e.oid));
+            let sound = entries.iter().all(|e| e.hash == siphash13(&self.sb.uuid, &e.name));
+            (alloc::vec![DirLeaf::of(entries)], sound)
+        } else {
+            self.leaves_without(&head, gone)?
+        };
+        if leaves.is_empty() {
+            leaves.push(DirLeaf::of(Vec::new()));
+        }
+        if let Some(new) = new {
+            let at = leaves.partition_point(|l| l.first <= new.hash).saturating_sub(1);
+            let leaf = &mut leaves[at];
+            insert_sorted(self.leaf_entries(leaf)?, new);
+        }
+        // Размеры изменённых — заново; переполненный делится пополам.
+        let mut at = 0;
+        while at < leaves.len() {
+            if let Some(entries) = &mut leaves[at].entries {
+                let bytes = used(entries);
+                let limit = if resident { RESIDENT_MAX - 2 } else { HLD_ROOM };
+                if bytes > limit {
+                    let mut half = 0;
+                    let cut = entries.iter().position(|e| {
+                        half += e.packed_len();
+                        half > bytes / 2
+                    });
+                    let right = entries.split_off(cut.unwrap_or(0).max(1));
+                    leaves.insert(at + 1, DirLeaf::of(right));
+                }
+                leaves[at].measure();
+            }
+            at += 1;
+        }
+        // Пустой или вместе с соседом неполный — к соседу: цепочка читается
+        // целиком на каждом поиске.
+        let mut at = 0;
+        while at + 1 < leaves.len() {
+            let (a, b) = (&leaves[at], &leaves[at + 1]);
+            let edited = a.entries.is_some() || b.entries.is_some();
+            if !(edited && (a.used == 0 || b.used == 0 || a.used + b.used <= HLD_ROOM / 4 * 3)) {
+                at += 1;
+                continue;
+            }
+            let mut right = leaves.remove(at + 1);
+            let more = core::mem::take(self.leaf_entries(&mut right)?);
+            let leaf = &mut leaves[at];
+            let entries = self.leaf_entries(leaf)?;
+            entries.extend(more);
+            // Соседи могли стоять не по порядку: лист без него не читается.
+            entries.sort_by(|a, b| (a.hash, &a.name).cmp(&(b.hash, &b.name)));
+            leaf.measure();
+            if right.lba != 0 {
+                self.drop_run(right.lba, 1);
+            }
+        }
+        // Обратно в голову — с запасом, чтобы не ходить туда-сюда на границе.
+        let limit = if resident { RESIDENT_MAX } else { RESIDENT_MAX / 2 };
+        if leaves.len() == 1 && leaves[0].used + 2 <= limit {
+            let leaf = &mut leaves[0];
+            let entries = core::mem::take(self.leaf_entries(leaf)?);
+            if leaf.lba != 0 {
+                self.drop_run(leaf.lba, 1);
+            }
+            head.flags = HEAD_RESIDENT;
+            head.ext_tree = 0;
+            head.extents.clear();
+            pack_resident(&entries, &mut head.resident)?;
+            return self.put_head(&mut head);
+        }
+        for leaf in leaves.iter_mut().filter(|l| l.lba == 0) {
+            leaf.lba = self.take_run(head.self_lba, 1)?;
+        }
+        let mut next = 0;
+        for leaf in leaves.iter_mut().rev() {
+            if leaf.next != next {
+                self.leaf_entries(leaf)?;
+                leaf.next = next;
+            }
+            next = leaf.lba;
+        }
+        if resident || head.ext_tree != next {
+            head.flags = 0;
+            head.extents.clear();
+            head.resident = [0u8; RESIDENT_MAX];
+            head.ext_tree = next;
+            self.put_head(&mut head)?;
+        }
+        if sound && leaves.iter().all(|l| l.used > 0) {
+            let map = leaves.iter().map(|l| LeafRef { lba: l.lba, first: l.first, used: l.used as u32 }).collect();
+            self.dirs.put(dir, map);
+        }
+        for leaf in leaves {
+            if let Some(entries) = leaf.entries {
+                let mut buf = Box::new([0u8; BLK]);
+                Hld1Leaf { self_lba: leaf.lba, next_lba: leaf.next, entries }.pack_into(&mut buf);
+                self.put_block(leaf.lba, buf);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- Операции --------------------------------------------------------------
 
     /// `create` (§5) по пути — тонкая обёртка над [`Volume::create_in`].
     pub fn create(&mut self, path: &str, data: &[u8]) -> HlfsResult<u64> {
@@ -645,35 +564,23 @@ impl<D: BlockDevice> Volume<D> {
     /// `create`/`mkdir` по (каталог, имя) — форма бэкенда srv-fs
     /// (INTEGRATION.md §1.1, FsBackend::create). Файл: `data` — начальный
     /// поток (RESIDENT ≤ 3836 Б, НФТ-2, иначе группы HLG1). Каталог:
-    /// `data` пуст. Одна транзакция: голова + запись каталога родителя +
-    /// таблица объектов (I4).
-    pub fn create_in(
-        &mut self,
-        dir_oid: u64,
-        name: &[u8],
-        kind: u16,
-        data: &[u8],
-    ) -> HlfsResult<u64> {
-        self.txn_begin();
-        let r = self.create_in_inner(dir_oid, name, kind, data);
-        let oid = self.txn_finish(r)?;
-        // Индекс (§13): документ родился; начальный поток — в термы
-        // сразу (без повторного чтения с носителя).
-        if self.group.is_some() {
-            self.index_undo.push(IndexUndo::Remove { oid });
-        }
-        self.index.note_create(oid, dir_oid, name, kind as u8, data);
-        self.index_catch_up();
+    /// `data` пуст.
+    pub fn create_in(&mut self, dir_oid: u64, name: &[u8], kind: u16, data: &[u8]) -> HlfsResult<u64> {
+        let oid = self.mutate(|v| v.create_inner(dir_oid, name, kind, data))?;
+        self.index_born(oid, dir_oid, name, kind, data);
         Ok(oid)
     }
 
-    fn create_in_inner(
-        &mut self,
-        dir_oid: u64,
-        name: &[u8],
-        kind: u16,
-        data: &[u8],
-    ) -> HlfsResult<u64> {
+    /// Индекс (§13): документ родился; начальный поток — в термы сразу (без
+    /// повторного чтения с носителя).
+    pub(crate) fn index_born(&mut self, oid: u64, dir: u64, name: &[u8], kind: u16, data: &[u8]) {
+        if self.grouped {
+            self.index_undo.push(IndexUndo::Remove { oid });
+        }
+        self.index.note_create(oid, dir, name, kind as u8, data);
+    }
+
+    pub(crate) fn create_inner(&mut self, dir_oid: u64, name: &[u8], kind: u16, data: &[u8]) -> HlfsResult<u64> {
         if kind != KIND_FILE && kind != KIND_DIR {
             return Err(HlfsError::Inval("kind".into()));
         }
@@ -683,480 +590,382 @@ impl<D: BlockDevice> Volume<D> {
         if data.len() as u64 > MAX_FILE_BYTES {
             return Err(HlfsError::Inval("файл больше предела".into()));
         }
-        let parent = self.entry_of(dir_oid)?;
-        if parent.kind != KIND_DIR as u8 {
+        if self.entry_of(dir_oid)?.kind != KIND_DIR as u8 {
             return Err(HlfsError::NotDir);
         }
+        self.changeable(dir_oid)?;
         DirEntryRec::validate_name(name)?;
-        if self.lookup(dir_oid, name).is_ok() {
-            return Err(HlfsError::Inval(format!(
-                "имя уже существует: {}",
-                String::from_utf8_lossy(name)
-            )));
+        match self.lookup(dir_oid, name) {
+            Err(HlfsError::Noent) => {}
+            Ok(_) => return Err(HlfsError::Exists),
+            // Каталог не читается: есть ли там имя, неизвестно.
+            Err(e) => return Err(e),
         }
-        let oid = self.sb.oid_next;
-        if oid > MAX_OBJECTS {
-            return Err(HlfsError::Corrupt("предел числа объектов".into()));
-        }
+        self.grow(1 + if data.len() > RESIDENT_MAX { pages_of(data.len() as u64) } else { 0 })?;
+        let oid = self.next_oid()?;
         let hint = self.head_hint(dir_oid);
-        let time = self.wall_time();
-        let old_dir_leaves = {
-            let ph = self.load_full_head(dir_oid)?;
-            if ph.flags & HEAD_RESIDENT == 0 {
-                self.old_dir_leaves(ph.ext_tree)
-            } else {
-                Vec::new()
-            }
-        };
-        let old_table = self.old_table_leaves();
-
-        let mut images: Images = Vec::new();
-        let head_lba = self.txn_alloc_head(hint)?;
-        let mut head = if kind == KIND_DIR {
-            Head::new_dir(oid, 1)
-        } else {
-            Head::new_file(oid, 1)
-        };
-        head.self_lba = head_lba;
+        let mut head = if kind == KIND_DIR { Head::new_dir(oid, 1) } else { Head::new_file(oid, 1) };
+        head.self_lba = self.take_run(hint, 1)?;
         head.cap = self.sb.cluster_cap;
-        head.mtime = time;
-        head.ctime = time;
+        head.mtime = self.wall_ns;
+        head.ctime = self.wall_ns;
         if kind == KIND_FILE {
-            if data.len() <= RESIDENT_MAX {
-                head.flags = HEAD_RESIDENT;
-                head.size = data.len() as u64;
-                let mut area = [0u8; RESIDENT_MAX];
-                area[..data.len()].copy_from_slice(data);
-                head.resident = area;
-            } else {
-                head.size = data.len() as u64;
-                head.extents = self.write_groups(oid, 1, 0, data, hint)?;
-            }
+            self.fill(&mut head, data, 1)?;
         }
-        images.push(Self::head_image(&head));
-
-        // Каталог родителя.
-        let mut entries = self.readdir(dir_oid)?;
-        entries.push(DirEntryRec::new(oid, kind as u8, name, &self.sb.uuid)?);
-        entries.sort_by(|a, b| (a.hash, &a.name).cmp(&(b.hash, &b.name)));
-        let mut parent_head = self.load_full_head(dir_oid)?;
-        images.extend(self.pack_dir(&mut parent_head, &entries, hint)?);
-
-        // Таблица объектов.
-        self.txn_push_obj(ObjEntry {
-            oid,
-            lba: head_lba,
-            gen: 1,
-            kind: kind as u8,
-        });
-        images.extend(self.pack_obj_table(hint)?);
-        self.free_leaves(&old_dir_leaves);
-        self.free_leaves(&old_table);
-
-        self.txn_set_oid_next(oid + 1);
-        self.commit_txn(images)?;
+        self.set_object(oid, Some(ObjEntry { oid, lba: head.self_lba, slot: 0, gen: 1, kind: kind as u8, dropping: false }));
+        self.put_head(&mut head)?;
+        self.edit_dir(dir_oid, &[], Some(DirEntryRec::new(oid, kind as u8, name, &self.sb.uuid)?))?;
         Ok(oid)
     }
 
-    /// `write` (§5). Малые resident-файлы обновляются в голове; большие —
-    /// копия при записи: затронутые кластер-прогоны пишутся новыми группами,
-    /// нетронутые края затронутых прогонов копируются (COW), старые блоки
-    /// освобождаются той же транзакцией (НФТ-3, I4). Новые блоки всегда
-    /// выделяются до освобождения старых.
-    /// Запись одной транзакцией, мимо хвоста (`crate::tail` зовёт её
-    /// для сброса и для записи не в конец).
+    /// Содержимое файла целиком — в голову или в группы; прежнее свободно.
+    fn fill(&mut self, head: &mut Head, data: &[u8], gen: u32) -> HlfsResult<()> {
+        self.drop_content(head)?;
+        head.size = data.len() as u64;
+        head.resident = [0u8; RESIDENT_MAX];
+        head.extents.clear();
+        head.crooked.clear();
+        head.ext_tree = 0;
+        if data.len() <= RESIDENT_MAX {
+            head.flags |= HEAD_RESIDENT;
+            head.resident[..data.len()].copy_from_slice(data);
+        } else {
+            head.flags &= !HEAD_RESIDENT;
+            head.extents = self.write_pages(head, gen, 0, data)?;
+        }
+        Ok(())
+    }
+
+    /// Заменить содержимое файла целиком — одной операцией: читатель
+    /// видит прежнее или новое, не смесь (зеркало индекса, §13).
+    pub(crate) fn replace_content(&mut self, oid: u64, data: &[u8]) -> HlfsResult<()> {
+        self.mutate(|v| {
+            let mut head = v.head_for_write(oid)?;
+            let gen = head.gen.wrapping_add(1);
+            v.fill(&mut head, data, gen)?;
+            v.save_content(&mut head, gen)
+        })
+    }
+
+    /// Запись мимо ожидания ([`crate::pending`]). Запись, которой не хватило
+    /// кольца, делится пополам по границе страницы.
     pub(crate) fn write_direct(&mut self, oid: u64, off: u64, data: &[u8]) -> HlfsResult<()> {
-        self.txn_begin();
-        let r = self.write_inner(oid, off, data);
-        self.txn_finish(r)?;
+        let r = self.mutate(|v| v.write_inner(oid, off, data));
+        let half = ((off + data.len() as u64 / 2) / BLK as u64 * BLK as u64).saturating_sub(off) as usize;
+        if matches!(r, Err(HlfsError::NoSpace)) && self.ring_short && half > 0 {
+            self.write_direct(oid, off, &data[..half])?;
+            return self.write_direct(oid, off + half as u64, &data[half..]);
+        }
+        r?;
         // Индекс: содержимое изменилось — термы недействительны
         // (зеркало объекта OID 5 самого индекса не трогает — граница
         // в `note_write`).
-        if self.group.is_some() {
+        self.note_content(oid);
+        Ok(())
+    }
+
+    /// Готовые страницы файла — на диск, одной операцией; не хватило кольца —
+    /// двумя половинами. `time` — когда их записали.
+    pub(crate) fn write_pieces(&mut self, oid: u64, pieces: &[Piece<'_>], time: u64) -> HlfsResult<()> {
+        let r = self.mutate(|v| {
+            let mut head = v.head_for_write(oid)?;
+            let gen = head.gen.wrapping_add(1);
+            let now = core::mem::replace(&mut v.wall_ns, time);
+            let r = v.put_pieces(&mut head, gen, pieces);
+            v.wall_ns = now;
+            r
+        });
+        if !(matches!(r, Err(HlfsError::NoSpace)) && self.ring_short) {
+            return r;
+        }
+        let (left, right) = pieces.split_at(pieces.len() / 2);
+        if !left.is_empty() {
+            self.write_pieces(oid, left, time)?;
+            return self.write_pieces(oid, right, time);
+        }
+        let (page, bytes) = right[0];
+        let half = pages_of(bytes.len() as u64) / 2;
+        if half == 0 {
+            return r;
+        }
+        let (left, right) = bytes.split_at(half as usize * BLK);
+        self.write_pieces(oid, &[(page, left)], time)?;
+        self.write_pieces(oid, &[(page + half, right)], time)
+    }
+
+    pub(crate) fn note_content(&mut self, oid: u64) {
+        if self.grouped {
             self.index_undo.push(IndexUndo::Write { oid });
         }
         self.index.note_write(oid);
-        self.index_catch_up();
-        Ok(())
     }
 
     fn write_inner(&mut self, oid: u64, off: u64, data: &[u8]) -> HlfsResult<()> {
         if data.is_empty() {
             return Ok(());
         }
-        // §5: граница проверяется проверяемым сложением — сырое `off + len`
-        // заворачивается: `write(oid, u64::MAX - 9, 16)` проходил защиту до
-        // правки и падал ниже срезом или абортом нулевой заполнения (аудит
-        // 2026-11-14). Тот же `checked_add` стоит в RamFs — его write-плоскость
-        // живая.
-        let end = off
-            .checked_add(data.len() as u64)
-            .ok_or(HlfsError::Range)?;
+        // §5: граница — проверяемым сложением: сырое `off + len`
+        // заворачивается (аудит 2026-11-14).
+        let end = off.checked_add(data.len() as u64).ok_or(HlfsError::Range)?;
         if end > MAX_FILE_BYTES {
             return Err(HlfsError::Range);
         }
-        let oe = self.entry_of(oid)?;
-        self.guard_user_file(oid, &oe)?;
-        let (mut head, hlp1_image) = self.load_head_for_write(&oe)?;
-        if head.ver_cur != 0 {
-            return Err(HlfsError::ReadonlyVersion);
-        }
-        let cap = self.sb.cluster_cap as u64;
-        let hint = head.self_lba;
-        let new_size = end.max(head.size);
-        let time = self.wall_time();
-        let old_table = self.old_table_leaves();
-        let new_gen = head.gen.wrapping_add(1);
-
-        let mut images: Images = Vec::new();
-        if let Some(img) = hlp1_image {
-            images.push(img);
-        }
+        self.guard_user_file(oid)?;
+        let mut head = self.head_for_write(oid)?;
+        let size = head.size;
+        let new_size = end.max(size);
+        let gen = head.gen.wrapping_add(1);
+        let resident = head.flags & HEAD_RESIDENT != 0;
 
         // 1. Малый resident-файл остаётся resident.
-        if head.flags & HEAD_RESIDENT != 0 && new_size <= RESIDENT_MAX as u64 && off <= head.size {
-            let st = off as usize;
-            let en = st + data.len();
-            if en > RESIDENT_MAX {
-                return Err(HlfsError::Range);
+        if resident && new_size <= RESIDENT_MAX as u64 {
+            if off > size {
+                // Промежуток за прежним концом — нули (§5).
+                head.resident[size as usize..off as usize].fill(0);
             }
-            let mut area = head.resident;
-            let old_len = head.size as usize;
-            for i in old_len..en {
-                area[i] = 0;
-            }
-            area[st..en].copy_from_slice(data);
-            head.resident = area;
+            head.resident[off as usize..end as usize].copy_from_slice(data);
             head.size = new_size;
-            head.mtime = time;
-            head.gen = new_gen;
-            images.push(Self::head_image(&head));
-            images.extend(self.update_obj_entry(oid, head.self_lba, new_gen, hint)?);
-            self.free_leaves(&old_table);
-            self.commit_txn(images)?;
-            return Ok(());
+            return self.save_content(&mut head, gen);
         }
+        self.straight(&head)?;
 
-        // Раскладка с коротким кластером в середине ещё читается, но
-        // запись по кластерам её испортит: отказ до первого изменения.
-        check_extent_layout(&head.extents, head.size, cap)
-            .map_err(|e| HlfsError::Corrupt(format!("obj {oid}: {e}")))?;
-
-        // 2. Затрагиваемые кластеры [a0c, a1c) (§4.3: прогон однороден).
-        let a0c = off / cap;
-        let a1c = div_ceil(end, cap);
-        let mut prefix_kept: Vec<Extent> = Vec::new();
-        let mut suffix_kept: Vec<Extent> = Vec::new();
-        let mut dropped: Vec<Extent> = Vec::new();
-        // Запись за последним кластером файла: он дополняется до границы,
-        // между ним и записью — дыра (§5: нули).
-        if a0c * cap > head.size {
-            let covered = self.seal_tail(oid, new_gen, &mut head, a0c * cap, hint, &mut dropped)?;
-            Self::push_hole(&mut head.extents, covered, a0c * cap, cap);
-        }
-        // COW-диапазоны нетронутых краёв затронутых прогонов: (лог. начало, конец).
-        let mut clone_before: Vec<(u64, u64)> = Vec::new();
-        let mut clone_after: Vec<(u64, u64)> = Vec::new();
-        if head.flags & HEAD_RESIDENT == 0 {
-            let mut ccur = 0u64;
-            for e in &head.extents {
-                let c0 = ccur;
-                let c1 = ccur + e.count as u64;
-                if c1 <= a0c {
-                    prefix_kept.push(e.clone());
-                } else if c0 >= a1c {
-                    suffix_kept.push(e.clone());
-                } else {
-                    if c0 < a0c {
-                        clone_before.push((c0 * cap, a0c * cap));
-                    }
-                    if c1 > a1c {
-                        clone_after.push((a1c * cap, (c1 * cap).min(head.size)));
-                    }
-                    dropped.push(e.clone());
-                }
-                ccur = c1;
+        // 2. Тронутые страницы [a, b); края, которых запись не касается, —
+        // из прежнего содержимого.
+        let page = BLK as u64;
+        let (a, b) = (off / page, pages_of(end));
+        let (start, stop) = (a * page, (b * page).min(new_size));
+        let mut bytes = alloc::vec![0u8; (stop - start) as usize];
+        for (from, to) in [(start, off.min(size)), (end, stop.min(size))] {
+            if from < to {
+                self.read_head(&head, from, &mut bytes[(from - start) as usize..(to - start) as usize])?;
             }
         }
-        let has_suffix = !clone_after.is_empty() || !suffix_kept.is_empty();
+        bytes[(off - start) as usize..(end - start) as usize].copy_from_slice(data);
+        self.put_pieces(&mut head, gen, &[(a, &bytes)])
+    }
 
-        // 3. Диапазон перезаписи [a0c*cap, eff_end).
-        let eff_end = if has_suffix { a1c * cap } else { new_size };
-        let start = if head.flags & HEAD_RESIDENT != 0 { 0 } else { a0c * cap };
-        let mut merged: Vec<u8> = alloc::vec![0u8; (eff_end - start) as usize];
-        let read_end = eff_end.min(head.size);
-        if read_end > start {
-            let mut chunk = alloc::vec![0u8; (read_end - start) as usize];
-            if head.flags & HEAD_RESIDENT != 0 {
-                chunk.copy_from_slice(&head.resident[start as usize..read_end as usize]);
-            } else {
-                self.read(oid, start, &mut chunk)?;
+    /// Страницы файла — на новое место, их прежние экстенты теряют их, голова
+    /// записана. Куски — по порядку и без перекрытий; промежуток за прежним
+    /// концом становится дырой.
+    fn put_pieces(&mut self, head: &mut Head, gen: u32, pieces: &[Piece<'_>]) -> HlfsResult<()> {
+        let Some(&(last, bytes)) = pieces.last() else { return Ok(()) };
+        let page = BLK as u64;
+        let (size, end) = (head.size, last * page + bytes.len() as u64);
+        let resident = head.flags & HEAD_RESIDENT != 0;
+        head.size = end.max(size);
+        if resident && head.size <= RESIDENT_MAX as u64 {
+            head.resident[..bytes.len()].copy_from_slice(bytes);
+            return self.save_content(head, gen);
+        }
+        self.straight(head)?;
+        // Страница resident-файла, которой куски не касаются, и мелкие группы
+        // перед дописанным.
+        let was = head.resident;
+        let mut pieces = pieces.to_vec();
+        if resident && size > 0 && pieces[0].0 > 0 {
+            pieces.insert(0, (0, &was[..size as usize]));
+        }
+        let mut pages = if resident { 0 } else { pages_of(size) };
+        let joined;
+        if end > size && last <= pages {
+            let floor = pieces.len().checked_sub(2).map_or(0, |i| pieces[i].0 + pages_of(pieces[i].1.len() as u64));
+            let map = Map { pages, ..head.map() };
+            let start = self.join_start(&map, last, (size, end), floor)?;
+            if start < last {
+                let mut all = alloc::vec![0u8; ((last - start) * page) as usize];
+                self.read_map(&map, start * page, &mut all)?;
+                all.extend_from_slice(bytes);
+                joined = all;
+                *pieces.last_mut().expect("не пуст") = (start, &joined);
             }
-            merged[..chunk.len()].copy_from_slice(&chunk);
         }
-        let st = (off - start) as usize;
-        merged[st..st + data.len()].copy_from_slice(data);
-
-        // 4. Новые группы: COW-края, затем перезаписанный диапазон.
-        // Порядок логический: prefix_kept, clone_before, merged,
-        // clone_after, suffix_kept.
-        let mut final_extents: Vec<Extent> = prefix_kept.clone();
-        for &(cb, ce) in &clone_before {
-            let mut buf = alloc::vec![0u8; (ce - cb) as usize];
-            self.read(oid, cb, &mut buf)?;
-            final_extents.extend(self.write_groups(oid, new_gen, cb, &buf, hint)?);
-        }
-        final_extents.extend(self.write_groups(oid, new_gen, start, &merged, hint)?);
-        for &(cb, ce) in &clone_after {
-            let mut buf = alloc::vec![0u8; (ce - cb) as usize];
-            self.read(oid, cb, &mut buf)?;
-            final_extents.extend(self.write_groups(oid, new_gen, cb, &buf, hint)?);
-        }
-        final_extents.extend(suffix_kept.clone());
-        if final_extents.len() > FULL_EXTS {
-            return Err(HlfsError::Inval(
-                "слишком фрагментирован: HLX1-дерево экстентов — следующий срез M2".into(),
-            ));
-        }
-        // 5. Освобождение старых блоков — после выделения новых (I4).
-        for e in &dropped {
-            self.free_extent_blocks(e);
-        }
+        self.grow_over(head, pages, &pieces)?;
         head.flags &= !HEAD_RESIDENT;
         head.resident = [0u8; RESIDENT_MAX];
-        head.extents = final_extents;
-        head.size = new_size;
-        head.mtime = time;
-        head.gen = new_gen;
-        images.push(Self::head_image(&head));
-        images.extend(self.update_obj_entry(oid, head.self_lba, new_gen, hint)?);
-        self.free_leaves(&old_table);
-        self.commit_txn(images)?;
-        Ok(())
+        let written = self.write_groups(head, gen, &pieces)?;
+        let mut written = written.into_iter().peekable();
+        let old = pages;
+        let mut edits = Vec::with_capacity(pieces.len());
+        for (a, bytes) in pieces {
+            let b = a + pages_of(bytes.len() as u64);
+            let mut new = Vec::new();
+            Extent::holes(a.saturating_sub(pages), head.ver_cur + 1).for_each(|e| e.push(&mut new));
+            while let Some((_, e)) = written.next_if(|(at, _)| *at < b) {
+                e.push(&mut new);
+            }
+            edits.push(Edit { a: a.min(old), b: b.min(old), new });
+            pages = pages.max(b);
+        }
+        self.splice(head, old, &edits)?;
+        self.save_content(head, gen)
+    }
+
+    /// [`Volume::grow`] для кусков поверх карты длиной `pages`: переписанные
+    /// страницы не прибавляются, если только прежние не закреплены.
+    fn grow_over(&mut self, head: &Head, pages: u64, pieces: &[Piece<'_>]) -> HlfsResult<()> {
+        let all = pieces.iter().map(|(_, bytes)| pages_of(bytes.len() as u64)).sum();
+        if self.settling || self.may_grow(all) {
+            return Ok(());
+        }
+        let map = Map { pages, ..head.map() };
+        let mut lost = 0;
+        for (a, bytes) in pieces.iter().filter(|_| !head.pinned()) {
+            let (a, b) = ((*a).min(pages), (a + pages_of(bytes.len() as u64)).min(pages));
+            if a < b {
+                let found = self.extents_in(&map, a, b)?.extents;
+                lost += found.iter().filter(|(_, e)| !e.is_hole()).map(|(at, e)| (at + u64::from(e.pages)).min(b) - (*at).max(a)).sum::<u64>();
+            }
+        }
+        self.grow(all - lost)
+    }
+
+    /// Файл, чью карту можно править.
+    fn straight(&self, head: &Head) -> HlfsResult<()> {
+        if head.crooked.is_empty() {
+            return Ok(());
+        }
+        Err(HlfsError::Corrupt(format!("obj {}: короткий кластер в середине файла; его можно прочитать и удалить", head.oid)))
+    }
+
+    /// Сколько страниц переписывают вместе, когда дописывание их заполнило:
+    /// кластер и 16, большее — первым.
+    pub(crate) fn join_units(&self) -> [u64; 2] {
+        let cluster = u64::from(self.sb.cluster_cap) / BLK as u64;
+        [cluster.max(16), cluster.min(16)]
+    }
+
+    /// Страница, с которой писать дописывание `[a, end)` файла, в котором
+    /// было `size` байт, но не раньше `floor`. Мелкие дописи с `fsync`
+    /// ложатся группами в страницу; когда они заполняют 16 страниц, а затем
+    /// кластер, те переписываются одной группой. Каждый байт пишется не
+    /// больше трёх раз, и журнал приложения не остаётся россыпью. На почти
+    /// полном томе лишних блоков нет — не будет и слияния.
+    fn join_start(&mut self, map: &Map<'_>, a: u64, (size, end): (u64, u64), floor: u64) -> HlfsResult<u64> {
+        let units = self.join_units();
+        let spare = self.alloc.data_blocks() > self.owed.blocks(&self.map_limits) + 4 * units[0];
+        for unit in units {
+            let start = size / BLK as u64 / unit * unit;
+            if spare && end / BLK as u64 / unit * unit > start && start < a && start >= floor {
+                let have = self.extents_in(map, start, a)?.extents;
+                if have.len() > 1 && have.iter().all(|(_, e)| !e.is_hole()) {
+                    return Ok(start);
+                }
+            }
+        }
+        Ok(a)
     }
 
     /// Общий страж мутации файла: вид — FILE, OID — пользовательский
-    /// (системные объекты ≤ 4 — никогда; зеркало индекса (5) — только
-    /// из `index_flush` под флагом `index_flushing`).
-    fn guard_user_file(&self, oid: u64, oe: &ObjEntry) -> HlfsResult<()> {
-        if oe.kind != KIND_FILE as u8 {
+    /// (системные объекты и зеркало индекса — никогда).
+    pub(crate) fn guard_user_file(&self, oid: u64) -> HlfsResult<()> {
+        if self.entry_of(oid)?.kind != KIND_FILE as u8 {
             return Err(HlfsError::IsDir);
         }
         if oid <= OID_INDEX {
-            if oid <= OID_KEYS {
-                return Err(HlfsError::Inval("системный объект (OID ≤ 4)".into()));
-            }
-            if !self.index_flushing {
-                return Err(HlfsError::Inval("зеркало индекса (OID 5)".into()));
-            }
+            return Err(HlfsError::Inval(format!("служебный объект {oid}")));
         }
         Ok(())
     }
 
-    /// `truncate` (§5): сменить размер файла. Уменьшение — экстенты
-    /// за границей освобождаются, граничный кластер переписывается
-    /// копией при записи (записи групп не рвутся на месте, fsck
-    /// уровня 2 остаётся честен); увеличение — дыра до нового конца
-    /// (§4.3). Resident-файл ≤ RESIDENT_MAX остаётся resident,
-    //  вырастая — уходит в группы. Одна транзакция; версии (`;N`) —
-    /// отказ. Хвост дописывания сбрасывается до усечения.
+    /// `truncate` (§5): сменить размер файла. Уменьшение освобождает
+    /// страницы за границей, а граничную переписывает короче; увеличение —
+    /// дыра до нового конца (§4.3). Resident-файл ≤ RESIDENT_MAX остаётся
+    /// resident, вырастая — уходит в группы. Хвост дописывания сбрасывается
+    /// до усечения.
+    ///
+    /// Уменьшение, которому не хватает кольца, идёт с конца по частям, а
+    /// если негде переписать граничную страницу, сначала уходят те, что за
+    /// ней: после обрыва питания размер может оказаться промежуточным.
     pub fn truncate(&mut self, oid: u64, new_size: u64) -> HlfsResult<()> {
         if new_size > MAX_FILE_BYTES {
             return Err(HlfsError::Range);
         }
+        self.changeable(oid)?;
         self.settle(oid)?;
-        self.txn_begin();
-        let r = self.truncate_inner(oid, new_size);
-        self.txn_finish(r)?;
-        // Индекс: содержимое изменилось — термы пересоберутся лениво.
-        if self.group.is_some() {
-            self.index_undo.push(IndexUndo::Write { oid });
+        if self.stat_stored(oid)?.size != new_size {
+            self.keep_if_due(oid)?;
         }
-        self.index.note_write(oid);
-        self.index_catch_up();
+        let whole = pages_of(new_size) * BLK as u64;
+        let alone = !self.grouped;
+        let mut step = CUT_STEP;
+        loop {
+            match self.mutate(|v| v.truncate_inner(oid, new_size, step)) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(HlfsError::NoSpace) if self.ring_short && step > 1 => step = (step / 2).min(FREE_STEP),
+                Err(HlfsError::NoSpace) if alone && whole > new_size && self.stat_stored(oid)?.size > whole => {
+                    self.truncate(oid, whole)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.note_content(oid);
         Ok(())
     }
 
-    fn truncate_inner(&mut self, oid: u64, new_size: u64) -> HlfsResult<()> {
-        let oe = self.entry_of(oid)?;
-        self.guard_user_file(oid, &oe)?;
-        let st = self.stat_stored(oid)?;
-        if new_size == st.size {
-            return Ok(());
+    /// Уменьшение снимает не больше `step` экстентов; `true` — размер уже
+    /// такой, как просили.
+    fn truncate_inner(&mut self, oid: u64, new_size: u64, step: usize) -> HlfsResult<bool> {
+        self.guard_user_file(oid)?;
+        if new_size == self.stat_stored(oid)?.size {
+            return Ok(true);
         }
-        let cap = self.sb.cluster_cap as u64;
-
-        // Сохраняемые байты граничного экстента читаются ДО мутации
-        // головы (промоушен мини-головы меняет LBA — чтение после
-        // смотрело бы на невыделенное место). Граница — БАЙТАМИ:
-        // срез может попасть и в последний кластер экстента.
-        let mut boundary: Option<(u64, Vec<u8>)> = None;
-        if new_size < st.size && new_size > 0 {
-            let exts = self.extents_of(oid)?;
-            let mut pos = 0u64;
-            for e in &exts {
-                let ext_len: u64 = (0..e.count as u64).map(|i| e.cluster_len(i, cap)).sum();
-                let end = pos + ext_len;
-                if pos < new_size && end > new_size && e.flags & (EXT_HOLE | EXT_UNWRITTEN) == 0 {
-                    let keep_len = (new_size - pos) as usize;
-                    let mut buf = alloc::vec![0u8; keep_len];
-                    self.read(oid, pos, &mut buf)?;
-                    boundary = Some((pos, buf));
-                }
-                pos = end;
+        let mut head = self.head_for_write(oid)?;
+        let size = head.size;
+        let gen = head.gen.wrapping_add(1);
+        let resident = head.flags & HEAD_RESIDENT != 0;
+        if resident && new_size <= RESIDENT_MAX as u64 {
+            if new_size < size {
+                head.resident[new_size as usize..size as usize].fill(0);
             }
+            head.size = new_size;
+            self.save_content(&mut head, gen)?;
+            return Ok(true);
         }
-
-        let (mut head, hlp1_image) = self.load_head_for_write(&oe)?;
-        if head.ver_cur != 0 {
-            return Err(HlfsError::ReadonlyVersion);
-        }
-        let hint = head.self_lba;
-        let time = self.wall_time();
-        let old_table = self.old_table_leaves();
-        let new_gen = head.gen.wrapping_add(1);
-        let mut images: Images = Vec::new();
-        if let Some(img) = hlp1_image {
-            images.push(img);
-        }
-
-        // 1. Resident остаётся resident, пока новый размер в пределах.
-        if head.flags & HEAD_RESIDENT != 0 {
-            if new_size <= RESIDENT_MAX as u64 {
-                if new_size < head.size {
-                    head.resident[new_size as usize..head.size as usize].fill(0);
-                }
-                head.size = new_size;
-                head.mtime = time;
-                head.gen = new_gen;
-                images.push(Self::head_image(&head));
-                images.extend(self.update_obj_entry(oid, head.self_lba, new_gen, hint)?);
-                self.free_leaves(&old_table);
-                self.commit_txn(images)?;
-                return Ok(());
+        self.straight(&head)?;
+        let page = BLK as u64;
+        let pages = head.map().pages;
+        if new_size > size {
+            let (mut new, mut known) = (Vec::new(), pages);
+            if resident && size > 0 {
+                self.grow(1)?;
+                new = self.write_pages(&head, gen, 0, &head.resident[..size as usize])?;
+                known = 1;
             }
-            // Рост за RESIDENT_MAX: старые байты — в группы, дальше дыра.
-            self.grow(oid, head, new_size, new_gen, time, hint, old_table, images)
-        } else if new_size < head.size {
-            // 2. Усечение групп: [0, keep_c) — на месте (граничный
-            // кластер — COW), остальное — свободно.
-            if new_size == 0 {
-                for e in &head.extents {
-                    self.free_extent_blocks(e);
-                }
-                return self.finish_truncate(
-                    oid,
-                    &mut head,
-                    Vec::new(),
-                    0,
-                    new_gen,
-                    time,
-                    hint,
-                    old_table,
-                    images,
-                );
-            }
-            let mut final_extents: Vec<Extent> = Vec::new();
-            let mut pos = 0u64;
-            for e in head.extents.clone() {
-                let ext_len: u64 = (0..e.count as u64).map(|i| e.cluster_len(i, cap)).sum();
-                let end = pos + ext_len;
-                if end <= new_size {
-                    // Целиком ниже среза — как есть.
-                    final_extents.push(e);
-                } else if pos >= new_size {
-                    // Целиком выше среза — свободно (НФТ-3: после
-                    // всех выделений выше).
-                    self.free_extent_blocks(&e);
-                } else if e.flags & (EXT_HOLE | EXT_UNWRITTEN) != 0 {
-                    // Граничная дыра — сузить.
-                    let keep_len = new_size - pos;
-                    final_extents.push(Extent {
-                        lba: 0,
-                        count: div_ceil(keep_len, cap) as u32,
-                        last_len: (keep_len % cap) as u32,
-                        flags: e.flags & (EXT_HOLE | EXT_UNWRITTEN),
-                    });
-                } else if let Some((start, buf)) = &boundary {
-                    // Граничные данные — копия при записи (записи групп
-                    // не рвутся на месте, fsck уровня 2 остаётся честен);
-                    // старый прогон свободен после выделения нового (НФТ-3).
-                    final_extents
-                        .extend(self.write_groups(oid, new_gen, *start, buf, hint)?);
-                    self.free_extent_blocks(&e);
-                } else {
-                    return Err(HlfsError::Corrupt(
-                        "truncate: граничный экстент без заготовленных байтов".into(),
-                    ));
-                }
-                pos = end;
-            }
-            self.finish_truncate(oid, &mut head, final_extents, new_size, new_gen, time, hint, old_table, images)
-        } else {
-            // 3. Рост групп: дыра до нового конца.
-            self.grow(oid, head, new_size, new_gen, time, hint, old_table, images)
-        }
-    }
-
-    /// Рост `truncate`: последний кластер дополняется, дальше — дыра.
-    #[allow(clippy::too_many_arguments)]
-    fn grow(
-        &mut self,
-        oid: u64,
-        mut head: Head,
-        new_size: u64,
-        new_gen: u32,
-        time: u64,
-        hint: u64,
-        old_table: Vec<u64>,
-        images: Images,
-    ) -> HlfsResult<()> {
-        let cap = self.sb.cluster_cap as u64;
-        let mut dropped = Vec::new();
-        let covered = self.seal_tail(oid, new_gen, &mut head, new_size, hint, &mut dropped)?;
-        let mut extents = core::mem::take(&mut head.extents);
-        Self::push_hole(&mut extents, covered, new_size, cap);
-        for e in &dropped {
-            self.free_extent_blocks(e);
-        }
-        self.finish_truncate(oid, &mut head, extents, new_size, new_gen, time, hint, old_table, images)
-    }
-
-    /// Общий хвост `truncate`: новые экстенты, размер, фиксация.
-    #[allow(clippy::too_many_arguments)]
-    fn finish_truncate(
-        &mut self,
-        oid: u64,
-        head: &mut Head,
-        final_extents: Vec<Extent>,
-        new_size: u64,
-        new_gen: u32,
-        time: u64,
-        hint: u64,
-        old_table: Vec<u64>,
-        mut images: Images,
-    ) -> HlfsResult<()> {
-        if final_extents.len() > FULL_EXTS {
-            return Err(HlfsError::Inval(
-                "слишком фрагментирован: HLX1-дерево экстентов — следующий срез M2".into(),
-            ));
-        }
-        if final_extents.is_empty() {
-            // Пустой файл — resident (как новорождённый).
-            head.flags |= HEAD_RESIDENT;
-            head.resident = [0u8; RESIDENT_MAX];
-        } else {
+            Extent::holes(pages_of(new_size) - known, head.ver_cur + 1).for_each(|e| e.push(&mut new));
             head.flags &= !HEAD_RESIDENT;
             head.resident = [0u8; RESIDENT_MAX];
+            self.splice(&mut head, pages, &[Edit { a: pages, b: pages, new }])?;
+            head.size = new_size;
+            self.save_content(&mut head, gen)?;
+            return Ok(true);
         }
-        head.extents = final_extents;
+        let keep = pages_of(new_size);
+        let cut = self.last_extents(&head.map(), keep, step)?;
+        if cut > keep {
+            self.splice(&mut head, pages, &[Edit { a: cut, b: pages, new: Vec::new() }])?;
+            head.size = cut * page;
+            self.save_content(&mut head, gen)?;
+            return Ok(false);
+        }
+        // Граничная страница — заново: за новым концом в ней прежние байты,
+        // и рост файла открыл бы их.
+        let mut new = Vec::new();
+        let edge = new_size % page;
+        if edge != 0 && self.extents_in(&head.map(), keep - 1, keep)?.extents.iter().any(|(_, e)| !e.is_hole()) {
+            let mut bytes = alloc::vec![0u8; edge as usize];
+            self.read_head(&head, new_size - edge, &mut bytes)?;
+            new = self.write_pages(&head, gen, keep - 1, &bytes)?;
+        }
+        let from = keep - new.len() as u64;
+        self.splice(&mut head, pages, &[Edit { a: from, b: pages, new }])?;
+        if new_size == 0 {
+            // Пустой файл — resident (как новорождённый).
+            head.flags |= HEAD_RESIDENT;
+        }
         head.size = new_size;
-        head.mtime = time;
-        head.gen = new_gen;
-        images.push(Self::head_image(head));
-        images.extend(self.update_obj_entry(oid, head.self_lba, new_gen, hint)?);
-        self.free_leaves(&old_table);
-        self.commit_txn(images)
+        self.save_content(&mut head, gen)?;
+        Ok(true)
     }
 
     /// `remove` (§5) по пути — обёртка над [`Volume::remove_in`].
@@ -1169,22 +978,48 @@ impl<D: BlockDevice> Volume<D> {
 
     /// `remove` по (каталог, имя) — форма бэкенда srv-fs
     /// (FsBackend::remove возвращает отвязанный узел): файл или пустой
-    /// каталог; одна транзакция (I4, I7); возвращает OID отвязанного.
+    /// каталог (I4, I7); возвращает OID отвязанного. Где ведётся история,
+    /// он остаётся в корзине.
     pub fn remove_in(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<u64> {
-        self.txn_begin();
-        let r = self.remove_in_inner(dir_oid, name);
-        let removed = self.txn_finish(r)?;
-        self.forget_object(removed);
-        self.index_catch_up();
+        self.remove_entry(dir_oid, name, false)
+    }
+
+    /// Удалить каталог вместе со всем, что в нём, одним действием: видно либо
+    /// всё дерево, либо ничего. Не в группе: дерево освобождается по частям.
+    pub fn remove_tree_in(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<u64> {
+        if self.grouped {
+            return Err(HlfsError::Inval("дерево не удаляют внутри группы".into()));
+        }
+        self.remove_entry(dir_oid, name, true)
+    }
+
+    fn remove_entry(&mut self, dir_oid: u64, name: &[u8], tree: bool) -> HlfsResult<u64> {
+        self.changeable(dir_oid)?;
+        let forks = self.forks_of(dir_oid)?;
+        let home = self.home_in(forks.as_ref(), name)?;
+        let keep = match self.lookup(dir_oid, name) {
+            Ok(oe) if self.guard_unlink(&oe, tree).is_ok() => self.stays(&oe, None, home.as_ref())?,
+            _ => false,
+        };
+        let (removed, kept) = self.unlinking(keep, |v, how| v.remove_inner(dir_oid, name, how, home.as_ref(), tree))?;
+        self.lost_name(removed, kept.then_some(name));
+        if let Some(home) = &home {
+            self.index_homeless(home, kept);
+        }
+        if kept {
+            self.count_later(dir_oid, removed);
+        }
+        self.bury();
         Ok(removed)
     }
 
-    /// Объекта больше нет (удалён или замещён `rename`): снять его хвост
+    /// Объекта больше нет (удалён или замещён `rename`): снять ждущее
     /// и документ индекса (пустые каталоги тоже искались). В группе
     /// обратный шаг помнит (родитель, имя, вид) — откат вернёт запись.
-    fn forget_object(&mut self, removed: u64) {
-        self.drop_tail(removed);
-        if self.group.is_some() {
+    pub(crate) fn forget_object(&mut self, removed: u64) {
+        self.drop_pending(removed);
+        self.sessions.remove(&removed);
+        if self.grouped {
             if let Some(doc) = self.index.docs.get(&removed) {
                 self.index_undo.push(IndexUndo::Create {
                     oid: removed,
@@ -1197,116 +1032,120 @@ impl<D: BlockDevice> Volume<D> {
         self.index.note_remove(removed);
     }
 
-    fn remove_in_inner(&mut self, dir_oid: u64, name: &[u8]) -> HlfsResult<u64> {
-        let parent = self.entry_of(dir_oid)?;
-        if parent.kind != KIND_DIR as u8 {
+    fn remove_inner(&mut self, dir_oid: u64, name: &[u8], how: Unlinked, home: Option<&Home>, tree: bool) -> HlfsResult<(u64, bool)> {
+        if self.entry_of(dir_oid)?.kind != KIND_DIR as u8 {
             return Err(HlfsError::NotDir);
         }
         let target = self.lookup(dir_oid, name)?;
-        if target.oid <= OID_INDEX {
+        self.guard_unlink(&target, tree)?;
+        self.edit_dir(dir_oid, &[(target.oid, name)], None)?;
+        if let Some(home) = home {
+            self.leave_home(dir_oid, name, home)?;
+        }
+        self.unnamed(&target, home, (dir_oid, name), how)?;
+        Ok((target.oid, how == Unlinked::Kept))
+    }
+
+    /// Имени у объекта больше нет, как и у его форков: он в корзине под
+    /// прежним местом `was` или никому не нужен.
+    fn unnamed(&mut self, oe: &ObjEntry, home: Option<&Home>, was: (u64, &[u8]), how: Unlinked) -> HlfsResult<()> {
+        if how == Unlinked::Kept {
+            return self.to_trash(oe, was, home.map_or(0, |home| home.oid));
+        }
+        self.unlink_object(oe, how, true)?;
+        match home {
+            Some(home) => {
+                let home = self.entry_of(home.oid)?;
+                self.unlink_object(&home, how, true)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Объект можно отвязать: не служебный и — если не всё дерево — не
+    /// каталог с записями. Одни `.forks` — не запись: это форки, чьих файлов
+    /// уже нет (их оставляли прежние сборки), и видеть их некому.
+    fn guard_unlink(&mut self, oe: &ObjEntry, tree: bool) -> HlfsResult<()> {
+        if oe.oid <= OID_INDEX {
             return Err(HlfsError::Inval("зарезервированный OID".into()));
         }
-        let hint = self.head_hint(dir_oid);
-        let (head, hlp1_image) = self.load_head_for_write(&target)?;
-        if head.kind == KIND_DIR && !self.readdir(target.oid)?.is_empty() {
-            return Err(HlfsError::Inval("каталог не пуст".into()));
+        if !tree && oe.kind == KIND_DIR as u8 && self.dir_entry_count_excluding(oe.oid, FORKS)? != 0 {
+            return Err(HlfsError::NotEmpty);
         }
-        let old_dir_leaves = {
-            let ph = self.load_full_head(dir_oid)?;
-            if ph.flags & HEAD_RESIDENT == 0 {
-                self.old_dir_leaves(ph.ext_tree)
-            } else {
-                Vec::new()
-            }
-        };
-        let old_table = self.old_table_leaves();
-        // Цепочка HLD1 удаляемого каталога (если была).
-        let target_leaves = if head.kind == KIND_DIR && head.flags & HEAD_RESIDENT == 0 {
-            self.old_dir_leaves(head.ext_tree)
-        } else {
-            Vec::new()
-        };
-
-        let mut images: Images = Vec::new();
-        // Все выделения (листья каталога и таблицы) — раньше всех
-        // освобождений (НФТ-3 в явном виде): ошибка сборки откатывается
-        // журналом операции, а освобождённое до ошибки возвращать
-        // некому — потому порядок «собрали новое, потом снесли старое».
-        // Каталог родителя без записи.
-        let mut entries = self.readdir(dir_oid)?;
-        entries.retain(|e| e.oid != target.oid);
-        let mut parent_head = self.load_full_head(dir_oid)?;
-        images.extend(self.pack_dir(&mut parent_head, &entries, hint)?);
-        // Таблица объектов.
-        self.txn_retain_obj(target.oid);
-        images.extend(self.pack_obj_table(hint)?);
-        // Освобождение заменённых/удалённых цепочек — после всех
-        // выделений (см. выше) и непосредственно перед фиксацией.
-        for e in &head.extents {
-            self.free_extent_blocks(e);
-        }
-        match hlp1_image {
-            Some(img) => images.push(img),
-            None => self.txn_free_run(head.self_lba, 1),
-        }
-        self.free_leaves(&old_dir_leaves);
-        self.free_leaves(&old_table);
-        self.free_leaves(&target_leaves);
-        self.commit_txn(images)?;
-        Ok(target.oid)
+        Ok(())
     }
 
     /// `rename` (план №19, 2026-11-15): перенос записи
-    /// `(old_dir, old_name) → (new_dir, new_name)` одной транзакцией.
+    /// `(old_dir, old_name) → (new_dir, new_name)` одной операцией.
     /// OID и голова переносимого не меняются (открытые fid'ы живут),
-    /// mtime головы переносимого и каталогов-родителей — да; gen
-    /// переносимого НЕ растёт (qid стабилен, POSIX-дисциплина).
-    /// Замена существующей цели — detach как в `remove_in` (пустой
-    /// каталог можно, непустой — отказ); пустой каталог в роли цели,
-    /// заменяющий файл, — законен. Тот же `(каталог, имя)` — no-op.
-    /// Возвращает OID переносимого.
-    pub fn rename_in(
-        &mut self,
-        old_dir: u64,
-        old_name: &[u8],
-        new_dir: u64,
-        new_name: &[u8],
-    ) -> HlfsResult<u64> {
-        self.txn_begin();
-        let r = self.rename_in_inner(old_dir, old_name, new_dir, new_name);
-        let (oid, replaced) = self.txn_finish(r)?;
-        if let Some(replaced) = replaced {
-            self.forget_object(replaced);
+    /// mtime головы переносимого — да; gen переносимого НЕ растёт (qid
+    /// стабилен, POSIX-дисциплина). Замена существующей цели — detach как
+    /// в `remove_in` (пустой каталог можно, непустой — отказ); пустой
+    /// каталог в роли цели, заменяющий файл, — законен. Тот же
+    /// `(каталог, имя)` — no-op. Возвращает OID переносимого.
+    ///
+    /// Замена файла — точка, где пишут «новый файл поверх старого»: ждущее
+    /// у переносимого уйдёт в ту же транзакцию или раньше (НФТ-3), и после
+    /// обрыва виден либо старый файл, либо новый целиком. Где ведётся
+    /// история, старый — прежнее состояние нового или лежит в корзине.
+    ///
+    /// Уходя туда, где истории нет, объект уносит её с собой: он получает
+    /// собственное правило. Иначе перенос был бы способом уничтожить её без
+    /// права на это. Не записать правило — не перенести.
+    pub fn rename_in(&mut self, old_dir: u64, old_name: &[u8], new_dir: u64, new_name: &[u8]) -> HlfsResult<u64> {
+        let (from, to) = ((old_dir, old_name), (new_dir, new_name));
+        let homes = match from == to {
+            true => [None, None],
+            false => {
+                let old = self.forks_of(old_dir)?;
+                let new = if old_dir == new_dir { old.clone() } else { self.forks_of(new_dir)? };
+                [self.home_in(old.as_ref(), old_name)?, self.home_in(new.as_ref(), new_name)?]
+            }
+        };
+        let keep = match (self.lookup(old_dir, old_name), self.lookup(new_dir, new_name)) {
+            (Ok(new), Ok(old)) if new.oid != old.oid && self.guard_unlink(&old, false).is_ok() => {
+                self.stays(&old, Some(&new), homes[1].as_ref())?
+            }
+            _ => false,
+        };
+        let Renamed { oid, replaced, settled } = self.unlinking(keep, |v, how| v.rename_inner(from, to, homes.each_ref().map(Option::as_ref), how))?;
+        if let Some((replaced, kept)) = replaced {
+            self.lost_name(replaced, kept);
+            self.count_later(new_dir, replaced);
+        }
+        if let Some(home) = &homes[1] {
+            self.index_homeless(home, replaced.is_some_and(|(_, kept)| kept.is_some_and(|name| name != LINE_NAME)));
+        }
+        if let (Some(home), Some(settled)) = (&homes[0], &settled) {
+            if home.last && home.all != settled.all {
+                self.forget_object(home.all);
+            }
+            self.index_home(new_dir, new_name, home.oid, settled);
+        }
+        // Время головы — и у того, что ещё ждёт.
+        if let Some(p) = self.pending.get_mut(&oid) {
+            p.time = self.wall_ns;
         }
         // Индекс: перенос записи — (родитель, имя); потомки каталога
         // не трогаются (пути собираются через OID переносимого).
-        if self.group.is_some() {
-            self.index_undo.push(IndexUndo::Rename {
-                oid,
-                parent: old_dir,
-                name: old_name.to_vec(),
-            });
-        }
-        self.index.note_rename(oid, new_dir, new_name);
-        self.index_catch_up();
+        self.index_move(oid, new_dir, new_name);
+        self.bury();
         Ok(oid)
     }
 
-    /// OID переносимого и замещённого (если цель существовала).
-    fn rename_in_inner(
+    /// `homes` — дома форков переносимого и замещаемого.
+    fn rename_inner<'a>(
         &mut self,
-        old_dir: u64,
-        old_name: &[u8],
-        new_dir: u64,
-        new_name: &[u8],
-    ) -> HlfsResult<(u64, Option<u64>)> {
-        let parent = self.entry_of(old_dir)?;
-        if parent.kind != KIND_DIR as u8 {
-            return Err(HlfsError::NotDir);
-        }
-        let nparent = self.entry_of(new_dir)?;
-        if nparent.kind != KIND_DIR as u8 {
-            return Err(HlfsError::NotDir);
+        (old_dir, old_name): (u64, &[u8]),
+        (new_dir, new_name): (u64, &'a [u8]),
+        homes: [Option<&Home>; 2],
+        how: Unlinked,
+    ) -> HlfsResult<Renamed<'a>> {
+        for dir in [old_dir, new_dir] {
+            if self.entry_of(dir)?.kind != KIND_DIR as u8 {
+                return Err(HlfsError::NotDir);
+            }
+            self.changeable(dir)?;
         }
         DirEntryRec::validate_name(old_name)?;
         DirEntryRec::validate_name(new_name)?;
@@ -1316,265 +1155,124 @@ impl<D: BlockDevice> Volume<D> {
         }
         // POSIX no-op: ровно тот же (каталог, имя).
         if old_dir == new_dir && old_name == new_name {
-            return Ok((target.oid, None));
+            return Ok(Renamed { oid: target.oid, replaced: None, settled: None });
         }
-        // Цель существует? Замена (detach как в remove_in) или
-        // инвариант нарушен (объект уже связан там — одного имени на
-        // OID не бывает, §12 №6).
+        let leaves = self.has_history(target.oid) && !self.rule_of(target.oid).unwrap_or_else(|| self.has_history(new_dir));
         let replaced = match self.lookup(new_dir, new_name) {
+            // Одного имени на OID не бывает (§12 №6).
+            Ok(rp) if rp.oid == target.oid => {
+                return Err(HlfsError::Corrupt(format!("obj {} уже связан в цели", rp.oid)));
+            }
             Ok(rp) => {
-                if rp.oid == target.oid {
-                    return Err(HlfsError::Corrupt(alloc::format!(
-                        "obj {} уже связан в цели",
-                        rp.oid
-                    )));
-                }
-                if rp.kind == KIND_DIR as u8 && !self.readdir(rp.oid)?.is_empty() {
-                    return Err(HlfsError::Inval("каталог не пуст".into()));
-                }
+                self.guard_unlink(&rp, false)?;
                 Some(rp)
             }
             Err(HlfsError::Noent) => None,
             Err(e) => return Err(e),
         };
-        let time = self.wall_time();
-        let hint = self.head_hint(old_dir);
-
-        // Старые цепочки листьев каталогов-родителей.
-        let old_dir_leaves = self.dir_leaf_chain(old_dir)?;
-        let new_dir_leaves = if new_dir != old_dir {
-            self.dir_leaf_chain(new_dir)?
-        } else {
-            Vec::new()
-        };
-        let old_table = self.old_table_leaves();
-
-        let mut images: Images = Vec::new();
-
-        // 0. Замещаемая цель: detach как в `remove_in` — экстенты,
-        // голова (или HLP1-образ со слотом), запись таблицы объектов
-        // (пересборка цепи + освобождение старой), листья её каталога.
-        let mut table_repacked = false;
-        if let Some(rp) = &replaced {
-            let (rhead, r_hlp1) = self.load_head_for_write(rp)?;
-            for e in &rhead.extents {
-                self.free_extent_blocks(e);
-            }
-            match r_hlp1 {
-                Some(img) => images.push(img),
-                None => self.txn_free_run(rhead.self_lba, 1),
-            }
-            if rhead.kind == KIND_DIR && rhead.flags & HEAD_RESIDENT == 0 {
-                let leaves = self.old_dir_leaves(rhead.ext_tree);
-                self.free_leaves(&leaves);
-            }
-            self.txn_retain_obj(rp.oid);
-            images.extend(self.pack_obj_table(hint)?);
-            table_repacked = true;
-        }
-
-        // 1. Голова переносимого: mtime без gen (fid'ы живут).
-        let (mut mhead, m_hlp1) = self.load_head_for_write(&target)?;
-        if let Some(img) = m_hlp1 {
-            images.push(img);
-        }
-        mhead.mtime = time;
-        images.push(Self::head_image(&mhead));
-
-        // 2. Списки записей: источник без переносимого (и без
-        // замещённого, если он жил там же), цель — с переносимым
-        // (один pack_dir на каталог; тот же каталог — один проход).
-        let mut src_entries = self.readdir(old_dir)?;
-        src_entries.retain(|e| e.oid != target.oid);
-        if let Some(rp) = &replaced {
-            src_entries.retain(|e| e.oid != rp.oid);
-        }
-        let mut shead = self.load_full_head(old_dir)?;
+        let entry = DirEntryRec::new(target.oid, target.kind, new_name, &self.sb.uuid)?;
+        let gone = replaced.as_ref().map(|rp| rp.oid);
         if old_dir == new_dir {
-            src_entries.push(DirEntryRec::new(target.oid, target.kind, new_name, &self.sb.uuid)?);
-            src_entries.sort_by(|a, b| (a.hash, &a.name).cmp(&(b.hash, &b.name)));
-            images.extend(self.pack_dir(&mut shead, &src_entries, hint)?);
+            let both = [(target.oid, old_name), (gone.unwrap_or(target.oid), new_name)];
+            self.edit_dir(old_dir, &both[..1 + gone.iter().len()], Some(entry))?;
         } else {
-            images.extend(self.pack_dir(&mut shead, &src_entries, hint)?);
-            let mut dst_entries = self.readdir(new_dir)?;
-            if let Some(rp) = &replaced {
-                dst_entries.retain(|e| e.oid != rp.oid);
+            self.edit_dir(old_dir, &[(target.oid, old_name)], None)?;
+            let replaced = gone.map(|oid| (oid, new_name));
+            self.edit_dir(new_dir, replaced.as_slice(), Some(entry))?;
+        }
+        // Дом замещаемого уходит первым: в тот же `.forks` может встать новый.
+        if let Some(home) = homes[1] {
+            self.leave_home(new_dir, new_name, home)?;
+        }
+        let settled = match homes[0] {
+            Some(home) if old_dir == new_dir => {
+                let entry = DirEntryRec::new(home.oid, self.entry_of(home.oid)?.kind, new_name, &self.sb.uuid)?;
+                self.edit_dir(home.all, &[(home.oid, old_name)], Some(entry))?;
+                Some(Settled { all: home.all, made: false, orphan: None })
             }
-            dst_entries.push(DirEntryRec::new(target.oid, target.kind, new_name, &self.sb.uuid)?);
-            dst_entries.sort_by(|a, b| (a.hash, &a.name).cmp(&(b.hash, &b.name)));
-            let mut nhead = self.load_full_head(new_dir)?;
-            images.extend(self.pack_dir(&mut nhead, &dst_entries, hint)?);
-        }
-
-        // 3. Освобождение заменённых цепочек: каталоги-родители —
-        // всегда, старая цепь таблицы — только если пересобрали её
-        // (замещение снимает запись); без замены таблица не менялась
-        // и её цепь ЖИВАЯ — освобождать нельзя.
-        self.free_leaves(&old_dir_leaves);
-        if new_dir != old_dir {
-            self.free_leaves(&new_dir_leaves);
-        }
-        if table_repacked {
-            self.free_leaves(&old_table);
-        }
-        self.commit_txn(images)?;
-        Ok((target.oid, replaced.map(|rp| rp.oid)))
-    }
-
-    /// Текущая цепочка листьев HLD1 каталога (для освобождения при
-    /// пересборке) — 0 для resident.
-    fn dir_leaf_chain(&mut self, dir: u64) -> HlfsResult<Vec<u64>> {
-        let h = self.load_full_head(dir)?;
-        if h.flags & HEAD_RESIDENT == 0 {
-            Ok(self.old_dir_leaves(h.ext_tree))
-        } else {
-            Ok(Vec::new())
-        }
-    }
-
-    /// `commit` (§5, ЗВ-4 базовая форма): checkpoint журнала, поворот
-    /// копии суперблока, состояние CLEAN. Барьер и для индекса: зеркало
-    /// догоняет память до checkpoint (§13). Не догнало (нет места,
-    /// объект испорчен) — данные это не задерживает: зеркало — кеш, том
-    /// остаётся DIRTY, и монтирование сверит индекс с каталогами.
-    /// Ошибка носителя (том стал read-only) — ошибка барьера.
-    pub fn commit(&mut self) -> HlfsResult<()> {
-        self.settle_all()?;
-        if let Err(e) = self.index_flush() {
-            if self.poisoned {
-                return Err(e);
+            Some(home) => {
+                self.leave_home(old_dir, old_name, home)?;
+                Some(self.enter_home(new_dir, new_name, home.oid)?)
             }
+            None => None,
+        };
+        if leaves {
+            self.put_rule(target.oid, Some(true))?;
         }
-        self.sb.state = if self.index.mirror_dirty { SB_DIRTY } else { SB_CLEAN };
-        self.sb.mount_count = self.mount_count;
-        Journal::checkpoint(&mut self.dev, &mut self.journal, &mut self.sb, &mut self.sb_rot)
-    }
-
-    // ---- Групповая фиксация (план №4, 2026-11-15) ------------------------
-
-    /// Открыть группу: операции записи (`create_in`/`write`/`remove_in`/
-    /// `rename_in`) копят образы без коммита — `group_commit` зафиксирует
-    /// всё **одной** транзакцией журнала (один набор барьеров FLUSH на
-    /// батч + атомарность: либо весь батч, ни одна из его операций).
-    /// Вызовы вне группы не меняются. Вложенный `group_begin` — отказ.
-    pub fn group_begin(&mut self) -> HlfsResult<()> {
-        if self.poisoned {
-            return Err(HlfsError::Io(
-                "том в read-only после ошибки записи (§8.6)".into(),
-            ));
+        let (mut kept, mut joined) = (None, None);
+        if let Some(rp) = &replaced {
+            if how == Unlinked::Kept {
+                joined = self.succeed(rp, &target)?;
+            }
+            kept = match joined {
+                Some(_) => {
+                    // Форки — у нынешнего состояния документа, не у прежних.
+                    if let Some(home) = homes[1] {
+                        let home = self.entry_of(home.oid)?;
+                        self.unlink_object(&home, Unlinked::Dying, true)?;
+                    }
+                    Some(LINE_NAME)
+                }
+                None if how == Unlinked::Kept && self.has_history(rp.oid) => {
+                    self.unnamed(rp, homes[1], (new_dir, new_name), how)?;
+                    Some(new_name)
+                }
+                None => {
+                    let how = if how == Unlinked::Kept { Unlinked::Dying } else { how };
+                    self.unnamed(rp, homes[1], (new_dir, new_name), how)?;
+                    None
+                }
+            };
         }
-        if self.group.is_some() {
-            return Err(HlfsError::Inval("group_begin внутри группы".into()));
+        // mtime без gen (fid'ы живут).
+        let mut head = self.head_for_write(target.oid)?;
+        head.mtime = self.wall_ns;
+        if let Some((line, base, holds)) = joined {
+            (head.line, head.ver_base) = (line, base);
+            head.flags |= if holds { HEAD_LINE_PINNED } else { 0 };
         }
-        // Хвосты — до группы: сброс внутри неё откатился бы вместе с
-        // группой, а хвоста в памяти уже нет.
-        self.settle_all()?;
-        self.group = Some(Group::default());
-        self.txn_begin();
-        Ok(())
-    }
-
-    /// Закрыть группу фиксацией: отложенные освобождения применяются,
-    /// затем накопленные образы + образы аллокатора + суперблок —
-    /// одной транзакцией журнала. Ошибка — том в read-only (тот же
-    /// контракт, что у обычного `commit_txn`), группа снята.
-    pub fn group_commit(&mut self) -> HlfsResult<()> {
-        let g = self
-            .group
-            .take()
-            .ok_or_else(|| HlfsError::Inval("group_commit без группы".into()))?;
-        for (lba, n) in &g.frees {
-            self.alloc.free_run(*lba, *n);
-        }
-        self.index_undo.clear();
-        let r = self.commit_txn(g.images);
-        self.txn_undo.clear();
-        self.heads_invalidate();
-        r?;
-        // Барьер группы — и для индекса (§13): одна догоняющая
-        // транзакция после атомарного батча. Батч уже на носителе —
-        // отказ зеркала его не отменяет (повтор — на следующем барьере).
-        let _ = self.index_flush();
-        Ok(())
-    }
-
-    /// Закрыть группу откатом: журнал операции проигрывается обратно,
-    /// место/таблица/суперблок возвращаются к образу на носителе;
-    /// блоки предкоммитных записей данных остаются на носителе
-    /// ничьими (ссылок на них нет) — не утечка, а мусор до
-    /// перемонтирования, учтённый свободным местом в памяти.
-    pub fn group_abort(&mut self) {
-        if self.group.take().is_none() {
-            return;
-        }
-        self.index_rollback();
-        self.txn_rollback();
-        self.txn_undo.clear();
-        self.index_undo.clear();
-        self.heads_invalidate();
-    }
-
-    /// Группа открыта? (Бэкенд спрашивает перед решением о группировке
-    /// операций батча.)
-    pub fn grouping(&self) -> bool {
-        self.group.is_some()
+        self.put_head(&mut head)?;
+        Ok(Renamed { oid: target.oid, replaced: gone.map(|oid| (oid, kept)), settled })
     }
 
     /// Ремонт объекта-зеркала (§13): непригодная запись/голова —
     /// пересоздание. Новая полная голова с пустым resident, запись
-    /// таблицы — на неё; старый блок полной головы — свободен
-    /// (мини-слот в HLP1 остаётся помеченным: блок и так бит, запас
-    /// слотов — 14). Одна транзакция; зеркало — кеш, ремонт безопасен.
+    /// таблицы — на неё; старый блок полной головы — свободен (слот в
+    /// HLP1 остаётся помеченным: блок и так бит, запас слотов — 14).
+    /// Зеркало — кеш, ремонт безопасен.
     pub(crate) fn index_recreate_mirror(&mut self) -> HlfsResult<()> {
-        let old = self.entry_of(OID_INDEX).ok();
-        let hint = old
-            .as_ref()
-            .map_or(self.sb.journal_off + self.sb.journal_len, |oe| oe.head_block());
-        self.txn_begin();
-        let r = (|| {
-            let old_table = self.old_table_leaves();
-            let head_lba = self.txn_alloc_head(hint)?;
+        self.mutate(|v| {
+            let old = v.entry_of(OID_INDEX).ok();
             let mut head = Head::new_file(OID_INDEX, 1);
-            head.self_lba = head_lba;
+            head.self_lba = v.take_run(v.head_hint(OID_ROOT), 1)?;
             head.flags = HEAD_RESIDENT;
-            head.size = 0;
-            head.cap = self.sb.cluster_cap;
-            head.mtime = self.wall_time();
-            head.ctime = self.wall_time();
-            let mut images: Images = alloc::vec![Self::head_image(&head)];
-            match &old {
-                Some(oe) => {
-                    self.txn_set_obj_head(OID_INDEX, head_lba, 1);
-                    if oe.slot() == 0 {
-                        self.txn_free_run(oe.head_block(), 1);
-                    }
-                }
-                None => {
-                    self.txn_push_obj(ObjEntry {
-                        oid: OID_INDEX,
-                        lba: head_lba,
-                        gen: 1,
-                        kind: KIND_FILE as u8,
-                    });
+            head.cap = v.sb.cluster_cap;
+            head.mtime = v.wall_ns;
+            head.ctime = v.wall_ns;
+            v.put_head(&mut head)?;
+            let entry = ObjEntry { oid: OID_INDEX, lba: head.self_lba, slot: 0, gen: 1, kind: KIND_FILE as u8, dropping: false };
+            v.set_object(OID_INDEX, Some(entry));
+            if let Some(oe) = old {
+                let mut buf = [0u8; BLK];
+                let shared = v.read_meta(oe.lba, &mut buf).is_ok() && crate::format::get_u32(&buf, 0) == MAGIC_HLP1;
+                if !shared && oe.slot == 0 {
+                    v.drop_run(oe.lba, 1);
                 }
             }
-            images.extend(self.pack_obj_table(hint)?);
-            self.free_leaves(&old_table);
-            self.commit_txn(images)
-        })();
-        self.txn_finish(r)
+            Ok(())
+        })
     }
 
     /// Статистика размещения (df).
     pub fn df(&self) -> DfStat {
-        let info = self.journal.info();
         DfStat {
             vol_blocks: self.sb.vol_blocks,
-            free_blocks: self.alloc.free_blocks(),
+            free_blocks: self.alloc.free_blocks() + self.alloc.held_blocks(),
+            avail_blocks: self.avail().max(0) as u64,
             free_extents: self.alloc.free_extent_count(),
             objects: self.objs.len() as u64,
-            journal_used: info.used_blocks,
-            journal_free: info.free_blocks,
+            journal_used: self.log.used(),
+            journal_free: self.log.free(),
             ag_count: self.sb.ag_count,
         }
     }
@@ -1582,101 +1280,21 @@ impl<D: BlockDevice> Volume<D> {
     /// Время для метаданных (нс HLFS): бэкенд выставляет, 0 = неизвестно.
     pub fn set_time(&mut self, ns: u64) {
         self.wall_ns = ns;
+        self.ledger.tick(ns);
     }
-
-    // ---- Головы ----------------------------------------------------------------
-
-    /// Полная голова (мини промоутируется той же транзакцией, §4.3).
-    fn load_full_head(&mut self, oid: u64) -> HlfsResult<Head> {
-        let oe = self.entry_of(oid)?;
-        let (head, _) = self.load_head_for_write(&oe)?;
-        Ok(head)
-    }
-
-    /// Голова для записи: полная; мини — промоушен с очисткой слота
-    /// (образ блока HLP1 возвращается для транзакции, §4.9).
-    fn load_head_for_write(&mut self, oe: &ObjEntry) -> HlfsResult<(Head, Option<(u64, [u8; BLK])>)> {
-        let block_lba = oe.head_block();
-        let mut buf = [0u8; BLK];
-        self.read_through_group(block_lba, &mut buf)?;
-        let magic = crate::format::get_u32(&buf, 0);
-        match magic {
-            MAGIC_HLH1 => {
-                let h = Head::parse(&buf, block_lba, oe.oid)?;
-                if h.gen != oe.gen {
-                    return Err(HlfsError::Corrupt(format!(
-                        "obj {}: gen головы {} != таблицы {}",
-                        oe.oid, h.gen, oe.gen
-                    )));
-                }
-                Ok((h, None))
-            }
-            MAGIC_HLP1 => {
-                let mut blk = Hlp1Block::parse(&buf, block_lba)?;
-                let slot = oe.slot();
-                let base = crate::format::head::HLP1_HDR + slot as usize * crate::format::head::MINI_SLOT;
-                let mut sbuf = [0u8; crate::format::head::MINI_SLOT];
-                sbuf.copy_from_slice(&buf[base..base + crate::format::head::MINI_SLOT]);
-                let m = crate::format::head::MiniHead::parse_slot(&sbuf, block_lba, slot, oe.oid)?;
-                let mut h = Head::new_file(m.oid, m.gen);
-                h.kind = m.kind;
-                h.flags = m.flags & !HEAD_RESIDENT;
-                h.size = m.size;
-                h.cap = m.cap;
-                h.ver_cur = m.ver_cur;
-                h.mtime = m.mtime;
-                h.ctime = m.ctime;
-                h.type_id = m.type_id;
-                h.vlog_root = m.vlog_root;
-                h.extents = m.extents.clone();
-                let new_lba = self.txn_alloc_head(block_lba)?;
-                h.self_lba = new_lba;
-                blk.bitmap &= !(1 << slot);
-                blk.slots.retain(|s| s.slot != slot);
-                let mut hbuf = [0u8; BLK];
-                blk.pack_into(&mut hbuf);
-                // Промоушен — часть текущей операции: откат вернёт таблицу
-                // к мини-слоту (на носителе он не тронут) и освободит
-                // новую голову.
-                self.txn_set_obj_head(oe.oid, new_lba, oe.gen);
-                Ok((h, Some((block_lba, hbuf))))
-            }
-            _ => Err(HlfsError::Corrupt(format!(
-                "obj {}: блок головы @{block_lba} с неизвестной магией {magic:#x}",
-                oe.oid
-            ))),
-        }
-    }
-}
-
-fn put_rec(out: &mut Vec<u8>, e: &DirEntryRec) {
-    let mut b = [0u8; 18];
-    crate::format::put_u64(&mut b, 0, e.hash);
-    crate::format::put_u64(&mut b, 8, e.oid);
-    b[16] = e.kind;
-    b[17] = e.name.len() as u8;
-    out.extend_from_slice(&b);
-    out.extend_from_slice(&e.name);
 }
 
 /// Разделение пути на (родитель, имя).
 fn split_path(path: &str) -> HlfsResult<(String, &[u8])> {
-    if !path.starts_with('/') {
+    let Some(rest) = path.strip_prefix('/') else {
         return Err(HlfsError::Inval("путь обязан начинаться с '/'".into()));
-    }
-    let trimmed = &path[1..];
-    if trimmed.is_empty() {
+    };
+    let (parent, name) = match rest.rfind('/') {
+        Some(p) => (format!("/{}", &rest[..p]), &rest[p + 1..]),
+        None => (String::new(), rest),
+    };
+    if name.is_empty() {
         return Err(HlfsError::Inval("пустое имя".into()));
     }
-    match trimmed.rfind('/') {
-        Some(p) => {
-            let name = &trimmed[p + 1..];
-            if name.is_empty() {
-                return Err(HlfsError::Inval("пустое имя".into()));
-            }
-            let parent = format!("/{}", &trimmed[..p]);
-            Ok((parent, name.as_bytes()))
-        }
-        None => Ok((String::new(), trimmed.as_bytes())),
-    }
+    Ok((parent, name.as_bytes()))
 }

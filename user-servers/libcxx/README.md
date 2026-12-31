@@ -43,6 +43,8 @@ codec initializes C/C++ argv, envp and cwd. Automatic inheritance from
 native spawn and shared mutable environment across languages remain pending. Pre-epoch modification times are not yet representable on
 the unsigned FS wire. Filesystem-specific support for permissions, links
 and capacity depends on the backing.
+A volume that keeps no modes (HLFS) refuses `permissions`; making a file or
+a directory there and copying over a file succeed without one.
 
 Build and run the independent acceptance profile:
 

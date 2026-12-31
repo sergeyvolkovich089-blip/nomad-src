@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use carbon::arena::{Arena, Location, Sub};
 use carbon::cpu::{Config, Cpu, GHandleProvider, NoJobs, ReleaseSource};
-use carbon::{Class, MAX_LAG, NONE};
+use carbon::{Class, FP, LAG_NS, NONE};
 
 const N: usize = 64;
 
@@ -118,8 +118,8 @@ fn fair_weights_proportional_service() {
     );
 }
 
-/// Спящая задача не копит лаг больше MAX_LAG: после долгого сна её
-/// vtime подтягивается к v - MAX_LAG.
+/// Спящая задача не копит лаг больше LAG_NS: после долгого сна её
+/// vtime подтягивается к v - LAG_NS (вес 1).
 #[test]
 fn sleeping_task_lag_clamped() {
     let a = Box::leak(Box::new(arena()));
@@ -145,10 +145,10 @@ fn sleeping_task_lag_clamped() {
     let t = unsafe { a.task(sleeper.slot) };
     let v = cpu.local.v;
     assert!(
-        t.vtime >= v - MAX_LAG,
-        "лаг превышен: vtime {} < v - MAX_LAG ({})",
+        t.vtime >= v - LAG_NS * FP,
+        "лаг превышен: vtime {} < v - LAG ({})",
         t.vtime,
-        v - MAX_LAG
+        v - LAG_NS * FP
     );
     // и не больше v (иначе она бы не отставала вовсе)
     assert!(t.vtime <= v, "vtime впереди v?");

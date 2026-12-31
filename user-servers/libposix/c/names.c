@@ -48,6 +48,7 @@ long posix_read(int fd, void *buf, size_t n);
 long posix_write(int fd, const void *buf, size_t n);
 long posix_lseek(int fd, long off, int whence);
 int posix_ftruncate(int fd, off_t size);
+int posix_fsync(int fd);
 int posix_dup(int fd);
 int posix_dup2(int fd, int to);
 int posix_unlink(const char *path);
@@ -114,10 +115,6 @@ static int fail(void) {
         long r_ = (long)(expr);                                                                                        \
         return r_ < 0 ? fail() : r_;                                                                                   \
     } while (0)
-static int nosys(void) {
-    errno = ENOSYS;
-    return -1;
-}
 
 /* --- The standard streams' seam (libc's std streams call these) ------- */
 
@@ -185,16 +182,6 @@ int fseeko(FILE *stream, off_t offset, int whence) {
 }
 off_t ftello(FILE *stream) { return (off_t)ftell(stream); }
 
-FILE *popen(const char *command, const char *mode) {
-    (void)command;
-    (void)mode;
-    errno = ENOSYS;
-    return nullptr;
-}
-int pclose(FILE *stream) {
-    (void)stream;
-    return nosys();
-}
 
 /* --- <stdlib.h>, <strings.h> ------------------------------------------ */
 
@@ -358,6 +345,8 @@ off_t lseek(int fd, off_t off, int whence) { CHECK(posix_lseek(fd, off, whence))
 int unlink(const char *path) { CHECK(posix_unlink(path)); }
 ssize_t readlink(const char *path, char *buf, size_t size) { CHECK(posix_readlink(path, buf, size)); }
 int ftruncate(int fd, off_t size) { CHECK(posix_ftruncate(fd, size)); }
+int fsync(int fd) { CHECK(posix_fsync(fd)); }
+int fdatasync(int fd) { CHECK(posix_fsync(fd)); }
 int rmdir(const char *path) { CHECK(posix_rmdir(path)); }
 int symlink(const char *target, const char *path) { CHECK(posix_symlink(target, path)); }
 int link(const char *old, const char *new_path) { CHECK(posix_link(old, new_path)); }
@@ -373,12 +362,25 @@ int access(const char *path, int mode) {
     struct stat st;
     return posix_stat(path, &st) < 0 ? fail() : 0;
 }
-int chdir(const char *path) { CHECK(posix_chdir(path)); }
+
+/* fopen, remove and rename are the C library's: it has a directory of its
+ * own, which moves along. */
+uint64_t __nomad_native_chdir(const char *path);
+int chdir(const char *path) {
+    char now[PATH_MAX];
+    if (posix_chdir(path) < 0)
+        return fail();
+    if (posix_getcwd(now, sizeof now))
+        __nomad_native_chdir(now);
+    return 0;
+}
+/* Without a buffer the name comes in one of its own, for free(). */
 char *getcwd(char *buf, size_t size) {
-    char *r = posix_getcwd(buf, size);
+    char own[PATH_MAX];
+    char *r = buf ? posix_getcwd(buf, size) : posix_getcwd(own, sizeof own);
     if (!r)
         errno = posix_errno();
-    return r;
+    return r && !buf ? strdup(own) : r;
 }
 int dup(int fd) { CHECK(posix_dup(fd)); }
 int dup2(int fd, int to) { CHECK(posix_dup2(fd, to)); }
@@ -392,6 +394,20 @@ long sysconf(int name) {
     }
     return value;
 }
+size_t confstr(int name, char *buf, size_t len) {
+    static const char path[] = "/system/posix/bin";
+    if (name != _CS_PATH) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (len) {
+        size_t n = len < sizeof path ? len - 1 : sizeof path - 1;
+        memcpy(buf, path, n);
+        buf[n] = 0;
+    }
+    return sizeof path;
+}
+
 int getpagesize(void) { return (int)sysconf(_SC_PAGESIZE); }
 int getdtablesize(void) { return (int)sysconf(_SC_OPEN_MAX); }
 const char *getprogname(void) { return __nomad_getprogname(); }
@@ -876,6 +892,24 @@ struct passwd *getpwnam(const char *name) {
     return strcmp(name, pw.pw_name) == 0 ? &pw : nullptr;
 }
 
+/* The strings live as long as the environment's; `text` is not needed. */
+static int entry_of(const struct passwd *pw, struct passwd *entry, struct passwd **found) {
+    if (pw)
+        *entry = *pw;
+    *found = pw ? entry : nullptr;
+    return 0;
+}
+int getpwuid_r(uid_t uid, struct passwd *entry, char *text, size_t size, struct passwd **found) {
+    (void)text, (void)size;
+    struct passwd pw = session_user();
+    return entry_of(uid == SESSION_ID ? &pw : nullptr, entry, found);
+}
+int getpwnam_r(const char *name, struct passwd *entry, char *text, size_t size, struct passwd **found) {
+    (void)text, (void)size;
+    struct passwd pw = session_user();
+    return entry_of(strcmp(name, pw.pw_name) == 0 ? &pw : nullptr, entry, found);
+}
+
 /* --- <wchar.h> ---------------------------------------------------------- */
 
 /* Columns on our terminal: East Asian wide 2, combining marks 0. */
@@ -912,18 +946,33 @@ struct __nomad_dir {
     struct dirent out;
     alignas(struct dirent) char buf[4096];
 };
-DIR *opendir(const char *path) {
-    int fd = open(path, O_RDONLY | O_DIRECTORY);
-    if (fd < 0)
+DIR *fdopendir(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) < 0)
         return nullptr;
+    if (!S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return nullptr;
+    }
     DIR *dir = malloc(sizeof *dir);
     if (!dir) {
-        close(fd);
         errno = ENOMEM;
         return nullptr;
     }
     dir->fd = fd;
     dir->at = dir->end = 0;
+    return dir;
+}
+DIR *opendir(const char *path) {
+    int fd = open(path, O_RDONLY | O_DIRECTORY);
+    if (fd < 0)
+        return nullptr;
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        int error = errno;
+        close(fd);
+        errno = error;
+    }
     return dir;
 }
 struct dirent *readdir(DIR *dir) {
@@ -947,6 +996,7 @@ void rewinddir(DIR *dir) {
     posix_lseek(dir->fd, 0, SEEK_SET);
     dir->at = dir->end = 0;
 }
+int dirfd(DIR *dir) { return dir->fd; }
 int closedir(DIR *dir) {
     int fd = dir->fd;
     free(dir);

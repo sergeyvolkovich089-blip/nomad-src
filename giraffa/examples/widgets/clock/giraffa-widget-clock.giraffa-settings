@@ -1,0 +1,33 @@
+# Declarative settings schema for Clock & Date widget.
+
+[page]
+id = "giraffa-widget-clock"
+title = "Clock & Date"
+category = "Applications"
+description = "Time format and widget display preferences."
+config_path = ".giraffa_state/settings/giraffa-widget-clock.conf"
+
+[field.use_24h]
+section = "display"
+key = "use_24h"
+label = "24-Hour Clock"
+description = "Use 24-hour format instead of 12-hour AM/PM."
+type = "bool"
+default = "true"
+
+[field.show_seconds]
+section = "display"
+key = "show_seconds"
+label = "Show Seconds"
+description = "Include seconds in the main clock readout."
+type = "bool"
+default = "true"
+
+[field.default_tab]
+section = "display"
+key = "default_tab"
+label = "Initial Tab"
+description = "Tab opened when the widget starts."
+type = "choice"
+choices = ["clock", "stopwatch"]
+default = "clock"

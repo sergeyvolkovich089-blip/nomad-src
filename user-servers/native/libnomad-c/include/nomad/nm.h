@@ -21,6 +21,7 @@ extern "C" {
 
 #define NM_ROLE_SELF_AS 1
 #define NM_ROLE_POOL 2
+#define NM_ROLE_DOORBELL 3 /* the channel a server receives on: handle = a READ reference */
 #define NM_ROLE_SERVICE 8
 #define NM_ROLE_DISPLAY 17
 #define NM_ROLE_LOG 21 /* the kernel log ring: handle = frame, aux = pages */
@@ -46,6 +47,9 @@ int64_t nm_frame_alloc(unsigned order);
 /* Maps a frame (owned when `owned`, else a reference) read-write at va
  * with the cache type NOMAD_MAP_CACHE_*. 0 or a negative kernel code. */
 int64_t nm_map(uint64_t frame, int owned, uint64_t va, unsigned cache);
+/* A peer's frame (a reference), read-write and pinned: it stays here when
+ * the peer takes it back or dies, where a plain mapping would fault. */
+int64_t nm_map_peer(uint64_t frame, uint64_t va);
 void nm_unmap(uint64_t va, uint64_t len);
 /* Maps a frame reference read-only at va. 0 or a negative kernel code. */
 int64_t nm_map_ro(uint64_t frame, uint64_t va);
@@ -190,6 +194,9 @@ int64_t nm_pm_call_caps(struct nm_pm *pm, uint64_t op, uint64_t arg, uint64_t ar
 #define NM_PM_OP_LAUNCH_TERMINAL UINT64_C(12)
 #define NM_PM_OP_LAUNCH_PAD UINT64_C(13)
 #define NM_PM_OP_NARROW UINT64_C(16) /* arg = services withheld from the next launch */
+#define NM_PM_OP_ARGV_RESET UINT64_C(39) /* forget the pending launch of this caller */
+#define NM_PM_OP_LAUNCH_DESKTOP UINT64_C(40) /* a user's desktop: with the screen and the seat */
+#define NM_PM_E_ARGS 11
 #define NM_PM_WAIT_NOHANG UINT64_C(1)
 #define NM_PM_WAIT_PARK UINT64_C(2)
 /* v10 (abi/permabi): job control. LAUNCH_ATTR sets a word of the next
@@ -235,13 +242,26 @@ struct nm_seat {
 int nm_seat_open(struct nm_seat *seat, uint64_t admin_door, uint64_t owner_assign, uint64_t owner_door,
                  uint64_t session_va, uint64_t ring_va);
 
+/* SEAT_ASSIGN alone: the seat goes to the holder of `owner`'s badge (the
+ * capability is spent), through a session that lives for this call. */
+int nm_seat_assign(uint64_t admin_door, uint64_t owner, uint64_t session_va);
+
 /* Subscribes without reassigning the seat (e.g. the SAS holder). */
 int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, uint64_t ring_va);
+
+/* Ends a subscription; the addresses may be used again. */
+void nm_seat_close(struct nm_seat *seat);
 
 /* Asks srv-input to kick a fresh wake lane after each batch of records
  * (SET_WAKE) and binds the lane to `w` under `bit`: the loop sleeps in
  * nm_waiter_wait instead of polling the ring. 0, or a negative step. */
 int nm_seat_wake(struct nm_seat *seat, struct nm_waiter *w, uint64_t bit);
+
+/* Whether srv-input still knows the subscription. One that was started
+ * again knows nobody, and nothing says so: a program that lives by its keys
+ * asks every few seconds. 0: close it, assign the seat again if that was
+ * this program's doing, and subscribe. */
+int nm_seat_alive(struct nm_seat *seat);
 
 /* Takes up to `max` events from the ring; returns how many (drains the
  * wake lane first, so a later batch wakes again). */

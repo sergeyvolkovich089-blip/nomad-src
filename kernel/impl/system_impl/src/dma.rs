@@ -25,11 +25,31 @@
 //! * `DMA_UNMAP(map_handle, kind)` — разрыв мапы: домен unmap,
 //!   IOVA в арену, счётчики устройств.
 //!
+//! # Кадры под DMA
+//!
+//! Мапа записана и в реестре отображений
+//! ([`system_types::unmap::UnmapRegistry`]) — как закреплённое
+//! отображение кадра в «пространство» домена ([`DeviceDomain`]). Поэтому
+//! смерть владельца кадра под чужим DMA не отдаёт память под запись
+//! устройства и не теряет её: диапазон становится сиротой и уходит в
+//! пул с последней мапой, DMA или обычной (2026-12-22; раньше такой
+//! кадр и его квота пропадали навсегда).
+//!
+//! # Devices the IOMMU cannot tell apart
+//!
+//! A bridge to conventional PCI signs for all the cards behind it, so the
+//! IOMMU knows them by one ID ([`Requesters`]). The device that attaches a
+//! domain or takes an interrupt line first claims its IDs, and until it has
+//! neither any more, another device with one of them is refused both
+//! (`DMA_GROUP_BUSY`): two drivers never share a domain or each other's
+//! interrupts. Registration is not refused: the device is there.
+//!
 //! # Порядок локов
 //!
-//! Ячейка процесса (резолв капов, одним локом на сисколл) ->
-//! [ОТПУСТИТЬ] -> арена устройства -> домен (через bridge). Локов
-//! реестров ядро не держит во время MMIO-операций бэкенда.
+//! Объект кадра -> ячейка процесса (резолв капов, одним локом на
+//! сисколл) -> [ОТПУСТИТЬ] -> `domains` -> домен (через bridge),
+//! таблица мап, реестр отображений, `claims`. Кадры сирот возвращаются
+//! пулу после отпускания `domains`.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -40,6 +60,7 @@ use system_types::capability::{CapError, CapabilityData, KernelObjectIndex, Righ
 use system_types::device::{DeviceError, DeviceTable, DmaError, DmaRecord, DmaTable};
 use system_types::iova::IovaArena;
 use system_types::kobject::{DmaMappingKObj, DeviceKObj, IRQKObj};
+use system_types::requesters::Requesters;
 use system_types::task::{CapId, ProcessId};
 use system_types::traits::arch::Arch;
 use system_types::traits::iommu::{
@@ -47,7 +68,8 @@ use system_types::traits::iommu::{
 };
 use system_types::traits::irq::{IrqId, CpuId, MSI_IRQ_BASE, MSI_IRQ_COUNT};
 use system_types::traits::msix::{MsiError, MsiMessage};
-use system_types::traits::vm::PageSize;
+use system_types::traits::vm::{MapError, PageSize};
+use system_types::unmap::{Orphan, UnmapRegistry};
 
 use crate::abi::{self, CapKind};
 use crate::cap::OBJECT_LOCKS;
@@ -66,8 +88,30 @@ const PAGE_BYTES: usize = PageSize::Kb4.bytes();
 pub struct DeviceDomain {
     pub arena: IovaArena,
     pub domain: Box<dyn IommuDomain + Send>,
+    /// The IDs the domain is programmed for.
+    who: Requesters,
     /// The process that attached the device, which may hold only a reference.
     attached_by: ProcessId,
+    /// The domain's name in the registry of mappings, where its bus
+    /// addresses are a "space" of their own. Never used again: a device
+    /// attached anew gets another one, so the records of the old domain
+    /// can go after the `domains` lock is dropped.
+    space: usize,
+}
+
+/// A device got no domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachFailed {
+    pub why: IommuError,
+    /// The IOMMU did not confirm that the device is out of it again: its
+    /// IDs stay claimed.
+    pub may_be_in: bool,
+}
+
+impl From<IommuError> for AttachFailed {
+    fn from(why: IommuError) -> Self {
+        Self { why, may_be_in: false }
+    }
 }
 
 /// Шов DMA-подсистемы к бэкенду IOMMU.
@@ -78,15 +122,29 @@ pub struct DeviceDomain {
 pub trait DmaBridge {
     /// Есть ли за этим IOMMU трансляция для устройства.
     fn manages(&self, dev: DeviceId) -> bool;
+    /// Under which IDs the device's requests arrive, as the bridges above
+    /// it are set up now. An error — it cannot be told, and the device
+    /// gets no domain and no interrupts.
+    fn requesters(&self, dev: DeviceId) -> Result<Requesters, IommuError> {
+        Ok(Requesters::alone(dev))
+    }
     /// Создать домен и привязать устройство. Один вызов = одна
     /// атомарная операция бэкенда (контекст + инвалидации).
-    fn attach_new_domain(&self, dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError>;
-    /// Firmware DMA regions identity-mapped for this device. The caller
-    /// removes them from the allocator before attaching the domain.
-    fn reserved_ranges(&self, _dev: DeviceId) -> Vec<(u64, u64)> {
-        Vec::new()
+    fn attach_new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, AttachFailed>;
+    /// Bus ranges `(base, length)` no mapping of this device may get:
+    /// the firmware's regions identity-mapped for it and what the IOMMU
+    /// never translates. The caller takes them out of the device's arena
+    /// before attaching the domain; parts beyond its window are fine.
+    fn reserved_ranges(
+        &self,
+        _who: Requesters,
+        _each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
+    ) -> Result<(), IommuError> {
+        Ok(())
     }
-    /// Отобразить кадр в домен устройства.
+    /// Отобразить кадр в домен устройства. При отказе устройство кадра не
+    /// видит — кроме [`IommuError::NotFlushed`]: тогда оно, возможно, уже
+    /// видит, и память держится занятой, пока устройство не отвязано.
     fn map(
         &self,
         domain: &mut dyn IommuDomain,
@@ -102,28 +160,33 @@ pub trait DmaBridge {
         iova: DmaAddress,
         len: usize,
     ) -> Result<system_types::traits::vm::PhysicalAddress, IommuError>;
-    /// Окно IOVA для арены.
-    fn iova_window(&self) -> (DmaAddress, usize);
+    /// Окно IOVA для арены устройства: (база, размер).
+    fn iova_window(&self, dev: DeviceId) -> (DmaAddress, usize);
     /// Detach the device from `domain` (its owner died): the device's
     /// requests are blocked from now on, and the domain's translation
     /// caches (IOTLB, paging-structure caches) are invalidated
     /// synchronously — after the call no cached translation of the
     /// domain can reach memory, so its pages may go back to a pool.
-    fn detach(&self, dev: DeviceId, domain: &mut dyn IommuDomain) -> Result<(), IommuError>;
+    fn detach(&self, who: Requesters, domain: &mut dyn IommuDomain) -> Result<(), IommuError>;
+    /// Take back the domain of a device `detach` succeeded on: its table
+    /// pages return to their allocator, its id to later domains.
+    fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
+        drop(domain);
+    }
 
     // ---------- Шаг 25: MSI-X (линии домена MSI + IRTE бэкенда) ----------
 
-    /// Выделить сообщение для линии MSI устройства: IRTE с SVT =
-    /// ValidateSid по Requester ID (`dev`), сообщение — драйверу для
+    /// Выделить сообщение для линии MSI устройства: IRTE с проверкой
+    /// отправителя (`who`), сообщение — драйверу для
     /// записи в таблицу MSI-X. `cpu` — логический номер ядра-цели
     /// (мост переводит в APIC ID; None — цель по умолчанию).
     fn alloc_msi(
         &self,
-        dev: DeviceId,
+        who: Requesters,
         irq: IrqId,
         cpu: Option<CpuId>,
     ) -> Result<MsiMessage, MsiError> {
-        let _ = (dev, irq, cpu);
+        let _ = (who, irq, cpu);
         Err(MsiError::Unsupported)
     }
 
@@ -150,6 +213,13 @@ pub trait DmaBridge {
 /// счётчик, снятие — в LIFO-пул (горячий реюз), исчерпание — честный
 /// `None`. У каждой живой линии есть владелец: смерть драйвера
 /// возвращает его линии в пул (аудит 2026-12-19 — раньше они утекали).
+///
+/// Снимает линию тот, кто изъял запись владельца ([`Self::take`],
+/// [`Self::take_owner_line`]); в пул она возвращается последним шагом
+/// ([`Self::free`]) — когда IRTE погашен и капов на неё не осталось.
+/// Object id линии несёт поколение, как у прочих объектов ядра
+/// ([`system_types::gen_slots`]): ссылка, ждущая в канале с прошлой
+/// выдачи, не станет ссылкой на линию следующего драйвера.
 pub struct MsiLines {
     /// Число выданных из домена (счётчик монотонен).
     allocated: core::sync::atomic::AtomicUsize,
@@ -157,6 +227,8 @@ pub struct MsiLines {
     free: Mutex<Vec<u32>>,
     /// Владелец каждой живой линии (номер линии, процесс).
     owners: Mutex<Vec<(u32, ProcessId)>>,
+    /// Сколько раз линия возвращалась в пул.
+    generations: [core::sync::atomic::AtomicU32; MSI_IRQ_COUNT as usize],
 }
 
 impl MsiLines {
@@ -166,7 +238,21 @@ impl MsiLines {
             allocated: core::sync::atomic::AtomicUsize::new(0),
             free: Mutex::new(Vec::with_capacity(MSI_IRQ_COUNT as usize)),
             owners: Mutex::new(Vec::with_capacity(MSI_IRQ_COUNT as usize)),
+            generations: [const { core::sync::atomic::AtomicU32::new(0) }; MSI_IRQ_COUNT as usize],
         }
+    }
+
+    fn generation(&self, irq: IrqId) -> &core::sync::atomic::AtomicU32 {
+        &self.generations[(irq.as_u32() - MSI_IRQ_BASE) as usize]
+    }
+
+    /// Object id of the line's capabilities while its present owner has it.
+    pub fn object_id(&self, irq: IrqId) -> usize {
+        let generation = self.generation(irq).load(core::sync::atomic::Ordering::Acquire);
+        system_types::capability::encode_object_id(
+            IRQKObj::OBJID,
+            system_types::gen_slots::compose(irq.as_u32() as usize, generation),
+        )
     }
 
     /// Выделить линию домена MSI владельцу; `None` — домен исчерпан.
@@ -199,11 +285,26 @@ impl MsiLines {
         }
     }
 
-    /// Вернуть линию в пул (после гашения IRTE).
+    /// Вернуть линию в пул: запись владельца изъята, IRTE погашен, капы
+    /// сняты. С этого момента линию может получить другой драйвер.
     pub fn free(&self, irq: IrqId) {
         debug_assert!(irq.is_msi(), "в пул домена MSI — только MSI-линия");
-        self.owners.lock().retain(|&(l, _)| l != irq.as_u32());
+        debug_assert!(self.owners.lock().iter().all(|&(l, _)| l != irq.as_u32()));
+        self.generation(irq).fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         self.free.lock().push(irq.as_u32());
+    }
+
+    /// Take the owner record of a live line: whoever gets it retires the
+    /// line, everyone else is late. The line is not reusable before `free`.
+    pub fn take(&self, irq: IrqId) -> bool {
+        let mut owners = self.owners.lock();
+        match owners.iter().position(|&(l, _)| l == irq.as_u32()) {
+            Some(pos) => {
+                owners.swap_remove(pos);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Detach one line from the dead owner without an allocation.
@@ -247,6 +348,34 @@ impl EcamWindow {
     }
 }
 
+/// The requester IDs one device has to itself, and for what.
+struct Claim {
+    who: Requesters,
+    /// It has a domain, or may still be in one.
+    domain: bool,
+    /// Its interrupt lines, one bit each.
+    lines: u128,
+}
+
+const _: () = assert!(MSI_IRQ_COUNT <= u128::BITS);
+
+/// What a device claims its IDs for.
+#[derive(Clone, Copy)]
+enum For {
+    Domain,
+    Line(IrqId),
+}
+
+impl For {
+    /// `(domain, lines)` of a [`Claim`].
+    fn bits(self) -> (bool, u128) {
+        match self {
+            Self::Domain => (true, 0),
+            Self::Line(irq) => (false, 1 << (irq.as_u32() - MSI_IRQ_BASE)),
+        }
+    }
+}
+
 /// Состояние DMA-подсистемы ядра: таблицы + домены по устройствам.
 pub struct DmaState {
     pub devices: DeviceTable,
@@ -261,6 +390,10 @@ pub struct DmaState {
     pub ecam: Option<EcamWindow>,
     /// Реестр MSI-линий (шаг 25): IrqId домена MSI для `MSI_ALLOC`.
     pub msi: MsiLines,
+    /// Number of the next domain ([`DeviceDomain::space`]).
+    next_space: core::sync::atomic::AtomicUsize,
+    /// No two share an ID. A leaf lock.
+    claims: Mutex<Vec<Claim>>,
 }
 
 impl DmaState {
@@ -273,30 +406,99 @@ impl DmaState {
             bridge,
             ecam,
             msi: MsiLines::new(),
+            next_space: core::sync::atomic::AtomicUsize::new(0),
+            claims: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Under which IDs a claim of the device is, or would be. Reads
+    /// configuration space: called with no lock held.
+    fn requesters_of(&self, dev: DeviceId) -> Result<Requesters, IommuError> {
+        // What is programmed is what counts, whatever became of the
+        // bridges since.
+        let known = self.claims.lock().iter().find(|c| c.who.device() == dev).map(|c| c.who);
+        known.map_or_else(|| self.bridge.requesters(dev), Ok)
+    }
+
+    /// The device's IDs are its own from now on. Returns those the claim
+    /// is under, and whether it is new: one that an unconfirmed attach
+    /// left is not the caller's to give back.
+    fn claim(&self, who: Requesters, what: For) -> Result<(Requesters, bool), SysError> {
+        let (domain, lines) = what.bits();
+        let mut claims = self.claims.lock();
+        if let Some(mine) = claims.iter_mut().find(|c| c.who.device() == who.device()) {
+            let new = !(mine.domain && domain) && mine.lines & lines == 0;
+            mine.domain |= domain;
+            mine.lines |= lines;
+            return Ok((mine.who, new));
+        }
+        if claims.iter().any(|c| c.who.shares_with(&who)) {
+            return Err(SysError::Dma(dma_code::DMA_GROUP_BUSY));
+        }
+        claims.try_reserve(1).map_err(|_| SysError::Map(MapError::OutOfMemory))?;
+        claims.push(Claim { who, domain, lines });
+        Ok((who, true))
+    }
+
+    /// The device has this no more: the hardware has confirmed it.
+    fn release(&self, dev: DeviceId, what: For) {
+        let (domain, lines) = what.bits();
+        self.claims.lock().retain_mut(|c| {
+            if c.who.device() == dev {
+                c.domain &= !domain;
+                c.lines &= !lines;
+            }
+            c.domain || c.lines != 0
+        });
+    }
+
+    /// An interrupt line's entry is gone, whosever it was.
+    fn release_line(&self, irq: IrqId) {
+        let (_, line) = For::Line(irq).bits();
+        self.claims.lock().retain_mut(|c| {
+            c.lines &= !line;
+            c.domain || c.lines != 0
+        });
     }
 
     /// Break one mapping by object id (DMA_UNMAP, rollback, the death
     /// of its owner): domain unmap + IOTLB invalidation through the
-    /// bridge (synchronous), IOVA back to the arena. `None` — no such
+    /// bridge (synchronous), IOVA back to the arena. `false` — no such
     /// mapping (already gone: double unmap, or its device retired).
-    pub fn retire_mapping(&self, object_id: usize) -> Option<DmaRecord> {
-        let mut domains = self.domains.lock();
-        let rec = self.mappings.get(object_id)?;
-        if let Some((_, dd)) = domains.iter_mut().find(|(o, _)| *o == rec.device_obj) {
-            // Frame release reads the mapping table independently of the
-            // domains lock. Keep the record visible through IOTLB invalidation.
-            let iova = DmaAddress::new(rec.iova);
-            if self.bridge.unmap(dd.domain.as_mut(), iova, rec.len).is_err() {
-                // The device may still reach the frame. Retain the same
-                // record and IOVA until the device is safely detached.
-                return Some(rec);
+    ///
+    /// `settle` gets the range if its owner is gone and nothing else maps
+    /// it: the caller returns it to its pool. Called with no lock held.
+    pub fn retire_mapping(
+        &self,
+        unmap: &UnmapRegistry,
+        object_id: usize,
+        settle: &mut dyn FnMut(Orphan),
+    ) -> bool {
+        let orphan = {
+            let mut domains = self.domains.lock();
+            let Some(rec) = self.mappings.get(object_id) else { return false };
+            let mut orphan = None;
+            if let Some((_, dd)) = domains.iter_mut().find(|(o, _)| *o == rec.device_obj) {
+                // Frame release reads the mapping table independently of the
+                // domains lock. Keep the record visible through IOTLB invalidation.
+                let iova = DmaAddress::new(rec.iova);
+                if self.bridge.unmap(dd.domain.as_mut(), iova, rec.len).is_err() {
+                    // The device may still reach the frame. Retain the same
+                    // record and IOVA until the device is safely detached.
+                    return true;
+                }
+                orphan = unmap.forget_site(dd.space, rec.iova);
+                let _ = dd.arena.free(iova);
             }
-            let _ = dd.arena.free(iova);
+            if self.mappings.remove(object_id).is_some() {
+                self.devices.bump_mappings(rec.device_obj, -1);
+            }
+            orphan
+        };
+        if let Some(orphan) = orphan {
+            settle(orphan);
         }
-        self.mappings.remove(object_id)?;
-        self.devices.bump_mappings(rec.device_obj, -1);
-        Some(rec)
+        true
     }
 
     /// The DMA a dead process leaves behind (kill path, 2026-12-09):
@@ -306,17 +508,20 @@ impl DmaState {
     /// the dead process are detached before its remaining mappings
     /// are broken ([`Self::retire_mapping`]).
     /// When this returns no device reaches the dead process's frames
-    /// through a mapping it owned — `DmaTable::maps_frame` answers for
+    /// through a mapping it owned — the registry of mappings answers for
     /// what others still map. The caller revokes foreign references
-    /// first (no new resolve of the dead objects).
+    /// first (no new resolve of the dead objects). `settle` as in
+    /// [`Self::retire_mapping`].
     pub fn retire_dead_owner<A: Arch>(
         &self,
+        unmap: &UnmapRegistry,
         owner: ProcessId,
         gone: &system_types::task::Process<A>,
+        settle: &mut dyn FnMut(Orphan),
     ) -> DeadDma {
         let mut out = DeadDma::default();
         for oid in gone.owned_object_ids_iter::<DeviceKObj>() {
-            match self.retire_device(oid) {
+            match self.retire_device(unmap, oid, settle) {
                 Ok(n) => {
                     out.devices += 1;
                     out.mappings += n;
@@ -325,26 +530,36 @@ impl DmaState {
                 Err(_) => out.stuck += 1,
             }
         }
-        {
-            let mut domains = self.domains.lock();
-            let mut pos = 0;
-            while let Some((device_obj, domain)) = domains.get(pos) {
-                if domain.attached_by == owner && !gone.owned_object_ids_iter::<DeviceKObj>().any(|oid| oid == *device_obj) {
-                    if let Some(device) = self.devices.get(*device_obj) {
-                        match self.detach_domain(&mut domains, pos, device.device_id) {
-                            Ok(n) => {
-                                out.mappings += n;
-                                continue;
-                            }
-                            Err(_) => out.stuck += 1,
-                        }
-                    }
+        // Domains it attached through a reference. Each is taken out under
+        // the lock and settled after it; a domain attached meanwhile has
+        // another owner and may be met twice, never missed.
+        let mut pos = 0;
+        loop {
+            let detached = {
+                let mut domains = self.domains.lock();
+                let Some((device_obj, domain)) = domains.get(pos) else { break };
+                let theirs = domain.attached_by == owner
+                    && !gone.owned_object_ids_iter::<DeviceKObj>().any(|oid| oid == *device_obj);
+                if theirs && self.devices.get(*device_obj).is_some() {
+                    self.detach_domain(&mut domains, pos).map(Some)
+                } else {
+                    Ok(None)
                 }
-                pos += 1;
+            };
+            match detached {
+                Ok(Some((n, domain))) => {
+                    out.mappings += n;
+                    self.settle_domain(unmap, domain, settle);
+                }
+                Ok(None) => pos += 1,
+                Err(_) => {
+                    out.stuck += 1;
+                    pos += 1;
+                }
             }
         }
         for oid in gone.owned_object_ids_iter::<DmaMappingKObj>() {
-            if self.retire_mapping(oid).is_some() {
+            if self.retire_mapping(unmap, oid, settle) {
                 out.mappings += 1;
             }
         }
@@ -358,10 +573,11 @@ impl DmaState {
     ///    translation caches invalidated synchronously: from here the
     ///    device reaches no page through this domain;
     /// 2. every mapping into the domain is dropped — whoever owns it:
-    ///    a process holding a REF to the device may have mapped too.
-    ///    The page entries are cleared without a flush each: the
-    ///    device is already detached and the caches flushed.
+    ///    a process holding a REF to the device may have mapped too;
     /// 3. the record goes, so its BDF can be registered again.
+    ///
+    /// The rest needs no lock: the domain's tables go back whole, and
+    /// `settle` gets the ranges whose last mapping was one of these.
     ///
     /// A `DMA_MAP`/`DMA_ATTACH` that resolved the device before the
     /// record went either finished before us (we see its work) or
@@ -374,36 +590,79 @@ impl DmaState {
     /// `Ok(n)` — mappings torn down. Their capabilities stay with their
     /// holders as dead handles: `DMA_ADDRESS` answers `DMA_NOT_MAPPED`,
     /// `DMA_UNMAP` succeeds as a double unmap.
-    pub fn retire_device(&self, device_obj: usize) -> Result<usize, DmaSysError> {
-        let mut domains = self.domains.lock();
-        let rec = self
-            .devices
-            .get(device_obj)
-            .ok_or(DmaSysError::Device(DeviceError::NoSuchDevice(device_obj)))?;
-        let n = match domains.iter().position(|(obj, _)| *obj == device_obj) {
-            Some(pos) => self.detach_domain(&mut domains, pos, rec.device_id)?,
-            None => self.mappings.drain_device(device_obj, |_, _| {}),
+    pub fn retire_device(
+        &self,
+        unmap: &UnmapRegistry,
+        device_obj: usize,
+        settle: &mut dyn FnMut(Orphan),
+    ) -> Result<usize, DmaSysError> {
+        let detached = {
+            let mut domains = self.domains.lock();
+            self.devices
+                .get(device_obj)
+                .ok_or(DmaSysError::Device(DeviceError::NoSuchDevice(device_obj)))?;
+            let detached = match domains.iter().position(|(obj, _)| *obj == device_obj) {
+                Some(pos) => Some(self.detach_domain(&mut domains, pos)?),
+                // Never attached: nothing could be mapped.
+                None => None,
+            };
+            let _ = self.devices.remove(device_obj);
+            detached
         };
-        let _ = self.devices.remove(device_obj);
-        Ok(n)
+        Ok(detached.map_or(0, |(n, domain)| {
+            self.settle_domain(unmap, domain, settle);
+            n
+        }))
     }
 
-    /// Detaches the active domain and invalidates its mappings while
-    /// holding the lock shared with DMA_ATTACH, DMA_MAP, and DMA_UNMAP.
+    /// Detaches the active domain and drops the records of its mappings
+    /// while holding the lock shared with DMA_ATTACH, DMA_MAP, and
+    /// DMA_UNMAP. The caller settles what comes back without the lock.
     fn detach_domain(
         &self,
         domains: &mut Vec<(usize, DeviceDomain)>,
         pos: usize,
-        device_id: DeviceId,
-    ) -> Result<usize, DmaSysError> {
-        self.bridge.detach(device_id, domains[pos].1.domain.as_mut())
-            .map_err(DmaSysError::Iommu)?;
-        let (device_obj, mut dd) = domains.swap_remove(pos);
-        let n = self.mappings.drain_device(device_obj, |_, r| {
-            let _ = dd.domain.unmap(DmaAddress::new(r.iova), r.len);
-        });
+    ) -> Result<(usize, DeviceDomain), DmaSysError> {
+        let attached = &mut domains[pos].1;
+        let who = attached.who;
+        self.bridge.detach(who, attached.domain.as_mut()).map_err(DmaSysError::Iommu)?;
+        self.release(who.device(), For::Domain);
+        let (device_obj, domain) = domains.swap_remove(pos);
+        let n = self.mappings.drain_device(device_obj, |_, _| {});
         self.devices.bump_mappings(device_obj, -(n as i32));
-        Ok(n)
+        Ok((n, domain))
+    }
+
+    /// A detached domain: its tables and id go back, and so do the frame
+    /// ranges that only it still mapped.
+    fn settle_domain(&self, unmap: &UnmapRegistry, domain: DeviceDomain, settle: &mut dyn FnMut(Orphan)) {
+        let DeviceDomain { domain, space, .. } = domain;
+        self.bridge.retire_domain(domain);
+        unmap.forget_space_with(space, settle);
+    }
+
+    /// A name no other domain has had ([`DeviceDomain::space`]): numbers
+    /// under a type tag that address spaces do not use.
+    fn fresh_space(&self) -> usize {
+        let n = self.next_space.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        system_types::capability::encode_object_id(DmaMappingKObj::OBJID, n)
+    }
+
+    /// The owner's end of an MSI line (`MSI_FREE`, its cap destroyed or
+    /// revoked, the owner's death): the IRTE goes, then `drop_caps` takes
+    /// every capability to the line, and only then may another driver get
+    /// it. Returns the bridge's refusal; the line then stays out of the
+    /// pool, since the device may still raise it.
+    ///
+    /// The caller has the line's owner record ([`MsiLines::take`]).
+    pub fn retire_line(&self, irq: IrqId, drop_caps: impl FnOnce()) -> Result<(), MsiError> {
+        let cleared = self.bridge.free_msi(irq);
+        drop_caps();
+        if cleared.is_ok() {
+            self.release_line(irq);
+            self.msi.free(irq);
+        }
+        cleared
     }
 }
 
@@ -455,6 +714,9 @@ pub mod dma_code {
     pub const MSI_EXHAUSTED: u32 = 918;
     /// Целевой CPU недопустим (шаг 25).
     pub const MSI_INVALID_CPU: u32 = 919;
+    /// Another device the IOMMU cannot tell from this one (both are
+    /// behind a bridge to conventional PCI) has a domain or interrupts.
+    pub const DMA_GROUP_BUSY: u32 = 920;
 }
 
 /// Код ABI ошибки MSI (шаг 25).
@@ -465,7 +727,9 @@ pub(crate) fn msi_code(e: MsiError) -> u32 {
         MsiError::InvalidCpu => dma_code::MSI_INVALID_CPU,
         // InvalidIndex — ошибка таблицы устройства (сторона драйвера),
         // сюда не доходит; Unsupported — бэкенд без ремаппинга.
-        MsiError::InvalidIndex | MsiError::Unsupported => dma_code::MSI_NOT_ALLOCATED,
+        MsiError::InvalidIndex | MsiError::Unsupported | MsiError::NotConfirmed => {
+            dma_code::MSI_NOT_ALLOCATED
+        }
     }
 }
 
@@ -491,7 +755,7 @@ fn dma_code_of(e: DmaError) -> u32 {
 
 fn iommu_code(e: IommuError) -> u32 {
     match e {
-        IommuError::OutOfMemory => dma_code::DMA_IOMMU,
+        IommuError::OutOfMemory | IommuError::NotFlushed => dma_code::DMA_IOMMU,
         IommuError::AlreadyMapped => dma_code::DMA_ALREADY_MAPPED,
         IommuError::NotMapped => dma_code::DMA_NOT_MAPPED,
         IommuError::NotAttached => dma_code::DMA_NOT_ATTACHED,
@@ -612,6 +876,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if !dma.bridge.manages(rec.device_id) {
             return Err(SysError::Dma(dma_code::DMA_NO_IOMMU));
         }
+        let who = dma.requesters_of(rec.device_id).map_err(|e| SysError::Dma(iommu_code(e)))?;
         let mut domains = dma.domains.lock();
         if domains.iter().any(|(o, _)| *o == obj) {
             return Err(SysError::Dma(dma_code::DMA_ALREADY_ATTACHED));
@@ -622,8 +887,11 @@ impl<'a, A: Arch> Syscall<'a, A> {
         if dma.devices.get(obj).is_none() {
             return Err(SysError::Dma(dma_code::DEVICE_NOT_FOUND));
         }
+        // Room for the record first: nothing may fail once the device is
+        // attached.
+        domains.try_reserve(1).map_err(|_| SysError::Map(MapError::OutOfMemory))?;
         crate::trace_point("attach: арена");
-        let (base, len) = dma.bridge.iova_window();
+        let (base, len) = dma.bridge.iova_window(rec.device_id);
         // args[2] = the device's DMA address width in bits (`0` or 64 —
         // the backend's whole window). A device that cannot drive more
         // address lines than that (Polaris: 40) must never be handed an
@@ -642,20 +910,28 @@ impl<'a, A: Arch> Syscall<'a, A> {
             }
             _ => return Err(SysError::BadArgument),
         }
-        let mut arena = IovaArena::new(base.as_usize() as u64, len);
-        for (reserved_base, reserved_len) in dma.bridge.reserved_ranges(rec.device_id) {
-            arena.reserve(reserved_base, reserved_len)
-                .map_err(|e| SysError::Dma(iommu_code(e)))?;
-        }
+        let mut arena =
+            IovaArena::new(base.as_usize() as u64, len).map_err(|e| SysError::Dma(iommu_code(e)))?;
+        // From here on every way out has to give a new claim back.
+        let (who, new) = dma.claim(who, For::Domain)?;
         crate::trace_point("attach: new_domain");
         let domain = dma
             .bridge
-            .attach_new_domain(rec.device_id)
-            .map_err(|e| SysError::Dma(iommu_code(e)))?;
+            .reserved_ranges(who, &mut |base, len| arena.reserve(base, len))
+            .map_err(AttachFailed::from)
+            .and_then(|()| dma.bridge.attach_new_domain(who))
+            .map_err(|e| {
+                if new && !e.may_be_in {
+                    dma.release(who.device(), For::Domain);
+                }
+                SysError::Dma(iommu_code(e.why))
+            })?;
         domains.push((obj, DeviceDomain {
             arena,
             domain,
+            who,
             attached_by: ctx.proc,
+            space: dma.fresh_space(),
         }));
         Ok(0)
     }
@@ -675,8 +951,8 @@ impl<'a, A: Arch> Syscall<'a, A> {
 
         // Кадр: резолв капа под локом ячейки, физадрес/длина — из реестра.
         // Серий-лок кадра держится до записи мапы: проверка maps_frame в
-        // CAP_DESTROY_OWNED/CAP_REVOKE идёт под тем же локом, кадр не уйдёт
-        // в пул между резолвом и появлением мапы.
+        // CAP_DESTROY_OWNED/CAP_REVOKE и sweep смерти владельца идут под
+        // тем же локом, кадр не уйдёт в пул между резолвом и мапой.
         let (frame_obj, phys, pages, cap_rights, _frame_guard) = loop {
             let (obj, _, _, _, _) = self.frame_range(ctx, args[2], frame_kind, Rights::MAP)?;
             let guard = OBJECT_LOCKS.lock(obj);
@@ -712,34 +988,41 @@ impl<'a, A: Arch> Syscall<'a, A> {
             .iter_mut()
             .find(|(o, _)| *o == dev_obj)
             .ok_or(SysError::Dma(dma_code::DMA_NOT_ATTACHED))?;
-        // IOVA: выровнена под длину (арена first-fit снизу).
+        // IOVA: выровнена на степень двойки не меньше длины — буфер не
+        // пересечёт границ, которых боятся устройства (64 КиБ у колец).
+        // Диапазон кадров бывает и не степенью двойки (срез, часть
+        // разрезанного пула).
+        let align = (len as u64)
+            .checked_next_power_of_two()
+            .ok_or(SysError::Map(MapError::InvalidLength))?;
         let iova = dd
             .arena
-            .alloc(len as u64, len as u64)
+            .alloc(len as u64, align)
             .map_err(|e| SysError::Dma(iommu_code(e)))?;
+        // Запись — до таблиц: её отказ не оставляет ничего, что пришлось
+        // бы отбирать у устройства.
+        let record = DmaRecord { device_obj: dev_obj, frame_obj, iova: iova.as_usize(), len };
+        let object_id = dma.mappings.insert(record).map_err(|e| {
+            let _ = dd.arena.free(iova);
+            SysError::Dma(dma_code_of(e))
+        })?;
         // Отображение в домен: права READ/WRITE (COHERENT добавляем
         // сами: x86 DMA когерентно всегда).
         let full = flags | DmaFlags::COHERENT;
-        if let Err(e) = dma.bridge.map(dd.domain.as_mut(), iova, phys, len, full) {
-            // Откат арены: диапазон возвращается.
+        let mapped = dma.bridge.map(dd.domain.as_mut(), iova, phys, len, full);
+        if matches!(mapped, Ok(()) | Err(IommuError::NotFlushed)) {
+            // The device is one more place the range is mapped at: the
+            // owner's death finds it here (the frame's object lock is
+            // held). Pinned: only an unmap, never a sweep, takes it out —
+            // or, if the IOMMU did not answer, the domain's retirement.
+            self.unmap.record_with(frame_obj, dd.space, iova.as_usize(), len, cap_rights, true);
+        } else {
             let _ = dd.arena.free(iova);
+        }
+        if let Err(e) = mapped {
+            let _ = dma.mappings.remove(object_id);
             return Err(SysError::Dma(iommu_code(e)));
         }
-        // Запись реестра + кап.
-        let object_id = dma
-            .mappings
-            .insert(DmaRecord {
-                device_obj: dev_obj,
-                frame_obj,
-                iova: iova.as_usize(),
-                len,
-            })
-            .map_err(|e| {
-                // Откат: домен unmap + арена free.
-                let _ = dma.bridge.unmap(dd.domain.as_mut(), iova, len);
-                let _ = dd.arena.free(iova);
-                SysError::Dma(dma_code_of(e))
-            })?;
         dma.devices.bump_mappings(dev_obj, 1);
         // The rollback below (`dma_unmap_record`) takes the domains lock
         // itself: a spinlock held here would deadlock this CPU.
@@ -760,9 +1043,21 @@ impl<'a, A: Arch> Syscall<'a, A> {
         }
     }
 
-    /// Внутренний разрыв мапы по object id (общий путь unmap/отвката).
-    pub(crate) fn dma_unmap_record(&self, dma: &DmaState, object_id: usize) -> Option<DmaRecord> {
-        dma.retire_mapping(object_id)
+    /// Внутренний разрыв мапы по object id (общий путь unmap/отката).
+    /// Мапы уже нет — не ошибка (повторный unmap, снятое устройство).
+    pub(crate) fn dma_unmap_record(&self, dma: &DmaState, object_id: usize) {
+        dma.retire_mapping(self.unmap, object_id, &mut |orphan| {
+            // The frames' owner died earlier; the device was their last
+            // user. A CPU may still have an unconfirmed flush of them.
+            crate::mem::release_orphan::<A>(
+                self.frames,
+                self.pools,
+                self.pages,
+                self.groups,
+                &orphan,
+                crate::pending_fence(),
+            );
+        });
     }
 
     /// `DMA_ADDRESS(map_handle, kind) -> iova`.
@@ -801,10 +1096,7 @@ impl<'a, A: Arch> Syscall<'a, A> {
                 p.remove_owned_capability::<DmaMappingKObj>(id)
             })
             .map_err(|e| e)??;
-        if self.dma_unmap_record(dma, removed.object_id()).is_none() {
-            // Мапы уже нет (double-unmap): кап снят, это успех.
-            return Ok(0);
-        }
+        self.dma_unmap_record(dma, removed.object_id());
         Ok(0)
     }
 
@@ -814,10 +1106,10 @@ impl<'a, A: Arch> Syscall<'a, A> {
     /// rdx = msi_data)` — право `WRITE` на капе устройства.
     ///
     /// Конвейер: линия домена MSI (`IrqId`, биекция с вектором IDT) →
-    /// IRTE бэкенда с SVT = ValidateSid по BDF устройства → сообщение
+    /// IRTE бэкенда с проверкой отправителя → сообщение
     /// драйверу (запись в таблицу MSI-X устройства — сам, по BAR) →
     /// владельческий кап `IRQKObj` линии в таблицу вызывающего
-    /// (привязка — обычный `IRQ_BIND`, EOI — `IRQ_ACK`). Отказ на любом
+    /// (привязка — обычный `IRQ_BIND`). Отказ на любом
     /// шаге откатывает предыдущие (линия — в пул, IRTE — погашен).
     ///
     /// `cpu` — логический номер ядра-цели (мост бэкенда переводит в
@@ -835,40 +1127,50 @@ impl<'a, A: Arch> Syscall<'a, A> {
         } else {
             Some(CpuId::new(args[2] as u32))
         };
+        let who = dma
+            .requesters_of(rec.device_id)
+            .map_err(|_| SysError::Dma(msi_code(MsiError::Unsupported)))?;
         let Some(line) = dma.msi.alloc(ctx.proc) else {
             return Err(SysError::Dma(dma_code::MSI_EXHAUSTED));
         };
+        let (who, _) = dma.claim(who, For::Line(line)).inspect_err(|_| {
+            if dma.msi.take(line) {
+                dma.msi.free(line);
+            }
+        })?;
         // IRTE: сбой — линия назад в пул ДО каких-либо последствий
-        // (капа у драйвера ещё нет).
-        let msg = match dma.bridge.alloc_msi(rec.device_id, line, cpu) {
+        // (капа у драйвера ещё нет). Если блок мог запомнить запись, линия
+        // не достанется никому, как и после отказа `retire_line`.
+        let msg = match dma.bridge.alloc_msi(who, line, cpu) {
             Ok(m) => m,
             Err(e) => {
-                dma.msi.free(line);
+                let gone = e != MsiError::NotConfirmed;
+                if gone {
+                    dma.release_line(line);
+                }
+                if dma.msi.take(line) && gone {
+                    dma.msi.free(line);
+                }
                 return Err(SysError::Dma(msi_code(e)));
             }
         };
         // Кап линии в таблицу вызывающего: сбой вставки — гасим IRTE и
         // возвращаем линию (сообщения у драйвера ещё нет).
-        let object_id = task_manager::notification::NotificationTable::<A>::irq_object_id(line);
+        let object_id = dma.msi.object_id(line);
         let inserted = self.procs.with_process(ctx.proc, |p| {
             p.insert_owned::<IRQKObj>(CapabilityData::new(object_id))
         });
-        match inserted {
-            Ok(Ok(_id)) => Ok(HandlerOutcome::ValueWithAux(
-                msg.address as usize,
-                msg.data as u64,
-            )),
-            Ok(Err(e)) => {
-                let _ = dma.bridge.free_msi(line);
-                dma.msi.free(line);
-                Err(e.into())
+        let refused: SysError = match inserted {
+            Ok(Ok(_id)) => {
+                return Ok(HandlerOutcome::ValueWithAux(msg.address as usize, msg.data as u64));
             }
-            Err(e) => {
-                let _ = dma.bridge.free_msi(line);
-                dma.msi.free(line);
-                Err(e.into())
-            }
+            Ok(Err(e)) => e.into(),
+            Err(e) => e.into(),
+        };
+        if dma.msi.take(line) {
+            let _ = dma.retire_line(line, || {});
         }
+        Err(refused)
     }
 
     /// `MSI_FREE(irq_handle, irq_kind)` — право `WRITE` на капе линии.
@@ -883,26 +1185,53 @@ impl<'a, A: Arch> Syscall<'a, A> {
     pub fn msi_free(&self, ctx: &SyscallCtx<'a>, args: &[usize; 6]) -> Result<usize, SysError> {
         let dma = self.dma.as_ref().ok_or(SysError::Dma(dma_code::DMA_NO_IOMMU))?;
         let kind = CapKind::from_arg(args[1]).ok_or(SysError::BadArgument)?;
-        let irq_object = self.resolve_cap_object::<IRQKObj>(ctx, args[0], kind, Rights::WRITE)?;
-        let irq = irq_from_object_id(irq_object).ok_or(SysError::BadCapHandle(args[0]))?;
+        // Под локом линии и с капом, который всё ещё её называет: два
+        // `MSI_FREE` одной линии не должны достать до её следующего
+        // владельца.
+        let (irq, irq_object, _line) = self.lock_irq(ctx, args[0], kind, Rights::WRITE)?;
         if !irq.is_msi() {
             // GSI-линия — не MSI-вектор: free по ней бессмысленен
             // (линия принадлежит контроллеру, а не драйверу).
             return Err(SysError::BadArgument);
         }
-        // IRTE гасим первым: сбой (NotAllocated) — линия жива, ничего
-        // не трогаем. Успех — привязку снять и линию вернуть.
-        dma.bridge.free_msi(irq).map_err(|e| SysError::Dma(msi_code(e)))?;
-        self.nt.unbind_irq(irq);
-        dma.msi.free(irq);
-        // Линия уходит следующему владельцу: кап и ссылки не должны
-        // пережить её. Под серий-локом объекта — против mint в полёте.
-        {
-            let _obj = OBJECT_LOCKS.lock(irq_object);
+        // Запись владельца достаётся одному: смерть драйвера в этот же
+        // момент снимает линию сама.
+        if !dma.msi.take(irq) {
+            return Err(SysError::Dma(dma_code::MSI_NOT_ALLOCATED));
+        }
+        self.retire_msi(dma, irq, irq_object).map_err(|e| SysError::Dma(msi_code(e)))?;
+        Ok(0)
+    }
+
+    /// Снять взятую MSI-линию вместе с капами на неё. Под серий-локом
+    /// объекта линии — против mint в полёте.
+    fn retire_msi(&self, dma: &DmaState, irq: IrqId, irq_object: usize) -> Result<(), MsiError> {
+        dma.retire_line(irq, || {
+            self.nt.unbind_irq(irq);
             let _ = self.procs.remove_refs_everywhere(IRQKObj::OBJID, irq_object);
             self.procs.remove_owned_everywhere::<IRQKObj>(irq_object);
+        })
+    }
+
+    /// The owner gave up its cap of an interrupt line (`CAP_DESTROY_OWNED`,
+    /// `CAP_REVOKE`), references included: nobody may hear the line any
+    /// more, and an MSI line goes back to the pool like in `MSI_FREE`
+    /// (2026-12-22: it stayed taken, and its interrupts kept coming to
+    /// the old queue, until the driver died).
+    pub(crate) fn retire_irq_object(&self, irq_object: usize) {
+        let Some(irq) = irq_from_object_id(irq_object) else { return };
+        let _line = OBJECT_LOCKS.lock(irq_object);
+        match self.dma.as_ref() {
+            // The cap went before the lock was taken: an `MSI_FREE` of
+            // another thread may have ended first, and the line may
+            // already be another driver's (then its id is new).
+            Some(dma) if irq.is_msi() => {
+                if dma.msi.object_id(irq) == irq_object && dma.msi.take(irq) {
+                    let _ = self.retire_msi(dma, irq, irq_object);
+                }
+            }
+            _ => self.nt.unbind_irq(irq),
         }
-        Ok(0)
     }
 }
 
@@ -960,17 +1289,19 @@ mod tests {
         unmaps: Vec<(u64, u64)>,
         /// The bridge detached the device (context cleared + flush).
         detached: bool,
-        /// Entries cleared after the detach (no flush each needed).
-        unmapped_after_detach: usize,
+        /// The bridge took the domain back.
+        retired: bool,
     }
 
     struct MockDomain {
+        /// Its place among the domains the bridge made.
+        nth: usize,
         state: Arc<Mutex<MockDomainState>>,
     }
 
     impl IommuDomain for MockDomain {
         fn root(&self) -> PhysicalAddress {
-            PhysicalAddress::new(0xDEAD_B000)
+            PhysicalAddress::new(0xDEAD_0000 + self.nth * 0x1000)
         }
         fn map(
             &mut self,
@@ -996,9 +1327,6 @@ mod tests {
                 .ok_or(IommuError::NotMapped)?;
             let (_, _, phys, _) = st.entries.remove(idx);
             st.unmaps.push((iova.as_usize() as u64, len as u64));
-            if st.detached {
-                st.unmapped_after_detach += 1;
-            }
             Ok(PhysicalAddress::new(phys as usize))
         }
         fn translate(&self, iova: DmaAddress) -> Option<(PhysicalAddress, DmaFlags)> {
@@ -1009,7 +1337,6 @@ mod tests {
                 .find(|(i, ..)| *i == iova.as_usize() as u64)
                 .map(|(_, _, p, f)| (PhysicalAddress::new(*p as usize), *f))
         }
-        fn flush(&mut self, _iova: DmaAddress, _len: usize) {}
     }
 
     /// Мок-бэкенд: домены-счётчики + окно IOVA.
@@ -1028,6 +1355,18 @@ mod tests {
         detached: Vec<u32>,
         /// Make `detach` fail (a broken IOMMU).
         fail_detach: bool,
+        /// What `attach_new_domain` answers instead of a domain.
+        fail_attach: Option<AttachFailed>,
+        /// `(card, the ID of a bridge that signs for it)`.
+        behind: Vec<(u32, u16)>,
+        /// What `alloc_msi` answers instead of a message.
+        fail_line: Option<MsiError>,
+        /// Live interrupt lines and whose they are.
+        lines: Vec<(IrqId, u32)>,
+        /// What `map` answers once the entry is in the table.
+        after_map: Option<IommuError>,
+        /// Bus addresses the bridge keeps for itself.
+        reserved: Vec<(u64, u64)>,
         complete_unmap: Option<Box<dyn Fn() -> Result<(), IommuError> + Send + Sync>>,
     }
 
@@ -1051,11 +1390,31 @@ mod tests {
         fn manages(&self, _dev: DeviceId) -> bool {
             true
         }
-        fn attach_new_domain(&self, _dev: DeviceId) -> Result<Box<dyn IommuDomain + Send>, IommuError> {
+        fn requesters(&self, dev: DeviceId) -> Result<Requesters, IommuError> {
+            let mut who = Requesters::alone(dev);
+            for &(card, bridge) in &self.obs.lock().behind {
+                if card == dev.as_u32() {
+                    who.also(bridge).map_err(|_| IommuError::NotSupported)?;
+                }
+            }
+            Ok(who)
+        }
+        fn attach_new_domain(&self, who: Requesters) -> Result<Box<dyn IommuDomain + Send>, AttachFailed> {
+            if let Some(e) = self.obs.lock().fail_attach {
+                return Err(e);
+            }
             self.domains_created.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let state = Arc::new(Mutex::new(MockDomainState::default()));
-            self.obs.lock().domains.push((_dev.as_u32(), state.clone()));
-            Ok(Box::new(MockDomain { state }))
+            let mut obs = self.obs.lock();
+            obs.domains.push((who.device().as_u32(), state.clone()));
+            Ok(Box::new(MockDomain { nth: obs.domains.len() - 1, state }))
+        }
+        fn reserved_ranges(
+            &self,
+            _who: Requesters,
+            each: &mut dyn FnMut(u64, u64) -> Result<(), IommuError>,
+        ) -> Result<(), IommuError> {
+            self.obs.lock().reserved.iter().try_for_each(|&(base, len)| each(base, len))
         }
         fn map(
             &self,
@@ -1066,7 +1425,8 @@ mod tests {
             flags: DmaFlags,
         ) -> Result<(), IommuError> {
             self.maps.lock().push((iova.as_usize() as u64, phys.as_usize() as u64, len as u64));
-            domain.map(iova, phys, len, PageSize::Kb4, flags)
+            domain.map(iova, phys, len, PageSize::Kb4, flags)?;
+            self.obs.lock().after_map.map_or(Ok(()), Err)
         }
         fn unmap(
             &self,
@@ -1081,10 +1441,32 @@ mod tests {
             self.maps.lock().retain(|&(i, _, l)| !(i == iova.as_usize() as u64 && l == len as u64));
             Ok(phys)
         }
-        fn iova_window(&self) -> (DmaAddress, usize) {
+        fn iova_window(&self, _dev: DeviceId) -> (DmaAddress, usize) {
             (DmaAddress::new(0x10_0000), 1 << 32) // окно 4Г от 1М
         }
-        fn detach(&self, dev: DeviceId, _domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+        fn retire_domain(&self, domain: Box<dyn IommuDomain + Send>) {
+            let nth = (domain.root().as_usize() - 0xDEAD_0000) / 0x1000;
+            let state = self.obs.lock().domains[nth].1.clone();
+            let mut st = state.lock();
+            assert!(st.detached, "a domain goes back only after its device left it");
+            assert!(!core::mem::replace(&mut st.retired, true), "and once");
+        }
+        fn alloc_msi(&self, who: Requesters, irq: IrqId, _cpu: Option<CpuId>) -> Result<MsiMessage, MsiError> {
+            let mut obs = self.obs.lock();
+            if let Some(e) = obs.fail_line {
+                return Err(e);
+            }
+            obs.lines.push((irq, who.device().as_u32()));
+            Ok(MsiMessage { address: 0xFEE0_0000, data: irq.as_u32() })
+        }
+        fn free_msi(&self, irq: IrqId) -> Result<(), MsiError> {
+            let mut obs = self.obs.lock();
+            let at = obs.lines.iter().position(|l| l.0 == irq).ok_or(MsiError::NotAllocated)?;
+            obs.lines.swap_remove(at);
+            Ok(())
+        }
+        fn detach(&self, who: Requesters, _domain: &mut dyn IommuDomain) -> Result<(), IommuError> {
+            let dev = who.device();
             let mut obs = self.obs.lock();
             if obs.fail_detach {
                 return Err(IommuError::NotSupported);
@@ -1208,6 +1590,16 @@ mod tests {
             let v = self.call(number, args);
             decode_error(v).unwrap_or_else(|| panic!("ожидалась ошибка, получен успех {v}"))
         }
+        /// The driver's end as `kill.rs` does it: the ranges nothing maps
+        /// any more go back to their pool.
+        fn retire(&self, owner: system_types::task::ProcessId) -> DeadDma {
+            self.env
+                .procs
+                .with_process(owner, |p| {
+                    self.dma.retire_dead_owner(&self.env.unmap, owner, p, &mut |o| release(&self.env, &o))
+                })
+                .unwrap()
+        }
         fn seed_frame(&self) -> usize {
             // Пул + MEM_ALLOC + вернуть хендл кадра.
             let pool_obj = self.env.seed_pool(1024, MAX_ORDER);
@@ -1228,6 +1620,17 @@ mod tests {
     }
 
     const RW: usize = 0b11; // DmaFlags READ|WRITE
+
+    fn release(env: &TestEnv, orphan: &Orphan) {
+        crate::mem::release_orphan::<crate::mock::MockArch>(
+            &env.frames,
+            &env.pools,
+            &env.pages,
+            Some(env.groups),
+            orphan,
+            system_types::frames::Fence::Done,
+        );
+    }
 
     #[test]
     fn device_register_mints_owned_cap() {
@@ -1495,21 +1898,19 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert!(frames.iter().all(|f| c.dma.mappings.maps_frame(*f)));
 
-        let dead = c
-            .env
-            .procs
-            .with_process(c.pid, |p| c.dma.retire_dead_owner(c.pid, p))
-            .unwrap();
-        assert_eq!(dead, DeadDma { devices: 1, mappings: 2, stuck: 0 });
+        let live = c.env.pages_state.lock().live.len();
+        assert_eq!(c.retire(c.pid), DeadDma { devices: 1, mappings: 2, stuck: 0 });
 
         let obs = c.obs.lock();
         assert_eq!(obs.detached, [0x0010]);
         let st = obs.domains[0].1.lock();
-        assert!(st.entries.is_empty(), "no page of the domain is left mapped");
-        assert_eq!(st.unmapped_after_detach, 2, "entries cleared after the detach");
+        assert!(st.retired, "the tables go back whole");
+        assert!(st.unmaps.is_empty(), "no page is unmapped one by one");
         drop(st);
         drop(obs);
         assert!(frames.iter().all(|f| !c.dma.mappings.maps_frame(*f)));
+        assert!(frames.iter().all(|f| c.env.unmap.site_count(*f) == 0));
+        assert_eq!(c.env.pages_state.lock().live.len(), live, "owners keep their ranges");
         assert!(c.dma.domains.lock().is_empty());
 
         // The peer's handles are dead, not someone else's.
@@ -1563,12 +1964,7 @@ mod tests {
         assert_eq!(decode_error(pmap), None);
         let pframe = mapped_frames(&c, peer)[0];
 
-        let dead = c
-            .env
-            .procs
-            .with_process(peer, |p| c.dma.retire_dead_owner(peer, p))
-            .unwrap();
-        assert_eq!(dead, DeadDma { devices: 0, mappings: 1, stuck: 0 });
+        assert_eq!(c.retire(peer), DeadDma { devices: 0, mappings: 1, stuck: 0 });
         assert!(!c.dma.mappings.maps_frame(pframe));
         let obs = c.obs.lock();
         assert!(obs.detached.is_empty(), "the device lives on");
@@ -1592,8 +1988,7 @@ mod tests {
         assert_eq!(decode_error(map), None);
         let frame_obj = mapped_frames(&c, old)[0];
 
-        let dead = c.env.procs.with_process(old, |p| c.dma.retire_dead_owner(old, p)).unwrap();
-        assert_eq!(dead, DeadDma { devices: 0, mappings: 1, stuck: 0 });
+        assert_eq!(c.retire(old), DeadDma { devices: 0, mappings: 1, stuck: 0 });
         assert_eq!(c.obs.lock().detached, [0x0010]);
         assert!(!c.dma.mappings.maps_frame(frame_obj));
 
@@ -1624,13 +2019,10 @@ mod tests {
         assert_eq!(decode_error(pmap), None);
         let pframe = mapped_frames(&c, peer)[0];
         c.obs.lock().fail_detach = true;
-        let dead = c
-            .env
-            .procs
-            .with_process(c.pid, |p| c.dma.retire_dead_owner(c.pid, p))
-            .unwrap();
-        assert_eq!(dead, DeadDma { devices: 0, mappings: 0, stuck: 1 });
+        assert_eq!(c.retire(c.pid), DeadDma { devices: 0, mappings: 0, stuck: 1 });
         assert!(c.dma.mappings.maps_frame(pframe));
+        assert_eq!(c.env.unmap.site_count(pframe), 1);
+        assert!(!c.obs.lock().domains[0].1.lock().retired);
         assert_eq!(c.obs.lock().domains[0].1.lock().entries.len(), 1);
         assert_eq!(c.dma.domains.lock().len(), 1);
         let dev_obj = c
@@ -1639,6 +2031,289 @@ mod tests {
             .with_process(c.pid, |p| p.owned_object_ids::<DeviceKObj>())
             .unwrap()[0];
         assert!(c.dma.devices.get(dev_obj).is_some());
+    }
+
+    // ---------- Devices behind one bridge (2026-12-24) ----------
+
+    /// 00:02.0 and 00:03.0 behind a bridge that signs 00:01.0, and 00:04.0
+    /// that signs for itself: a driver for each.
+    fn cards_behind_a_bridge() -> (DmaCtx, [usize; 3]) {
+        let c = dma_setup();
+        c.obs.lock().behind = [(0x0010, 0x0008), (0x0018, 0x0008)].to_vec();
+        // The bridge is no obstacle to registering what is there.
+        let caps = [0x0010, 0x0018, 0x0020]
+            .map(|bdf| c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, bdf, 0, 0, 0]));
+        (c, caps)
+    }
+
+    fn attach(dev: usize) -> (usize, [usize; 6]) {
+        (abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0])
+    }
+
+    fn message(dev: usize) -> (usize, [usize; 6]) {
+        (abi::SYS_MSI_ALLOC, [dev, abi::CAP_KIND_OWNED, abi::MSI_CPU_DEFAULT, 0, 0, 0])
+    }
+
+    #[test]
+    fn devices_the_iommu_cannot_tell_apart_go_to_one_driver() {
+        let (c, [one, two, other]) = cards_behind_a_bridge();
+        let refused = |(number, args)| assert_eq!(c.err(number, args), dma_code::DMA_GROUP_BUSY);
+        let fine = |(number, args)| _ = c.ok(number, args);
+        fine(attach(one));
+        refused(attach(two));
+        refused(message(two));
+        fine(attach(other));
+        fine(message(other));
+        fine(message(one));
+        assert_eq!(c.obs.lock().domains.len(), 2);
+        // Nothing of the refused calls is left: no line is taken.
+        assert_eq!(c.obs.lock().lines.len(), 2);
+        assert_eq!(c.dma.msi.owners.lock().len(), 2);
+
+        // The domain is gone, the interrupt line is not.
+        let obj = |cap| {
+            c.env
+                .procs
+                .with_process(c.pid, |p| {
+                    crate::cap::resolve_in_process::<_, DeviceKObj>(p, cap, CapKind::Owned, Rights::MAP).unwrap()
+                })
+                .unwrap()
+        };
+        let first = obj(one);
+        c.dma.retire_device(&c.env.unmap, first, &mut |_| {}).unwrap();
+        refused(attach(two));
+        let line = c.obs.lock().lines.iter().find(|l| l.1 == 0x0010).unwrap().0;
+        assert!(c.dma.msi.take(line));
+        c.dma.retire_line(line, || {}).unwrap();
+        fine(message(two));
+        fine(attach(two));
+        // The other way round now.
+        let again = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        refused(attach(again));
+        refused(message(again));
+    }
+
+    #[test]
+    fn a_line_alone_holds_the_group() {
+        let (c, [one, two, _]) = cards_behind_a_bridge();
+        c.ok(message(one).0, message(one).1);
+        assert_eq!(c.err(attach(two).0, attach(two).1), dma_code::DMA_GROUP_BUSY);
+        // The bridges above changed: what is programmed still counts.
+        c.obs.lock().behind.clear();
+        c.ok(attach(one).0, attach(one).1);
+        assert_eq!(c.dma.domains.lock()[0].1.who.ids(), [0x0010, 0x0008]);
+    }
+
+    #[test]
+    fn a_failed_attach_gives_the_group_back_unless_the_device_may_be_in() {
+        let (c, [one, two, _]) = cards_behind_a_bridge();
+        c.obs.lock().fail_attach = Some(IommuError::OutOfMemory.into());
+        assert_eq!(c.err(attach(one).0, attach(one).1), dma_code::DMA_IOMMU);
+        assert!(c.dma.claims.lock().is_empty());
+        c.obs.lock().fail_attach = Some(AttachFailed { why: IommuError::NotFlushed, may_be_in: true });
+        assert_eq!(c.err(attach(one).0, attach(one).1), dma_code::DMA_IOMMU);
+        // An attempt that did not get as far says nothing of that one.
+        c.obs.lock().fail_attach = Some(IommuError::OutOfMemory.into());
+        assert_eq!(c.err(attach(one).0, attach(one).1), dma_code::DMA_IOMMU);
+        c.obs.lock().fail_attach = None;
+        assert_eq!(c.err(attach(two).0, attach(two).1), dma_code::DMA_GROUP_BUSY);
+        // Its own next attempt may succeed.
+        c.ok(attach(one).0, attach(one).1);
+    }
+
+    #[test]
+    fn a_line_its_device_may_still_raise_is_given_to_no_one() {
+        let (c, [one, two, other]) = cards_behind_a_bridge();
+        let first = || IrqId::new(MSI_IRQ_BASE);
+        c.obs.lock().fail_line = Some(MsiError::Unsupported);
+        assert_eq!(c.err(message(one).0, message(one).1), dma_code::MSI_NOT_ALLOCATED);
+        assert!(c.dma.claims.lock().is_empty());
+        assert_eq!(*c.dma.msi.free.lock(), [first().as_u32()]);
+
+        c.obs.lock().fail_line = Some(MsiError::NotConfirmed);
+        assert_eq!(c.err(message(one).0, message(one).1), dma_code::MSI_NOT_ALLOCATED);
+        c.obs.lock().fail_line = None;
+        assert!(c.dma.msi.free.lock().is_empty() && c.dma.msi.owners.lock().is_empty());
+        c.ok(message(other).0, message(other).1);
+        assert_ne!(c.obs.lock().lines[0].0, first());
+        assert_eq!(c.err(message(two).0, message(two).1), dma_code::DMA_GROUP_BUSY);
+    }
+
+    #[test]
+    fn a_detach_that_failed_keeps_the_group() {
+        let (c, [one, two, _]) = cards_behind_a_bridge();
+        c.ok(attach(one).0, attach(one).1);
+        c.obs.lock().fail_detach = true;
+        let obj = c.dma.domains.lock()[0].0;
+        assert!(c.dma.retire_device(&c.env.unmap, obj, &mut |_| {}).is_err());
+        assert_eq!(c.err(attach(two).0, attach(two).1), dma_code::DMA_GROUP_BUSY);
+        c.obs.lock().fail_detach = false;
+        c.dma.retire_device(&c.env.unmap, obj, &mut |_| {}).unwrap();
+        c.ok(attach(two).0, attach(two).1);
+    }
+
+    // ---------- A client's memory under a driver's device (2026-12-22) ----------
+
+    /// A client in the root group owns a range; the driver (`c.pid`) got
+    /// a reference to it and maps it for its device. Returns the range's
+    /// id, the driver's mapping, and the client.
+    fn client_buffer(c: &DmaCtx) -> (usize, usize, ProcessId) {
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let (vm, _) = crate::mock::MockVm::new(0);
+        let client = c.env.procs.create(Process::with_vm_and_group(vm, c.env.root_group)).unwrap();
+        let task = c.env.spawn_running(client, 10);
+        let buffer = CapId::<FrameRangeKObj>::new(system_types::task::cap_handle_index(frame_of(c, task, client)));
+        let rights = Rights::READ.union(Rights::WRITE).union(Rights::MAP);
+        let (frame_obj, lent) = c
+            .env
+            .procs
+            .with_two_processes(client, c.pid, |from, to| {
+                let lent = Process::grant_reference::<FrameRangeKObj>(buffer, from, to, rights, None);
+                (from.owned_cap(buffer).unwrap().object_id(), lent.unwrap().handle())
+            })
+            .unwrap();
+        let map = c.ok(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, lent, abi::CAP_KIND_REF, RW, 0]);
+        (frame_obj, map, client)
+    }
+
+    /// The client's end as `kill.rs` does it (`retire_dead_frames`).
+    fn kill_client(c: &DmaCtx, client: ProcessId) {
+        let gone = c.env.procs.destroy(client).unwrap();
+        for oid in gone.owned_object_ids::<FrameRangeKObj>() {
+            crate::cap::revoke_refs_of_dead_owner(&c.env.procs, FrameRangeKObj::OBJID, oid);
+            let pages = c.env.frames.range_info(oid).map(|(_, p, _)| p as u64);
+            let orphan = Orphan { frame: oid, group: gone.group(), pages };
+            if !c.env.unmap.sweep(oid, system_types::unmap::Keep::All, orphan).orphaned {
+                release(&c.env, &orphan);
+            }
+        }
+    }
+
+    fn charged(c: &DmaCtx) -> u64 {
+        c.env.groups.record_of(c.env.root_group).unwrap().usage[system_types::task_group::TG_QUOTA_MEM]
+    }
+
+    /// The client dies while the device still uses its buffer: the
+    /// frames stay taken as long as the device can write them, and then
+    /// go back with their quota. They were lost for good before.
+    #[test]
+    fn a_dead_clients_buffer_goes_back_with_the_last_dma_mapping() {
+        let c = dma_setup();
+        let (frame_obj, map, client) = client_buffer(&c);
+        assert_eq!((c.env.pages_state.lock().live.len(), charged(&c)), (1, 1));
+        kill_client(&c, client);
+        assert!(c.env.unmap.is_orphan(frame_obj));
+        assert_eq!(
+            (c.env.pages_state.lock().live.len(), charged(&c)),
+            (1, 1),
+            "the device may still write it"
+        );
+        c.ok(abi::SYS_DMA_UNMAP, [map, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!((c.env.pages_state.lock().live.len(), charged(&c)), (0, 0));
+        assert!(c.env.frames.range_info(frame_obj).is_none());
+    }
+
+    /// The same when the driver dies too, without unmapping anything.
+    #[test]
+    fn a_dead_clients_buffer_goes_back_with_the_device() {
+        let c = dma_setup();
+        let (_, _, client) = client_buffer(&c);
+        kill_client(&c, client);
+        assert_eq!(c.retire(c.pid), DeadDma { devices: 1, mappings: 1, stuck: 0 });
+        assert_eq!((c.env.pages_state.lock().live.len(), charged(&c)), (0, 0));
+        assert_eq!(c.env.unmap.total(), 0);
+    }
+
+    /// The driver goes first: the client's buffer is simply unmapped and
+    /// stays the client's.
+    #[test]
+    fn a_live_clients_buffer_outlives_the_driver() {
+        let c = dma_setup();
+        let (frame_obj, _, client) = client_buffer(&c);
+        c.retire(c.pid);
+        assert_eq!(c.env.pages_state.lock().live.len(), 1);
+        assert_eq!(c.env.unmap.site_count(frame_obj), 0);
+        kill_client(&c, client);
+        assert_eq!((c.env.pages_state.lock().live.len(), charged(&c)), (0, 0));
+    }
+
+    /// The IOMMU did not answer the flush after a map: the driver gets an
+    /// error, but the device may see the range already, so neither the
+    /// memory nor the bus addresses may be given to anyone else.
+    #[test]
+    fn an_unconfirmed_map_keeps_its_memory_until_the_device_goes() {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let fr = c.seed_frame();
+        c.obs.lock().after_map = Some(IommuError::NotFlushed);
+        assert_eq!(
+            c.err(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0]),
+            dma_code::DMA_IOMMU
+        );
+        assert!(mapped_frames(&c, c.pid).is_empty());
+        c.ok(abi::SYS_CAP_DESTROY_OWNED, [fr, 0, 0, 0, 0, 0]);
+        assert_eq!(c.env.pages_state.lock().live.len(), 1, "the device may still reach it");
+        // The next mapping gets other addresses.
+        c.obs.lock().after_map = None;
+        let other = c.seed_frame();
+        c.ok(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, other, abi::CAP_KIND_OWNED, RW, 0]);
+        let maps = c.maps.lock().clone();
+        assert_ne!(maps[0].0, maps[1].0);
+        c.retire(c.pid);
+        assert_eq!(c.env.pages_state.lock().live.len(), 1, "only the frame its owner still has");
+    }
+
+    /// A map the bridge refuses outright leaves nothing behind.
+    #[test]
+    fn a_refused_map_leaves_nothing_behind() {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let fr = c.seed_frame();
+        let map = [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0];
+        c.obs.lock().after_map = Some(IommuError::OutOfMemory);
+        assert_eq!(c.err(abi::SYS_DMA_MAP, map), dma_code::DMA_IOMMU);
+        assert_eq!(c.env.unmap.total(), 0);
+        c.obs.lock().domains[0].1.lock().entries.clear();
+        c.obs.lock().after_map = None;
+        c.ok(abi::SYS_DMA_MAP, map);
+        let maps = c.maps.lock().clone();
+        assert_eq!(maps[0].0, maps[1].0, "the addresses came back");
+    }
+
+    /// Ranges need not be a power of two long (a slice, a boot module):
+    /// they are aligned to the next one.
+    #[test]
+    fn a_range_of_any_length_can_be_mapped() {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        let range = c.env.frames.seed(PhysicalAddress::new(0x4000_0000), 3).unwrap();
+        let cap = c
+            .env
+            .procs
+            .with_process(c.pid, |p| p.insert_owned::<FrameRangeKObj>(CapabilityData::new(range)).unwrap().handle())
+            .unwrap();
+        let map = c.ok(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, cap, abi::CAP_KIND_OWNED, RW, 0]);
+        let iova = c.ok(abi::SYS_DMA_ADDRESS, [map, abi::CAP_KIND_OWNED, 0, 0, 0, 0]);
+        assert_eq!(iova % 0x4000, 0);
+        assert_eq!(c.maps.lock().as_slice(), [(iova as u64, 0x4000_0000, 0x3000)]);
+    }
+
+    /// What the bridge keeps for itself is never given to a mapping, and
+    /// a part of it beyond a narrow device's reach is no reason to refuse
+    /// the device.
+    #[test]
+    fn reserved_bus_addresses_are_skipped_and_may_lie_beyond_the_window() {
+        let c = dma_setup();
+        let dev = c.ok(abi::SYS_DEVICE_REGISTER, [c.ecam_cap, abi::CAP_KIND_OWNED, 0x0010, 0, 0, 0]);
+        c.obs.lock().reserved = alloc::vec![(0xF_F000, 0x5000), (0xFEE0_0000, 0x10_0000)];
+        c.ok(abi::SYS_DMA_ATTACH, [dev, abi::CAP_KIND_OWNED, 24, 0, 0, 0]);
+        let fr = c.seed_frame();
+        let map = c.ok(abi::SYS_DMA_MAP, [dev, abi::CAP_KIND_OWNED, fr, abi::CAP_KIND_OWNED, RW, 0]);
+        assert_eq!(c.ok(abi::SYS_DMA_ADDRESS, [map, abi::CAP_KIND_OWNED, 0, 0, 0, 0]), 0x10_4000);
     }
 
     #[test]
@@ -1782,7 +2457,9 @@ mod tests {
                 if fail { Err(IommuError::NotSupported) } else { Ok(()) }
             }));
 
-            assert!(dma.retire_mapping(object_id).is_some());
+            let owner_lives = &mut |o| panic!("{o:?} has an owner");
+            assert!(dma.retire_mapping(&c.env.unmap, object_id, owner_lives));
+            assert_eq!(c.env.unmap.site_count(record.frame_obj), usize::from(fail));
             assert_eq!(dma.mappings.maps_frame(record.frame_obj), fail);
             assert_eq!(dma.mappings.get(object_id).is_some(), fail);
         }

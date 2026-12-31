@@ -55,11 +55,15 @@ pub mod context;
 pub mod amd_iommu;
 pub mod apic;
 pub mod debug;
+pub mod dmar;
+pub mod ecam;
+pub mod faults;
 pub mod fpu;
 pub mod gdt;
 pub mod harden;
 pub mod idt;
 pub mod iommu;
+mod iommu_tables;
 pub mod ioport;
 pub mod ioapic;
 pub mod klog;
@@ -69,6 +73,7 @@ pub mod percpu;
 pub mod regs;
 pub mod rng;
 pub mod state;
+pub mod stop;
 pub mod syscall;
 pub mod pcid;
 pub mod tlb;
@@ -77,6 +82,10 @@ pub mod vm;
 
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod amdvi_model;
+#[cfg(test)]
+mod vtd_model;
 
 pub use context::Context;
 pub use debug::{PanicSink, SERIAL, SerialSink};

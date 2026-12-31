@@ -422,9 +422,12 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// The /dev open: the router's own half (the synthetic tree's
     /// walk — segments from `/dev` on).
     fn open_dev(&mut self, abs: &str, flags: i32) -> Result<i32, Errno> {
-        // The read-only word: no creating inside the synthetic tree.
+        // What is there opens, as with any O_CREAT; nothing new is made.
         if flags & O_CREAT != 0 {
-            return Err(Errno::RoFs);
+            if flags & O_EXCL != 0 && self.stat_dev(abs, &mut Stat::zeroed()).is_ok() {
+                return Err(Errno::Exist);
+            }
+            return self.open_dev(abs, flags & !(O_CREAT | O_EXCL)).map_err(|e| if e == Errno::NoEnt { Errno::RoFs } else { e });
         }
         if crate::synth::listing(abs, &self.devfs).is_some() {
             return self.open_synth_dir(abs, flags);
@@ -815,7 +818,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// `O_EXCL` word (a lost create race stays `EEXIST`); `mode` —
     /// the create's mode word, narrowed by the umask through one
     /// SETATTR (the v4 attribute plane; a v3-only server ignores
-    /// the word — the born 0o666 stands, POSIX never promised more).
+    /// the word — the born mode stands, POSIX never promised more).
     fn create_path(&mut self, abs: &str, excl: bool, mode: u32) -> Result<(u64, NodeStat), Errno> {
         let (parent, name) = path::split_parent(abs)?;
         // The parent follows symlinks itself (POSIX: only the FINAL
@@ -892,9 +895,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// by [`SYMLOOP_MAX`] → `ELOOP`), `..` pops the PHYSICAL stack.
     /// `follow_final` — the trailing symlink follows (chdir/realpath)
     /// or stays named (open/unlink/link's own rule; the caller's
-    /// open-time follow owns it). A link INTO the router's trees or a
-    /// remote authority falls back to the lexical rule for the whole
-    /// remaining tail (those trees are the client's own, exact there).
+    /// open-time follow owns it) and need not be there yet. A link INTO
+    /// the router's trees or a remote authority falls back to the lexical
+    /// rule for the whole remaining tail (those trees are the client's
+    /// own, exact there).
     fn resolve_physical(
         &mut self,
         path: &str,
@@ -962,6 +966,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             let (h, st) = match self.vfs.walk(dir, &comp) {
                 Ok(v) => v,
+                // A name to be: `mkdir ../new` asks for its place.
+                Err(VfsError::Fs(fs::FS_E_NOT_FOUND)) if last && !follow_final => {
+                    stack.push(comp);
+                    break 'walk Ok(());
+                }
                 Err(e) => break 'walk Err(e.errno()),
             };
             if st.kind == fs::FS_KIND_SYMLINK && (!last || follow_final) {
@@ -1235,6 +1244,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         Ok(())
     }
 
+    /// `fsync(2)`: files and directories of srv-fs; a memfd is memory and
+    /// has nothing to wait for; the rest cannot (`EINVAL`, as on Linux).
+    /// Closing a file is not a fence: without this call the last seconds
+    /// before a power cut may be lost.
+    pub fn fsync(&mut self, fd: i32) -> Result<(), Errno> {
+        let d = self.table.get(fd as usize)?;
+        if d.ops.memfd().is_some() {
+            return Ok(());
+        }
+        let handle = d.ops.fs_handle().ok_or(Errno::InVal)?;
+        self.vfs.fsync(handle).map_err(|e| e.errno())
+    }
+
     // -- dup ------------------------------------------------------------
 
     /// `dup(2)`: the lowest free descriptor sharing the row (the
@@ -1355,10 +1377,19 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// the umask is the client's word, the server never sees it).
     pub fn mkdir_mode(&mut self, path: &str, mode: u32) -> Result<(), Errno> {
         let resolved = self.resolve(path, false)?;
-        if Self::is_dev(&resolved.abs) || Self::is_proc(&resolved.abs) {
+        self.mkdir_at(&resolved.abs, mode).map_err(|refused| {
+            // What is there already is EEXIST, whatever else forbids it:
+            // the root, a mounted volume, a directory of the system.
+            // `mkdir -p` goes through them all.
+            if self.lstat(&resolved.abs, &mut Stat::zeroed()).is_ok() { Errno::Exist } else { refused }
+        })
+    }
+
+    fn mkdir_at(&mut self, abs: &str, mode: u32) -> Result<(), Errno> {
+        if Self::is_dev(abs) || Self::is_proc(abs) {
             return Err(Errno::RoFs);
         }
-        let (parent, name) = path::split_parent(&resolved.abs)?;
+        let (parent, name) = path::split_parent(abs)?;
         let (dir, _) = self.open_core(&parent, O_RDONLY | O_DIRECTORY, 0, 0)?;
         let r = self.vfs.create(dir, &name, fs::FS_KIND_DIR).map(|h| {
             // The mode word: applied at creation only, the umask's
@@ -1652,8 +1683,18 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     /// `fchmod(2)`: the descriptor's own node.
     pub fn fchmod(&mut self, fd: i32, mode: u32) -> Result<(), Errno> {
         let handle = self.fs_handle_of(fd)?;
-        let word = (mode as u64) & 0o7777;
-        self.vfs.set_attrs(handle, Some(word), None, None).map_err(|e| e.errno())
+        self.set_mode(handle, mode)
+    }
+
+    /// A file system without modes takes one that says what is so already:
+    /// whether the owner reads and writes. The rest means nothing there.
+    fn set_mode(&mut self, handle: u64, mode: u32) -> Result<(), Errno> {
+        self.vfs.set_attrs(handle, Some(u64::from(mode) & 0o7777), None, None).or_else(|error| {
+            match self.vfs.attrs(handle) {
+                Ok(row) if error.errno() == Errno::RoFs && (row.mode as u32 ^ mode) & 0o600 == 0 => Ok(()),
+                _ => Err(error.errno()),
+            }
+        })
     }
 
     /// `fchmodat(2)`: the path relative to the CWD (the fd-argument
@@ -1669,10 +1710,9 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         let follow = flag & AT_SYMLINK_NOFOLLOW == 0;
         let flags = if follow { O_RDONLY } else { O_RDONLY | O_NOFOLLOW };
         let (handle, _) = self.open_core(&resolved.abs, flags, 0, 0)?;
-        let word = (mode as u64) & 0o7777;
-        let r = self.vfs.set_attrs(handle, Some(word), None, None);
+        let r = self.set_mode(handle, mode);
         let _ = self.vfs.close(handle);
-        r.map_err(|e| e.errno())
+        r
     }
 
     /// `chown(2)`: set the owner pair (each `-1` — unchanged, POSIX's
@@ -2567,6 +2607,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         blocking::pause(self)
     }
 
+    /// `sigsuspend(2)` for a caller that owns the state.
+    pub fn sigsuspend(&mut self, mask: crate::signal::Sigset) -> Result<(), Errno> {
+        blocking::under_mask(self, mask, blocking::pause)
+    }
+
     // -- the spawn/waitpid plane (v9) ---------------------------------------
 
     /// Whether an fd is open in this process's table (the spawn
@@ -2595,6 +2640,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: Vec::new(),
             actions: Vec::new(),
             fd_map,
+            cwd: self.cwd.clone(),
             signals: self.signals.with(|b| b.birth_signals(false)),
             image: None,
             group: crate::task::SpawnGroup::Inherit,
@@ -2642,6 +2688,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: envp.to_vec(),
             actions: actions.to_vec(),
             fd_map,
+            cwd: self.cwd.clone(),
             signals,
             image: None,
             group: attr.group,
@@ -2666,6 +2713,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 plane: crate::task::PLANE_CONSOLE,
                 cursor: 0,
             }).collect(),
+            cwd: self.cwd.clone(),
             signals: Default::default(),
             image: None,
             group: crate::task::SpawnGroup::Inherit,
@@ -2705,6 +2753,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             Err(e) => {
                 self.close_child_handles(&aliases);
+                self.planes.task().launch_dropped();
                 Err(e)
             }
         }
@@ -2757,7 +2806,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 flags: d.flags.get() & !O_CLOEXEC,
                 kind: d.ops.inherit_kind().unwrap_or(d.kind),
                 plane,
-                cursor: if plane == crate::task::PLANE_FS || plane == crate::task::PLANE_MEMFD { d.cursor.get() } else { d.ops.inherit_cursor().unwrap_or(0) },
+                cursor: match plane {
+                    crate::task::PLANE_FS if d.fork_shared.get() => nomad::birth::SHARED,
+                    crate::task::PLANE_FS | crate::task::PLANE_MEMFD => d.cursor.get(),
+                    _ => d.ops.inherit_cursor().unwrap_or(0),
+                },
             });
         }
         out
@@ -2829,6 +2882,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             for row in extra.iter().filter(|r| r.plane == crate::task::PLANE_FS) {
                 let _ = self.vfs.close(row.handle);
             }
+            self.planes.task().launch_dropped();
         }
         map
     }
@@ -2844,6 +2898,15 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         // B.3: a pipe end that crosses moves the pipe to the manager's
         // page first; its row then names it.
         self.share_crossing_pipes(actions)?;
+        // The files too: parent and child go on from one place in them.
+        // Not for `execve`, where the next image alone goes on.
+        for fd in (0..self.table.span()).filter(|_| dup) {
+            let copied = |a: &SpawnAction| matches!(a, SpawnAction::Dup { fd: from, .. } if *from == fd as i32);
+            if (!self.table.cloexec(fd) || actions.iter().any(copied)) && let Some(file) = self.table.slot(fd).cloned() {
+                // A server short of memory: the child starts where we are.
+                let _ = self.share_position(&file);
+            }
+        }
         let view = self.inherit_view();
         // Resolve the Open actions first (POSIX's own word: a refused
         // open refuses the spawn whole).
@@ -3076,6 +3139,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    pub(crate) fn shares_terminal(&mut self) -> bool {
+        self.console.shared_termios().is_some()
+    }
+
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
     pub(crate) fn prepare_fork_descriptors(&mut self) -> Result<(), Errno> {
         if (0..self.table.span()).filter_map(|fd| self.table.slot(fd)).any(|file| {
             file.ops.inherit_word().is_none() && file.ops.pipe_end().is_none()
@@ -3090,24 +3158,30 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
         }
         for fd in 0..self.table.span() {
             let Some(file) = self.table.slot(fd).cloned() else { continue };
-            let Some(handle) = file.ops.fs_handle().filter(|_| !file.fork_shared.get()) else { continue };
-            let flags = file.flags.get();
-            self.vfs.description_call(fs::FS_OP_OFD_INIT, handle, file.position().get())
-                .map_err(|error| error.errno())?;
-            file.fork_shared.set(true);
-            let result = self.cx(false).with_description(&file, |cx| {
-                cx.vfs.description_call(fs::FS_OP_OFD_FLAGS, handle, flags as u32 as u64)
-                    .map_err(|error| error.errno())?;
-                file.flags.set(flags);
-                Ok(())
-            });
-            if result.is_err() {
-                file.fork_shared.set(false);
-                file.flags.set(flags);
-            }
-            result?;
+            self.share_position(&file)?;
         }
         Ok(())
+    }
+
+    /// Hands the position and the flags of an open file to srv-fs, for the
+    /// processes that get the file from this one to share them.
+    fn share_position(&mut self, file: &OpenFile) -> Result<(), Errno> {
+        let Some(handle) = file.ops.fs_handle().filter(|_| !file.fork_shared.get()) else { return Ok(()) };
+        let flags = file.flags.get();
+        self.vfs.description_call(fs::FS_OP_OFD_INIT, handle, file.position().get())
+            .map_err(|error| error.errno())?;
+        file.fork_shared.set(true);
+        let result = self.cx(false).with_description(file, |cx| {
+            cx.vfs.description_call(fs::FS_OP_OFD_FLAGS, handle, flags as u32 as u64)
+                .map_err(|error| error.errno())?;
+            file.flags.set(flags);
+            Ok(())
+        });
+        if result.is_err() {
+            file.fork_shared.set(false);
+            file.flags.set(flags);
+        }
+        result
     }
 
     #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -3256,6 +3330,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             envp: envp.to_vec(),
             actions,
             fd_map,
+            cwd: self.cwd.clone(),
             // POSIX exec: the mask, the ignored and the pending signals
             // stay; caught ones go back to their default.
             signals: self.signals.with(|b| b.birth_signals(true)),
@@ -3276,6 +3351,7 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                 // opens made for the image that never launched close
                 // now (the inherited handles stay the caller's own).
                 self.close_child_handles(&opened);
+                self.planes.task().launch_dropped();
                 Err(e)
             }
         }
@@ -4341,6 +4417,10 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
             }
             self.seed_environ(&b);
         }
+        // One it may not see: the root, as without a word.
+        if let Some(cwd) = &birth.cwd {
+            let _ = self.chdir(cwd);
+        }
         // The authoritative word: the born trio frees unless a row
         // claims it (an empty authoritative map is a child with
         // nothing open — the honest word, never a console that was
@@ -4498,7 +4578,11 @@ impl<V: Vfs, C: Console, P: Planes> Posix<V, C, P> {
                         // moved them): closes must drop them.
                         self.locks_used = true;
                         let file = FsFile::open(r.handle, r.kind, size, r.flags);
-                        file.cursor.set(r.cursor);
+                        if r.cursor == nomad::birth::SHARED {
+                            file.fork_shared.set(true);
+                        } else {
+                            file.cursor.set(r.cursor);
+                        }
                         self.table.install(fd, file)?;
                         seen.insert(r.handle, fd);
                     }
@@ -4829,6 +4913,24 @@ pub mod blocking {
             Err::<(), _>(Errno::Again)
         })
         .map(|_| ())
+    }
+
+    /// `sigsuspend(2)` ([`pause`]) and `ppoll(2)` ([`poll_wait`]): `mask`
+    /// blocks and the wait begins in one step, so a signal the caller held
+    /// back until now cannot slip in between and leave it waiting. The
+    /// former mask is back at the end.
+    pub fn under_mask<V: Vfs, C: Console, P: Planes, H: Held<V, C, P> + ?Sized, T>(
+        h: &mut H,
+        mask: crate::signal::Sigset,
+        wait: impl FnOnce(&mut H) -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        use crate::signal::{SIG_SETMASK, Sigset};
+        let signals = h.posix().signals;
+        let mut was = Sigset::empty();
+        signals.with(|b| b.set_mask(SIG_SETMASK, Some(&mask), Some(&mut was)))?;
+        let waited = wait(h);
+        signals.with(|b| b.set_mask(SIG_SETMASK, Some(&was), None))?;
+        waited
     }
 
     /// [`Posix::waitpid`]: the blocking form waits for the child's

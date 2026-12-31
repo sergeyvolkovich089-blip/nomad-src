@@ -1,0 +1,42 @@
+[package]
+name = "agent"
+version = "0.1.0"
+edition = "2024"
+description = "Claude in the system: the conversation, the tools and the user's approvals"
+
+# std for Nomad comes from build-std: a workspace of its own.
+[workspace]
+
+[dependencies]
+# Without its features the SDK brings neither tokio nor reqwest: the
+# transport and the timer are ours (transport.rs, block.rs).
+anthropic = { version = "=0.5.0", default-features = false, features = ["schemars"] }
+bytes = "1"
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+http = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+webpki-roots = "1"
+
+[target.'cfg(target_os = "nomad")'.dependencies]
+nomad-pad = { path = "../libpad/rust" }
+# ring asks getrandom 0.2 for randomness; the kernel answers (nomad.rs).
+getrandom = { version = "0.2", features = ["custom"] }
+
+[patch.crates-io]
+ring = { path = "../../vendor/ring" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+strip = "symbols"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("nomad"))'] }

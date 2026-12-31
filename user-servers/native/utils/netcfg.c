@@ -77,6 +77,8 @@ int netcfg(struct pad *out, int argc, char **argv) {
         return resolve(out, argc - 1, argv + 1);
     if (!strcmp(argv[0], "tcp"))
         return tcpcheck(out, argc - 1, argv + 1);
+    if (!strcmp(argv[0], "set"))
+        return netset(out, argc - 1, argv + 1);
     if (argc == 2 && !strcmp(argv[0], "dhcp"))
         return profile(out, argv[1], "dhcp\n");
     if (argc == 5 && !strcmp(argv[0], "static")) {
@@ -90,6 +92,7 @@ int netcfg(struct pad *out, int argc, char **argv) {
     }
     bool help = argc == 1 && !strcmp(argv[0], "--help");
     pad_text(out, help ? PAD_NORMAL : PAD_ERROR,
-             "usage: netcfg [show | dns NAME | tcp HOST PORT | dhcp FILE | static FILE IP/PREFIX GATEWAY DNS]");
+             "usage: netcfg [show | set auto [DNS...] | set IP/PREFIX [GATEWAY | -] [DNS...] |"
+             " dns NAME | tcp HOST PORT | dhcp FILE | static FILE IP/PREFIX GATEWAY DNS]");
     return help ? 0 : 2;
 }

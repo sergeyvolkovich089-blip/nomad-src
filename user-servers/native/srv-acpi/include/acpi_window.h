@@ -26,6 +26,7 @@ static inline uint64_t window_config(uint16_t bdf) { return WINDOW_KIND(2) | bdf
 static inline uint64_t window_irq(uint32_t line) { return WINDOW_KIND(3) | (line & 0xFFFFu); }
 static inline uint64_t window_rsdp(void) { return WINDOW_KIND(4); }
 static inline uint64_t window_dtb(void) { return WINDOW_KIND(5); }
+static inline uint64_t window_sync(void) { return WINDOW_KIND(6) | 1; }
 static inline uint64_t window_cmd_lane(void) { return WINDOW_KIND(7); }
 
 #endif

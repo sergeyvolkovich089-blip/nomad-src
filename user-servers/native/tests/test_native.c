@@ -4,9 +4,12 @@
 #include <nomad/padwire.h>
 #include <nomad/proto/pad.h>
 
-#include "../lwsyslogin/src/keymap.h"
+#include "../libconsole/src/keymap.h"
+#include "../desklogin/src/font.h"
+#include "../desklogin/src/view.h"
 #include "../lwsyslogin/src/login.h"
-#include "../lwsyslogin/src/term.h"
+#include "../libconsole/src/panel.h"
+#include "../libconsole/src/term.h"
 #include "../nsh/src/nsh.h"
 
 #include <limits.h>
@@ -173,7 +176,7 @@ static unsigned char *wt_open(struct wire_test *w, struct pad *p, size_t frame, 
     CHECK(pad_ring_check(&check, frame) == 0 && check.capacity == frame - NM_PAD_DATA_OFFSET);
     pad_reader_init(&w->rd, max_rows);
     pad_open_text(&w->out, sink_of(b));
-    pad_open_wire(p, w->ring, (struct pad_wire_io){wt_kick, wt_wait, w});
+    pad_open_wire(p, w->ring, (struct pad_wire_io){.kick = wt_kick, .wait = wt_wait, .ctx = w});
     return mem;
 }
 
@@ -282,6 +285,23 @@ static void test_pad_wire(void) {
     CHECK(p.closed && pad_close(&p) == 0);
     free(mem);
 
+    /* The program's next image: what the first one left is shown, its
+     * question goes, and the ring is new. */
+    mem = wt_open(&w, &p, NM_PAD_DATA_OFFSET + 4096, &b, 100);
+    pad_text(&p, PAD_NORMAL, "before");
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_ASK, NM_PAD_ASK_SECRET, "who? ", 5, &kick) == PAD_PUT_OK);
+    CHECK(pad_ring_put(&w.ring, NM_PAD_KIND_TEXT, 0, "last", 4, &kick) == PAD_PUT_OK);
+    pad_ring_restart(&w.cring, &w.rd, &w.out, NM_PAD_DATA_OFFSET + 4096);
+    CHECK_STR(b.s, "before\nlast\n");
+    CHECK(!w.rd.asking && !w.rd.secret && !w.rd.broken && w.rd.max_rows > 0);
+    struct pad_ring next = {.base = w.cring.base};
+    CHECK(pad_ring_check(&next, NM_PAD_DATA_OFFSET + 4096) == 0);
+    sink_of(&b);
+    CHECK(pad_ring_put(&next, NM_PAD_KIND_TEXT, 0, "after", 5, &kick) == PAD_PUT_OK && kick);
+    CHECK(pad_wire_take(&w.cring, &w.rd, &w.out, 1000) == 1);
+    CHECK_STR(b.s, "after\n");
+    free(mem);
+
     /* Malformed records end the session. */
     struct {
         unsigned kind, arg;
@@ -342,7 +362,7 @@ static void test_pad_wire(void) {
         race.cring = race.ring;
         pad_reader_init(&race.rd, 100);
         pad_open_text(&race.out, sink_of(&b));
-        pad_open_wire(&prace, race.ring, (struct pad_wire_io){nullptr, race_wait, &race});
+        pad_open_wire(&prace, race.ring, (struct pad_wire_io){.wait = race_wait, .ctx = &race});
         for (int i = 0; i < 120; i++)
             pad_text(&prace, PAD_NORMAL, "filler line %03d fills the small ring", i);
         CHECK(race.drains == 1);
@@ -517,6 +537,27 @@ static void test_login(void) {
     CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN && !l.change);
     CHECK(l.fresh[0] == 0);
 
+    /* The first account: a proper name, and its password twice. */
+    lw_login_first(&l);
+    CHECK(type(&l, "7") == LW_NONE && type(&l, "-") == LW_NONE && type(&l, "О") == LW_NONE);
+    CHECK(type(&l, "Olena") == LW_ECHO);
+    CHECK(type(&l, " ") == LW_NONE && type(&l, "é") == LW_NONE && type(&l, "_7-") == LW_ECHO);
+    CHECK_STR(l.login, "olena_7-");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_REDRAW && l.field == LW_FIELD_NEW);
+    type(&l, "x");
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_NONE && l.field == LW_FIELD_NEW);
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN);
+    CHECK(type(&l, "aaaaaaaaaaaa") == LW_NONE && l.login_len == LW_NAME_MAX);
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "long enough");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "long enough");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_CHANGE && l.pass_len == 0);
+    CHECK_STR(l.fresh, "long enough");
+    lw_login_ask_new(&l, "refused");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_REDRAW && l.field == LW_FIELD_LOGIN);
+    CHECK(l.first && l.login_len == 0 && l.fresh[0] == 0);
+
     /* Login length cap. */
     lw_login_init(&l);
     for (int i = 0; i < LW_LOGIN_MAX + 10; i++)
@@ -575,13 +616,176 @@ static void test_login_screen(void) {
     CHECK(memcmp(px, px2, sizeof px) == 0);
 }
 
+/* --- liblogon and desklogin ------------------------------------------ */
+
+static void test_login_given(void) {
+    struct lw_login l;
+    lw_login_for(&l, "anna");
+    CHECK(l.fixed && l.field == LW_FIELD_PASSWORD && l.login_len == 4);
+    CHECK(lw_login_key(&l, LW_KEY_BACKSPACE, 0) == LW_NONE && l.field == LW_FIELD_PASSWORD);
+    type(&l, "wrong");
+    CHECK(lw_login_key(&l, LW_KEY_ENTER, 0) == LW_SUBMIT);
+    lw_login_again(&l, "no");
+    CHECK(l.field == LW_FIELD_PASSWORD && l.pass[0] == 0 && l.failures == 1);
+    CHECK_STR(l.login, "anna");
+    CHECK_STR(l.msg, "no");
+    type(&l, "x");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_CANCEL && l.pass[0] == 0 && l.msg[0] == 0);
+    CHECK_STR(l.login, "anna");
+    /* Half way through a new password as well. */
+    lw_login_ask_new(&l, "");
+    type(&l, "x");
+    CHECK(lw_login_key(&l, LW_KEY_ESCAPE, 0) == LW_CANCEL && !l.change && l.fresh[0] == 0);
+    CHECK(l.field == LW_FIELD_PASSWORD);
+
+    struct lw_clock c;
+    lw_clock_at(&c, 1798288331); /* 2026-12-26 12:32:11 UTC */
+    CHECK(c.year == 2026 && c.mon == 12 && c.day == 26 && c.hour == 12 && c.min == 32);
+    lw_clock_at(&c, 951782400); /* 2000-02-29 */
+    CHECK(c.year == 2000 && c.mon == 2 && c.day == 29 && c.hour == 0);
+    lw_clock_at(&c, -5);
+    CHECK(c.year == 1970 && c.mon == 1 && c.day == 1);
+}
+
+static struct nm_users_user_edit edit_of(const char *name, const char *display, uint32_t rights, uint32_t flags) {
+    struct nm_users_user_edit e = {.rights = rights, .flags = flags};
+    memcpy(e.name, name, strlen(name));
+    memcpy(e.display, display, strlen(display));
+    return e;
+}
+
+static void test_desklogin_ask(void) {
+    enum : uint64_t { ADD = NM_USERS_PROPOSE_ADD << 32, UPDATE = NM_USERS_PROPOSE_UPDATE << 32 };
+    struct dl_ask a;
+    struct nm_users_user_edit e = edit_of("olena", "Олена", 0, 0);
+    CHECK(dl_ask_tell(&a, ADD, &e, nullptr));
+    CHECK_STR(a.title, "Add olena");
+    CHECK_STR(a.lines[0], "Full name: Олена");
+    CHECK_STR(a.lines[1], "Not an administrator");
+    CHECK_STR(a.lines[2], "Has files, the network, timers,");
+    CHECK_STR(a.lines[3], "    its own password, the list of devices,");
+    CHECK_STR(a.lines[4], "    the desktop, the list of programs");
+    CHECK(a.count == 5);
+    /* What the program filled in beside it is told as well. */
+    memcpy(e.keymap, "ua", 2);
+    e.rights = NM_USERS_RIGHT_FS | NM_USERS_RIGHT_USERS;
+    CHECK(dl_ask_tell(&a, ADD, &e, nullptr) && a.count == 4);
+    CHECK_STR(a.lines[1], "Keyboard: ua");
+    CHECK_STR(a.lines[2], "An administrator");
+    CHECK_STR(a.lines[3], "Has files");
+    e.uid = 7;
+    CHECK(!dl_ask_tell(&a, ADD, &e, nullptr));
+
+    struct nm_users_user_info now = {.uid = 1001, .rights = 239, .flags = NM_USERS_FLAG_LOCKED_OUT};
+    memcpy(now.name, "olena", 5);
+    e = edit_of("someone", "", 239 & ~2u, 0);
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS, &e, &now) && a.count == 1);
+    CHECK_STR(a.title, "Change olena"); /* the account's name, not the program's word */
+    CHECK_STR(a.lines[0], "Loses the network");
+    e.rights = 255 | NM_USERS_RIGHT_USERS;
+    e.flags = NM_USERS_FLAG_LOCKED;
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS | NM_USERS_FIELD_FLAGS | NM_USERS_FIELD_DISPLAY, &e, &now));
+    CHECK_STR(a.lines[0], "Full name: none");
+    CHECK_STR(a.lines[1], "Becomes an administrator");
+    CHECK_STR(a.lines[2], "Gets whole disks");
+    CHECK_STR(a.lines[3], "Is locked: nobody can log in");
+    CHECK_STR(a.lines[4], "May try to log in again at once");
+    CHECK(a.count == 5);
+    e.rights = 239;
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS, &e, &now) && a.count == 1);
+    CHECK_STR(a.lines[0], "Nothing would change.");
+    /* What it has no words for is not confirmed. */
+    e.rights = 239 | 1u << 20;
+    CHECK(!dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_RIGHTS, &e, &now));
+    e.flags = 1u << 9;
+    CHECK(!dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_FLAGS, &e, &now));
+    CHECK(!dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_GID, &e, &now) && !dl_ask_tell(&a, UPDATE | 1u << 12, &e, &now));
+    CHECK(!dl_ask_tell(&a, UPDATE, &e, nullptr) && !dl_ask_tell(&a, ADD, &e, &now) && !dl_ask_tell(&a, 0, &e, &now));
+    CHECK(!dl_ask_tell(&a, 5ull << 32, &e, &now) && !dl_ask_tell(&a, UINT64_MAX, &e, &now));
+
+    /* A long name is cut between letters and says so. */
+    char longest[64] = {0};
+    for (int i = 0; i < 31; i++)
+        memcpy(longest + 2 * i, "ї", 2);
+    e = edit_of("", longest, 0, 0);
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_DISPLAY, &e, &now) && a.count == 1);
+    CHECK(strstr(a.lines[0], "їїї") && strlen(a.lines[0]) < DL_ASK_LINE);
+    memset(e.avatar, 'x', sizeof e.avatar - 1);
+    CHECK(dl_ask_tell(&a, UPDATE | NM_USERS_FIELD_AVATAR, &e, &now) && strstr(a.lines[0], "xxx\u2026"));
+
+    CHECK(dl_ask_tell(&a, NM_USERS_PROPOSE_REMOVE << 32, &e, &now) && a.count == 2);
+    CHECK_STR(a.title, "Remove olena");
+    CHECK(dl_ask_tell(&a, NM_USERS_PROPOSE_PASSWORD << 32, &e, &now) && a.count == 0);
+    CHECK_STR(a.title, "New password for olena");
+}
+
+static void test_desklogin_view(void) {
+    enum { W = 1024, H = 768 };
+    static uint32_t px[W * H], other[W * H];
+    struct gfx_surface s = {px, W, W, H, GFX_FMT_XRGB8888}, t = {other, W, W, H, GFX_FMT_XRGB8888};
+    struct lw_login l;
+    lw_login_init(&l);
+    type(&l, "sergey");
+    lw_login_key(&l, LW_KEY_ENTER, 0);
+    type(&l, "hunter2");
+    struct dl_view v = {.page = DL_LOGIN, .form = &l, .clock = {2026, 12, 26, 12, 32}};
+    struct gfx_rect all = dl_draw(&s, &v, DL_ALL);
+    CHECK(all.x == 0 && all.y == 0 && all.w == W && all.h == H);
+    /* Only that something is typed shows, not how much. */
+    lw_login_key(&l, LW_KEY_CHAR, '3');
+    dl_draw(&t, &v, DL_ALL);
+    CHECK(memcmp(px, other, sizeof px) == 0);
+    /* A part drawn over the whole changes nothing outside its rectangle,
+     * and the whole again gives the same picture. */
+    lw_login_again(&l, "refused");
+    struct gfx_rect card = dl_draw(&s, &v, DL_CARD);
+    CHECK(card.w > 0 && card.w < W && card.h > 0 && card.h < H);
+    /* The menu's panel is another: over it the form's would not do. */
+    struct gfx_rect where = dl_card(&s, &v);
+    CHECK(memcmp(&where, &card, sizeof card) == 0);
+    v.page = DL_MENU;
+    where = dl_card(&s, &v);
+    CHECK(where.h > card.h);
+    v.page = DL_LOGIN;
+    bool outside = false, within = false;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            if (px[y * W + x] != other[y * W + x]) {
+                bool in = x >= card.x && x < card.x + card.w && y >= card.y && y < card.y + card.h;
+                *(in ? &within : &outside) = true;
+            }
+    CHECK(within && !outside);
+    dl_draw(&t, &v, DL_ALL);
+    CHECK(memcmp(px, other, sizeof px) == 0);
+    /* Every page fits every screen, however small. */
+    v.user = "sergey";
+    v.line = "Logging off";
+    struct dl_ask ask;
+    struct nm_users_user_edit olena = edit_of("olena", "Олена", 0, 0);
+    CHECK(dl_ask_tell(&ask, NM_USERS_PROPOSE_ADD << 32, &olena, nullptr));
+    v.ask = &ask;
+    for (int page = DL_LOGIN; page <= DL_WAIT; page++)
+        for (int w = 40; w <= W; w += 328) {
+            struct gfx_surface small = {px, (size_t)w, w, w / 2, GFX_FMT_XBGR8888};
+            v.page = (enum dl_page)page;
+            v.chosen = DL_LOGOFF;
+            for (int part = DL_ALL; part <= DL_TIME; part++) {
+                struct gfx_rect r = dl_draw(&small, &v, (enum dl_part)part);
+                CHECK(r.x >= 0 && r.y >= 0 && r.x + r.w <= w && r.y + r.h <= w / 2);
+            }
+        }
+    const struct dl_font *f = dl_font(DL_TEXT, false);
+    CHECK(dl_text_width(f, "ab", 2) == dl_text_width(f, "a", 1) + dl_text_width(f, "b", 1));
+    CHECK(dl_text_width(f, "\u0436", 2) > 0 && dl_text_width(f, "\u4e00", 3) == dl_text_width(f, "?", 1));
+}
+
 /* --- nsh ------------------------------------------------------------- */
 
 static void test_nsh_parse(void) {
     char buf[256];
     struct nsh_pipeline pl;
     const char *p = "ld  //x 'a b' \"c\\\"d\" e\\ f | where size>1 ; next # tail";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK);
     CHECK(pl.stages == 2 && pl.cmd[0].argc == 5 && pl.cmd[1].argc == 2);
     CHECK_STR(pl.cmd[0].argv[1], "//x");
     CHECK_STR(pl.cmd[0].argv[2], "a b");
@@ -589,37 +793,49 @@ static void test_nsh_parse(void) {
     CHECK_STR(pl.cmd[0].argv[4], "e f");
     CHECK(pl.cmd[0].argv[5] == nullptr);
     CHECK_STR(pl.cmd[1].argv[1], "size>1");
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK);
     CHECK(pl.stages == 1 && pl.cmd[0].argc == 1);
     CHECK_STR(pl.cmd[0].argv[0], "next");
     CHECK(*p == 0);
 
     p = "'' x";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.cmd[0].argc == 2);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.cmd[0].argc == 2);
     CHECK_STR(pl.cmd[0].argv[0], "");
 
     p = "a 'open ; b";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_QUOTE && *p == 0);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_QUOTE && *p == 0);
     p = "a | | b; c";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK);
     CHECK_STR(pl.cmd[0].argv[0], "c");
     p = "a |";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
     p = "| a";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_EMPTY_STAGE);
     char tiny[4];
     p = "abcdef";
-    CHECK(nsh_parse(&p, tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
+    CHECK(nsh_parse(&p, nullptr, tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
     p = "  ;  ";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.stages == 0);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.stages == 0);
     /* '&' ends a statement that runs as a job. */
     p = "make all & ls; x 'a&b'";
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.background && pl.cmd[0].argc == 2);
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.background && pl.cmd[0].argc == 2);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
     CHECK_STR(pl.cmd[0].argv[0], "ls");
-    CHECK(nsh_parse(&p, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
+    CHECK(nsh_parse(&p, nullptr, buf, sizeof buf, &pl) == NSH_PARSE_OK && !pl.background);
     CHECK_STR(pl.cmd[0].argv[1], "a&b");
+
+    /* ~ is the home, at the start of a word and out of quotes alone. */
+    p = "cpt a~ ~ ~/sdk '~' \\~/x ~olena";
+    CHECK(nsh_parse(&p, "/home/me", buf, sizeof buf, &pl) == NSH_PARSE_OK && pl.cmd[0].argc == 7);
+    CHECK_STR(pl.cmd[0].argv[1], "a~");
+    CHECK_STR(pl.cmd[0].argv[2], "/home/me");
+    CHECK_STR(pl.cmd[0].argv[3], "/home/me/sdk");
+    CHECK_STR(pl.cmd[0].argv[4], "~");
+    CHECK_STR(pl.cmd[0].argv[5], "~/x");
+    CHECK_STR(pl.cmd[0].argv[6], "~olena");
+    p = "wd ~/abc";
+    CHECK(nsh_parse(&p, "/home/me", tiny, sizeof tiny, &pl) == NSH_PARSE_TOO_LONG);
 }
 
 static void test_nsh_path(void) {
@@ -742,6 +958,12 @@ static void test_nsh_search(void) {
     pad_open_text(&out, sink_of(&b));
     CHECK(nsh_line(&sh, "path add /file") == 1);
     CHECK_STR(b.s, "path: /file: not a directory\n");
+    /* try: what is not there is not worth a word. */
+    pad_open_text(&out, sink_of(&b));
+    CHECK(nsh_line(&sh, "path try /file /home/me/bin") == 0);
+    CHECK_STR(b.s, "");
+    CHECK(sh.path_n == 3);
+    nsh_line(&sh, "path del /home/me/bin");
     CHECK(nsh_line(&sh, "path frob /x") == 2);
     CHECK(nsh_line(&sh, "path add") == 2);
 
@@ -952,6 +1174,102 @@ static void test_keymap(void) {
     CHECK(lw_keys_feed(&k, 0x700E0, 1, &cp) == LW_K_NONE);
     CHECK(lw_keys_feed(&k, 0x70006, 1, &cp) == LW_K_CANCEL);
     CHECK(lw_keys_feed(&k, 0x90001, 1, &cp) == LW_K_NONE); /* a button page */
+    CHECK(lw_keys_layout(&k, 0x70006, 1) == 'c' && lw_keys_layout(&k, 0x70006, 0) == 0);
+    lw_keys_release(&k);
+    CHECK(lw_keys_layout(&k, 0x70006, 1) == 'c' && lw_keys_modifiers(&k) == 0);
+}
+
+/* What the keys of `script` type: "+shift q -shift", a layout's worth. */
+static struct nk_typed press(struct nk_keyboard *k, uint32_t key) {
+    const struct nk_typed t = nk_feed(k, key, 1);
+    (void)nk_feed(k, key, 0);
+    return t;
+}
+
+static bool types(struct nk_keyboard *k, uint32_t key, uint32_t want) {
+    const struct nk_typed t = press(k, key);
+    return t.length == 1 && t.text[0] == want;
+}
+
+static void test_layouts(void) {
+    enum { A = 0x04, C = 0x06, E = 0x08, Q = 0x14, X = 0x1B, SPACE = 0x2C, QUOTE = 0x34, EQUAL = 0x2E, CAPS = 0x39,
+           NUM = 0x53, PAD1 = 0x59, CTRL = 0xE0, SHIFT = 0xE1, ALT = 0xE2, SUPER = 0xE3, ALTGR = 0xE6 };
+    CHECK(nk_layout_count() > 40 && nk_layout_find("ua", 2) && !nk_layout_find("ua", 1) && !nk_layout_find("xx", 2));
+    for (size_t i = 0; i < nk_layout_count(); i++) {
+        const struct nk_layout *l = nk_layout_at(i);
+        CHECK(nk_layout_find(nk_layout_id(l), strlen(nk_layout_id(l))) == l);
+        CHECK(strlen(nk_layout_label(l)) == 2 && nk_layout_character(l, SPACE, 0) == ' ');
+    }
+    struct nk_keyboard k;
+    nk_keyboard_init(&k);
+    CHECK(k.count == 1 && types(&k, Q, 'q'));
+    CHECK(!press(&k, SPACE).switched);
+    nk_keyboard_setup(&k, "us, ua,zz,us,de", NK_SWITCH_ALT_SHIFT);
+    CHECK(k.count == 3 && k.active == 0);
+
+    /* Alt+Shift: when let go, and not when it was part of a shortcut. */
+    nk_feed(&k, ALT, 1);
+    CHECK(!nk_feed(&k, SHIFT, 1).switched && k.active == 0);
+    CHECK(nk_feed(&k, SHIFT, 0).switched && k.active == 1);
+    CHECK(!nk_feed(&k, ALT, 0).switched && k.active == 1);
+    CHECK(types(&k, Q, 0x439));
+    nk_feed(&k, SHIFT, 1);
+    CHECK(types(&k, Q, 0x419));
+    nk_feed(&k, ALT, 1);
+    CHECK(press(&k, 0x2B).length == 0);
+    CHECK(!nk_feed(&k, ALT, 0).switched && !nk_feed(&k, SHIFT, 0).switched && k.active == 1);
+    press(&k, CAPS);
+    CHECK(types(&k, Q, 0x419) && types(&k, 0x1E, '1'));
+    press(&k, CAPS);
+
+    /* A shortcut is the Latin letter in any layout; AltGr is no Alt here. */
+    nk_feed(&k, CTRL, 1);
+    const struct nk_typed copy = nk_feed(&k, C, 1);
+    CHECK(copy.length == 0 && copy.symbol == 'c' && nk_modifiers(&k) == (NK_MOD_CONTROL | NK_MOD_NUM));
+    nk_keyboard_release(&k);
+    CHECK(k.active == 1);
+    nk_feed(&k, ALTGR, 1);
+    CHECK(types(&k, 0x18, 0x491) && !(nk_modifiers(&k) & NK_MOD_ALT)); /* the Ukrainian letter with an upturn */
+    nk_feed(&k, ALTGR, 0);
+
+    /* Dead keys. */
+    nk_choose(&k, 2);
+    CHECK(press(&k, EQUAL).length == 0 && types(&k, E, 0xE9));                    /* acute, e */
+    CHECK(press(&k, EQUAL).length == 0 && types(&k, SPACE, 0xB4));                 /* alone */
+    CHECK(press(&k, EQUAL).length == 0 && types(&k, EQUAL, 0xB4) && k.dead == 0);  /* twice */
+    CHECK(press(&k, EQUAL).length == 0);
+    const struct nk_typed both = press(&k, X);
+    CHECK(both.length == 2 && both.text[0] == 0xB4 && both.text[1] == 'x');
+    CHECK(press(&k, EQUAL).length == 0 && press(&k, 0x2B).length == 0 && k.dead); /* Tab in between: still waits */
+    nk_choose(&k, 0);
+    CHECK(k.dead == 0);
+
+    /* The other ways to switch. */
+    nk_keyboard_setup(&k, "us,ua", NK_SWITCH_SUPER_SPACE);
+    nk_feed(&k, SUPER, 1);
+    const struct nk_typed space = press(&k, SPACE);
+    CHECK(space.switched && space.consumed && space.length == 0 && k.active == 1);
+    nk_feed(&k, SUPER, 0);
+    CHECK(types(&k, SPACE, ' '));
+    nk_keyboard_setup(&k, "us,ua", NK_SWITCH_CAPS);
+    CHECK(k.active == 1); /* the layout in front stays in front */
+    CHECK(press(&k, CAPS).switched && k.active == 0 && !k.caps);
+    nk_feed(&k, SHIFT, 1);
+    CHECK(!press(&k, CAPS).switched && k.caps);
+    nk_feed(&k, SHIFT, 0);
+    nk_keyboard_setup(&k, "ua,de", NK_SWITCH_CTRL_SHIFT);
+    CHECK(k.active == 0 && nk_symbol(&k, 0x1C) == 'z'); /* the user's own Latin layout: Z where US has Y */
+    nk_feed(&k, CTRL, 1);
+    nk_feed(&k, SHIFT, 1);
+    CHECK(nk_feed(&k, CTRL, 0).switched && k.active == 1);
+    nk_keyboard_setup(&k, "", nk_switch_named("none"));
+    CHECK(k.count == 1 && k.layouts[0] == nk_layout_at(0) && k.switch_by == NK_SWITCH_NONE);
+    CHECK(nk_switch_named("caps") == NK_SWITCH_CAPS && nk_switch_named("what") == NK_SWITCH_ALT_SHIFT);
+
+    nk_keyboard_init(&k);
+    CHECK(types(&k, PAD1, '1') && types(&k, 0x57, '+'));
+    press(&k, NUM);
+    CHECK(press(&k, PAD1).length == 0);
 }
 
 static void test_term(void) {
@@ -991,6 +1309,7 @@ int main(void) {
     test_nsh_mount();
     test_gfx();
     test_keymap();
+    test_layouts();
     test_term();
     test_pad_text();
     test_pad_wire();
@@ -999,6 +1318,9 @@ int main(void) {
     test_login();
     test_login_plain();
     test_login_screen();
+    test_login_given();
+    test_desklogin_ask();
+    test_desklogin_view();
     test_nsh_parse();
     test_nsh_path();
     test_nsh_run();

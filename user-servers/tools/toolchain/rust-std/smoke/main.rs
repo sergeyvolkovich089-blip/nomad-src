@@ -13,6 +13,11 @@ fn files() -> std::io::Result<()> {
     let root = if std::env::var_os("NOMAD_SMOKE_CONTEXT").is_some() { "/tmp/rust-std-birth-smoke" } else { "/tmp/rust-std-smoke" };
     println!("RUST-STD-FS-BEGIN");
     fs::create_dir_all(format!("{root}/sub"))?;
+    // The root, a volume, a folder of the system.
+    for there in ["/", "/tmp", "/system"] {
+        assert_eq!(fs::create_dir(there).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists, "{there}");
+        fs::create_dir_all(there)?;
+    }
     println!("RUST-STD-FS-MKDIR-OK");
     let path = format!("{root}/sub/file");
     let copy = format!("{root}/copy");
@@ -40,6 +45,19 @@ fn files() -> std::io::Result<()> {
     assert_eq!(f.metadata()?.len(), 5000);
     drop(duplicate);
     drop(f);
+    // A lock is the open file's: it keeps out another one here too.
+    let (one, two) = (File::open(&path)?, File::open(&path)?);
+    one.lock()?;
+    assert!(matches!(two.try_lock_shared(), Err(fs::TryLockError::WouldBlock)));
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(one);
+    });
+    two.lock()?;
+    two.unlock()?;
+    holder.join().unwrap();
+    File::open(&path)?.try_lock_shared()?;
+    drop(two);
     OpenOptions::new()
         .append(true)
         .open(&path)?
@@ -53,6 +71,8 @@ fn files() -> std::io::Result<()> {
         Some(moved.as_str())
     );
     assert_eq!(fs::read_dir(root)?.count(), 2);
+    assert!(std::path::Path::new(&moved).is_absolute());
+    assert!(std::path::Path::new("sub/file").is_relative());
     let cwd = std::env::current_dir()?;
     std::env::set_current_dir(format!("{root}/sub"))?;
     assert_eq!(std::env::current_dir()?, std::path::PathBuf::from(format!("{root}/sub")));
@@ -185,7 +205,8 @@ fn process_smoke() -> std::io::Result<()> {
     use std::process::Command;
     let exe = "/system/bin/rust-std-smoke";
     assert_eq!(Command::new("/tmp/nomad-no-such-program").spawn().unwrap_err().kind(), std::io::ErrorKind::NotFound);
-    assert_eq!(Command::new(exe).arg("x".repeat(3000)).spawn().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    // One argument over the whole of what a program is started with (64 KiB).
+    assert_eq!(Command::new(exe).arg("x".repeat(65 * 1024)).spawn().unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     let mut child = Command::new("rust-std-smoke")
         .arg("native-child").arg("argument")
         .env("PATH", "/system/bin").env("NATIVE_CHILD", "yes").env_remove("EMPTY")
@@ -211,7 +232,7 @@ fn process_smoke() -> std::io::Result<()> {
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|_| eprintln!("RUST-STD-SMOKE-FAIL")));
+    std::panic::set_hook(Box::new(|info| eprintln!("RUST-STD-SMOKE-FAIL: {info}")));
     if let Some(mode) = std::env::args().nth(1) {
         if mode.starts_with("native-") { native_child(&mode); }
     }

@@ -51,6 +51,7 @@ use alloc::vec::Vec;
 
 use ksync::Mutex;
 use crate::capability::Rights;
+use crate::traits::vm::MapError;
 
 /// Место производного отображения: куда диапазон лёг.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +110,11 @@ pub struct Sweep {
     /// release it now.
     pub orphaned: bool,
 }
+
+/// Records of one address space. They live in the kernel's heap and nobody
+/// is charged for them: without a limit a program with one frame could map
+/// it again and again until the heap is empty for everybody.
+pub const MAX_SITES: usize = 65_536;
 
 /// Shards of the per-space record maps and of the per-frame index
 /// (powers of two). Map/unmap of different address spaces and frames
@@ -251,15 +257,31 @@ impl UnmapRegistry {
     }
 
     /// Frame-backed runs overlapping a loader-selected snapshot interval.
-    pub fn snapshot_runs(&self, space: usize, start: usize, end: usize) -> Vec<(usize, usize, usize)> {
+    /// Bound the work and scratch space as the shard is walked, not after
+    /// an infallible collect. The registry is unchanged on any refusal.
+    pub fn snapshot_runs(
+        &self, space: usize, start: usize, end: usize, max_bytes: usize,
+    ) -> Result<Vec<(usize, usize, usize)>, MapError> {
+        let mut runs = Vec::new();
+        if start >= end {
+            return Ok(runs);
+        }
         let spaces = self.space_shard(space).lock();
-        let Some(bucket) = spaces.get(&space) else { return Vec::new() };
+        let Some(bucket) = spaces.get(&space) else { return Ok(runs) };
         let first = bucket.range(..=start).next_back().map_or(start, |(&va, _)| va);
-        bucket.range(first..end).filter_map(|(&va, rec)| {
+        let mut bytes = 0usize;
+        for (&va, rec) in bucket.range(first..end) {
             let lo = start.max(va);
-            let hi = end.min(va + rec.len);
-            (lo < hi).then_some((lo, hi, rec.frame))
-        }).collect()
+            let hi = end.min(va.saturating_add(rec.len));
+            if lo >= hi {
+                continue;
+            }
+            bytes = bytes.checked_add(hi - lo).filter(|n| *n <= max_bytes)
+                .ok_or(MapError::OutOfMemory)?;
+            crate::fallible::reserve(&mut runs, 1)?;
+            runs.push((lo, hi, rec.frame));
+        }
+        Ok(runs)
     }
 
     pub fn snapshot_frame_is(&self, space: usize, va: usize, frame: usize) -> bool {
@@ -285,6 +307,20 @@ impl UnmapRegistry {
             cursor = start + rec.len;
         }
         true
+    }
+
+    /// Room for one more record in `space`?
+    pub fn may_map(&self, space: usize) -> bool {
+        self.space_shard(space).lock().get(&space).is_none_or(|bucket| bucket.len() < MAX_SITES)
+    }
+
+    /// May `[va, va + len)` be unmapped: a hole inside one record makes two
+    /// of it.
+    pub fn may_unmap(&self, space: usize, va: usize, len: usize) -> bool {
+        self.space_shard(space).lock().get(&space).is_none_or(|bucket| {
+            bucket.len() < MAX_SITES
+                || bucket.range(..va).next_back().is_none_or(|(&start, rec)| start + rec.len <= va.saturating_add(len))
+        })
     }
 
     /// Allocation-free defensive check used before transferring
@@ -369,6 +405,20 @@ impl UnmapRegistry {
             spaces.remove(&space);
         }
         done
+    }
+
+    /// Drops the one record that starts at exactly `(space, va)`; returns
+    /// the orphan if this was the range's last mapping. For mappings that
+    /// are only ever removed whole (a device's DMA mapping): asks for no
+    /// memory.
+    pub fn forget_site(&self, space: usize, va: usize) -> Option<Orphan> {
+        let mut spaces = self.space_shard(space).lock();
+        let bucket = spaces.get_mut(&space)?;
+        let rec = bucket.remove(&va)?;
+        if bucket.is_empty() {
+            spaces.remove(&space);
+        }
+        self.index_remove(rec.frame, space, va, true)
     }
 
     /// Ронять все записи данного AS (teardown kill-каскадом).
@@ -524,6 +574,24 @@ mod tests {
     use alloc::vec;
 
     #[test]
+    fn a_space_has_room_for_so_many_records() {
+        let reg = UnmapRegistry::new();
+        for i in 0..MAX_SITES {
+            assert!(reg.may_map(1));
+            reg.record(7, 1, i * 0x10000, 0x4000, Rights::READ);
+        }
+        assert!(!reg.may_map(1) && reg.may_map(2), "each space for itself");
+        // A hole would make two records of one; cutting an end or taking
+        // whole records does not.
+        assert!(!reg.may_unmap(1, 0x1000, 0x1000));
+        assert!(reg.may_unmap(1, 0x1000, 0x3000));
+        assert!(reg.may_unmap(1, 0, 0x1000));
+        assert!(reg.may_unmap(1, 0x10000, 0x30000));
+        reg.forget(1, 0, 0x4000);
+        assert!(reg.may_map(1) && reg.may_unmap(1, 0x11000, 0x1000));
+    }
+
+    #[test]
     fn protecting_a_shared_frame_preserves_its_capability_rights() {
         let reg = UnmapRegistry::new();
         let read = Rights::READ;
@@ -546,6 +614,21 @@ mod tests {
     const OTHER: usize = 0x6000_0002;
     const SPACE: usize = 0x7000_0001;
     const SPACE2: usize = 0x7000_0002;
+
+    #[test]
+    fn snapshot_runs_are_clipped_bounded_and_fallible() {
+        let reg = UnmapRegistry::new();
+        reg.record(FRAME, SPACE, 0x1000, 0x3000, Rights::READ);
+        reg.record(OTHER, SPACE, 0x5000, 0x2000, Rights::READ);
+        let expected = vec![(0x2000, 0x4000, FRAME), (0x5000, 0x6000, OTHER)];
+        assert_eq!(reg.snapshot_runs(SPACE, 0x2000, 0x6000, 0x2000), Err(MapError::OutOfMemory));
+        crate::fallible::fail_next_growth();
+        assert_eq!(reg.snapshot_runs(SPACE, 0x2000, 0x6000, 0x3000), Err(MapError::OutOfMemory));
+        assert_eq!(reg.total(), 2);
+        assert_eq!(reg.snapshot_runs(SPACE, 0x2000, 0x6000, 0x3000).unwrap(), expected);
+        assert!(reg.snapshot_runs(SPACE2, 0x1000, 0x6000, 0).unwrap().is_empty());
+        assert!(reg.snapshot_runs(SPACE, 0x6000, 0x6000, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn record_then_drain_returns_site_and_empties() {
@@ -589,6 +672,23 @@ mod tests {
             "коллизия (AS, va) замещается последней записью"
         );
         assert_eq!(reg.total(), 1);
+    }
+
+    /// One site out of several: the orphan comes with the last of them.
+    #[test]
+    fn forget_site_settles_the_last_mapping() {
+        let reg = UnmapRegistry::new();
+        reg.record_with(FRAME, SPACE, 0x1000, 0x2000, Rights::READ, true);
+        reg.record_with(FRAME, SPACE2, 0x1000, 0x2000, Rights::READ, true);
+        reg.record_with(OTHER, SPACE, 0x3000, 0x1000, Rights::READ, true);
+        let orphan = Orphan { frame: FRAME, group: Some(7), pages: Some(2) };
+        assert!(reg.sweep(FRAME, Keep::All, orphan).orphaned);
+        assert_eq!(reg.forget_site(SPACE, 0x2000), None, "only a record's own start names it");
+        assert_eq!(reg.forget_site(SPACE, 0x1000), None);
+        assert_eq!(reg.forget_site(SPACE, 0x1000), None, "gone already");
+        assert_eq!(reg.forget_site(SPACE2, 0x1000), Some(orphan));
+        assert_eq!(reg.forget_site(SPACE, 0x3000), None, "its owner lives");
+        assert_eq!((reg.total(), reg.spaces()), (0, 0));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use alloc::boxed::Box;
 use core::{alloc::Layout, cell::UnsafeCell, num::NonZeroUsize, ptr::NonNull};
 
 use dma_api::{DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp};
-use drv_ahci::adapter::{DMA_ARENA, DMA_WINDOW, DmaSlab, RealSlabSys};
+use drv_usb::dma_slab::{DMA_ARENA, DMA_WINDOW, DmaSlab, RealSlabSys};
 
 const PAGE: usize = 4096;
 const SLAB_PAGES: usize = 64;

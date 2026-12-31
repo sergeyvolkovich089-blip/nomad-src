@@ -20,7 +20,7 @@ pub mod backend {
 /// Bytes per pixel of every format this version knows.
 pub const BYTES_PER_PIXEL: u64 = 4;
 
-/// Whether `format` is one of the FORMAT_* words.
+/// Whether `format` is one an output can show.
 pub const fn format_known(format: u64) -> bool {
     format == DISPLAY_FORMAT_XRGB8888 || format == DISPLAY_FORMAT_XBGR8888
 }
@@ -165,6 +165,47 @@ pub const fn place_of_word(word: u64) -> (u32, Rect) {
     ((word >> 56) as u32, damage)
 }
 
+/// The CURSOR_SET words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub output: u32,
+    /// Zero: no cursor.
+    pub buffer: u32,
+    /// The image's pixel that lies on the position.
+    pub hot: (u32, u32),
+    /// The position on the output.
+    pub at: (u32, u32),
+}
+
+impl Cursor {
+    pub const fn words(self) -> (u64, u64) {
+        let image = self.buffer as u64
+            | (self.output as u64 & 0xFF) << 32
+            | (self.hot.0 as u64 & 0xFF) << 40
+            | (self.hot.1 as u64 & 0xFF) << 48;
+        (image, size_word(self.at.0, self.at.1))
+    }
+
+    pub const fn from_words(image: u64, position: u64) -> Self {
+        Cursor {
+            output: (image >> 32 & 0xFF) as u32,
+            buffer: image as u32,
+            hot: ((image >> 40 & 0xFF) as u32, (image >> 48 & 0xFF) as u32),
+            at: size_of_word(position),
+        }
+    }
+}
+
+/// The PRESENT_STATE `finished` word: `sequence | outcome << 56`.
+pub const fn finished_word(sequence: u64, outcome: u64) -> u64 {
+    (sequence & (1 << 56) - 1) | outcome << 56
+}
+
+/// The sequence and the outcome of a `finished` word.
+pub const fn finished_of_word(word: u64) -> (u64, u64) {
+    (word & (1 << 56) - 1, word >> 56)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +226,10 @@ mod tests {
         assert_eq!(Layout::from_word(l.word()), l);
         assert_eq!(l.piece_bytes(), 2 << 20);
         assert_eq!(size_of_word(size_word(7, 9)), (7, 9));
+        let c = Cursor { output: 8, buffer: 0xFFFF_FF3F, hot: (63, 1), at: (8191, 4000) };
+        let (image, position) = c.words();
+        assert_eq!(Cursor::from_words(image, position), c);
+        assert_eq!(finished_of_word(finished_word(77, DISPLAY_E_DEVICE_LOST)), (77, DISPLAY_E_DEVICE_LOST));
     }
 
     #[test]

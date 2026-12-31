@@ -22,7 +22,7 @@ public:
     FS,      // a file of the FS service
     LOG,     // the kernel log console (stdout, stderr)
     FD,      // a descriptor of libposix (its fdopen)
-    EMPTY,   // always at end of file (stdin until a console exists)
+    EMPTY,   // stdin of a native program: the runtime reads
   };
 
   Kind kind;
@@ -45,6 +45,7 @@ public:
 
 // Flushes every open stream (crt1 registers it with atexit first, so it
 // runs after the program's own handlers, as ISO C orders them).
-extern "C" void __nomad_stdio_flush_all(void);
+// 0, or the errno of the first stream that did not take its bytes.
+extern "C" int __nomad_stdio_flush_all(void);
 
 #endif // LLVM_LIBC_SRC___SUPPORT_FILE_NOMAD_FILE_H

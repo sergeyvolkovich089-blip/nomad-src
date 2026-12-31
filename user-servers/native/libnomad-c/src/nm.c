@@ -47,6 +47,11 @@ int64_t nm_map(uint64_t frame, int owned, uint64_t va, unsigned cache) {
                                NOMAD_CAP_REF, va, NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE, cache);
 }
 
+int64_t nm_map_peer(uint64_t frame, uint64_t va) {
+    return nomad_syscall6(NOMAD_SYS_MEM_MAP, frame, (uint64_t)NOMAD_CAP_REF, handle_of(NM_ROLE_SELF_AS),
+                          (uint64_t)NOMAD_CAP_REF, va,
+                          (uint64_t)(NOMAD_RIGHT_READ | NOMAD_RIGHT_WRITE) | NOMAD_MAP_PIN);
+}
 int64_t nm_map_ro(uint64_t frame, uint64_t va) {
     return nomad_mem_map_cache(frame, NOMAD_CAP_REF, handle_of(NM_ROLE_SELF_AS), NOMAD_CAP_REF, va,
                                NOMAD_RIGHT_READ, NOMAD_MAP_CACHE_DEFAULT);
@@ -491,33 +496,35 @@ int nm_session_call_deadline(struct nm_session *s, const uint64_t data[4], const
 #define EVENT_DATA 4096u
 #define EVENT_CTL 64u
 
+int nm_seat_assign(uint64_t admin_door, uint64_t owner, uint64_t session_va) {
+    struct nm_session admin;
+    if (nm_session_open(&admin, admin_door, session_va) != 0) {
+        (void)nomad_cap_destroy(owner);
+        return -1;
+    }
+    uint64_t data[4], caps[4], reply[4];
+    struct nm_input_seat_assign_request assign = {.tag = 1, .seat = NM_INPUT_SEAT0, .owner = owner};
+    nm_input_seat_assign_request_encode(&assign, data, caps);
+    int rc = -2;
+    if (nm_session_call(&admin, data, caps, nullptr, reply, nullptr) == 0)
+        rc = reply[1] == NM_INPUT_OK ? 0 : -3;
+    nm_session_close(&admin);
+    return rc;
+}
+
 int nm_seat_open(struct nm_seat *seat, uint64_t admin_door, uint64_t owner_assign, uint64_t owner_door,
                  uint64_t session_va, uint64_t ring_va) {
     *seat = (struct nm_seat){0};
-    struct nm_session admin;
-    if (nm_session_open(&admin, admin_door, session_va) != 0)
-        return -1;
-    uint64_t data[4], caps[4], reply[4];
-    struct nm_input_seat_assign_request assign = {.tag = 1, .seat = NM_INPUT_SEAT0, .owner = owner_assign};
-    nm_input_seat_assign_request_encode(&assign, data, caps);
-    int rc = -2;
-    if (nm_session_call(&admin, data, caps, nullptr, reply, nullptr) == 0) {
-        if (reply[1] != NM_INPUT_OK) {
-            rc = -3;
-        } else {
-            rc = nm_seat_subscribe(seat, owner_door, session_va + 2 * PAGE, ring_va);
-            /* A failed subscription has already freed its own ring and
-             * session; a retry on the same addresses starts clean. */
-        }
-    }
-    nm_session_close(&admin);
-    return rc;
+    int rc = nm_seat_assign(admin_door, owner_assign, session_va);
+    /* A failed subscription has already freed its own ring and session; a
+     * retry on the same addresses starts clean. */
+    return rc != 0 ? rc : nm_seat_subscribe(seat, owner_door, session_va + 2 * PAGE, ring_va);
 }
 
 /* Rolls a half-built (or fully built) seat back: the wake lane, the
  * owner session, the event ring's mapping and frame. The seat ends
  * zeroed, so a retry works on the same addresses. */
-static void seat_teardown(struct nm_seat *seat) {
+void nm_seat_close(struct nm_seat *seat) {
     if (seat->wake)
         (void)nomad_cap_destroy_owned(seat->wake);
     nm_session_close(&seat->owner);
@@ -535,12 +542,12 @@ int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, 
     unsigned order = NM_INPUT_CLIENT_RING_ORDER;
     int64_t ring = nm_frame_alloc(order);
     if (failed(ring)) {
-        seat_teardown(seat);
+        nm_seat_close(seat);
         return -5;
     }
     seat->ring = (uint64_t)ring;
     if (failed(nm_map((uint64_t)ring, 1, ring_va, NOMAD_MAP_CACHE_DEFAULT))) {
-        seat_teardown(seat);
+        nm_seat_close(seat);
         return -6;
     }
     seat->ring_va = ring_va;
@@ -549,16 +556,16 @@ int nm_seat_subscribe(struct nm_seat *seat, uint64_t door, uint64_t session_va, 
     nm_input_open_seat_request_encode(&open, data, caps);
     const int modes[4] = {NM_CAP_COPY_OWNED, 0, 0, 0};
     if (nm_session_call(&seat->owner, data, caps, modes, reply, nullptr) != 0) {
-        seat_teardown(seat);
+        nm_seat_close(seat);
         return -7;
     }
     if (reply[1] != NM_INPUT_OK) {
-        seat_teardown(seat);
+        nm_seat_close(seat);
         return -8;
     }
     const volatile uint64_t *hdr = (const volatile uint64_t *)(uintptr_t)ring_va;
     if (hdr[0] != EVENT_MAGIC) {
-        seat_teardown(seat);
+        nm_seat_close(seat);
         return -9;
     }
     seat->capacity = hdr[2];
@@ -582,6 +589,17 @@ int nm_seat_wake(struct nm_seat *seat, struct nm_waiter *w, uint64_t bit) {
     }
     seat->wake = (uint64_t)lane;
     return 0;
+}
+
+int nm_seat_alive(struct nm_seat *seat) {
+    if (seat->capacity == 0)
+        return 0;
+    const uint64_t data[4] = {NM_INPUT_OP_LIST_DEVICES, 4, 0, 0};
+    uint64_t reply[4], cap = NM_VOID_CAP;
+    const int rc = nm_session_call_deadline(&seat->owner, data, nullptr, nullptr, reply, &cap, nm_deadline_ms(1000));
+    if (cap != NM_VOID_CAP)
+        (void)nomad_cap_destroy(cap);
+    return rc == 0 && seat->owner.generation == 0;
 }
 
 size_t nm_seat_poll(struct nm_seat *seat, struct nm_input_event *out, size_t max) {
