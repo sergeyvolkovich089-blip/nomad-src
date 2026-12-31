@@ -413,7 +413,7 @@
          NuttX = "nuttx",
 --- /dev/null
 +++ b/compiler/rustc_target/src/spec/targets/x86_64_unknown_nomad.rs
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,54 @@
 +//! Nomad: a capability system with a small kernel, its servers in user
 +//! space. The same words as tools/toolchain/x86_64-unknown-nomad.json of
 +//! its source tree.
@@ -440,7 +440,12 @@
 +            os: Os::Nomad,
 +            cpu: "x86-64".into(),
 +            code_model: Some(CodeModel::Small),
++            // Programs are static; libraries for dlopen are not.
++            crt_static_allows_dylibs: true,
++            crt_static_default: true,
++            crt_static_respected: true,
 +            disable_redzone: true,
++            dynamic_linking: true,
 +            has_thread_local: true,
 +            linker: Some("rust-lld".into()),
 +            linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
@@ -452,12 +457,13 @@
 +            pre_link_args: TargetOptions::link_args(
 +                LinkerFlavor::Gnu(Cc::No, Lld::No),
 +                &[
-+                    "--no-dynamic-linker", "-e", "_start", "-z", "max-page-size=4096", "-z", "noexecstack",
++                    "-z", "max-page-size=4096", "-z", "noexecstack",
 +                ],
 +            ),
 +            stack_probes: StackProbeType::Inline,
 +            static_position_independent_executables: true,
-+            tls_model: TlsModel::LocalExec,
++            // In a program lld turns it into the direct access.
++            tls_model: TlsModel::GeneralDynamic,
 +            ..Default::default()
 +        },
 +    }
