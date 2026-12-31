@@ -116,26 +116,17 @@ impl Clock {
         now().saturating_add(self.freq.saturating_mul(seconds))
     }
 
-    /// The first looks only yield: a driver answers in microseconds.
+    /// A look every millisecond, for the way to a card: a session has no
+    /// lane to sleep on before it is there.
     fn until(&self, deadline: usize) -> impl FnMut() -> Result<(), SessionError> {
-        const EAGER: u32 = 200;
-        let (clock, mut looks) = (*self, 0u32);
+        let clock = *self;
         move || {
             if now() >= deadline {
                 return Err(SessionError::Closed);
             }
-            looks = looks.saturating_add(1);
-            if looks < EAGER {
-                let _ = nomad::task::task_yield();
-            } else {
-                clock.sleep(clock.freq / 1000);
-            }
+            let _ = nomad::sleep::sleep_wait_until(clock.pause, CapKind::Owned, now().saturating_add(clock.freq / 1000));
             Ok(())
         }
-    }
-
-    fn sleep(&self, ticks: usize) {
-        let _ = nomad::sleep::sleep_wait_until(self.pause, CapKind::Owned, now().saturating_add(ticks));
     }
 }
 
@@ -148,12 +139,13 @@ fn exchange(
     session: &mut ClientSession,
     data: [u64; 4],
     caps: [u64; 4],
-    progress: impl FnMut() -> Result<(), SessionError>,
+    clock: &Clock,
+    deadline: usize,
 ) -> Result<([u64; 4], [u64; 4]), SessionError> {
     let mut msg = MsgRegs::ZEROED;
     msg.r[1..5].copy_from_slice(&data);
     let mut back = [CapHandle(VOID_CAP as usize); 4];
-    session.call_with_progress(&mut msg, &caps.map(|c| CapHandle(c as usize)), &mut back, progress)?;
+    session.call_until(&mut msg, &caps.map(|c| CapHandle(c as usize)), &mut back, clock.pause, deadline)?;
     Ok(([msg.r[1], msg.r[2], msg.r[3], msg.r[4]], back.map(|c| c.0 as u64)))
 }
 
@@ -173,8 +165,8 @@ impl Remote {
             drop_ref(cap);
             return Err(Lost);
         };
-        let wait = self.clock.until(self.clock.after(CARD_SECONDS));
-        match exchange(session, [op, 0, a, b], [cap, VOID_CAP, VOID_CAP, VOID_CAP], wait) {
+        let deadline = self.clock.after(CARD_SECONDS);
+        match exchange(session, [op, 0, a, b], [cap, VOID_CAP, VOID_CAP, VOID_CAP], &self.clock, deadline) {
             Ok(([_, AUDIO_BACKEND_OK, r0, r1], _)) => Ok([r0, r1]),
             _ => Err(Lost),
         }
@@ -309,7 +301,7 @@ impl Machine {
         };
         let (mut data, mut caps) = ([0; 4], [VOID_CAP; 4]);
         request.encode(&mut data, &mut caps);
-        let (data, caps) = exchange(dev, data, caps, self.clock.until(deadline)).map_err(|_| true)?;
+        let (data, caps) = exchange(dev, data, caps, &self.clock, deadline).map_err(|_| true)?;
         let reply = devabi::Reply::decode(&data, &caps);
         caps.into_iter().filter(|&c| c != reply.out_cap).for_each(drop_ref);
         if reply.status != devabi::DEV_OK || reply.out_cap == VOID_CAP {

@@ -197,13 +197,14 @@ impl<W: World> Sound<W> {
             // is written there now would not be heard for a whole round.
             playing.filled = played.next_multiple_of(PERIOD as u64);
         }
+        let before = playing.filled;
         loop {
             let Some(playing) = &mut self.playing else { return };
             let waiting = playing.filled.saturating_sub(playing.played) / PERIOD as u64;
             let active = self.voices.iter().any(|v| v.stream.is_active());
             let ready = self.voices.iter().all(|v| v.stream.is_ready(PERIOD));
             if !active && playing.tail == 0 || waiting >= AHEAD || waiting >= LEAST && !ready {
-                return;
+                break;
             }
             playing.tail = if active { TAIL } else { playing.tail - 1 };
             let mut gone: Vec<u32> = Vec::new();
@@ -233,10 +234,6 @@ impl<W: World> Sound<W> {
             self.period.fill([0; 2]);
             playing.card.write(playing.filled + BEHIND * PERIOD as u64, &self.period);
             playing.filled += PERIOD as u64;
-            match playing.card.fill(playing.filled) {
-                Ok(played) => playing.played = played,
-                Err(Lost) => return self.lose(),
-            }
             for voice in &mut self.voices {
                 if voice.stream.source.wants_space() {
                     tell(&mut self.world, voice, AUDIO_EVENT_SPACE);
@@ -244,6 +241,14 @@ impl<W: World> Sound<W> {
             }
             if !gone.is_empty() {
                 self.close(|v| gone.contains(&v.id));
+            }
+        }
+        // Once for all the periods: the driver answers when it gets a CPU.
+        let Some(playing) = &mut self.playing else { return };
+        if playing.filled > before {
+            match playing.card.fill(playing.filled) {
+                Ok(played) => playing.played = played,
+                Err(Lost) => self.lose(),
             }
         }
     }

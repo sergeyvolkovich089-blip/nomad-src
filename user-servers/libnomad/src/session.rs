@@ -113,6 +113,8 @@ pub struct ClientSession {
     /// ours to destroy), not the caller's service sender.
     own_door: bool,
     reply: CapHandle,
+    /// The sleep handle the kernel wakes with each word on `reply`.
+    bell: Option<CapHandle>,
     seq: u64,
     /// The server said BYE: no call on this session gets an answer.
     closed: bool,
@@ -339,6 +341,7 @@ impl ClientSession {
             doorbell_kind: door_kind,
             own_door,
             reply,
+            bell: None,
             seq: 0,
             closed: false,
             peer_gone: false,
@@ -395,6 +398,35 @@ impl ClientSession {
         mut progress: impl FnMut() -> Result<(), SessionError>,
     ) -> Result<u64, SessionError> {
         self.call_inner(msg, caps, reply_caps, Some(&mut progress))
+    }
+
+    /// [`call`](Self::call) that waits until `deadline` (`TIME_NOW`) at
+    /// most, asleep on `bell`: a sleep handle the caller owns and does not
+    /// wait on elsewhere meanwhile. The way for a server with a real-time
+    /// priority: a yield gives up its budget and with it the class, for
+    /// the rest of the period. After a refusal the caller retires the
+    /// session: the reply could still arrive.
+    pub fn call_until(
+        &mut self,
+        msg: &mut MsgRegs,
+        caps: &[CapHandle; 4],
+        reply_caps: &mut [CapHandle; 4],
+        bell: CapHandle,
+        deadline: usize,
+    ) -> Result<u64, SessionError> {
+        self.ready()?;
+        if self.bell != Some(bell) {
+            check(ipc::ipc_channel_notify(self.reply, CapKind::Owned, bell, CapKind::Owned, 1))?;
+            self.bell = Some(bell);
+        }
+        let mut wait = || {
+            check(crate::sleep::sleep_wait_until(bell, CapKind::Owned, deadline))?;
+            // The clock decides, not the word: a reply may have come with
+            // the timeout, and an earlier wait's may still be on its way.
+            let late = crate::time::time_now().ok().is_none_or(|now| now >= deadline);
+            if late { Err(SessionError::Closed) } else { Ok(()) }
+        };
+        self.call_inner(msg, caps, reply_caps, Some(&mut wait))
     }
 
     fn call_inner(

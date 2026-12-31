@@ -23,6 +23,8 @@ struct Seen {
     dead_lanes: Vec<u64>,
     lost: bool,
     opened: u32,
+    /// Calls to the driver.
+    calls: u32,
 }
 
 #[derive(Default)]
@@ -76,6 +78,7 @@ impl Card for Speaker {
         let mut seen = self.0.borrow_mut();
         assert!(position >= seen.filled);
         seen.filled = position;
+        seen.calls += 1;
         if seen.lost { Err(Lost) } else { Ok(seen.played) }
     }
 }
@@ -379,4 +382,23 @@ fn a_card_stopped_too_late_plays_silence_and_loses_nothing_of_the_next_sound() {
     let seen = b.seen.borrow();
     let loud = seen.heard.iter().filter(|f| f[0] == 4000).count();
     assert!(loud >= 5 * PERIOD, "all but the way up: {loud}");
+}
+
+#[test]
+fn a_late_server_catches_up_in_two_calls_to_the_driver() {
+    let mut b = Bench::new();
+    let stream = b.open(1, 70).unwrap();
+    b.write(1, 5000, 30 * PERIOD);
+    b.ask(1, AUDIO_OP_START, stream, 0);
+    assert!(b.play());
+    // Three periods go by before the server gets a CPU.
+    {
+        let mut seen = b.seen.borrow_mut();
+        seen.played += 3 * PERIOD as u64;
+        seen.calls = 0;
+    }
+    b.sound.pump();
+    let seen = b.seen.borrow();
+    assert_eq!(seen.filled - seen.played, AHEAD * PERIOD as u64);
+    assert_eq!(seen.calls, 2, "one for the position, one for the sound");
 }
