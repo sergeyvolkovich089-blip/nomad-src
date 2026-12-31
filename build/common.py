@@ -12,6 +12,15 @@ KERNEL = ROOT / "kernel"
 BOOTLOADER = KERNEL / "bootloader"
 USER = ROOT / "user-servers"
 PORTS = ROOT / "ports"
+# The crates a program on Nomad needs beside crates.io: share/rust of the SDK.
+SDK_CRATES = {
+    "nomad-pad": USER / "native/libpad/rust", "padabi": USER / "abi/padabi",
+    "ring": USER / "vendor/ring",
+    # Libraries at run time: libloading and what it stands on.
+    "libloading": PORTS / "libloading", "nomad-dl": USER / "nomad-dl", "libshared": USER / "libshared",
+    "libnomad": USER / "libnomad", "libuserspace": KERNEL / "userspace/libuserspace",
+    "elfobj": USER / "abi/elfobj", "bootcfg": USER / "abi/bootcfg", "fs": USER / "abi/fs",
+}
 OUT = ROOT / "out"
 # Shared by all profiles: compiler output does not depend on the profile.
 COMMON = OUT / "common"
