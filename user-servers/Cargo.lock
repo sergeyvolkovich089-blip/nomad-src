@@ -1214,7 +1214,6 @@ name = "nomad-rt"
 version = "0.1.0"
 dependencies = [
  "libnomad",
- "libshared",
  "mimoza-fs",
  "mimoza-libmalloc",
  "mimoza-netsockabi",

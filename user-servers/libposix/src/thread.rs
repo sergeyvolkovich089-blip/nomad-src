@@ -138,7 +138,7 @@ pub mod tls {
     pub const KICKED: usize = LIB_DEPTH + 8;
 }
 
-const _: () = assert!(TLS_BYTES as u64 <= nomad::tls::TCB_BYTES);
+const _: () = assert!(TLS_BYTES as u64 <= nomad::tls::RUNTIME_BYTES);
 
 // -- the spawn spec (the plane's word) --------------------------------------
 

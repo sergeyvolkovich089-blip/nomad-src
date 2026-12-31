@@ -75,12 +75,23 @@ struct Block {
     next: *mut Block,
 }
 
-/// One thread's blocks.
+/// One thread's blocks: a word of its TCB page, which starts as zero.
+#[repr(transparent)]
 pub struct Blocks(AtomicPtr<Block>);
 
 impl Blocks {
+    #[cfg(test)]
     pub const fn new() -> Self {
         Blocks(AtomicPtr::new(null_mut()))
+    }
+
+    /// The blocks of the thread with the thread pointer `tp`.
+    ///
+    /// # Safety
+    /// `tp` names a mapped TCB page, for as long as the answer is used.
+    pub unsafe fn of<'a>(tp: u64) -> &'a Blocks {
+        // SAFETY: the caller's contract; the word is aligned.
+        unsafe { &*((tp + nomad::tls::LATE_BLOCKS) as *const Blocks) }
     }
 
     /// The address of `offset` in this thread's block of `module`, made on

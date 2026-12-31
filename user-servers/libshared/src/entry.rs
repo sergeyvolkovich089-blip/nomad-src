@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use nomad::caps::Cap;
 use nomad::session::ClientSession;
@@ -240,13 +240,10 @@ impl StartupTls {
 }
 
 static STARTUP_TLS: AtomicPtr<StartupTls> = AtomicPtr::new(core::ptr::null_mut());
-// NativeThread has at most 64 auxiliary contexts. A TP is published only
-// after its TLS has been initialized, and removed before unmapping/reuse.
-static THREAD_TLS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
-/// The objects opened after startup, and every thread's blocks of them:
-/// the first is the main thread's, then one for each THREAD_TLS slot.
+/// The objects opened after startup.
 static LATE_MODULES: late_tls::Modules = late_tls::Modules::new();
-static LATE_BLOCKS: [late_tls::Blocks; 65] = [const { late_tls::Blocks::new() }; 65];
+/// What the process's runtimes call for every thread.
+static THREADS: nomad::tls::Loader = nomad::tls::Loader { prefix: thread_tls_prefix, lay_out, bury };
 
 fn startup_tls() -> Option<&'static StartupTls> {
     // The layout is immutable and leaked for the process lifetime.
@@ -254,46 +251,32 @@ fn startup_tls() -> Option<&'static StartupTls> {
 }
 
 /// Page-aligned surplus below the executable's variant-II TLS region.
-pub fn thread_tls_prefix() -> usize {
+fn thread_tls_prefix() -> usize {
     startup_tls().map_or(0, |layout| layout.prefix() as usize)
 }
 
-/// Initialize all startup TLS modules and publish the TP for the resolver.
-/// The caller owns the new thread's contiguous surplus + executable TLS +
-/// TCB mapping, and has already initialized its TCB. No thread may run in
-/// the mapping until this returns. Returns false for a static executable.
-/// # Safety
-/// The slice must describe the mapping at `va`, with a unique TP and no running context.
-pub unsafe fn register_thread_tls(region: &mut [u8], va: u64, tp: u64) -> Result<bool, SharedError> {
-    let Some(layout) = startup_tls() else { return Ok(false) };
-    if tp == 0 || tp == layout.tp || tp & 4095 != 0 || region.as_ptr() as u64 != va
-        || tp.checked_sub(va).and_then(|at| at.checked_add(4096)).is_none_or(|end| end > region.len() as u64)
-    {
-        return Err(SharedError::Bounds);
+/// `nomad::tls::Loader::lay_out`: the startup modules' blocks of a new thread.
+unsafe fn lay_out(region: &mut [u8], va: u64, tp: u64) -> bool {
+    let Some(layout) = startup_tls() else { return true };
+    let tcb = tp.checked_sub(va).filter(|at| at.checked_add(nomad::tls::TCB_BYTES).is_some_and(|end| end <= region.len() as u64));
+    let Some(tcb) = tcb.filter(|_| tp & 4095 == 0 && tp != layout.tp && region.as_ptr() as u64 == va) else {
+        return false;
+    };
+    if layout.fill(region, va, tp).is_err() {
+        return false;
     }
-    layout.fill(region, va, tp)?;
-    for slot in &THREAD_TLS {
-        if slot.compare_exchange(0, tp, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return Ok(true);
-        }
-    }
-    Err(SharedError::Resources)
+    let mark = (tcb + nomad::tls::LAID_OUT) as usize;
+    region[mark..mark + 8].copy_from_slice(&1u64.to_le_bytes());
+    true
 }
 
-/// Remove a previously registered TP, after its context stopped (or was
-/// never started), and before unmapping or reusing its region.
-/// # Safety
-/// The caller owns this registration and its context is no longer running.
-pub unsafe fn unregister_thread_tls(tp: u64) {
-    if let Some(i) = THREAD_TLS.iter().position(|slot| slot.load(Ordering::Acquire) == tp) {
-        // Before the slot: the next thread in it starts with none.
-        unsafe { LATE_BLOCKS[i + 1].free() };
-        THREAD_TLS[i].store(0, Ordering::Release);
-    }
+/// `nomad::tls::Loader::bury`.
+unsafe fn bury(tp: u64) {
+    // SAFETY: the caller's contract: nobody runs with this pointer now.
+    unsafe { late_tls::Blocks::of(tp).free() };
 }
 
 unsafe extern "sysv64" fn tls_address(module: u64, offset: u64) -> u64 {
-    let Some(layout) = startup_tls() else { return 0 };
     #[cfg(target_arch = "x86_64")]
     let tp: u64;
     #[cfg(target_arch = "x86_64")]
@@ -305,19 +288,15 @@ unsafe extern "sysv64" fn tls_address(module: u64, offset: u64) -> u64 {
     if tp == 0 {
         return 0;
     }
-    let thread = if tp == layout.tp {
-        0
-    } else {
-        match THREAD_TLS.iter().position(|slot| slot.load(Ordering::Acquire) == tp) {
-            Some(i) => i + 1,
-            None => return 0,
-        }
-    };
-    if layout.modules.iter().any(|(id, _)| *id == module) {
-        return layout.address(tp, module, offset).unwrap_or(0);
+    if let Some(layout) = startup_tls()
+        && layout.modules.iter().any(|(id, _)| *id == module)
+    {
+        // SAFETY: every thread's pointer is its mapped TCB page.
+        let laid_out = unsafe { ((tp + nomad::tls::LAID_OUT) as *const u64).read() } != 0;
+        return if laid_out { layout.address(tp, module, offset).unwrap_or(0) } else { 0 };
     }
-    // SAFETY: the thread pointer names the running thread's own blocks.
-    unsafe { LATE_BLOCKS[thread].address(&LATE_MODULES, module, offset) }.unwrap_or(0)
+    // SAFETY: the running thread's own page and blocks.
+    unsafe { late_tls::Blocks::of(tp).address(&LATE_MODULES, module, offset) }.unwrap_or(0)
 }
 
 /// Startup-only program headers for the native unwinder. The loader retains
@@ -728,6 +707,9 @@ pub unsafe fn link(
             modules: env.tls_templates(),
         });
         STARTUP_TLS.store(Box::into_raw(tls), Ordering::Release);
+        nomad::tls::set_loader(&THREADS);
+        // SAFETY: the main thread's own TCB page, mapped by the spawner.
+        unsafe { ((tp + nomad::tls::LAID_OUT) as *mut u64).write(1) };
         STARTUP_IMAGES.store(Box::into_raw(Box::new(env.image_headers())), Ordering::Release);
     } else {
         runtime::uninstall();

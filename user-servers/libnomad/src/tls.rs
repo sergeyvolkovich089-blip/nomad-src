@@ -35,6 +35,8 @@
 //! a loaded (and relocated) writable segment, so a runtime builds a new
 //! thread's block by copying from there ([`fill_region`]).
 
+use core::sync::atomic::{AtomicPtr, Ordering};
+
 use crate::tranche::{self, Entry};
 
 /// Where the loaders place the main thread's region (between the
@@ -51,7 +53,48 @@ pub const MAX_ALIGN: u64 = 0x1000;
 /// TCB page (nothing else is placed in it).
 pub const MAIN_REGION_SPAN: u64 = MAX_STATIC + TCB_BYTES;
 
+/// The TCB page's last words are the library loader's. This one: the
+/// thread's blocks of the objects opened after startup.
+pub const LATE_BLOCKS: u64 = TCB_BYTES - 16;
+/// Not 0: the startup libraries' blocks lie beside this thread pointer.
+pub const LAID_OUT: u64 = TCB_BYTES - 8;
+/// The words a runtime may use itself end here.
+pub const RUNTIME_BYTES: u64 = LATE_BLOCKS;
+
 const PAGE: u64 = 0x1000;
+
+/// What a loader of libraries has to do with every thread of the process,
+/// whoever starts it.
+pub struct Loader {
+    /// Bytes (whole pages) below the executable's static area for the
+    /// startup libraries' blocks.
+    pub prefix: fn() -> usize,
+    /// Fills them. The slice is the thread's whole mapping, `va` its
+    /// address; the executable's part and the TCB are done. `false`: refused.
+    ///
+    /// # Safety
+    /// Nothing runs in the mapping yet.
+    pub lay_out: unsafe fn(region: &mut [u8], va: u64, tp: u64) -> bool,
+    /// Frees what the thread got while it ran.
+    ///
+    /// # Safety
+    /// The thread has ended or never ran, and its TCB is still mapped.
+    pub bury: unsafe fn(tp: u64),
+}
+
+static LOADER: AtomicPtr<Loader> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The process loads libraries from now on. Before its second thread, if
+/// the loader has a prefix.
+pub fn set_loader(loader: &'static Loader) {
+    LOADER.store(core::ptr::from_ref(loader).cast_mut(), Ordering::Release);
+}
+
+/// The process's loader of libraries, if it has one.
+pub fn loader() -> Option<&'static Loader> {
+    // SAFETY: only ever a `&'static`.
+    unsafe { LOADER.load(Ordering::Acquire).as_ref() }
+}
 
 /// Why a template is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
