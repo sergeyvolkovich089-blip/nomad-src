@@ -55,8 +55,8 @@ def load(name):
         raise BuildError(f"{path}: POSIX-порту нужны grant fs и prefix system/posix/bin")
     if type(recipe.get("memory", 1)) is not int or recipe.get("memory", 1) < 1:
         raise BuildError(f"{path}: memory — это число МиБ")
-    names = recipe.get("names", [])
-    if not isinstance(names, list) or not all(isinstance(n, str) and n and "/" not in n for n in names):
+    aliases = recipe.get("names", [])
+    if not isinstance(aliases, list) or not all(isinstance(n, str) and n and "/" not in n for n in aliases):
         raise BuildError(f"{path}: names — это список имён, которыми ещё зовётся программа")
     if not set(recipe.get("sdk", [])) <= set(SDK_LIBS):
         raise BuildError(f"{path}: sdk — это список из {', '.join(SDK_LIBS)}")
